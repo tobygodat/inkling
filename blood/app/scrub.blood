@@ -14,7 +14,8 @@ test "a drag follows the actual space between words, including the short last in
     assert fraction_at(points,380.0) == 4.0
 }
 
-const FILTER_SWEEP: f64 = 0.2
+/// A page let go of between two words is home in a quarter of a second.
+const FILTER_SETTLE: f64 = 0.2
 
 /// The words take the line's color as it reaches them, wherever it is.
 priv fn filter_ink(db: native.Obj,phase: f64) needs { native.Apple } {
@@ -66,8 +67,28 @@ priv fn filter_rest(db: native.Obj) needs { native.Apple } {
     reader_drop(db,"filter.link")
 }
 
-/// The list under the finger is going, and the rest of the drag does nothing.
-pub fn scrub_drop(db: native.Obj) needs { native.Apple } { save(db,"filter.held",0.0) }
+/// A spring that starts faster than this goes past its end, where there is no page.
+pub fn landing_speed(left: f64,speed: f64,seconds: f64) -> f64 {
+    let most = std.f64.abs(left)*6.283185307/seconds
+    if speed*left >= 0.0 { speed } else { std.f64.max(-most,std.f64.min(most,speed)) }
+}
+
+/// The list under the finger is going. Its neighbor goes too, and the rest of the drag does nothing.
+pub fn scrub_drop(db: native.Obj) needs { native.Apple } {
+    filter_home(db)
+    save(db,"filter.held",0.0)
+}
+/// The list is in its place, with no page beside it.
+priv fn filter_home(db: native.Obj) needs { native.Apple } {
+    for key in ["filter.beside","filter.away"] {
+        let _ = native.get(node(node(db,key),"rows"),c"removeFromSuperview")
+        reader_drop(db,key)
+    }
+    let rows = node(db,"rows")
+    let r = frame_of(rows)
+    native.rest(native.get(rows,c"layer"),"position.x")
+    place(rows,0.0,r.y,r.w,r.h)
+}
 
 /// Puts the line at a place along the words. 1.5 is halfway from the second to the third.
 priv fn filter_line(db: native.Obj,phase: f64) needs { native.Apple } {
@@ -81,27 +102,32 @@ priv fn filter_line(db: native.Obj,phase: f64) needs { native.Apple } {
     place(node(db,"underline"),center-w/2.0,42.0,w,3.0)
 }
 /// The line goes on from where it was, and the words follow it.
-priv fn filter_sweep(root: native.Obj,old: native.Rect,from: f64) needs { native.Apple } {
+priv fn filter_sweep(root: native.Obj,old: native.Rect,from: f64,seconds: f64,speed: f64) needs { native.Apple } {
     let mark = node(store(root),"underline")
     let r = frame_of(mark)
     let layer = native.get(mark,c"layer")
-    native.settle(layer,"position.x",old.x+old.w/2.0-r.x-r.w/2.0,FILTER_SWEEP)
-    native.settle(layer,"bounds.size.width",old.w-r.w,FILTER_SWEEP)
+    let left = old.x+old.w/2.0-r.x-r.w/2.0
+    native.glide(layer,"position.x",left,seconds,landing_speed(left,speed,seconds),0.0)
+    native.settle(layer,"bounds.size.width",old.w-r.w,seconds)
     filter_follow(root,from)
 }
 
-/// The line stays under a finger on the words, and the list is always the one it is nearest.
+/// The lists move with a finger on the words, and the one that shows most is chosen.
 pub fn scrub(root: native.Obj,pan: native.Obj) needs { native.Apple,Library } {
     let db = store(root)
     let strip = node(db,"filters")
     if native.get(node(db,"settings.filterMenu"),c"isHidden").bits() == 0 { return }
     let state = native.get(pan,c"state").bits()
     let key = if value(db,"tab") == 1.0 { "bookFilter" } else { "filter" }
+    let delta = native.Apple.point(pan,native.Apple.sel(c"translationInView:"),strip)
+    let rows = node(db,"rows")
     if state == 1 {
-        let delta = native.Apple.point(pan,native.Apple.sel(c"translationInView:"),strip)
         // Up or down is not for the words.
         save(db,"filter.held",if std.f64.abs(delta.h) > std.f64.abs(delta.w) { 0.0 } else { 1.0 })
         save(db,"filter.grip",value(db,key))
+        save(db,"filter.phase",value(db,key))
+        save(db,"filter.reach",0.0)
+        save(db,"filter.top",std.f64.max(0.0,native.Apple.dimensions(rows,native.Apple.sel(c"contentOffset")).h))
         haptics_ready()
     }
     if value(db,"filter.held") == 0.0 { return }
@@ -110,25 +136,97 @@ pub fn scrub(root: native.Obj,pan: native.Obj) needs { native.Apple,Library } {
         let r = frame_of(node(db,"word$i"))
         if r.w > 0.0 { centers.push(r.x+r.w/2.0) }
     }
-    if centers.len() == 0 { return }
+    if centers.len() < 2 { return }
     let old = frame_of(node(db,"underline"))
     let from = filter_place(db)
-    let phase = if state > 3 { value(db,"filter.grip") } else { fraction_at(centers[..],native.Apple.point(pan,native.Apple.sel(c"locationInView:"),strip).w) }
-    // A finger resting between two words doesn't flick from list to list.
+    let grip = value(db,"filter.grip")
+    let last = value(db,"filter.phase")
+    // The finger may land on another word than the chosen one. The line gets to it as it moves.
+    let reach = std.f64.max(value(db,"filter.reach"),clamp(std.f64.abs(delta.w)/60.0))
+    save(db,"filter.reach",reach)
+    let phase = if state > 3 { grip } else { grip+(fraction_at(centers[..],native.Apple.point(pan,native.Apple.sel(c"locationInView:"),strip).w)-grip)*reach }
+    // A finger resting between two words doesn't flick from one to the other.
     if state > 3 || std.f64.abs(phase-value(db,key)) > 0.55 { filter_show(root,(phase+0.5).to_u64()) }
     if value(db,"reduced") != 0.0 { return }
-    if state >= 3 { phase = value(db,key) }
-    filter_line(db,phase)
-    if state == 1 || state >= 3 { filter_sweep(root,old,from) }
-    else if node(db,"filter.link") == native.nil() { filter_ink(db,phase) }
+    let now = value(db,key)
+    let r = frame_of(rows)
+    if state <= 2 {
+        save(db,"filter.phase",phase)
+        filter_line(db,phase)
+        if node(db,"filter.link") == native.nil() { filter_ink(db,phase) }
+        place(rows,(now-phase)*r.w,r.y,r.w,r.h)
+        let beside = if phase == now { now } else if phase < now { now-1.0 } else { now+1.0 }
+        let page = filter_beside(root,beside)
+        place(page,(beside-phase)*r.w,r.y,r.w,r.h)
+        return
+    }
+    save(db,"filter.held",0.0)
+    let speed = if state == 3 { native.Apple.point(pan,native.Apple.sel(c"velocityInView:"),strip).w } else { 0.0 }
+    filter_line(db,now)
+    filter_sweep(root,old,from,FILTER_SETTLE,speed)
+    let left = (now-last)*r.w
+    let word = std.num.min(last.to_u64(),centers.len()-2)
+    let step = std.f64.max(1.0,centers[word+1]-centers[word])
+    let pace = landing_speed(left,-speed*r.w/step,FILTER_SETTLE)
+    place(rows,0.0,r.y,r.w,r.h)
+    native.glide(native.get(rows,c"layer"),"position.x",left,FILTER_SETTLE,pace,0.0)
+    let other = node(db,"filter.beside")
+    if other == native.nil() { return }
+    let away = node(other,"rows")
+    let end = (value(other,key)-now)*r.w
+    if end == 0.0 { let _ = native.get(away,c"removeFromSuperview") }
+    else {
+        place(away,end,r.y,r.w,r.h)
+        native.glide(native.get(away,c"layer"),"position.x",left,FILTER_SETTLE,pace,0.0)
+        native.put(db,"filter.away",other)
+        native.Apple.later(away,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.45)
+    }
+    reader_drop(db,"filter.beside")
 }
 
-/// The list changes at once. Two lists of words passing each other can't be read.
+/// The one page beside the list, with rows of its own that take no touches.
+priv fn filter_beside(root: native.Obj,index: f64) -> native.Obj needs { native.Apple } {
+    let db = store(root)
+    let key = if value(db,"tab") == 1.0 { "bookFilter" } else { "filter" }
+    let other = node(db,"filter.beside")
+    if other != native.nil() && value(other,key) == index { return node(other,"rows") }
+    let _ = native.get(node(other,"rows"),c"removeFromSuperview")
+    reader_drop(db,"filter.beside")
+    if index == value(db,key) { return native.nil() }
+    let r = bounds(node(db,"rows"))
+    let other = native.make(c"NSMutableDictionary")
+    native.put(db,"filter.beside",other)
+    for field in ["items0","items1","tab","search","searching","short","unread","chosen","account.signed","sources.restoring","night","pitch","fontSize","settings.density","bookFilter","filter"] {
+        if node(db,field) != native.nil() { native.put(other,field,node(db,field)) }
+    }
+    save(other,key,index)
+    index_rows(other,value(db,"tab").to_u64())
+    let page = native.view(.Scroll,native.frame(0.0,0.0,r.w,r.h))
+    native.set(page,c"setScrollsToTop:",native.nil())
+    native.put(other,"rows",page)
+    native.set(page,c"setUserInteractionEnabled:",native.nil())
+    native.set(page,c"setAccessibilityElementsHidden:",native.num(1))
+    native.set(page,c"setContentInsetAdjustmentBehavior:",native.num(2))
+    let _ = native.msg_two(node(db,"list"),native.Apple.sel(c"insertSubview:belowSubview:"),page,node(db,"rows"))
+    let count = native.get(node(other,"visible"),c"count").bits()
+    let h = std.f64.max(r.h,count.to_f64()*value(db,"pitch"))
+    let doc = box(other,page,"doc")
+    place(doc,0.0,0.0,r.w,h)
+    cell_size(page,doc,r.w,h)
+    // The list the drag began on is as far down as it was.
+    if index == value(db,"filter.grip") { native.Apple.size(page,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:std.f64.min(h-r.h,value(db,"filter.top")) }) }
+    render_page(root,other,true)
+    if count == 0 { let _ = list_empty(root,other,if value(db,"night")!=0.0 { native.DARK } else { native.LIGHT },r.w,r.h) }
+    page
+}
+
+/// The list changes at once. A tap has no hand to hold two lists by.
 priv fn filter_show(root: native.Obj,index: u64) needs { native.Apple,Library } {
     let db = store(root)
     let before = value(db,if value(db,"tab") == 1.0 { "bookFilter" } else { "filter" })
     if index.to_f64() == before { return }
     save(db,"filter.was",before)
+    if value(db,"filter.held") != 0.0 && index.to_f64() == value(db,"filter.grip") { save(db,"restoreOffset",value(db,"filter.top")) }
     close_reveal(db,true)
     let _ = filter_action(db,50+index)
     refresh(root,false)
@@ -140,8 +238,10 @@ pub fn filter_tap(root: native.Obj,tag: u64) needs { native.Apple,Library } {
     let db = store(root)
     let old = frame_of(node(db,"underline"))
     let from = filter_place(db)
+    filter_home(db)
     filter_show(root,tag-50)
-    if value(db,"reduced") == 0.0 { filter_sweep(root,old,from) }
+    // Fast enough to be one event with the list.
+    if value(db,"reduced") == 0.0 { filter_sweep(root,old,from,native.INKLINGMOTION_TOUCHSPRING,0.0) }
 }
 
 /// Rebinding the pool destroys the leaving page. Keep its rendered content
@@ -164,15 +264,21 @@ pub fn search_change(root:native.Obj) needs { native.Apple,Library } {
     let db = store(root)
     let field = node(db,"search")
     let was = value(db,"start")
-    let list = node(db,"list")
     let still = value(db,"reduced")!=0.0
-    if value(db,"searching")!=0.0 && !still { for key in ["search","settings.closeSearch"] { chrome_out(db,node(db,key),list,0.0) } }
+    // The filters come up to the field's place, so it is gone before they are there.
+    if value(db,"searching")!=0.0 && !still {
+        for key in ["search","settings.closeSearch"] {
+            let copy = leaving_page(node(db,key))
+            alpha(copy,0.0)
+            native.settle(native.get(copy,c"layer"),"opacity",opacity_now(node(db,key)),0.08)
+        }
+    }
     let _ = filter_action(db,41)
     refresh(root,false)
     if !still {
         for key in ["filters","divider","chips"] { native.settle(native.get(node(db,key),c"layer"),"position.y",was-value(db,"start"),native.INKLINGMOTION_PLACESPRING) }
         rows_top(db,was)
-        if value(db,"searching")!=0.0 { for key in ["search","settings.closeSearch"] { native.settle(native.get(node(db,key),c"layer"),"opacity",-1.0,native.INKLINGMOTION_PLACESPRING) } }
+        if value(db,"searching")!=0.0 { for key in ["search","settings.closeSearch"] { native.linger(native.get(node(db,key),c"layer"),"opacity",-1.0,0.09,0.09) } }
     }
     if value(db,"searching")!=0.0 { let _ = native.get(field,c"becomeFirstResponder") }
 }

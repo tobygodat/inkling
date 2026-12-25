@@ -134,21 +134,19 @@ priv fn row_free(db:native.Obj,cell:native.Obj) -> bool needs { native.Apple } {
     }
     false
 }
-/// An archived row closes up at the pace of the rows around it. At the end of
-/// the list those are the ones above, which come down as the list gets shorter.
+/// An archived row fades where it is, and the rows around it close over its place.
+/// Its color would be a dark line between them if it stayed.
 pub fn swipe_leave(db:native.Obj) needs { native.Apple } {
     let cell = node(db,"swipe.leaving")
     if cell==native.nil() { return }
     let _ = native.msg_two(native.get(cell,c"superview"),native.Apple.sel(c"insertSubview:atIndex:"),cell,native.nil())
     let layer = native.get(cell,c"layer")
-    let r = bounds(cell)
     let center = native.Apple.dimensions(layer,native.Apple.sel(c"position"))
-    let _ = native.Apple.rect(cell,native.Apple.sel(c"setBounds:"),native.frame(r.x,0.0,r.w,0.0))
-    native.Apple.size(layer,native.Apple.sel(c"setPosition:"),native.Size { w:center.w,h:center.h-r.h/2.0 })
-    native.settle(layer,"bounds.size.height",r.h,native.INKLINGMOTION_PLACESPRING)
-    native.settle(layer,"position.y",r.h/2.0+value(db,"motion.shift"),native.INKLINGMOTION_PLACESPRING)
-    // Gone before the end of the spring, which would be a dark line between two rows.
-    native.Apple.later(cell,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.28)
+    // At its end the list gets shorter, and what is on screen moves in it.
+    native.Apple.size(layer,native.Apple.sel(c"setPosition:"),native.Size { w:center.w,h:center.h+value(db,"motion.shift") })
+    alpha(cell,0.0)
+    native.settle(layer,"opacity",1.0,native.INKLINGMOTION_TOUCHSPRING)
+    native.Apple.later(cell,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.45)
     forget(db,"swipe.leaving")
 }
 /// It couldn't be archived, so the row comes back.
@@ -232,6 +230,13 @@ priv fn mount_plate(db:native.Obj,cell:native.Obj,action:native.Obj,color:u64) n
     let w = bounds(cell).w*2.0
     place(plate,if a.x<0.0 { -w } else { a.x },a.y,w,a.h)
 }
+/// Less than its room above the tab bar, so the bar's edge never cuts its words.
+const UNDO_RISE: f64 = 10.0
+priv fn undo_move(db:native.Obj,v:native.Obj,by:f64) needs { native.Apple } {
+    let layer = native.get(v,c"layer")
+    native.settle(layer,"opacity",by,native.INKLINGMOTION_TOUCHSPRING)
+    if value(db,"reduced")==0.0 { native.settle(layer,"position.y",if by<0.0 { UNDO_RISE } else { -UNDO_RISE },native.INKLINGMOTION_PLACESPRING) }
+}
 pub fn show_undo(root: native.Obj) needs { native.Apple } {
     let db = store(root)
     let b = node(db,"profile.undo")
@@ -259,7 +264,7 @@ pub fn show_undo(root: native.Obj) needs { native.Apple } {
     text(node(db,"profile.undoName"),native.string(words))
     native.identify(b,"undo-archive","$words, Undo")
     undo_place(db)
-    if first { chrome_in(db,b,48.0) }
+    if first { undo_move(db,b,-1.0) }
     native.Apple.associate(b,native.Apple.sel(c"inkValue"),node(db,"profile.item"),1)
     let (act,time) = (native.Apple.sel(c"act:"),node(db,"profile.undoTime"))
     let _ = native.msg_three(native.Apple.cls(c"NSObject"),native.Apple.sel(c"cancelPreviousPerformRequestsWithTarget:selector:object:"),root,act,time)
@@ -290,7 +295,12 @@ pub fn hide_undo(root: native.Obj) needs { native.Apple } {
     let b = node(db,"profile.undo")
     if b==native.nil() { return }
     let _ = native.msg_three(native.Apple.cls(c"NSObject"),native.Apple.sel(c"cancelPreviousPerformRequestsWithTarget:selector:object:"),root,native.Apple.sel(c"act:"),node(db,"profile.undoTime"))
-    chrome_out(db,b,node(db,"list"),48.0)
+    if native.get(b,c"isHidden").bits()==0 {
+        let copy = leaving_page(b)
+        alpha(copy,0.0)
+        undo_move(db,copy,opacity_now(b))
+        if value(db,"reduced")==0.0 { let r = frame_of(copy); place(copy,r.x,r.y+UNDO_RISE,r.w,r.h) }
+    }
     let _ = native.get(b,c"removeFromSuperview")
     for key in ["profile.undo","profile.undoTime","profile.undoName","profile.undoWord"] { forget(db,key) }
 }

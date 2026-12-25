@@ -100,12 +100,15 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
             let _ = native.Apple.rect(scroll,native.Apple.sel(c"setContentInset:"),native.frame(0.0,0.0,covered,0.0))
         }
     }
-    let kept = native.phone() && !mount && value(db,"dirty") == 2.0
+    let kept = !mount && value(db,"dirty") == 2.0
     let reset = mount || value(db,"dirty") != 0.0
     if reset { index_rows(db,tab) }
     let n = native.get(node(db,"visible"),c"count").bits()
     let pitch = if tab == 2 { std.f64.max(88.0,l.size*4.0+18.0) } else if native.phone() && tab == 1 { std.f64.max(79.0,l.row) } else { l.row }
     let h = std.f64.max(pitch*n.to_f64(),height)
+    // Read before the page below it changes height, as the Mac counts from the foot.
+    let seen = if !kept { 0.0 } else if native.phone() { native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h }
+        else { bounds(node(db,"doc")).h-bounds(scroll).h-bounds(native.get(scroll,c"contentView")).y }
     let _ = native.Apple.rect(node(db,"doc"),native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,l.list,h))
     if n==0 && !(share_banner>0.0 && tab==0 && value(db,"filter")==0.0) {
         h = list_empty(root,db,p,l.list,height)
@@ -115,10 +118,10 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
     save(db,"fontSize",l.size)
     let restore = value(db,"restoreOffset")
     if kept {
-        let seen = native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h
         restore = if seen > 0.0 { seen+list_shift(db,seen,l.list) } else { seen }
         h = std.f64.max(h,rows_height(db,n,pitch))
-        restore = std.f64.min(std.f64.max(0.0,h-height),restore)
+        // Never past the top, unless a pull already holds it there.
+        restore = std.f64.min(std.f64.max(0.0,h-height),std.f64.max(std.f64.min(0.0,seen),restore))
         save(db,"motion.shift",restore-seen)
     } else { restore = std.f64.max(0.0,std.f64.min(h-height,restore)) }
     save(db,"restoreOffset",0.0)
@@ -168,8 +171,10 @@ test "recycle with one leading row including overscroll" {
     assert window_start(72000.0,72.0,10000) == 999
     assert window_start(72000.0,72.0,0) == 0
 }
-pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
-    let db = store(root)
+pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } { render_page(root,store(root),force) }
+/// `db` is the list's own state, or that of the page a drag along the filters brings in.
+pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.Apple } {
+    let own = db == store(root)
     let doc = node(db,"doc")
     let scroll = node(db,"rows")
     let r = bounds(scroll)
@@ -186,7 +191,7 @@ pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
     if bottoms != native.nil() {
         let known = native.get(bottoms,c"count").bits()
         let total = row_top(bottoms,known,nominal)+(count-known).to_f64()*nominal
-        if total > bounds(doc).h {
+        if own && total > bounds(doc).h {
             place(doc,0.0,0.0,r.w,total)
             cell_size(scroll,doc,r.w,total)
         }
@@ -239,8 +244,10 @@ pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
             let row = native.button(cell,native.frame(0.0,0.0,1.0,1.0),"",p.ground,p.ink,"Inter-Medium",14.0)
             if !native.phone() { let _=native.msg_two(root,native.Apple.sel(c"trackRow:plate:"),row,node(db,"settings.selection$slot")) }
             native.put(db,"row$slot",row)
-            native.action(row,root,c"act:")
-            if native.phone() { press_events(root,row); hold(root,row); swipe_actions(root,row) }
+            if own {
+                native.action(row,root,c"act:")
+                if native.phone() { press_events(root,row); hold(root,row); swipe_actions(root,row) }
+            }
         }
         hidden(cell,false)
         if !force && value(db,"bound$slot") == index.to_f64()+1.0 { continue }
@@ -250,7 +257,7 @@ pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
         let name = native.text(node(item,"title"))
         let y = row_top(bottoms,index,nominal)
         pitch = row_top(bottoms,index+1,nominal)-y
-        bind_position(db,item,slot,cell,y)
+        if own { bind_position(db,item,slot,cell,y) }
         place(cell,0.0,y,r.w,pitch)
         let row = node(db,"row$slot")
         native.set(row,c"setTag:",native.num(1000+i))
@@ -399,7 +406,7 @@ pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
         }
         native.set(meta,if native.phone() { c"setNumberOfLines:" } else { c"setMaximumNumberOfLines:" },native.num(if tab == 2 || (native.phone() && size > 25.0) { 2 } else { 1 }))
         if tab == 2 { writer_labels(db,item,slot,r.w,pitch,size,p) }
-        if native.phone() {
+        if native.phone() && own {
             let spoken: Vec<str> = [if name.is_empty() { "Untitled" } else { name.clone() }]
             if tab == 2 { for key in ["writer.day","excerpt"] { spoken.push(native.text(node(item,key))) } }
             else {

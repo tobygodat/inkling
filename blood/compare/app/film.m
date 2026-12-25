@@ -66,6 +66,7 @@ static NSView *named(NSView *view, NSString *name) {
     };
     __block NSInteger resizing = -1, rolling = 0;
     __block CGFloat roll = 0;
+    __block NSScrollView *rolled = nil;
     NSDictionary *keys = @{@"space":@[@" ",@49],@"pagedown":@[@"\uF72D",@121],@"pageup":@[@"\uF72C",@116],@"home":@[@"\uF729",@115],@"end":@[@"\uF72B",@119],@"tab":@[@"\t",@48],@"backtab":@[@"\x19",@48],@"up":@[@"\uF700",@126],@"down":@[@"\uF701",@125],@"return":@[@"\r",@36],@"delete":@[@"\x7f",@51]};
     NSScrollView *(^sheet)(void) = ^NSScrollView *{
         for (NSString *k in @[@"review.scroll",@"writer.scroll",@"paper"]) if (db[k] && ![db[k] isHiddenOrHasHiddenAncestor]) return db[k];
@@ -90,10 +91,11 @@ static NSView *named(NSView *view, NSString *name) {
             [root.window sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:part.count>2 ? NSEventModifierFlagShift : 0 timestamp:0 windowNumber:root.window.windowNumber context:nil characters:k[0] charactersIgnoringModifiers:k[0] isARepeat:NO keyCode:[k[1] intValue]]];
             return;
         }
-        // Points a frame, then how many frames. AppKit says so before and after a real one.
+        // Points a frame, how many frames, and a scroll view's key if not the open page's. AppKit says so before and after a real one.
         if ([verb isEqual:@"wheel"]) {
             roll = [part[1] doubleValue]; rolling = [part[2] integerValue];
-            [NSNotificationCenter.defaultCenter postNotificationName:NSScrollViewWillStartLiveScrollNotification object:sheet()];
+            rolled = part.count>3 ? db[part[3]] : sheet();
+            [NSNotificationCenter.defaultCenter postNotificationName:NSScrollViewWillStartLiveScrollNotification object:rolled];
             return;
         }
         if ([verb isEqual:@"undo"]) { [root.window tryToPerform:@selector(undo:) with:nil]; return; }
@@ -186,7 +188,7 @@ static NSView *named(NSView *view, NSString *name) {
         if (!waiting) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.016]];
         if (resizing>=0) { [root.window setContentSize:NSMakeSize(1280-40*MIN(resizing,28-resizing),800)]; if (++resizing>28) resizing = -1; }
         if (rolling>0) {
-            NSScrollView *v = sheet();
+            NSScrollView *v = rolled;
             NSRect to = v.contentView.bounds; to.origin.y += roll;
             [v.contentView scrollToPoint:[v.contentView constrainBoundsRect:to].origin];
             [v reflectScrolledClipView:v.contentView];
