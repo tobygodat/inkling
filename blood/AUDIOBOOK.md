@@ -99,7 +99,7 @@ The model could take about 440, but the first sound would come half a second lat
 | 440 | 2.3 s | 2.7 s | 1,100 MB |
 
 Of the first sound, loading takes about 0.35 s and the rest is the model reading the first take, which grows with its length.
-The Mac uses four threads where Swift uses three. That takes 12 to 20% off, and the samples are the same.
+The Mac uses four threads where Swift uses three. On a quiet Mac the longest take then comes from cold in 1.56 s instead of 1.72 s, and the samples are the same.
 No setting of ONNX Runtime's memory arena, nor going without it, lowers the peak: it is what a take that long needs.
 
 The reader prepares 8 seconds or four takes ahead, not 4 seconds or three, so a longer take never leaves a gap.
