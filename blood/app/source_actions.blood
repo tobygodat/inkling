@@ -26,7 +26,7 @@ pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Libr
         let kind = source_kinds()[tag-730]
         if kind == .Newsletters { if signed_in(db) { newsletter_action(root,624) } else { push_form(root,"account","Account & Feeds") }; return }
         for key in ["sources.manual","sources.progress","sources.dest","sources.feed"] { save(db,key,0.0) }
-        for key in ["settings.source-token","settings.source-address","sources.file"] { native.set(db,c"removeObjectForKey:",native.string(key)) }
+        for key in ["settings.source-token","settings.source-address","sources.file","sources.links","sources.linkTitles","sources.setupError"] { native.set(db,c"removeObjectForKey:",native.string(key)) }
         save(db,"sources.kind",(tag-730).to_f64())
         if kind == .Files { pick_file(root,false); return }
         save(db,"sources.form",value(db,"sources.form")+1.0)
@@ -57,11 +57,19 @@ pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Libr
     if tag == 746 || tag == 747 {
         let key = if tag == 746 { "sources.manual" } else { "sources.progress" }
         save(db,key,1.0-value(db,key))
+        // What the switch does is said under it, once it has finished moving.
+        if tag == 747 && route(root) == "setup" {
+            let later = native.view(.Box,native.frame(0.0,0.0,1.0,1.0))
+            native.set(later,c"setTag:",native.num(787))
+            native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"act:"),later,0.25)
+        }
     }
+    if tag == 787 && route(root) == "setup" { redraw(root) }
     if tag == 748 {
         native.set(native.get(top(root),c"view"),c"endEditing:",native.num(1))
+        native.put(db,"sources.setupError",native.string(""))
         request_import(root,"connect")
-        validate_source(db)
+        if value(db,"sources.submitting") > 0.0 { redraw(root) }
     }
     if tag == 749 { push_form(root,"notebooks","Imported highlights") }
     if tag == 750 {
@@ -74,7 +82,7 @@ pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Libr
         save(db,"sources.form",value(db,"sources.form")+1.0)
         push_form(root,"configure",s.name)
     }
-    if tag == 752 { choices(root,"Stop importing?","Saved items and highlights stay in Inkling.",["Stop importing"],753) }
+    if tag == 752 { choices(root,"Stop importing from ${native.text(native.get(top(root),c"title"))}?","",["Stop importing"],753) }
     if tag == 753 { request_import(root,"disconnect") }
     if tag == 754 || tag == 755 {
         save(db,"sources.search",if tag == 754 { 1.0 } else { 0.0 })
@@ -84,21 +92,28 @@ pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Libr
     if tag == 756 {
         let labels: Vec<str> = ["All"]
         let tags = node(db,"sources.tags")
-        for i in 0u64..std.num.min(99u64,native.get(tags,c"count").bits()) { labels.push(native.text(native.send(tags,c"objectAtIndex:",native.num(i)))) }
+        for i in 0u64..native.get(tags,c"count").bits() { labels.push(native.text(native.send(tags,c"objectAtIndex:",native.num(i)))) }
         choices(root,"Collection or tag","",labels,800)
     }
-    if tag >= 800 {
-        native.put(db,"sources.tag",if tag == 800 { native.string("") } else { native.send(node(db,"sources.tags"),c"objectAtIndex:",native.num(tag-801)) })
+    if tag == 800 {
+        let chosen = value(db,"sources.choice").to_u64()
+        let tags = node(db,"sources.tags")
+        // An import may have redrawn the page, and its tags, behind the question.
+        if chosen > native.get(tags,c"count").bits() { return }
+        native.put(db,"sources.tag",if chosen == 0 { native.string("") } else { native.send(tags,c"objectAtIndex:",native.num(chosen-1)) })
         redraw(root)
     }
     if tag == 757 { open_saved(root,native.text(node(db,"profile.value"))) }
     if tag == 758 { native.put(db,"sources.book",node(db,"profile.value")); Library.reader_notebook(db,native.text(node(db,"profile.value"))); push_form(root,"notebook","Highlights") }
     if tag == 769 { mac_copy(native.text(node(db,"profile.value"))) }
     if tag == 759 { open_saved_passage(root,native.text(node(db,"profile.value"))) }
-    if tag == 760 { choices(root,"Feed","",["Curated","Frontpage","Author","Topic"],761) }
-    if tag >= 761 && tag <= 764 { save(db,"sources.feed",(tag-761).to_f64()); redraw(root) }
+    if tag == 760 { choices(root,"Follow","",["Curated","Frontpage","Author","Topic"],761) }
+    if tag >= 761 && tag <= 764 { save(db,"sources.feed",(tag-761).to_f64()); text(node(db,"settings.source-address"),native.string("")); redraw(root) }
     if tag == 767 {
-        if value(db,"sources.submitting") > 0.0 { let _ = native.get(node(db,"sources.task"),c"cancel") }
+        // Asked for behind another import, it hasn't begun and is dropped by its form's number.
+        if value(db,"sources.submitting") > 0.0 && value(db,"sources.connecting") > 0.0 { let _ = native.get(node(db,"sources.task"),c"cancel") }
+        save(db,"sources.form",value(db,"sources.form")+1.0)
+        submitting(root,false)
         pop_form(root)
     }
     if tag == 768 && !isolated() {
@@ -236,7 +251,7 @@ pub fn dock_slot(db: native.Obj) -> f64 needs { native.Apple } {
     if pin == 0 { value(db,"tab") } else { pin.to_f64() }
 }
 /// Where a page is pinned, or 0. It may have been taken off the bar since.
-priv fn pin_slot(db: native.Obj,key: str) -> u64 needs { native.Apple } {
+pub fn pin_slot(db: native.Obj,key: str) -> u64 needs { native.Apple } {
     if key.is_empty() { return 0 }
     for i in 4u64..value(db,"slotCount").to_u64() { if native.text(node(db,"pin$i")) == key { return i } }
     0

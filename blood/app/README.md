@@ -58,6 +58,7 @@ radial wash and label fitting.
 | collection.blood, scrub.blood, archive.blood | UIKit collection document, adjacent filter pages and row actions |
 | account.blood, account_form.blood, oauth.blood | Serialized account operations, sync and system sign-in |
 | source_jobs.blood, source_import.blood, source_settings.blood, source_store.blood | Worker, pagination, concurrent settings, native library adapter and fixture transport |
+| source_form.blood, source_items.blood, source_actions.blood | Sources and setup, a source's items made as the page scrolls, and their commands |
 | preferences.blood, mac_settings.blood, portrait.blood | Settings screens and device-local profile portrait |
 | article_page.blood, shared_inbox.blood, ../share | Page downloads, article repair, App Group queue and extension |
 | list.blood, list_metrics.blood, catalog.blood | Visible rows, filtering and on-disk metadata |
@@ -110,7 +111,11 @@ proof checks this with fake keys and delivers a remote edit before the
 native editor's checkpoint.
 
 `request_import` runs one import at a time. Connect and Disconnect show
-an inline message if it is busy. Where saves go and source configuration
+an inline message if an import is under way, and wait behind a shared page
+or a file. A setup form closes once its source is connected, and the
+import goes on behind it. `ImportEvents` carries its status to Sources and
+the source's own page, and new items to the shelf at each checkpoint. A
+bookmarks file is parsed on a worker when chosen. Where saves go and source configuration
 take effect immediately. Under the index lock, `edit_source` updates
 the saved catalog and `ImportPass.persist` reads back those settings
 before writing each page’s cursor and missing Readwise IDs. Items after

@@ -25,6 +25,10 @@ cp speech/resources/* "$res/speech/"
 id=${INKLING_BUNDLE_ID:-com.tobygodat.inkling.native}
 # The port keeps its own folder and sign-in beside the current app. Only the build that replaces
 # that app passes INKLING_DATA_FOLDER=Inkling.
+case "${INKLING_BUNDLE_ID:-}:${INKLING_DATA_FOLDER:-}" in
+  com.tobygodat.inkling:|com.tobygodat.inkling.native:|com.tobygodat.inkling.dev:)
+    echo "$id is the current app. Set INKLING_DATA_FOLDER=Inkling to open its library, or it starts empty and signed out." >&2; exit 2 ;;
+esac
 folder=${INKLING_DATA_FOLDER:-Inkling Blood}
 build=${INKLING_BUILD:-1}
 plist="$base/Info.plist"
@@ -52,10 +56,11 @@ else
   key UILaunchScreen json '{}'
   key UISupportedInterfaceOrientations json '["UIInterfaceOrientationPortrait"]'
   key UIApplicationSceneManifest json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneConfigurationName":"Inkling","UISceneDelegateClassName":"InkScene"}]}}'
-  if [[ $1 = device ]]; then
-    key CFBundleSupportedPlatforms json '["iPhoneOS"]'
+  cp ../apple/Inkling/PrivacyInfo.xcprivacy "$app/"
+  if [[ $1 = device ]]; then key CFBundleSupportedPlatforms json '["iPhoneOS"]'; fi
+  if [[ $1 = device || $(uname) = Darwin ]]; then
     icon=$(mktemp -d)
-    actool "$PWD/../apple/Assets.xcassets" --compile "$app" --platform iphoneos --app-icon AppIcon \
+    actool "$PWD/../apple/Assets.xcassets" --compile "$app" --platform "$sdk" --app-icon AppIcon \
       --target-device iphone --minimum-deployment-target 26.0 --output-partial-info-plist "$icon/icon.plist" >/dev/null
     python3 - "$plist" "$icon/icon.plist" <<'X'
 import plistlib, sys

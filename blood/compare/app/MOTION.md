@@ -36,7 +36,7 @@ Swift line numbers and Blood baseline are from `6889d5c`. The table groups all 1
 - A button answers the pointer and the press in the next frame, both ways, and nothing in it moves. The button of an open popover or menu stays down. After a refresh or a scroll the button now under the pointer is found again.
 - Settings and the reading popovers are built again on every change. The keyboard, the caret, words not yet saved and the scroll position survive it.
 - One button at a fixed place shows and hides the panel, and nothing passes under it. The panel's title and icons go at once and come back when they are clear of it. A draft never moves for the panel; Ask slides aside only as far as it must.
-- Under 810 points the panel fills the window but for its margins, and opening it closes Ask, which keeps its question.
+- Under 810 points the panel fills the window but for its margins, and opening it closes Ask, which keeps its question. Going to another section shows it at once.
 - Menu commands and window resizing are instant. Reduce Motion fades in the panel or Ask, takes away what they replace at once, and changes the page at once. Escape fades without movement.
 
 ## Reproducing the comparison
