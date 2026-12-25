@@ -312,7 +312,9 @@ impl SyncClient {
         let mut imported_count: u32 = 0;
         let mut artwork_updated = 0;
         {
-            let mut lib = library.lock();
+            let mut library = library.lock();
+            // One index write for the whole pass: each one writes every entry in the library.
+            let mut lib = library.batch();
             for entry in synced.library.books {
                 let existed = lib.entry(&entry.id).is_some();
                 lib.record(entry)?;
@@ -349,6 +351,7 @@ impl SyncClient {
                 lib.add(&prepared)?;
                 imported_count += 1;
             }
+            lib.commit()?;
         }
         self.settled.lock().unwrap_or_else(|p| p.into_inner()).extend(synced.library.settled);
 

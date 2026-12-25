@@ -136,6 +136,48 @@ fn scaled(position: Position, from: usize, to: usize) -> Position {
 pub struct Library {
     dir: PathBuf,
     entries: Vec<Entry>,
+    /// Set while a [`Batch`] is open: whether it has changed the index.
+    unsaved: Option<bool>,
+}
+
+/// Changes to a [`Library`] that write its index once, at [`Batch::commit`]. One dropped on the way
+/// out of an error still keeps what was done before it.
+pub struct Batch<'a> {
+    library: &'a mut Library,
+    before: Vec<Entry>,
+}
+
+impl Batch<'_> {
+    pub fn commit(mut self) -> io::Result<()> {
+        self.finish()
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if self.library.unsaved.take() != Some(true) {
+            return Ok(());
+        }
+        // Listed only in memory, a book would look added already the next time and never be saved.
+        self.library.save().inspect_err(|_| self.library.entries = std::mem::take(&mut self.before))
+    }
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+impl std::ops::Deref for Batch<'_> {
+    type Target = Library;
+    fn deref(&self) -> &Library {
+        self.library
+    }
+}
+
+impl std::ops::DerefMut for Batch<'_> {
+    fn deref_mut(&mut self) -> &mut Library {
+        self.library
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -154,7 +196,13 @@ impl Library {
             .and_then(|bytes| serde_json::from_slice::<Index>(&bytes).ok())
             .map(|i| i.books)
             .unwrap_or_default();
-        Ok(Library { dir, entries })
+        Ok(Library { dir, entries, unsaved: None })
+    }
+
+    /// Holds the index's writes back until the batch commits.
+    pub fn batch(&mut self) -> Batch<'_> {
+        self.unsaved = Some(false);
+        Batch { before: self.entries.clone(), library: self }
     }
 
     pub fn dir(&self) -> &Path {
@@ -473,7 +521,11 @@ impl Library {
         highlights::save(&self.dir, id, all)
     }
 
-    fn save(&self) -> io::Result<()> {
+    fn save(&mut self) -> io::Result<()> {
+        if let Some(unsaved) = &mut self.unsaved {
+            *unsaved = true;
+            return Ok(());
+        }
         let index = Index { books: self.entries.clone() };
         write_atomic(&self.dir.join("library.json"), &serde_json::to_vec_pretty(&index).map_err(io::Error::other)?)
     }
@@ -912,6 +964,34 @@ mod tests {
         assert_eq!((row.position, row.archived, row.added), (prior.position, prior.archived, prior.added));
         assert!(row.words > 100);
         assert!(lib.load(&id).unwrap().chapters[0].text.contains("The tide came in"));
+    }
+
+    #[test]
+    fn a_batch_writes_the_index_once_and_lists_nothing_it_could_not_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lib = Library::open(dir.path()).unwrap();
+        let url = |n: usize| format!("https://shore.example/{n}");
+        let article = |n: usize| Prepared::of(&crate::article::parse(&url(n), &crate::article::tests::page(), &mut |_| None).unwrap().book);
+        let listed = || Library::open(dir.path()).unwrap().entries().len();
+        let mut batch = lib.batch();
+        for n in 0..3 {
+            batch.add(&article(n)).unwrap();
+        }
+        assert_eq!((batch.entries().len(), listed()), (3, 0));
+        batch.commit().unwrap();
+        assert_eq!(listed(), 3);
+
+        // An error on the way drops the batch, and what came before it stays.
+        lib.batch().add(&article(3)).unwrap();
+        assert_eq!((lib.entries().len(), listed()), (4, 4));
+
+        let index = dir.path().join("library.json");
+        fs::remove_file(&index).unwrap();
+        fs::create_dir_all(index.join("in the way")).unwrap();
+        let mut batch = lib.batch();
+        batch.add(&article(4)).unwrap();
+        assert!(batch.commit().is_err());
+        assert_eq!(lib.entries().len(), 4);
     }
 
     #[test]
