@@ -61,19 +61,72 @@ pub fn push_form(root: native.Obj, key: str, title: str) needs { native.Apple, E
         render_form(root,native.get(c,c"view"),key)
         return
     }
-    // Leave the dock outside the moving navigation stack, including during
-    // a cancelled interactive pop. Return it to the root only once home.
-    if native.get(node(db,"tab-bar"),c"superview")==root {
-        for part in ["tab-bar","lineEdge","line","lineGap"] { native.add(native.get(nav,c"view"),node(db,part)) }
-    }
+    dock_outside(root)
     native.set(nav,c"setDelegate:",root)
     let still = value(db,"reduced") != 0.0
     if still {
         native.set(native.get(c,c"navigationItem"),c"setBackAction:",still_back(root))
         native.fade(native.get(nav,c"view"),native.INKLINGMOTION_REDUCEDDURATION)
-    } else if route(root).is_empty() { late_title(c,native.get(nav,c"navigationBar"),title) }
+    } else if route(root).is_empty() {
+        leave_bar(root)
+        late_title(c,native.get(nav,c"navigationBar"),title)
+    }
+    // Over a page still on its way, UIKit keeps this one until that has landed.
+    if native.get(nav,c"transitionCoordinator") != native.nil() { save(db,"profile.next",1.0) }
     let _ = native.msg_two(nav,native.Apple.sel(c"pushViewController:animated:"),c,native.num(if still { 0 } else { 1 }))
     redraw(root)
+}
+
+/// Leave the dock outside the moving navigation stack, including during a
+/// cancelled interactive pop. Return it to the root only once home.
+pub fn dock_outside(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    if native.get(node(db,"tab-bar"),c"superview")!=root { return }
+    let host = native.get(navigator(root),c"view")
+    for part in ["tab-bar","lineEdge","line","lineGap"] { native.add(host,node(db,part)) }
+}
+
+/// UIKit clears the bar before it blurs the list's buttons back in, so on the way
+/// home there is a moment with neither. A picture of the bar goes and comes with
+/// the list instead, and the buttons wait, too faint to see, until it is home.
+priv fn leave_bar(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    if node(db,"profile.bar") != native.nil() { return }
+    let bar = native.get(navigator(root),c"navigationBar")
+    let shot = native.send(bar,c"snapshotViewAfterScreenUpdates:",native.nil())
+    if shot == native.nil() { return }
+    native.set(shot,c"setAccessibilityElementsHidden:",native.num(1))
+    native.set(shot,c"setUserInteractionEnabled:",native.nil())
+    let o = native.Apple.convert_point(bar,native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 0.0,h: 0.0 },root)
+    native.add(root,shot)
+    place(shot,o.w,o.h,bounds(bar).w,bounds(bar).h)
+    let own = native.make(c"NSMutableArray")
+    for side in [c"leftBarButtonItem",c"rightBarButtonItem"] {
+        let v = native.get(native.get(node(db,"navItem"),side),c"customView")
+        if v != native.nil() { native.set(own,c"addObject:",v); alpha(v,0.02) }
+    }
+    for pop in [c"interactivePopGestureRecognizer",c"interactiveContentPopGestureRecognizer"] {
+        let _ = native.msg_two(native.get(navigator(root),pop),native.Apple.sel(c"addTarget:action:"),root,native.Apple.sel(c"profileSwipe:"))
+    }
+    native.put(db,"profile.bar",shot)
+    native.put(db,"profile.barOwn",own)
+    native.put(db,"profile.barKey",native.string(bar_key(db)))
+}
+priv fn bar_key(db: native.Obj) -> str needs { native.Apple } {
+    "${slide_key(db)}|${value(db,"pin")}|${value(db,"account.stopped")}|${native.get(node(db,"profile.portrait"),c"image").bits()}"
+}
+/// A held page keeps its Back button where the picture has the list's title.
+pub fn profile_swipe(root: native.Obj,pop: native.Obj) needs { native.Apple } {
+    if native.get(pop,c"state").bits() == 1 && route(root).is_empty() { own_bar(store(root),false) }
+}
+/// The list's own buttons again, at once if the picture no longer looks like them.
+pub fn own_bar(db: native.Obj,changed: bool) needs { native.Apple } {
+    let shot = node(db,"profile.bar")
+    if shot == native.nil() || (changed && native.text(node(db,"profile.barKey")) == bar_key(db)) { return }
+    let own = node(db,"profile.barOwn")
+    for i in 0u64..native.get(own,c"count").bits() { alpha(native.send(own,c"objectAtIndex:",native.num(i)),1.0) }
+    let _ = native.get(shot,c"removeFromSuperview")
+    for key in ["profile.bar","profile.barOwn","profile.barKey"] { reader_drop(db,key) }
 }
 
 /// UIKit slides a title in across the list's own buttons while they are still
@@ -100,10 +153,13 @@ pub fn did_show(move root: native.Obj,move cmd: native.Obj,move nav: native.Obj,
     provide { native.Apple, Services } {
         let db = store(root)
         save(db,"profile.searching",0.0)
-        let parent = if native.get(c,c"view") == root { root } else { native.get(nav,c"view") }
+        let home = native.get(c,c"view") == root && value(db,"profile.next") == 0.0
+        save(db,"profile.next",0.0)
+        let parent = if home { root } else { native.get(nav,c"view") }
         if parent == root {
             for key in ["tab-bar","lineEdge","line","lineGap"] { native.add(root,node(db,key)) }
-        }
+            own_bar(db,false)
+        } else { dock_outside(root) }
         refresh(root,false)
         if parent != root { redraw(root) }
     }
@@ -419,6 +475,7 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
             native.set(pin,c"setTintColor:",native.color(native.navigation(f.p)))
             place(pin,f.w-56.0,y+16.0,14.0,16.0)
             if value(db,"profile.repin")!=0.0 { chrome_in(db,pin,0.0) }
+            native.set(row,c"setAccessibilityValue:",native.string("Pinned to tab bar"))
         }
         y += 48.0
         if i == 3 || i == 5 { f.rule(y); y += 24.0 }

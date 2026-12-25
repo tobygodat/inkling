@@ -1000,6 +1000,7 @@ extension PhoneSnapshots {
         }
 
         try filmReader(app, wanted: wanted, spot: spot, norm: norm, film: film)
+        try filmProfile(app, wanted: wanted, data: dataDir, film: film)
         // Only when named: Ask over a list with the keyboard, turned round halfway each way.
         if wanted.contains("ask-list") {
             try film("ask-list") {
