@@ -192,6 +192,28 @@ priv fn standard(menu: native.Obj, title: str, action: std.ffi.CStr, key: str, m
     let item = native.msg_three(menu, native.Apple.sel(c"addItemWithTitle:action:keyEquivalent:"), native.string(title), native.Apple.sel(action), native.string(key))
     native.set(item, c"setKeyEquivalentModifierMask:", native.num(modifiers))
 }
+/// What went wrong may be said in the middle of a layout or a click. The alert waits for that to end.
+pub fn mac_issue_soon(db: native.Obj,delay: f64) needs { native.Apple } {
+    let root = node(db,"mac.root")
+    if root == native.nil() { return }
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"showIssue:"),native.nil(),delay)
+}
+pub fn mac_issue(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    if node(db,"issue") == native.nil() { return }
+    if native.get(native.get(node(db,"mac.alert"),c"window"),c"isVisible").bits()&1 != 0 { mac_issue_soon(db,0.5); return }
+    let alert = native.make(c"NSAlert")
+    native.set(alert,c"setMessageText:",native.string("Something went wrong"))
+    native.set(alert,c"setInformativeText:",node(db,"issue"))
+    native.set(alert,c"addButtonWithTitle:",native.string("OK"))
+    native.put(db,"mac.alert",alert)
+    forget(db,"issue")
+    if isolated() { return }
+    // Settings can be in front, or the only window open.
+    let win = native.get(native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication"),c"mainWindow")
+    if win == native.nil() { win = native.get(root,c"window") }
+    let _ = native.msg_two(alert,native.Apple.sel(c"beginSheetModalForWindow:completionHandler:"),win,native.nil())
+}
 /// Clicking the Dock icon brings back a closed window.
 @c_fn("ink_reopen")
 pub fn reopen(move root: native.Obj, move cmd: native.Obj, move application: native.Obj, visible: bool) -> bool {
@@ -255,6 +277,8 @@ pub fn menus(application: native.Obj, root: native.Obj) needs { native.Apple } {
     native.set(application, c"setWindowsMenu:", windows)
     native.set(application, c"setHelpMenu:", submenu(bar, "Help"))
     native.put(store(root), "mac.menuBar", bar)
+    native.put(store(root), "mac.root", root)
+    mac_issue_soon(store(root),0.0)
     native.set(application, c"setMainMenu:", bar)
 }
 pub fn settings(root: native.Obj) -> native.Obj needs { Library, native.Apple } {
