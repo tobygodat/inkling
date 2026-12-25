@@ -1,0 +1,60 @@
+namespace app
+
+/// Paper left under the caret's line.
+pub const CARET_ROOM: f64 = 24.0
+
+/// The draft reaches down behind the keyboard and past the last line by as much as the keyboard
+/// covers, up or down. So nothing on the page has to move when it comes or goes.
+pub fn writer_room(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let editor = node(db,"writer.editor")
+    let writing = value(db,"writer.focus") == 1.0
+    // The editor ends at the tabs until the keyboard takes their place.
+    let above = if writing { 0.0 } else { bounds(root).h-frame_of(node(db,"detail")).y-bounds(editor).h }
+    let covered = value(db,"writer.keys")
+    let room = if covered == 0.0 { 136.0 } else { std.f64.max(0.0,covered-above) }
+    save(db,"writer.room",room)
+    let _ = native.Apple.rect(editor,native.Apple.sel(c"setContentInset:"),native.frame(0.0,0.0,room,0.0))
+    let _ = native.Apple.rect(editor,native.Apple.sel(c"setVerticalScrollIndicatorInsets:"),native.frame(0.0,0.0,value(db,"writer.covered"),0.0))
+}
+
+/// Told before the keyboard moves, so the caret's line comes up with it.
+pub fn writer_keyboard(root: native.Obj, note: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    if value(db,"tab") != 2.0 || value(db,"asking") != 0.0 || native.text(native.get(note,c"name")) != "UIKeyboardWillChangeFrameNotification" { return }
+    let editor = node(db,"writer.editor")
+    let end = node(native.get(note,c"userInfo"),"UIKeyboardFrameEndUserInfoKey")
+    if end == native.nil() || native.get(editor,c"isFirstResponder").bits() == 0 { return }
+    let covered = std.f64.max(0.0,bounds(root).h-native.Apple.bounds(end,native.Apple.sel(c"CGRectValue")).y)
+    save(db,"writer.covered",covered)
+    if covered == 0.0 { return }
+    save(db,"writer.keys",covered)
+    writer_room(root)
+    writer_caret(db,.Covered)
+}
+
+@derive(Copy, Eq) pub enum CaretMove { Typed, Moved, Covered }
+
+/// The page stays where it is as long as the caret's line is in sight. A new line at the edge
+/// takes the page one line on, at once.
+pub fn writer_caret(db: native.Obj, why: CaretMove) needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let covered = value(db,"writer.covered")
+    if covered == 0.0 || native.get(editor,c"isTracking").bits() != 0 { return }
+    let selection = native.get(editor,c"selectedTextRange")
+    if selection == native.nil() || native.get(selection,c"isEmpty").bits() == 0 { return }
+    let line = native.Apple.text_box(editor,native.Apple.sel(c"caretRectForPosition:"),native.get(selection,c"end"))
+    if !(line.h > 0.0 && line.h < 1000.0 && line.y >= 0.0 && line.y < 1e8) { return }
+    let top = native.Apple.dimensions(editor,native.Apple.sel(c"contentOffset")).h
+    let edge = top+bounds(editor).h-covered
+    let foot = line.y+line.h
+    let next = top
+    if foot+(if why == .Moved { 0.0 } else { CARET_ROOM }) > edge { next = top+foot+CARET_ROOM-edge }
+    else if line.y < top { next = std.f64.max(0.0,line.y-CARET_ROOM) }
+    if next == top { return }
+    native.Apple.size(editor,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: next })
+    if why == .Typed || value(db,"reduced") != 0.0 { return }
+    let layer = native.get(editor,c"layer")
+    if why == .Covered { native.ride(layer,"bounds.origin.y",top-next,native.borrowed(node(db,"ask.probe"))) }
+    else { native.settle(layer,"bounds.origin.y",top-next,0.30) }
+}
