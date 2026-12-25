@@ -23,14 +23,12 @@ pub fn source_form(f: Form) -> f64 needs { native.Apple } {
         else { native.nil() }
     page_button(nav,control)
     let y = 0.0f64
-    let heading = std.f64.ceil(native.scaled_size(12.5)*1.2)
     let problem = native.text(node(f.db,"sources.problem"))
     if !problem.is_empty() { let _ = f.words(problem,y,58.0,true); y += 58.0 }
     native.set(f.db,c"removeObjectForKey:",native.string("sources.statusLabel"))
     let marks = mark_count(cat)
     if !cat.connections.is_empty() || marks > 0 {
-        f.heading("Your sources",y+24.0,heading)
-        y += 28.0+heading
+        y = f.section("Your sources",y)
         let working = native.text(node(f.db,"sources.working"))
         for c in cat.connections {
             let active = c.id == working
@@ -41,7 +39,7 @@ pub fn source_form(f: Form) -> f64 needs { native.Apple } {
         if marks > 0 { y += imported_link(f,marks,y) }
     }
     for i in 0u64..9 {
-        if i == 0 || i == 5 { f.heading(if i == 0 { "Import" } else { "Follow" },y+24.0,heading); y += 28.0+heading }
+        if i == 0 || i == 5 { y = f.section(if i == 0 { "Import" } else { "Follow" },y) }
         let kind = kinds[i]
         if kind.needs_token() && native.send(node(f.db,"sources.connections"),c"containsObject:",native.string(kind.raw())).bits() != 0 { continue }
         let add = f.row(kind.title(),source_symbol(kind),"","source-add-${kind.raw()}",730+i,y)
@@ -79,7 +77,7 @@ priv fn Form.line(f: Form,name: str,icon: str,detail: str,id: str,tag: u64,y: f6
     let title = f.words(name,y,20.0,false)
     let under = f.words(detail,y,20.0,true)
     native.set(under,c"setFont:",measured_font("Inter-Regular",native.scaled_size(12.5)))
-    native.set(under,c"setNumberOfLines:",native.num(2))
+    native.set(under,c"setNumberOfLines:",native.num(if large_type() { 0 } else { 2 }))
     let (th,dh) = (words_height(title,w),words_height(under,w))
     let h = std.f64.max(48.0,th+dh+20.0)
     let top = y+(h-th-dh-4.0)/2.0
@@ -132,9 +130,8 @@ pub fn reading_form(f: Form,key: str) -> f64 needs { native.Apple } {
         page_button(if pinned { node(f.db,"navItem") } else { page_item(top(f.root)) },action)
     }
     if search {
-        let field = f.field(if key == "archive" { "Titles, authors and sites" } else { "Passages, titles, authors and sites" },"profile-search",false,y)
+        let field = f.search(if key == "archive" { "Titles, authors and sites" } else { "Passages, titles, authors and sites" },"profile-search",y)
         native.identify(field,"list-search","Search")
-        native.set(field,c"setClearButtonMode:",native.num(1))
         native.Apple.associate(field,native.Apple.sel(c"inkGroup"),group,1)
         native.observe(f.root,c"profileSearch:","UITextFieldTextDidChangeNotification",field)
         y += 58.0
@@ -148,11 +145,16 @@ pub fn reading_form(f: Form,key: str) -> f64 needs { native.Apple } {
         y += 52.0
     }
     let start = y
+    if native.phone() && key == "highlights" {
+        y = saved_passages(f,rows,group,start)
+        empty_group(f,group,start,key,"")
+        return y
+    }
     let measure = if native.phone() && key == "archive" { native.make(c"UILabel") } else { native.nil() }
     for i in 0u64..native.get(rows,c"count").bits() {
         let item = native.send(rows,c"objectAtIndex:",native.num(i))
         let name = native.text(node(item,"title"))
-        let h = if key == "archive" { if native.phone() { phone_row_height(value(f.db,"size"))+title_wrap(measure,node(item,"title"),f.w,value(f.db,"size"),false) } else { 64.0 } } else { 108.0 }
+        let h = if key == "archive" { if native.phone() { phone_row_height(value(f.db,"size"))+title_wrap(measure,node(item,"title"),f.w,value(f.db,"size"),false)+source_wrap(measure,node(item,"source"),f.w-24.0,value(f.db,"size")) } else { 64.0 } } else { 108.0 }
         let panel = box(f.db,f.doc,"profile.result")
         place(panel,0.0,y,f.w,h)
         let part = Form { root: f.root,db: f.db,doc: panel,w: f.w,p: f.p.clone() }
@@ -168,33 +170,77 @@ pub fn reading_form(f: Form,key: str) -> f64 needs { native.Apple } {
             let words = native.text(node(item,"words"))
             let quote = part.words(words,32.0,72.0,false)
             style(quote,"SourceSerif4-Regular",native.scaled_size(18.0),f.p.ink)
-            if large_type() { native.set(quote,c"setNumberOfLines:",native.num(5)) }
             quiet(quote)
             let passage = part.action("","saved-passage",759,32.0)
             place(passage,16.0,32.0,f.w-32.0,72.0)
-            let clear = native.get(native.platform(c"NSColor",c"UIColor"),c"clearColor")
-            let copied = reader_quote_for_item(f.db,native.text(node(item,"id")),name,words)
-            if native.phone() {
-                for (key,v) in [(c"inkTitle",title),(c"inkQuote",quote),(c"inkWords",native.string(words)),(c"inkItem",node(item,"id"))] { native.Apple.associate(panel,native.Apple.sel(key),v,1) }
-                native.set(passage,c"setBackgroundColor:",clear)
-                native.set(passage,c"setMenu:",reader_copy_menu("Copy Quote",copied))
-                let spoken = native.make(c"NSMutableArray")
-                spoken_action(f.root,spoken,"Copy Quote",625,c"inkValue",native.string(copied))
-                native.set(passage,c"setAccessibilityCustomActions:",spoken)
-            } else {
-                mac_copy_menu(f.root,passage,"Copy Quote",copied)
-                native.set(native.get(passage,c"layer"),c"setBackgroundColor:",native.get(clear,c"CGColor"))
-            }
+            mac_copy_menu(f.root,passage,"Copy Quote",reader_quote_for_item(f.db,native.text(node(item,"id")),name,words))
+            native.set(native.get(passage,c"layer"),c"setBackgroundColor:",native.get(native.get(native.Apple.cls(c"NSColor"),c"clearColor"),c"CGColor"))
             native.identify(passage,"saved-passage",words)
             native.Apple.associate(passage,native.Apple.sel(c"inkValue"),native.string("$i"),1)
-            f.settle_box(part,y,h)
-            if large_type() { let r = frame_of(quote); place(passage,16.0,r.y,f.w-32.0,r.h) }
         }
         y += h
     }
-    if key == "highlights" { native.put(f.db,"profile.passages",group) }
     empty_group(f,group,start,key,"")
     y
+}
+/// One heading for each book, over its passages. A search hides a heading with the last of them.
+priv fn saved_passages(f: Form,rows: native.Obj,group: native.Obj,start: f64) -> f64 needs { native.Apple } {
+    let y = start
+    let w = f.w-40.0
+    let n = native.get(rows,c"count").bits()
+    let size = reader_scaled_pt(17.0,0.0)
+    let small = reader_scaled_pt(12.5,0.0)
+    let clear = native.get(native.Apple.cls(c"UIColor"),c"clearColor")
+    for i in 0u64..n {
+        let item = native.send(rows,c"objectAtIndex:",native.num(i))
+        let id = native.text(node(item,"id"))
+        let name = native.text(node(item,"title"))
+        let words = native.text(node(item,"words"))
+        let about = "$name ${native.text(node(item,"author"))} ${native.text(node(item,"source"))}"
+        if i == 0 || native.text(node(native.send(rows,c"objectAtIndex:",native.num(i-1)),"id")) != id {
+            let all = about.clone()
+            for j in i..n {
+                let other = native.send(rows,c"objectAtIndex:",native.num(j))
+                if native.text(node(other,"id")) != id { break }
+                all.push(" ${native.text(node(other,"words"))}")
+            }
+            let above = if i == 0 { 8.0 } else { 24.0 }
+            let h = reader_measure_label(name,"Inter-SemiBold",small,w,0).h
+            let panel = passage_panel(f,group,all,start,y,above+h+4.0)
+            heading_trait(reader_text_label(panel,native.frame(20.0,above,w,h),name,"Inter-SemiBold",small,f.p.muted,0,4))
+            y += above+h+4.0
+        }
+        let quote = reader_measure_label(words,"SourceSerif4-Regular",size,w,5).h
+        let h = std.f64.max(44.0,quote+16.0)
+        let panel = passage_panel(f,group,"$about $words",start,y,h)
+        let label = reader_text_label(panel,native.frame(20.0,(h-quote)/2.0,w,quote),words,"SourceSerif4-Regular",size,f.p.ink,5,4)
+        native.set(label,c"setLineBreakMode:",native.num(4))
+        quiet(label)
+        let part = Form { root: f.root,db: f.db,doc: panel,w: f.w,p: f.p.clone() }
+        let passage = part.action("","saved-passage",759,0.0)
+        place(passage,8.0,0.0,f.w-16.0,h)
+        native.set(passage,c"setBackgroundColor:",clear)
+        let copied = reader_quote_for_item(f.db,id,name,words)
+        native.set(passage,c"setMenu:",reader_copy_menu("Copy Quote",copied))
+        let spoken = native.make(c"NSMutableArray")
+        spoken_action(f.root,spoken,"Copy Quote",625,c"inkValue",native.string(copied))
+        native.set(passage,c"setAccessibilityCustomActions:",spoken)
+        native.Apple.associate(panel,native.Apple.sel(c"inkQuote"),label,1)
+        native.Apple.associate(panel,native.Apple.sel(c"inkWords"),native.string(words),1)
+        native.identify(passage,"saved-passage",words)
+        native.Apple.associate(passage,native.Apple.sel(c"inkValue"),native.string("$i"),1)
+        native.Apple.associate(passage,native.Apple.sel(c"inkDetail"),label,1)
+        y += h
+    }
+    y
+}
+priv fn passage_panel(f: Form,group: native.Obj,words: str,start: f64,y: f64,h: f64) -> native.Obj needs { native.Apple } {
+    let panel = box(f.db,f.doc,"profile.result")
+    place(panel,0.0,y,f.w,h)
+    native.Apple.associate(panel,native.Apple.sel(c"inkSearch"),native.string(words),1)
+    native.Apple.associate(panel,native.Apple.sel(c"inkStart"),native.number(start),1)
+    native.set(group,c"addObject:",panel)
+    panel
 }
 pub fn source_catalog(db: native.Obj) -> sources.SourceCatalog needs { native.Apple } {
     sources.SourceCatalog.from_json(native.text(node(db,"sources.catalog"))) ?? sources.SourceCatalog.new()
@@ -204,14 +250,6 @@ pub fn selected_source(db: native.Obj) -> Option<sources.SourceConnection> needs
     let cat = source_catalog(db)
     for c in cat.connections { if c.id == id { return .Some(c.clone()) } }
     .None
-}
-/// Small print under a group. Returns its height.
-pub fn Form.caption(f: Form,words: str,y: f64) -> f64 needs { native.Apple } {
-    let v = f.words(words,y,20.0,true)
-    native.set(v,c"setFont:",measured_font("Inter-Regular",native.scaled_size(12.5)))
-    let h = words_height(v,f.w-40.0)
-    place(v,20.0,y,f.w-40.0,h)
-    h
 }
 /// The export to import, with the first of its links to check it by.
 priv fn chosen_bookmarks(f: Form,start: f64) -> f64 needs { native.Apple } {
@@ -252,7 +290,7 @@ pub fn setup_form(f: Form,edit: bool) -> f64 needs { native.Apple } {
             native.observe(f.root,c"sourceChanged:","UITextFieldTextDidChangeNotification",field)
             y += 56.0
         }
-        if kind == .Substack { y += f.caption("Public posts arrive by RSS. For subscriber-only editions, use your Inkling newsletter address.",y)+16.0 }
+        if kind == .Substack { y = f.caption("Public posts arrive by RSS. For subscriber-only editions, use your Inkling newsletter address.","",y)+8.0 }
         if kind.needs_token() {
             let field = f.field("Access token","source-token",true,y)
             // The address field, when there is one, offers Next.
@@ -281,7 +319,7 @@ pub fn setup_form(f: Form,edit: bool) -> f64 needs { native.Apple } {
                 "Give your Notion connection read access to the database. Inkling imports web links and keeps the token in Keychain.",
                 "Use a personal test token from your Raindrop app settings. Inkling keeps it in Keychain and imports links with collections and tags.",
             ][index].clone()
-            y += f.caption(instructions,y)+24.0
+            y = f.caption(instructions,"",y)+16.0
         }
     }
     let picker = f.row(if edit { "New items" } else { "Save to" },"",["By type","Inbox","Library"][value(db,"sources.dest").to_u64()],"source-destination",742,y)
@@ -296,8 +334,8 @@ pub fn setup_form(f: Form,edit: bool) -> f64 needs { native.Apple } {
         native.put(db,"sources.errorLabel",f.words("",y+120.0,native.scaled_size(72.0),true))
         return y+124.0+native.scaled_size(72.0)
     }
-    if value(db,"sources.progress") > 0.0 { y += f.caption("Share reading positions for articles and EPUBs with Reader on refresh.",y+4.0)+8.0 }
-    if signed_in(db) { y += f.caption("Your Inkling account also syncs saved copies.",y+4.0)+8.0 }
+    if value(db,"sources.progress") > 0.0 { y = f.caption("Share reading positions for articles and EPUBs with Reader on refresh.","",y+4.0) }
+    if signed_in(db) { y = f.caption("Your Inkling account also syncs saved copies.","",y+4.0) }
     let links = value(db,"sources.links").to_u64()
     let title = if kind.subscription() { "Follow" } else if kind != .Bookmarks { "Connect & import" }
         else if links == 0 { "Import bookmarks" } else if links == 1 { "Import 1 link" } else { "Import $links links" }
@@ -410,7 +448,7 @@ pub fn notebooks(f: Form,single: bool) -> f64 needs { native.Apple } {
         let action = bar_button(f.root,"profile-search-toggle",if search { "Close Search" } else { "Search" },if search { "xmark" } else { "magnifyingglass" },646)
         page_button(page_item(top(f.root)),action)
         if search {
-            let field = f.field("Books, highlights and notes","profile-search",false,y)
+            let field = f.search("Books, highlights and notes","profile-search",y)
             native.identify(field,"list-search","Search")
             native.Apple.associate(field,native.Apple.sel(c"inkGroup"),group,1)
             native.observe(f.root,c"profileSearch:","UITextFieldTextDidChangeNotification",field)

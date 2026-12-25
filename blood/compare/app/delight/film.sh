@@ -9,7 +9,8 @@
 # INKLING_DELIGHT_DARK=1 films dark, INKLING_DELIGHT_PAPER=sepia|night on that reading paper,
 # INKLING_DELIGHT_TEXT=AccessibilityXXXL at that text size, INKLING_DELIGHT_CONTRAST=1 with Increase
 # Contrast and INKLING_DELIGHT_PHONE=iPhone-13-mini on another iPhone. The clip `tour` leaves a still
-# of every screen, and what is under 44 pt, in the folder tour.
+# of every screen, and what is under 44 pt, in the folder tour. `tour-lists`, -reader, -writing, -profile
+# and -account each do one part.
 # With INKLING_DELIGHT_ACCESS=1 the tour also leaves a .tree of what VoiceOver reads on each screen.
 # INKLING_DELIGHT_SWITCHES="ButtonShapes EnhanceTextLegibility DifferentiateWithoutColor" turns those on
 # as Settings does. EnhanceTextLegibility is Bold Text.

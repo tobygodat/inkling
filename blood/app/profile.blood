@@ -93,6 +93,7 @@ pub fn dock_outside(root: native.Obj) needs { native.Apple } {
     if native.get(node(db,"tab-bar"),c"superview")!=root { return }
     let host = native.get(navigator(root),c"view")
     for part in ["tab-bar","lineEdge","line","lineGap"] { native.add(host,node(db,part)) }
+    undo_home(db,host)
 }
 
 /// What a page's bar holds. A sheet has UIKit's.
@@ -150,6 +151,7 @@ pub fn did_show(move root: native.Obj,move cmd: native.Obj,move nav: native.Obj,
         let parent = if home { root } else { native.get(nav,c"view") }
         if parent == root {
             for key in ["tab-bar","lineEdge","line","lineGap"] { native.add(root,node(db,key)) }
+            undo_home(db,undo_host(root))
         } else { dock_outside(root) }
         refresh(root,false)
         if parent != root { redraw(root) }
@@ -194,6 +196,22 @@ pub fn Form.heading(f: Form,title: str,y: f64,h: f64) needs { native.Apple } {
     native.set(label,c"setFont:",measured_font("Inter-SemiBold",native.scaled_size(12.5)))
     heading_trait(label)
 }
+/// Starts a section below `y`, and returns where its first row goes.
+pub fn Form.section(f: Form,title: str,y: f64) -> f64 needs { native.Apple } {
+    let h = std.f64.ceil(native.scaled_size(12.5)*1.2)
+    f.heading(title,y+24.0,h)
+    y+28.0+h
+}
+/// Small words under a row, as tall as they need. Returns where the next thing goes.
+pub fn Form.caption(f: Form,title: str,id: str,y: f64) -> f64 needs { native.Apple } {
+    if title.is_empty() { return y }
+    let v = f.words(title,y,1.0,true)
+    native.set(v,c"setFont:",measured_font("Inter-Regular",native.scaled_size(12.5)))
+    let h = words_height(v,f.w-40.0)
+    place(v,20.0,y,f.w-40.0,h)
+    if !id.is_empty() { native.identify(v,id,title) }
+    y+h+8.0
+}
 pub fn Form.action(f: Form, title: str, id: str, tag: u64, y: f64) -> native.Obj needs { native.Apple } {
     let v = native.button(f.doc,native.frame(0.0,0.0,1.0,1.0),title,f.p.segment,f.p.ink,"Inter-Medium",15.0)
     if tag != 898 { press_events(f.root,v) }
@@ -234,7 +252,7 @@ pub fn Form.row_to(f: Form, name: str, icon: str, detail: str, id: str, tag: u64
         arrow = image(f.db,f.doc,"profile.chevron",symbol,true)
         native.set(arrow,c"setTintColor:",native.color(f.p.muted))
         if large_type() && !name.is_empty() {
-            if !detail.is_empty() && (words_width(title)+8.0+extent > end-x || column < extent) {
+            if !detail.is_empty() && (words_width(title)+12.0+extent > end-x || column < extent) {
                 let (th,dh) = (words_height(title,end-x),words_height(trailing,end-x))
                 h = std.f64.max(h,th+4.0+dh+20.0)
                 let top = y+(h-th-4.0-dh)/2.0
@@ -283,6 +301,23 @@ pub fn Form.field(f: Form, name: str, id: str, secret: bool, y: f64) -> native.O
     style(v,"Inter-Regular",native.scaled_size(16.0),f.p.ink)
     place(v,20.0,y,f.w-40.0,46.0)
     native.put(f.db,"settings.$id",v)
+    v
+}
+/// A page's search, drawn like the one over a list.
+pub fn Form.search(f: Form,prompt: str,id: str,y: f64) -> native.Obj needs { native.Apple } {
+    let v = f.field(prompt,id,false,y)
+    if !native.phone() { return v }
+    let left = native.view(.Box,native.frame(0.0,0.0,38.0,44.0))
+    let icon = image(f.db,left,"settings.formSearchIcon","magnifyingglass",true)
+    place(icon,12.0,13.0,18.0,18.0)
+    native.set(icon,c"setTintColor:",native.color(f.p.muted))
+    native.set(v,c"setLeftView:",left)
+    native.set(v,c"setLeftViewMode:",native.num(3))
+    native.set(v,c"setClearButtonMode:",native.num(1))
+    native.set(v,c"setReturnKeyType:",native.num(6))
+    style(v,"Inter-Regular",std.f64.min(native.scaled_size(17.0),24.0),f.p.ink)
+    native.fill(v,f.p.segment,22.0)
+    place(v,16.0,y,f.w-32.0,44.0)
     v
 }
 pub fn input_text(db: native.Obj,id: str) -> str needs { native.Apple } {
@@ -386,15 +421,15 @@ pub fn render_form(root: native.Obj,parent: native.Obj,key: str) needs { native.
     let pushed = native.phone() && parent != node(db,"shortcut")
     let sourceSheet = key == "setup" || key == "routing"
     let w = if pushed && (!sourceSheet || bounds(parent).w <= 0.0) { bounds(root).w } else { bounds(parent).w }
-    let y = if key == "tabs" { 116.0 } else if sourceSheet { 64.0 } else if pushed { value(db,"top") } else { 0.0 }
-    let h = if sourceSheet { bounds(parent).h-y } else if pushed { value(db,"foot")-y } else { bounds(parent).h }
+    let y = if key == "tabs" || sourceSheet { 64.0 } else if pushed { value(db,"top") } else { 0.0 }
+    let h = if sourceSheet || key == "tabs" { bounds(parent).h-y } else if pushed { (if value(db,"profile.searching") > 0.0 { bounds(root).h } else { value(db,"foot") })-y } else { bounds(parent).h }
     let scroll = if native.phone() { collection(root,w,h) } else { native.view(.Scroll,native.frame(0.0,0.0,w,h)) }
     native.Apple.associate(parent,native.Apple.sel(c"inkScroll"),scroll,1)
     native.add(parent,scroll)
     place(scroll,0.0,y,w,h)
     native.fill(parent,p.ground,0.0)
     native.settings_form(scroll,p)
-    if sourceSheet { native.set(scroll,c"setAutoresizingMask:",native.num(18)) }
+    if sourceSheet || key == "tabs" { native.set(scroll,c"setAutoresizingMask:",native.num(18)) }
     if native.phone() {
         native.set(scroll,c"setContentInsetAdjustmentBehavior:",native.num(2))
         native.set(scroll,c"setKeyboardDismissMode:",native.num(2))
@@ -417,7 +452,7 @@ pub fn render_form(root: native.Obj,parent: native.Obj,key: str) needs { native.
         "newsletters" => newsletters_form(f),
         "activity" => reader_activity_form(f),
         "account" => account_form(f),
-        "feeds" => feeds_form(f,12.0),
+        "feeds" => feeds_form(f,-12.0),
         "writing" => appearance_form(f),
         "library" => library_form(f),
         "sources" => source_form(f),
@@ -434,8 +469,6 @@ pub fn render_form(root: native.Obj,parent: native.Obj,key: str) needs { native.
     }
     // The activity page sizes its own words.
     if key != "activity" { end = f.settle(end) }
-    let passages = node(db,"profile.passages")
-    if native.phone() && key == "highlights" && native.get(passages,c"count").bits() > 0 { end = show_matches(passages,"") }
     if key == "items" {
         end = source_rows(f,end,std.f64.max(0.0,offset)+h*2.0)
         native.set(scroll,c"setDelegate:",root)
@@ -541,7 +574,6 @@ pub fn profile_search(field: native.Obj) needs { native.Apple } {
 /// Lays out the rows that match, and returns where they end.
 pub fn show_matches(rows: native.Obj,query: str) -> f64 needs { native.Apple } {
     let last_rule = native.nil()
-    let last_item = ""
     let any = false
     let needle = native.string(query)
     let y = native.Apple.d(native.Apple.associated(native.get(rows,c"firstObject"),native.Apple.sel(c"inkStart")),native.Apple.sel(c"doubleValue"))
@@ -553,13 +585,7 @@ pub fn show_matches(rows: native.Obj,query: str) -> f64 needs { native.Apple } {
         if display {
             any = true
             let quote = native.Apple.associated(v,native.Apple.sel(c"inkQuote"))
-            if quote != native.nil() {
-                text(quote,native.string(matched_words(native.Apple.associated(v,native.Apple.sel(c"inkWords")),needle)))
-                // An item's title is above its first passage only.
-                let item = native.text(native.Apple.associated(v,native.Apple.sel(c"inkItem")))
-                passage_title(v,quote,item != last_item)
-                last_item = item
-            }
+            if quote != native.nil() { text(quote,native.string(matched_words(native.Apple.associated(v,native.Apple.sel(c"inkWords")),needle))) }
             if !native.phone() {
                 if last_rule != native.nil() { hidden(last_rule,false) }
                 last_rule = native.Apple.associated(v,native.Apple.sel(c"inkArchiveRule"))
@@ -571,12 +597,6 @@ pub fn show_matches(rows: native.Obj,query: str) -> f64 needs { native.Apple } {
     if last_rule != native.nil() { hidden(last_rule,true) }
     empty_matches(rows,query,!any)
     y
-}
-priv fn passage_title(v: native.Obj,quote: native.Obj,show: bool) needs { native.Apple } {
-    let r = bounds(v)
-    let from = if show { 0.0 } else { frame_of(quote).y }
-    hidden(native.Apple.associated(v,native.Apple.sel(c"inkTitle")),!show)
-    if r.y != from { let _ = native.Apple.rect(v,native.Apple.sel(c"setBounds:"),native.frame(0.0,from,r.w,r.h+r.y-from)) }
 }
 priv fn matched_words(words: native.Obj,needle: native.Obj) -> str needs { native.Apple } {
     let whole = native.text(words)
