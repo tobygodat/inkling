@@ -66,6 +66,15 @@ static void display(CALayer *layer) {
         woke = now();
     });
     CFRunLoopAddObserver(CFRunLoopGetMain(),watch,kCFRunLoopCommonModes);
+    // The page a press asked for is drawn, with nothing still on its way.
+    BOOL (^there)(void) = ^BOOL {
+        if (db[@"reader.ahead"] || [db[@"mac.waiting"] doubleValue]==1) return NO;
+        NSArray *items = db[[NSString stringWithFormat:@"items%d",[db[@"tab"] intValue]]];
+        NSUInteger i = [db[@"selection"] unsignedIntegerValue];
+        if ([db[@"page"] doubleValue]==0 || i>=items.count) return YES;
+        return db[@"reader.item"]==items[i] && db[@"reader.ticket"] && db[@"reader.model"][@"reader.ticket"]==db[@"reader.ticket"];
+    };
+    __block double shown = 0;
     // The longest the main thread is held in this much time after a press, a frame at a time.
     double (^follow)(double) = ^double(double ms) {
         worst = 0;
@@ -76,6 +85,7 @@ static void display(CALayer *layer) {
             double held = now()-woke, start = now();
             frame_now();
             worst = MAX(worst,held+now()-start);
+            if (!shown && there()) shown = now();
         }
         return worst;
     };
@@ -84,8 +94,17 @@ static void display(CALayer *layer) {
         if (i==NSNotFound) { fprintf(stderr,"No %s in %s\n",title.UTF8String,list.UTF8String); exit(2); }
         return 1000+(NSInteger)i;
     };
-    // Every press, a line: name, handler, layout, drawing, all of it, its CPU, the longest hold after, then the parts.
+    // Every press, a line: name, handler, layout, drawing, all of it, its CPU, the longest hold after, when the page is drawn, then the parts.
     void (^press)(NSString *, NSInteger, double) = ^(NSString *name, NSInteger tag, double settle) {
+        // A click has the button down for a while first. An arrow key does not.
+        if ([name hasPrefix:@"click"]) {
+            NSButton *row = nil;
+            for (NSView *cell in [db[@"doc"] subviews]) for (NSButton *b in [cell.subviews arrayByAddingObject:cell]) if ([b isKindOfClass:NSButton.class] && b.tag==tag) row = b;
+            if (!row) { fprintf(stderr,"No row for %ld\n",tag); exit(2); }
+            [row.cell highlight:YES withFrame:row.bounds inView:row];
+            follow(70);
+            [row.cell highlight:NO withFrame:row.bounds inView:row];
+        }
         memset(spent,0,sizeof spent);
         [CATransaction flush];
         timing = YES;
@@ -97,15 +116,16 @@ static void display(CALayer *layer) {
         display(frame.layer);
         [CATransaction flush];
         double t3 = now(), c1 = cpu();
+        shown = there() ? t3 : 0;
         double first[Parts]; memcpy(first,spent,sizeof first);
         double after = follow(settle);
         timing = NO;
         if (!name) return;
-        printf("%s\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f",name.UTF8String,t1-t0,t2-t1,t3-t2,t3-t0,c1-c0,after);
+        printf("%s\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f",name.UTF8String,t1-t0,t2-t1,t3-t2,t3-t0,c1-c0,after,shown ? shown-t0 : settle);
         for (int i = 0; i<Parts; i++) printf("\t%.2f/%.2f",first[i],spent[i]-first[i]);
         printf("\n");
     };
-    printf("press\thandler\tlayout\tdraw\tfirst\tcpu\tafter"); for (int i = 0; i<Parts; i++) printf("\t%s",part_names[i]); printf("\n");
+    printf("press\thandler\tlayout\tdraw\tfirst\tcpu\tafter\tpage"); for (int i = 0; i<Parts; i++) printf("\t%s",part_names[i]); printf("\n");
     follow(300);
 
     // Stand a long book at its largest picture.
@@ -138,6 +158,8 @@ static void display(CALayer *layer) {
         NSInteger warm = 3;
         // Leaving this page is what is timed. The way back is another press of the same kind.
         if (want(@"open")) for (NSInteger i = -warm; i<runs; i++) {
+            press(i<0 || long_one ? nil : @"click article",1001,140);
+            if (!long_one) { act(1000); follow(140); }
             press(i<0 ? nil : name(@"open"),long_one ? find(@"items1",@"Walden") : 1001,160);
             if (long_one) { db[@"selection"] = @(book-1000); stand(); db[@"selection"] = @(find(@"items1",@"Walden")-1000); }
             press(i<0 || !long_one ? nil : @"open into book",long_one ? book : 1000,long_one ? 200 : 140);
@@ -150,7 +172,7 @@ static void display(CALayer *layer) {
         act(220); follow(200);
         // An archived article leaves the Inbox, so put it back and open it again before the next.
         if (want(@"archive")) for (NSInteger i = -warm; i<runs; i++) {
-            NSString *one = db[@"reader.item"][@"id"];
+            NSString *one = db[long_one ? @"items1" : @"items0"][[db[@"selection"] integerValue]][@"id"];
             press(i<0 ? nil : name(@"archive"),[(NSButton *)db[@"reader.archive"] tag],long_one ? 200 : 160);
             if (long_one) continue;
             NSButton *back = [NSButton new];
