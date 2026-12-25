@@ -62,6 +62,34 @@ test "applying a sync writes the index once, and an error partway keeps what cam
     }
 }
 
+test "one account job hands its access token to the next, and signing out drops it" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(903u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    let seen = std.sync.Shared.new_mutex(sync.TokenWatch {})
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, native.Apple, Events, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.WatchTokens(server, seen), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-access")?
+        defer { let _ = try temp.close() }
+        sync.SignIn { server: sync.FAKE_SERVER, client_id: "fake-client-1", refresh_token: "fake-refresh" }.save()?
+        let db = native.make(c"NSMutableDictionary")
+        for op in ["feeds", "senders", "feeds", "out"] {
+            let job = native.make(c"NSMutableDictionary")
+            native.put(job, "directory", native.string(temp.path()))
+            native.put(job, "account.op", native.string(op))
+            native.put(job, "account.input", native.string(""))
+            pass_access(db, job)
+            perform(job)?
+            pass_access(job, db)
+            assert kept_access(db).is_some() == (op != "out")
+        }
+        assert std.sync.Shared.with_mutex(seen) { w => w.tokens } == 1
+    }
+}
+
 test "a library that can't be opened makes no copies of the draft" {
     let server = sync.Fake.memory()
     defer server.close()
