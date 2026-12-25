@@ -13,18 +13,36 @@ extension PhoneSnapshots {
             // access.m presses it: XCUITest's own never arrives.
             try? "escape".write(to: out.appending(path: "ask"), atomically: true, encoding: .utf8)
             notes += "Escape, \(name): \(part.waitForNonExistence(timeout: 3) ? "closed" : "still open")\n"
+            try? notes.write(to: out.appending(path: "keys.txt"), atomically: true, encoding: .utf8)
+        }
+        /// Twice, so a sheet closed by its key also opens again.
+        func sheet(_ id: String, _ part: XCUIElement) {
+            for _ in 0..<2 {
+                app.buttons[id].firstMatch.tap()
+                guard part.waitForExistence(timeout: 5) else { notes += "\(id): did not open\n"; return }
+                usleep(700_000)
+                escape(id, shuts: part)
+            }
         }
         let link = app.textFields["link"]
         app.buttons["add"].firstMatch.tap()
         guard link.waitForExistence(timeout: 5) else { return XCTFail("no Save Link") }
         app.typeKey("a", modifierFlags: [])
         notes += "typed: \(link.value ?? "")\n"
-        escape("Save Link", shuts: link)
+        escape("save link", shuts: link)
         if link.exists { app.buttons["Cancel"].firstMatch.tap() }
-        let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
-        app.buttons["ask"].firstMatch.tap()
-        _ = field.waitForExistence(timeout: 5)
-        escape("Ask", shuts: app.buttons["ask-close"])
+        sheet("filter", app.buttons["filter-unread"])
+        app.buttons["open-profile"].firstMatch.tap()
+        if app.buttons["hub-edit-tabs"].waitForExistence(timeout: 5) { sheet("hub-edit-tabs", app.buttons["edit-archive"]) }
+        if app.buttons["edit-archive"].exists { app.buttons["Done"].firstMatch.tap() }
+        app.buttons["BackButton"].firstMatch.tap()
+        app.buttons["tab-library"].tap()
+        row(app, "Walden").tap()
+        if app.buttons["appearance"].waitForExistence(timeout: 8) {
+            sheet("contents", app.descendants(matching: .any)["PopoverDismissRegion"].firstMatch)
+            sheet("appearance", app.buttons["tone-sepia"])
+        }
+        sheet("ask", app.buttons["ask-close"])
         try notes.write(to: out.appending(path: "keys.txt"), atomically: true, encoding: .utf8)
     }
 
