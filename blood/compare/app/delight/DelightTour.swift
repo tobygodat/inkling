@@ -61,8 +61,8 @@ extension PhoneSnapshots {
         }
         var catalog: [String: Any] = ["connections": [source("readwise", "Readwise"), source("raindrop", "Raindrop", "Raindrop didn’t answer. Try again later.")]]
         catalog["references"] = Dictionary(uniqueKeysWithValues: ["Walking", "Self-Reliance", "Walden"].map {
-            (id($0), ["connection": "readwise", "itemID": $0, "progress": 0.2, "tags": ["Essays", "Walking and nature"]] as [String: Any])
-        }.filter { !$0.0.isEmpty })
+            ($0, ["connection": "readwise", "itemID": id($0), "progress": 0.2, "tags": ["Essays", "Walking and nature"]] as [String: Any])
+        }.filter { !($0.1["itemID"] as? String ?? "").isEmpty })
         catalog["notebooks"] = [
             "sea": notebook("sea", "The Edge of the Sea", "Rachel Carson", [["id": "1", "text": "The shore is an ancient world, for as long as there has been an earth and sea there has been this place of the meeting of land and water.", "note": "Return to this at low tide."], ["id": "2", "text": "The shore has a dual nature."]]),
             "walk": notebook("walk", "A Philosophy of Walking and Other Ways of Paying Attention", "Frédéric Gros", [["id": "3", "text": "Walking is not a sport."]]),
@@ -269,7 +269,9 @@ extension PhoneSnapshots {
                           open: { _ = press("profile-archive") }, gone: { app.buttons["profile-archive"].isHittable })
                 }
                 if app.buttons["profile-archive"].isHittable == false { back() }
-                for page in ["profile-activity", "profile-appearance", "profile-highlights", "profile-archive", "profile-provider", "profile-sources"] where press(page) {
+                for page in ["profile-activity", "profile-appearance", "profile-highlights", "profile-archive", "profile-provider", "profile-sources"] {
+                    top()
+                    guard press(page) else { continue }
                     still(page)
                     if page == "profile-highlights" {
                         search("highlights-search")
@@ -283,7 +285,7 @@ extension PhoneSnapshots {
                     if page == "profile-sources" {
                         if press("source-open-readwise") {
                             still("source-items")
-                            if press("source-tags") { still("source-tags"); at(0.5, 0.95).tap(); usleep(700_000) }
+                            if press("source-tags") { still("source-tags"); _ = press("Cancel") }
                             let item = row(app, "Self-Reliance")
                             if item.isHittable {
                                 item.swipeLeft()
