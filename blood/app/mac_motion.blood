@@ -270,14 +270,24 @@ pub fn mac_add(db:native.Obj,open:bool) needs { native.Apple } {
     }
 }
 
-/// Move Ask's box from one frame to another. Its contents are laid out at full
-/// size and hang from its top edge, so its other edges uncover or cover them.
+/// Move Ask's box from one frame to another.
 priv fn mac_box(panel:native.Obj,from:native.Rect,to:native.Rect,time:f64) needs { native.Apple } {
     mac_settle(panel,"position.x",from.x-to.x,time)
     mac_settle(panel,"position.y",from.y-to.y,time)
     mac_settle(panel,"bounds.size.width",from.w-to.w,time)
     mac_settle(panel,"bounds.size.height",from.h-to.h,time)
-    mac_settle(panel,"bounds.origin.y",to.h-from.h,time)
+}
+
+/// Before Ask swaps what it offers, keep a picture of what it shows. If its box
+/// then gets shorter, the old rows stay put above the new ones until the top
+/// edge has come down over them.
+pub fn mac_ask_keep(db:native.Obj) needs { native.Apple } {
+    let _=native.get(node(db,"ask.past"),c"removeFromSuperlayer")
+    forget(db,"ask.past")
+    let panel=node(db,"ask-panel")
+    if value(db,"asking")==0.0 || value(db,"motion.composing")==0.0 || value(db,"ask.add")==value(db,"motion.adding") || mac_direct(db) || mac_still(db) { return }
+    let past=mac_pixels(panel,bounds(panel))
+    if past!=native.nil() { native.put(db,"ask.past",past) }
 }
 
 /// Ask is one box. The bar's words give way to the panel's with the press, the
@@ -306,15 +316,15 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs {
     let had=value(db,"motion.askRows")
     save(db,"motion.askRows",rows)
     let first=had==0.0 && !turned
-    let time=if open!=was || turned { 0.16 } else if first { 0.14 } else { 0.20 }
+    let time=if open!=was || turned { 0.16 } else if first { 0.10 } else { 0.20 }
     let sign=if open { 1.0 } else { -1.0 }
     let now=frame_of(panel)
     let rise=now.h-old.h
     let boxed=open!=was || (open && turned && rise!=0.0)
     // A line being typed is there at once.
     let grows=open && was && !turned && rise>0.0 && mode==0.0 && rows!=had
-    // Two points from the bar the words change, while the box still moves.
-    let landing=native.landing(std.f64.max(std.f64.abs(old.h-bar.h),std.f64.abs(old.w-bar.w))/4.0,time)
+    // The words change while the box still moves, before it is as low as the bar with only a scrap of the panel in it.
+    let landing=native.landing(std.f64.abs(old.h-bar.h)/24.0,time)
 
     for key in ["glass","ask","ask.attach"] {
         let v=node(db,key)
@@ -322,7 +332,14 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs {
         if direct { continue }
         if open!=was && still { mac_settle(v,"opacity",sign,0.08) }
         // The box is still on its way back to the bar.
-        else if was && !open { native.hold(native.get(v,c"layer"),"opacity",-1.0,landing) }
+        else if was && !open {
+            native.hold(native.get(v,c"layer"),"opacity",-1.0,landing)
+            // The bar takes over the box's edges where they are, and goes the rest of the way itself.
+            if key=="ask.attach" {
+                mac_settle(v,"position.x",old.x-bar.x,time)
+                mac_settle(v,"position.y",old.y+old.h-bar.y-bar.h,time)
+            } else { mac_box(v,old,bar,time) }
+        }
         if key!="ask.attach" && width!=0.0 && width!=bar.w && !open && !was && !still && value(db,"tab")!=2.0 {
             mac_settle(v,"position.x",(bar.w-width)/2.0,0.18)
             mac_settle(v,"bounds.size.width",width-bar.w,0.18)
@@ -371,13 +388,22 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs {
             let _=native.Apple.scalar(layer,native.Apple.sel(c"setCornerRadius:"),bar.h/2.0)
         }
         mac_box(panel,start,end,time)
+        // The contents hang from the top edge, except when Ask swaps them for shorter ones. Those are at the foot
+        // already, and only the top edge comes down.
+        if open!=was || rise>0.0 { mac_settle(panel,"bounds.origin.y",end.h-start.h,time) }
+        else if node(db,"ask.past")!=native.nil() {
+            let past=node(db,"ask.past")
+            let _=native.Apple.rect(past,native.Apple.sel(c"setFrame:"),native.frame(0.0,now.h,now.w,-rise))
+            let _=native.Apple.rect(past,native.Apple.sel(c"setContentsRect:"),native.frame(0.0,now.h/old.h,1.0,-rise/old.h))
+            native.set(layer,c"addSublayer:",past)
+        }
         mac_settle(panel,"cornerRadius",round,time)
         return
     }
     if !grows { return }
-    // The first question waits a moment for room.
-    if first { native.linger(native.get(scroll,c"layer"),"opacity",-1.0,0.05,0.04) }
     mac_settle(panel,"bounds.size.height",-rise,time)
+    // The first question is in its place at once, and the edge uncovers it.
+    if first { return }
     // Keep the first row under the top edge as it rises. The rows below come
     // into view beneath it.
     native.set(native.get(scroll,c"layer"),c"setMasksToBounds:",native.num(1))
