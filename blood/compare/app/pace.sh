@@ -67,7 +67,7 @@ for ((round = 0; round < ${PACE_ROUNDS:-7}; round++)); do
       rm -rf "$tmp/data"; cp -Rc "$tmp/$seed" "$tmp/data"; rm -f "$tmp/raw"
       SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$tmp/pace.dylib" SIMCTL_CHILD_INKLING_DATA_DIR="$tmp/data" \
         SIMCTL_CHILD_PACE_OUT="$tmp/raw" SIMCTL_CHILD_PACE_SCRIPT="$(script $journey)" \
-        timeout 60 xcrun simctl launch --console "$udid" "${ids[$k]}" >"$tmp/log" 2>&1 </dev/null || { [[ -s $tmp/raw ]] || tail -5 "$tmp/log" >&2; }
+        timeout 90 xcrun simctl launch --console "$udid" "${ids[$k]}" >"$tmp/log" 2>&1 </dev/null || { [[ -s $tmp/raw ]] || tail -5 "$tmp/log" >&2; }
       grep -q ^end "$tmp/raw" || echo "  ${names[$k]} stopped early in $journey" >&2
       sed "s/^launch/launch-$journey/; s/^end/end-$journey/; s/^/${names[$k]}	/" "$tmp/raw" >>"$tmp/all"
     done

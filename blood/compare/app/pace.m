@@ -109,6 +109,7 @@ static id element(id o, CGPoint p, int depth) {
     for (id k in kids.reverseObjectEnumerator) { id found = element(k,p,depth+1); if (found) return found; }
     return [o isAccessibilityElement] && CGRectContainsPoint([o accessibilityFrame],p) ? o : nil;
 }
+static void (^speak)(int);
 static BOOL swift(void) { return !NSClassFromString(@"InkShell"); }
 static void on_main(void (^work)(void)) { dispatch_sync(dispatch_get_main_queue(),work); }
 static void rest(double ms) { usleep(ms*1000); }
@@ -178,6 +179,7 @@ static void run(void) {
     for (int k = 0; k<=i && k<last; k++) { work += turns[k].cpu; worst = MAX(worst,turns[k].cpu); }
     fprintf(out,"launch\t%.2f\t%.2f\t0\t%.2f\t0\t%.1f\t%.1f\n",worst,worst,work,turns[i].at+turns[i].held-born,footprint());
     fflush(out);
+    if (swift()) { on_main(^{ speak(1); }); rest(1000); }
     // A script is words apart: tap:NAME:x,y:settle  page:NAME:x,y:settle  scroll:NAME:step:frames  still:NAME:ms  rest:ms
     for (NSString *word in [env[@"PACE_SCRIPT"] componentsSeparatedByString:@" "]) {
         NSArray *p = [word componentsSeparatedByString:@":"];
@@ -193,6 +195,7 @@ static void run(void) {
     }
     fprintf(out,"end\t0\t0\t0\t0\t0\t0\t%.1f\n",footprint());
     fclose(out);
+    if (swift()) on_main(^{ speak(0); });
     if (!env[@"PACE_STAY"]) _exit(0);
 }
 
@@ -207,6 +210,7 @@ __attribute__((constructor)) static void begin(void) {
     CFRunLoopAddObserver(CFRunLoopGetMain(),CFRunLoopObserverCreate(0,kCFRunLoopBeforeWaiting,true,LONG_MAX,watch,0),kCFRunLoopCommonModes);
     void *ax = dlopen("/usr/lib/libAccessibility.dylib",RTLD_LAZY);
     void (*on)(int) = dlsym(ax,"_AXSSetAutomationEnabled"), (*app)(int) = dlsym(ax,"_AXSApplicationAccessibilitySetEnabled");
-    dispatch_async(dispatch_get_main_queue(),^{ if (swift()) { if (on) on(1); if (app) app(1); } });
+    // It costs a launch time of its own and outlives the app, so it comes on after and goes off again.
+    speak = ^(int yes) { on(yes); app(yes); };
     [NSThread detachNewThreadWithBlock:^{ run(); }];
 }
