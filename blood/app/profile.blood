@@ -193,7 +193,7 @@ pub fn pop_form(root: native.Obj) needs { native.Apple, Events } {
 }
 
 pub struct Form { root: native.Obj, db: native.Obj, doc: native.Obj, w: f64, p: native.Palette }
-/// A form's rows keep their height, so its words stop growing where they still fit, at xxxLarge.
+/// Words in something that can't grow stop where they still fit, at xxxLarge.
 pub fn form_size(size: f64) -> f64 needs { native.Apple } { std.f64.min(native.scaled_size(size),std.f64.floor(size*1.4)) }
 pub fn Form.words(f: Form, title: str, y: f64, h: f64, muted: bool) -> native.Obj needs { native.Apple } {
     let v = native.label(f.doc,native.frame(0.0,0.0,1.0,1.0),title,if muted { "Inter-Medium" } else { "Inter-Regular" },
@@ -201,14 +201,14 @@ pub fn Form.words(f: Form, title: str, y: f64, h: f64, muted: bool) -> native.Ob
     if native.phone() {
         native.set(v,c"setNumberOfLines:",native.nil())
         native.set(v,c"setAdjustsFontForContentSizeCategory:",native.nil())
-        native.set(v,c"setFont:",measured_font(if muted { "Inter-Medium" } else { "Inter-Regular" },form_size(if muted { 14.0 } else { 15.0 })))
+        native.set(v,c"setFont:",measured_font(if muted { "Inter-Medium" } else { "Inter-Regular" },native.scaled_size(if muted { 14.0 } else { 15.0 })))
     }
     place(v,20.0,y,f.w-40.0,h)
     v
 }
 pub fn Form.heading(f: Form,title: str,y: f64,h: f64) needs { native.Apple } {
     let label = f.words(title,y,h,true)
-    native.set(label,c"setFont:",measured_font("Inter-SemiBold",form_size(12.5)))
+    native.set(label,c"setFont:",measured_font("Inter-SemiBold",native.scaled_size(12.5)))
     heading_trait(label)
 }
 pub fn Form.action(f: Form, title: str, id: str, tag: u64, y: f64) -> native.Obj needs { native.Apple } {
@@ -222,10 +222,16 @@ pub fn Form.action(f: Form, title: str, id: str, tag: u64, y: f64) -> native.Obj
     v
 }
 pub fn Form.row(f: Form, name: str, icon: str, detail: str, id: str, tag: u64, y: f64) -> native.Obj needs { native.Apple } {
+    f.row_to(name,icon,detail,id,tag,y,f.w-40.0)
+}
+/// A row whose words stop at `end`.
+pub fn Form.row_to(f: Form, name: str, icon: str, detail: str, id: str, tag: u64, y: f64, end: f64) -> native.Obj needs { native.Apple } {
     let h = if native.phone() { 48.0 } else { 52.0 }
     let x = if icon.is_empty() { 20.0 } else if native.phone() { 56.0 } else { 54.0 }
+    let glyph = native.nil()
+    let arrow = native.nil()
     if !icon.is_empty() {
-        let glyph = image(f.db,f.doc,"profile.glyph",icon,true)
+        glyph = image(f.db,f.doc,"profile.glyph",icon,true)
         native.set(glyph,if native.phone() { c"setTintColor:" } else { c"setContentTintColor:" },native.color(f.p.ink))
         place(glyph,if native.phone() { 22.0 } else { 20.0 },y+(h-20.0)/2.0,20.0,20.0)
     }
@@ -235,17 +241,31 @@ pub fn Form.row(f: Form, name: str, icon: str, detail: str, id: str, tag: u64, y
     native.set(trailing,if native.phone() { c"setTextAlignment:" } else { c"setAlignment:" },native.num(2))
     place(trailing,f.w-(if native.phone() { 170.0 } else { 150.0 }),y,130.0,h)
     if native.phone() {
-        native.set(trailing,c"setFont:",if icon.is_empty() { measured_font("Inter-Medium",form_size(12.5)) } else { measured_font("Inter-Regular",form_size(15.0)) })
-        let end = f.w-40.0
+        native.set(trailing,c"setFont:",if icon.is_empty() { measured_font("Inter-Medium",native.scaled_size(12.5)) } else { measured_font("Inter-Regular",native.scaled_size(15.0)) })
         let extent = native.Apple.dimensions(trailing,native.Apple.sel(c"intrinsicContentSize")).w
         let column = if detail.is_empty() { 0.0 } else { std.f64.min((end-x)*0.58,extent+1.0) }
         place(trailing,end-column,y,column,h)
         place(title,x,y,end-column-8.0-x,h)
         let menu = tag == 691 || tag == 696 || tag == 697 || tag == 742 || tag == 760 || (tag >= 770 && tag <= 780)
         let symbol = if tag == 610 { "arrow.up.right" } else if menu { "chevron.up.chevron.down" } else { "chevron.right" }
-        let arrow = image(f.db,f.doc,"profile.chevron",symbol,true)
+        arrow = image(f.db,f.doc,"profile.chevron",symbol,true)
         native.set(arrow,c"setTintColor:",native.color(f.p.muted))
-        place(arrow,f.w-33.0,y+17.0,14.0,14.0)
+        if large_type() && !name.is_empty() {
+            if !detail.is_empty() && words_width(title)+8.0+extent > end-x {
+                let (th,dh) = (words_height(title,end-x),words_height(trailing,end-x))
+                h = std.f64.max(h,th+4.0+dh+20.0)
+                let top = y+(h-th-4.0-dh)/2.0
+                place(title,x,top,end-x,th)
+                place(trailing,x,top+th+4.0,end-x,dh)
+                native.set(trailing,c"setTextAlignment:",native.nil())
+            } else {
+                h = std.f64.max(h,words_height(title,end-column-8.0-x)+20.0)
+                place(title,x,y,end-column-8.0-x,h)
+                place(trailing,end-column,y,column,h)
+            }
+            if !icon.is_empty() { place(glyph,22.0,y+(h-20.0)/2.0,20.0,20.0) }
+        }
+        place(arrow,f.w-33.0,y+(h-14.0)/2.0,14.0,14.0)
     }
     for part in [title,trailing] { quiet(part) }
     let v = f.action("",id,tag,y)
@@ -253,7 +273,14 @@ pub fn Form.row(f: Form, name: str, icon: str, detail: str, id: str, tag: u64, y
     native.identify(v,id,if detail.is_empty() { name.clone() } else { "$name, $detail" })
     place(v,8.0,y,f.w-16.0,h)
     let clear = native.get(native.platform(c"NSColor",c"UIColor"),c"clearColor")
-    if native.phone() { native.set(v,c"setBackgroundColor:",clear); press_events(f.root,v) }
+    if native.phone() {
+        native.set(v,c"setBackgroundColor:",clear)
+        press_events(f.root,v)
+        if h > 48.0 {
+            for part in [glyph,title,trailing,arrow,v] { if part != native.nil() { f.within(part,y) } }
+            f.grow(y+48.0,h-48.0)
+        }
+    }
     else { native.set(native.get(v,c"layer"),c"setBackgroundColor:",native.get(clear,c"CGColor")) }
     v
 }
@@ -270,7 +297,7 @@ pub fn Form.field(f: Form, name: str, id: str, secret: bool, y: f64) -> native.O
         native.set(v,c"setReturnKeyType:",native.num(9))
         if id == "feed-url-field" || id == "source-address" { native.set(v,c"setKeyboardType:",native.num(3)) }
     }
-    style(v,"Inter-Regular",16.0,f.p.ink)
+    style(v,"Inter-Regular",native.scaled_size(16.0),f.p.ink)
     place(v,20.0,y,f.w-40.0,46.0)
     native.put(f.db,"settings.$id",v)
     v
@@ -416,6 +443,9 @@ pub fn render_form(root: native.Obj,parent: native.Obj,key: str) needs { native.
         "tabs" => tabs_form(f),
         _ => reading_form(f,key),
     }
+    // The activity page sizes its own words.
+    if key != "activity" { end = f.settle(end) }
+    if key == "items" { save(db,"sources.rowY",value(db,"sources.rowY")+f.moved(value(db,"sources.rowY"))) }
     let height = std.f64.max(h,end+30.0)
     if native.phone() { place(doc,0.0,0.0,w,height) }
     if native.phone() { cell_size(scroll,doc,w,height) }
@@ -480,14 +510,15 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
             y += 18.0
             continue
         }
-        let row = f.row(title,icon,detail,if i == 6 { "settings" } else { "profile-$key" },600+i,y)
+        let pinned = is_pin(db,key)
+        let row = f.row_to(title,icon,detail,if i == 6 { "settings" } else { "profile-$key" },600+i,y,f.w-(if pinned && large_type() { 64.0 } else { 40.0 }))
         hold(f.root,row)
-        if is_pin(db,key) {
-            let t = native.Apple.associated(row,native.Apple.sel(c"inkDetail"))
-            place(t,f.w-198.0,y,130.0,48.0)
+        if pinned {
+            if !large_type() { place(native.Apple.associated(row,native.Apple.sel(c"inkDetail")),f.w-198.0,y,130.0,48.0) }
             let pin = image(db,f.doc,"profile.pinned","pin.fill",true)
             native.set(pin,c"setTintColor:",native.color(native.navigation(f.p)))
-            place(pin,f.w-56.0,y+16.0,14.0,16.0)
+            place(pin,f.w-56.0,y+(frame_of(row).h-16.0)/2.0,14.0,16.0)
+            f.within(pin,y)
             if value(db,"profile.repin")!=0.0 { chrome_in(db,pin,0.0) }
             native.set(row,c"setAccessibilityValue:",native.string("Pinned to tab bar"))
         }
@@ -544,7 +575,9 @@ priv fn activity_link(f: Form,y: f64) -> native.Obj needs { native.Apple } {
         times.push(seconds)
         peak = std.f64.max(peak,seconds)
     }
-    for i in 0u64..7 {
+    // The words need the chart's room at the accessibility sizes.
+    let chart = !phone || value(f.db,"size") <= 25.0
+    for i in 0u64..(if chart { 7u64 } else { 0 }) {
         let h = if times[i] > 0.0 { std.f64.max(8.0,times[i]/peak*36.0) } else { 4.0 }
         let v = box(f.db,f.doc,"profile.activity-bar")
         place(v,if phone { f.w-115.0 } else { f.w-146.0 }+i.to_f64()*11.0,y+(if phone { 44.0 } else { 48.0 })-h,7.0,h)
@@ -554,12 +587,24 @@ priv fn activity_link(f: Form,y: f64) -> native.Obj needs { native.Apple } {
     let streak = history.streak(now,goal,tz)
     let summary = if goal > 0 { "$time of $goal min today" } else if streak > 1 { "$time today · $streak-day streak" } else { "$time today" }
     let name = f.words("Reading activity",if phone { y } else { y+4.0 },30.0,false)
-    style(name,"SourceSerif4-Semibold",19.0,f.p.ink)
+    style(name,"SourceSerif4-Semibold",reader_scaled_pt(19.0,0.0),f.p.ink)
     let under = f.words(summary,if phone { y+28.0 } else { y+34.0 },26.0,true)
-    if phone { native.set(under,c"setFont:",measured_font("Inter-Regular",form_size(12.5))) }
+    if phone { native.set(under,c"setFont:",measured_font("Inter-Regular",native.scaled_size(12.5))) }
     for v in [name,under] { quiet(v) }
     let b = f.row("","","","profile-activity",600,if phone { y+2.0 } else { y+4.0 })
     native.identify(b,"profile-activity","Reading activity, $summary")
     place(b,8.0,y,f.w-16.0,64.0)
+    if large_type() {
+        let w = f.w-(if chart { 143.0 } else { 60.0 })
+        let (nh,uh) = (words_height(name,w),words_height(under,w))
+        let h = std.f64.max(64.0,nh+uh+14.0)
+        place(name,20.0,y+(h-nh-uh-2.0)/2.0,w,nh)
+        place(under,20.0,y+(h+nh-uh+2.0)/2.0,w,uh)
+        place(b,8.0,y,f.w-16.0,h)
+        let arrow = node(f.db,"profile.chevron")
+        place(arrow,f.w-33.0,y+(h-14.0)/2.0,14.0,14.0)
+        for v in [name,under,arrow,b] { f.within(v,y) }
+        f.grow(y+66.0,h-64.0)
+    }
     b
 }

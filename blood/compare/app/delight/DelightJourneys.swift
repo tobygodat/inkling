@@ -1023,6 +1023,8 @@ extension PhoneSnapshots {
                 }
                 spot(app.buttons["stop-listening"]).tap()
             }
+            // The scroll in `listen` folded the bars away, and they stay folded once it stops.
+            if !app.buttons["appearance"].isHittable { norm(0.5, 0.45).tap() }
             XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 5))
         }
 

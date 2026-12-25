@@ -20,6 +20,7 @@ pub fn Form.group(f: Form,id: str,names: [str],tag: u64,selected: u64,y: f64) ne
         let plate = box(f.db,v,"settings.track")
         place(plate,0.0,4.0,total,36.0)
         native.fill(plate,f.p.segment,18.0)
+        if large_type() { f.large_group(v,plate,id,names,tag,selected,y); return }
         thumb(f.db,plate,id,selected,(total-6.0)/names.len().to_f64(),36.0,reader_segment_fill(f.p))
     }
     let width = total/names.len().to_f64()
@@ -35,28 +36,84 @@ pub fn Form.group(f: Form,id: str,names: [str],tag: u64,selected: u64,y: f64) ne
         }
     }
 }
+/// Larger words widen a group, then stack it.
+priv fn Form.large_group(f: Form,v: native.Obj,plate: native.Obj,id: str,names: [str],tag: u64,selected: u64,y: f64) needs { native.Apple } {
+    let buttons = native.make(c"NSMutableArray")
+    let wide = 0.0f64
+    for i in 0u64..names.len() {
+        let b = f.action(names[i],"$id-$i",tag+i,0.0)
+        native.add(v,b)
+        tint(b,f.p,i == selected)
+        press_events(f.root,b)
+        native.set(b,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+        native.set(native.get(b,c"titleLabel"),c"setFont:",measured_font("Inter-Medium",native.scaled_size(13.0)))
+        wide = std.f64.max(wide,button_width(b))
+        native.set(buttons,c"addObject:",b)
+    }
+    let n = names.len().to_f64()
+    let stacked = wide*n+6.0 > f.w-36.0
+    // The density's name is beside it while there is room.
+    let label = if id == "list-density" { node(f.db,"settings.density.label") } else { native.nil() }
+    let total = if label == native.nil() || stacked { f.w-36.0 } else { std.f64.max(202.0,wide*n+6.0) }
+    let unit = std.f64.max(44.0,button_height(native.get(buttons,c"firstObject"),f.w)-8.0)
+    let h = if stacked { unit*n+8.0 } else { unit }
+    let top = 0.0f64
+    if label != native.nil() {
+        let tall = words_height(label,f.w-40.0)
+        if words_width(label)+16.0 > f.w-38.0-total { top = tall+4.0; place(label,20.0,y,f.w-40.0,tall) }
+        else { place(label,20.0,y,f.w-38.0-total,h) }
+        f.within(label,y)
+    }
+    place(v,f.w-18.0-total,y+top,total,h)
+    f.within(v,y)
+    place(plate,0.0,4.0,total,h-8.0)
+    if stacked {
+        native.fill(plate,f.p.segment,20.0)
+        let pad = box(f.db,plate,"settings.pick")
+        native.set(pad,c"setUserInteractionEnabled:",native.nil())
+        native.fill(pad,reader_segment_fill(f.p),17.0)
+        place(pad,3.0,3.0+unit*selected.to_f64(),total-6.0,unit-6.0)
+    } else {
+        native.fill(plate,f.p.segment,(h-8.0)/2.0)
+        thumb(f.db,plate,id,selected,(total-6.0)/n,h-8.0,reader_segment_fill(f.p))
+    }
+    for i in 0u64..names.len() {
+        let b = native.send(buttons,c"objectAtIndex:",native.num(i))
+        if stacked { place(b,0.0,4.0+unit*i.to_f64(),total,unit) } else { place(b,total/n*i.to_f64(),0.0,total/n,h) }
+    }
+    f.grow(y+44.0,top+h-44.0)
+}
 pub fn appearance_form(f: Form) -> f64 needs { native.Apple } {
     let db = f.db
     let section = if route(f.root) == "writing" { "writing" } else { "reading" }
     if !native.phone() { return mac_appearance(f,section) }
     let y0 = 0.0f64
     if native.phone() {
-        f.heading("App appearance",2.0,30.0)
+        let above = if large_type() { std.f64.ceil(native.scaled_size(12.5)*1.25) } else { 30.0 }
+        f.heading("App appearance",2.0,above)
+        if large_type() { f.grow(24.0,above-20.0) }
         let selected = native.text(node(native.preferences(),"appearance"))
         f.group("appearance-mode",["System","Light","Dark"],680,if selected == "dark" { 2 } else if selected == "light" { 1 } else { 0 },24.0)
         y0 += 72.0
     }
     if section == "reading" {
-        let _ = f.words("List density",y0,44.0,false)
+        native.put(db,"settings.density.label",f.words("List density",y0,44.0,false))
         f.group("list-density",["Compact","Comfortable"],683,value(db,"settings.density").to_u64(),y0)
         y0 += 50.0
     }
     f.heading(if section == "writing" { "Writing paper" } else { "Reading paper" },y0,34.0)
     let mode = native.text(node(db,"settings.$section.mode"))
+    // Three to a line at the accessibility sizes, as the names under them need the room.
+    let columns = if value(db,"size") > 25.0 { 3u64 } else { 6 }
+    let caption = if large_type() { std.f64.max(22.0,std.f64.ceil(native.scaled_size(10.5)*1.25)) } else { 22.0 }
+    let line = 84.0+caption
+    let y1 = y0
+    if large_type() { f.grow(y0+110.0,(line+12.0)*(6/columns).to_f64()-12.0-106.0) }
     for i in 0u64..6 {
         let name = ["Auto","Paper","Sepia","Sage","Dusk","Night"][i].clone()
-        let width = (f.w-36.0)/6.0
-        let x = 18.0+i.to_f64()*width
+        let width = (f.w-36.0)/columns.to_f64()
+        let x = 18.0+(i%columns).to_f64()*width
+        let y0 = y1+(i/columns).to_f64()*(line+12.0)
         let cx = x+width/2.0
         let selected = mode == name || (i == 0 && (mode == "Light" || mode == "Dark"))
         let look = core.appearance.Appearance { mode: core.appearance.modes()[if i == 0 { 0 } else { i+2 }] }
@@ -85,7 +142,7 @@ pub fn appearance_form(f: Form) -> f64 needs { native.Apple } {
         let sample = f.words("Aa",y0+38.0,44.0,false)
         style(sample,"SourceSerif4-Regular",15.0,paper.text.to_u64())
         let label = f.words(name,y0+84.0,22.0,false)
-        style(label,if selected { "Inter-SemiBold" } else { "Inter-Medium" },std.f64.min(native.scaled_size(10.5),14.0),if selected { native.navigation(f.p) } else { f.p.muted })
+        style(label,if selected { "Inter-SemiBold" } else { "Inter-Medium" },native.scaled_size(10.5),if selected { native.navigation(f.p) } else { f.p.muted })
         for v in [sample,label] { native.set(v,c"setTextAlignment:",native.num(1)) }
         if i == 0 {
             let left = box(db,disk,"settings.swatchLight")
@@ -94,13 +151,14 @@ pub fn appearance_form(f: Form) -> f64 needs { native.Apple } {
             native.add(left,sample)
             place(sample,0.0,0.0,44.0,44.0)
         } else { place(sample,x,y0+38.0,width,44.0) }
-        place(label,x,y0+84.0,width,22.0)
+        place(label,x,y0+84.0,width,caption)
         for v in [sample,label] { quiet(v) }
         let b = f.action("","tone-${core.words.lower(name)}",685+i,y0+36.0)
         native.identify(b,"tone-${core.words.lower(name)}",name)
         native.set(b,c"setSelected:",native.num(if selected { 1 } else { 0 }))
         native.set(b,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
-        place(b,x,y0+36.0,width,70.0)
+        place(b,x,y0+36.0,width,48.0+caption)
+        for v in [disk,ring,sample,label,b] { f.within(v,y1) }
     }
     y0 += 24.0
     let _ = f.row("Face","",native.text(node(db,"settings.$section.face")),"face",691,y0+96.0)
@@ -111,8 +169,30 @@ pub fn appearance_form(f: Form) -> f64 needs { native.Apple } {
         let text = if i == 0 { phone_size_label(native.scaled_size(value(db,"settings.$section.size"))) } else { line_label(value(db,"settings.$section.spacing"),true) }
         let count = f.words(text,y,44.0,true)
         native.set(count,c"setTextAlignment:",native.num(2))
-        native.set(count,c"setFont:",measured_font("Inter-Regular",form_size(15.0)))
+        native.set(count,c"setFont:",measured_font("Inter-Regular",native.scaled_size(15.0)))
         place(count,f.w-170.0,y,66.0,44.0)
+        let h = 44.0f64
+        let down = 0.0f64
+        if large_type() {
+            let wide = std.f64.max(66.0,words_width(count)+1.0)
+            let beside = words_width(words)+8.0+wide <= f.w-124.0
+            let tall = words_height(words,f.w-40.0)
+            let step_h = std.f64.max(44.0,tall)
+            if beside {
+                h = step_h
+                place(words,20.0,y,f.w-132.0-wide,h)
+                place(count,f.w-104.0-wide,y,wide,h)
+            } else {
+                down = tall+4.0
+                h = down+step_h+8.0
+                place(words,20.0,y,f.w-40.0,tall)
+                place(count,20.0,y+down,f.w-124.0,step_h)
+                native.set(count,c"setTextAlignment:",native.nil())
+            }
+            down += (step_h-44.0)/2.0
+            for v in [words,count] { f.within(v,y) }
+            f.grow(y+44.0,h-44.0)
+        }
         adjusts(f.root,words,name,text,692+i*2,693+i*2)
         quiet(count)
         for j in 0u64..2 {
@@ -123,7 +203,8 @@ pub fn appearance_form(f: Form) -> f64 needs { native.Apple } {
             native.set(step,c"setTintColor:",native.color(f.p.ink))
             native.set(step,c"setAccessibilityLabel:",native.string(if j == 0 { "Decrease $name" } else { "Increase $name" }))
             native.fill(step,f.p.ground,0.0)
-            place(step,f.w-92.0+44.0*j.to_f64(),y,44.0,44.0)
+            place(step,f.w-92.0+44.0*j.to_f64(),y+down,44.0,44.0)
+            f.within(step,y)
         }
     }
     let margin = value(native.preferences(),"inkling.readerMargin")
@@ -147,21 +228,30 @@ pub fn provider_form(f: Form) -> f64 needs { native.Apple } {
     let key = f.field(if has { "Saved in Keychain" } else { "Paste your ${labels[selected]} key" },"provider-key-field",true,114.0)
     let save = f.action("Save","provider-save",703,114.0)
     native.put(db,"settings.keySave",save)
-    place(save,f.w-98.0,114.0,78.0,44.0)
+    place(save,f.w-20.0-key_save_width(save),114.0,key_save_width(save),44.0)
     hidden(save,true)
+    if large_type() {
+        let h = std.f64.max(46.0,words_height(save,f.w)+16.0)
+        place(key,20.0,114.0,f.w-40.0,h)
+        place(save,f.w-20.0-key_save_width(save),114.0,key_save_width(save),h)
+        for v in [key,save] { f.within(v,114.0) }
+        f.grow(156.0,h-46.0)
+    }
     if has { let _ = f.row("Key saved","checkmark.circle.fill","Remove","provider-remove",704,156.0) }
     let y = if has { 234.0 } else { 184.0 }
     f.heading("Model",y,30.0)
     let model = f.field(native.text(node(db,"settings.default")),"provider-model-field",false,y+30.0)
     text(model,node(db,"settings.model"))
     for field in [key,model] {
-        style(field,"Inter-Regular",if native.phone() { 15.0 } else { 13.0 },f.p.ink)
+        style(field,"Inter-Regular",if native.phone() { native.scaled_size(15.0) } else { 13.0 },f.p.ink)
         native.observe(f.root,c"providerChanged:",if native.phone() { "UITextFieldTextDidChangeNotification" } else { "NSControlTextDidChangeNotification" },field)
     }
     native.observe(f.root,c"modelEnded:",if native.phone() { "UITextFieldTextDidEndEditingNotification" } else { "NSControlTextDidEndEditingNotification" },model)
     let _ = f.words(native.text(node(db,"settings.status")),y+88.0,60.0,true)
     y+150.0
 }
+
+priv fn key_save_width(b: native.Obj) -> f64 needs { native.Apple } { if large_type() { std.f64.max(78.0,button_width(b)) } else { 78.0 } }
 
 pub fn provider_changed(root: native.Obj,field: native.Obj) needs { native.Apple } {
     let db = store(root)
@@ -170,7 +260,9 @@ pub fn provider_changed(root: native.Obj,field: native.Obj) needs { native.Apple
         let empty = input_text(db,"provider-key-field").is_empty()
         hidden(button,empty)
         let width = bounds(native.get(field,c"superview")).w
-        place(field,20.0,114.0,width-(if empty { 40.0 } else { 126.0 }),44.0)
+        let r = frame_of(field)
+        if native.phone() { place(field,20.0,r.y,width-(if empty { 40.0 } else { 48.0+key_save_width(button) }),std.f64.max(44.0,r.h)) }
+        else { place(field,20.0,114.0,width-(if empty { 40.0 } else { 126.0 }),44.0) }
     } else if field == node(db,"settings.provider-model-field") {
         // Capture the provider with the pending value. A late notification
         // must never save the old text under the newly selected provider.
