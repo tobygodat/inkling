@@ -5,6 +5,28 @@ import XCTest
 /// `film.sh tour` with INKLING_DELIGHT_DARK, _PAPER, _TEXT, _CONTRAST or _PHONE. It walks on past
 /// anything it can't reach and writes that down, so one lost button doesn't hide the other screens.
 extension PhoneSnapshots {
+    /// `film.sh keys`: what a hardware keyboard types, sends and closes, in keys.txt.
+    @MainActor func keys(_ app: XCUIApplication, into out: URL) throws {
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        var notes = ""
+        func key(_ key: XCUIKeyboardKey, _ name: String, shuts part: XCUIElement) {
+            app.typeKey(key, modifierFlags: [])
+            notes += "\(name): \(part.waitForNonExistence(timeout: 3) ? "closed" : "still open")\n"
+        }
+        let link = app.textFields["link"]
+        app.buttons["add"].firstMatch.tap()
+        guard link.waitForExistence(timeout: 5) else { return XCTFail("no Save Link") }
+        app.typeKey("a", modifierFlags: [])
+        notes += "typed: \(link.value ?? "")\n"
+        key(.escape, "Escape, Save Link", shuts: link)
+        if link.exists { app.buttons["Cancel"].firstMatch.tap() }
+        let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+        app.buttons["ask"].firstMatch.tap()
+        _ = field.waitForExistence(timeout: 5)
+        key(.escape, "Escape, Ask", shuts: app.buttons["ask-close"])
+        try notes.write(to: out.appending(path: "keys.txt"), atomically: true, encoding: .utf8)
+    }
+
     @MainActor func tour(_ app: XCUIApplication, into out: URL) throws {
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         var notes = "", count = 0
@@ -65,14 +87,6 @@ extension PhoneSnapshots {
         }
         func bars() { if !app.buttons["appearance"].isHittable { at(0.98, 0.5).tap(); usleep(700_000) } }
 
-        /// Escape on a keyboard closes what is in front.
-        func closes(_ name: String, _ part: XCUIElement) {
-            app.typeKey(.escape, modifierFlags: [])
-            if part.waitForNonExistence(timeout: 2) { return }
-            notes += "\(name): Escape left it open\n"
-            _ = press("cancel")
-        }
-
         still("inbox")
         lower("inbox-lower")
         at(0.5, 0.3).press(forDuration: 0.01, thenDragTo: at(0.5, 0.9), withVelocity: .fast, thenHoldForDuration: 0)
@@ -81,7 +95,7 @@ extension PhoneSnapshots {
         if press("filter") { still("inbox-narrow"); at(0.5, 0.2).tap(); usleep(700_000) }
         if press("add") {
             still("save-link")
-            closes("save-link", app.textFields["link"])
+            _ = press("cancel")
         }
         let walking = row(app, "Walking")
         if walking.isHittable {

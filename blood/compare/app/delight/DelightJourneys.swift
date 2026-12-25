@@ -110,6 +110,9 @@ extension PhoneSnapshots {
         }
 
         // Only when named: a still of every screen.
+        if wanted.contains("keys"), let out = env["INKLING_DELIGHT_TOUR"] {
+            try keys(app, into: URL(filePath: out))
+        }
         if wanted.contains("tour"), let out = env["INKLING_DELIGHT_TOUR"] {
             try tour(app, into: URL(filePath: out))
             return
