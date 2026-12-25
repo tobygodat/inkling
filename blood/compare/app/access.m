@@ -129,7 +129,7 @@ static void answer(Class c, SEL s, BOOL yes) {
         } else if ([verb isEqual:@"tabs"]) {
             NSWindow *w = [name isEqual:@"settings"] ? [db[@"preferences"] window] : name ? [db[name] window] : window;
             if ([name isEqual:@"popover"]) w = hold(pop);
-            [w recalculateKeyViewLoop];
+            if (w.autorecalculatesKeyViewLoop) [w recalculateKeyViewLoop];
             fprintf(out,"\n-- Tab, from %s\n",who(w.firstResponder).UTF8String);
             NSMutableArray *been = [NSMutableArray array];
             for (int i = 0; i<70; i++) {
