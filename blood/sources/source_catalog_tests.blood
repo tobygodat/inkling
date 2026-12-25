@@ -123,6 +123,22 @@ test "restoringAReaderPagePreservesExistingDataAndRoutesOnlyNewCopies" {
         index.record(reused, repeat_save, other)
         index.save(folder)?
 
+        // A file of another shape is refused, or the next save would replace it.
+        let whole = index.to_json()
+        for broken in ["", "{}", "[]", "null", "5", whole[0..whole.len() / 2].clone(),
+            whole.replace("\"defaults\"", "\"default\""), whole.replace("\"automatic\":true", "\"automatic\":1"),
+            whole.replace("\"lastAdded\":0", "\"last\":0")] {
+            assert (try sources.SourceCatalog.from_json(broken)).is_err()
+        }
+        // A date out of any calendar still loads and saves.
+        for far in ["1e300", "-1e300", "9223372036854775807"] {
+            let odd = sources.SourceCatalog.from_json(whole.replace("\"lastAdded\":0", "\"lastAdded\":0,\"since\":$far"))?
+            let .Some(since) = odd.connections[0].since else { assert false; return }
+            let _ = sources.Date.diff_seconds(since, sources.Date.from_unix_f64(0.0))
+            let _ = sources.TimeZone.utc().next_day_start(since)
+            assert sources.SourceCatalog.from_json(odd.to_json())?.connections[0].since == .Some(since)
+        }
+
         let after = sources.SourceCatalog.load(folder)?
         let final_items = sources.LibraryStore.items()
         assert final_items.len() == 1u64

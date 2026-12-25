@@ -194,19 +194,39 @@ priv fn voice_design_ok(d:native.Obj) -> bool needs { native.Apple } {
     }
     true
 }
+/// Whether a list, or a dictionary's values, are all of one kind.
+priv fn voice_all(d:native.Obj,cls:std.ffi.CStr) -> bool needs { native.Apple } {
+    for i in 0u64..voice_count(d) { if !voice_kind(voice_at(d,i),cls) { return false } }
+    true
+}
+priv fn voice_cast_ok(cast:native.Obj) -> bool needs { native.Apple } {
+    let parts=node(cast,"parts")
+    let aliases=node(cast,"aliases")
+    let leads=node(cast,"leads")
+    if !voice_kind(node(cast,"enabled"),c"NSNumber") || !voice_kind(parts,c"NSDictionary") ||
+        !voice_kind(aliases,c"NSDictionary") || !voice_kind(leads,c"NSArray") { return false }
+    let each=native.get(parts,c"allValues")
+    if !voice_all(each,c"NSDictionary") || !voice_all(native.get(aliases,c"allValues"),c"NSString") || !voice_all(leads,c"NSString") { return false }
+    for i in 0u64..voice_count(each) {
+        let part=voice_at(each,i)
+        let voice=node(part,"voice")
+        if node(part,"narrator")==native.nil() && !(voice_kind(voice,c"NSDictionary") && voice_kind(node(voice,"_0"),c"NSString")) { return false }
+    }
+    true
+}
 pub fn voice_readable(prefs:native.Obj) -> bool needs { native.Apple } {
+    if !voice_kind(prefs,c"NSDictionary") { return false }
     for key in ["readings","designs","presets","casts"] {
         let d=node(prefs,key)
         if !voice_kind(d,c"NSDictionary") { return false }
-        let keys=voice_keys(d)
-        for i in 0u64..voice_count(keys) {
-            let item=node(d,native.text(voice_at(keys,i)))
-            if key=="readings" { if !voice_kind(item,c"NSString") { return false } }
-            else if key=="designs" { if !voice_design_ok(item) { return false } }
-            else if key=="presets" {
-                if !voice_design_ok(node(item,"design")) || !voice_kind(node(item,"voice"),c"NSString") { return false }
-            } else if !voice_kind(node(item,"enabled"),c"NSNumber") || !voice_kind(node(item,"parts"),c"NSDictionary") ||
-                !voice_kind(node(item,"aliases"),c"NSDictionary") || !voice_kind(node(item,"leads"),c"NSArray") { return false }
+        let items=native.get(d,c"allValues")
+        if !voice_all(items,if key=="readings" { c"NSString" } else { c"NSDictionary" }) { return false }
+        for i in 0u64..voice_count(items) {
+            let item=voice_at(items,i)
+            if key=="designs" && !voice_design_ok(item) { return false }
+            if key=="casts" && !voice_cast_ok(item) { return false }
+            if key=="presets" && !(voice_kind(node(item,"design"),c"NSDictionary") && voice_design_ok(node(item,"design")) &&
+                voice_kind(node(item,"voice"),c"NSString")) { return false }
         }
     }
     true
@@ -225,5 +245,13 @@ test "Swift Codable casts, saved designs and readings round trip without changin
         assert voice_design(node(node(node(decoded,"presets"),"Lantern"),"design")).brightness==45
         assert voice_valid(voice_trim("  Caoimhe  "),"Keeva") && !voice_valid("test","bad1")
         assert !voice_readable(voice_dict())
+        for broken in ["", "[]", "5", "\"a\"", raw[0..raw.len()/2].clone(),raw.replace("{\"voice\":\"af_heart\"","5,\"x\":{\"voice\":\"af_heart\""),
+            raw.replace("{\"warmth\":60,\"brightness\":45,\"character\":35}","5"),raw.replace("\"designs\":{}","\"designs\":{\"af_heart\":[]}"),
+            raw.replace("{\"enabled\":true","5,\"c\":{\"enabled\":true"),raw.replace("{\"voice\":{\"_0\":\"am_michael\"}}","5"),
+            raw.replace("{\"_0\":\"am_michael\"}","\"am_michael\""),raw.replace("\"am_michael\"","5"),
+            raw.replace("\"aliases\":{}","\"aliases\":{\"a\":5}"),raw.replace("\"leads\":[]","\"leads\":[5]"),raw.replace("\"Keeva\"","5")] {
+            assert broken!=raw && !voice_readable(voice_parse(native.data(std.bytes.of_str(broken))))
+        }
+        assert !voice_readable(voice_parse(native.nil()))
     }
 }
