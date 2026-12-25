@@ -224,7 +224,7 @@ impl Transport for Fake {
                     let get = |k: &str| form.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
                     match (get("grant_type"), get("code"), get("refresh_token")) {
                         (Some("authorization_code"), Some(CODE), _) | (Some("refresh_token"), _, Some(REFRESH)) => {
-                            ok(json!({ "access_token": ACCESS, "refresh_token": REFRESH, "token_type": "bearer" }))
+                            ok(json!({ "access_token": ACCESS, "refresh_token": REFRESH, "token_type": "bearer", "expires_in": 3600 }))
                         }
                         _ => status(400, json!({ "error": "invalid_grant" })),
                     }

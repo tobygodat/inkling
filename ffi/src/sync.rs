@@ -153,6 +153,8 @@ pub struct SyncClient {
     state: Mutex<sync::State>,
     /// Imports `library.json` lists that the server still has to hear about, in the next `fetch`.
     settled: Mutex<Vec<sync::library::Settled>>,
+    /// The client id signed in and its access token, so a sync doesn't sign in again for each call.
+    access: Mutex<Option<(String, sync::Access)>>,
     headless: bool,
 }
 
@@ -172,6 +174,7 @@ impl SyncClient {
             keys: inkling_core::default_keys(),
             state: Mutex::new(state),
             settled: Mutex::default(),
+            access: Mutex::default(),
             headless: inkling_core::headless(),
         })
     }
@@ -189,6 +192,7 @@ impl SyncClient {
             keys: Box::new(MemoryKeys::default()),
             state: Mutex::new(state),
             settled: Mutex::default(),
+            access: Mutex::default(),
             headless: true,
         })
     }
@@ -257,28 +261,17 @@ impl SyncClient {
 
     /// Removes the server sign-in from the Keychain (or memory in headless runs).
     pub fn sign_out(&self) -> Result<(), InklingError> {
+        self.forget_access();
         self.keys.remove(Secret::ServerSignIn).map_err(|message| InklingError::Keychain { message })
     }
 
     /// Runs one sync pass off the main thread without touching the app's live index or open document.
     pub fn fetch(&self) -> Result<Arc<PendingSync>, InklingError> {
-        let mut sign_in = SignIn::load(self.keys.as_ref()).ok_or(InklingError::SignedOut)?;
         let state = self.state_lock().clone();
         let settled = self.settled.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        match sync::run(self.transport.as_ref(), &mut sign_in, &state, &self.paths, &settled) {
-            Ok(synced) => {
-                self.settled.lock().unwrap_or_else(|p| p.into_inner()).retain(|item| !settled.contains(item) || synced.unsettled.contains(item));
-                Ok(Arc::new(PendingSync { inner: Mutex::new(Some((sign_in, synced))) }))
-            }
-            Err(sync::Error::SignedOut) => {
-                let _ = self.keys.remove(Secret::ServerSignIn);
-                Err(InklingError::SignedOut)
-            }
-            Err(e) => {
-                self.save_rotated(&sign_in);
-                Err(map_error(e))
-            }
-        }
+        let (sign_in, synced) = self.signed_in(|transport, sign_in| sync::run(transport, sign_in, &state, &self.paths, &settled))?;
+        self.settled.lock().unwrap_or_else(|p| p.into_inner()).retain(|item| !settled.contains(item) || synced.unsettled.contains(item));
+        Ok(Arc::new(PendingSync { inner: Mutex::new(Some((sign_in, synced))) }))
     }
 
     /// Applies a fetched sync onto `library` and `documents`, skipping any `held_docs` and never
@@ -408,28 +401,52 @@ impl SyncClient {
     }
 
     fn save_rotated(&self, sign_in: &SignIn) {
-        if SignIn::load(self.keys.as_ref()).is_some_and(|kept| kept != *sign_in && kept.client_id == sign_in.client_id) {
+        if SignIn::load(self.keys.as_ref()).is_some_and(|kept| kept.refresh_token != sign_in.refresh_token && kept.client_id == sign_in.client_id) {
             let _ = sign_in.save(self.keys.as_ref());
         }
     }
 
-    fn with_sign_in<T>(&self, f: impl FnOnce(&dyn Transport, &mut SignIn) -> Result<T, sync::Error>) -> Result<T, InklingError> {
-        let mut sign_in = SignIn::load(self.keys.as_ref()).ok_or(InklingError::SignedOut)?;
-        let result = f(self.transport.as_ref(), &mut sign_in);
-        match result {
-            Ok(value) => {
-                self.save_rotated(&sign_in);
-                Ok(value)
-            }
-            Err(sync::Error::SignedOut) => {
-                let _ = self.keys.remove(Secret::ServerSignIn);
-                Err(InklingError::SignedOut)
-            }
-            Err(e) => {
-                self.save_rotated(&sign_in);
-                Err(map_error(e))
+    fn access_lock(&self) -> MutexGuard<'_, Option<(String, sync::Access)>> {
+        self.access.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn forget_access(&self) {
+        *self.access_lock() = None;
+    }
+
+    /// Runs `f` with this device's sign-in. The server can end an access token early, so a refused
+    /// one is asked for again before the sign-in counts as ended.
+    fn signed_in<T>(&self, f: impl Fn(&dyn Transport, &mut SignIn) -> Result<T, sync::Error>) -> Result<(SignIn, T), InklingError> {
+        loop {
+            let mut sign_in = SignIn::load(self.keys.as_ref()).ok_or(InklingError::SignedOut)?;
+            sign_in.access = self.access_lock().clone().filter(|(client, _)| *client == sign_in.client_id).map(|(_, access)| access);
+            let reused = sign_in.access.is_some();
+            let result = f(self.transport.as_ref(), &mut sign_in);
+            match result {
+                Err(sync::Error::SignedOut) if reused => self.forget_access(),
+                Err(sync::Error::SignedOut) => {
+                    self.forget_access();
+                    let _ = self.keys.remove(Secret::ServerSignIn);
+                    return Err(InklingError::SignedOut);
+                }
+                result => {
+                    *self.access_lock() = sign_in.access.clone().map(|access| (sign_in.client_id.clone(), access));
+                    return match result {
+                        Ok(value) => Ok((sign_in, value)),
+                        Err(e) => {
+                            self.save_rotated(&sign_in);
+                            Err(map_error(e))
+                        }
+                    };
+                }
             }
         }
+    }
+
+    fn with_sign_in<T>(&self, f: impl Fn(&dyn Transport, &mut SignIn) -> Result<T, sync::Error>) -> Result<T, InklingError> {
+        let (sign_in, value) = self.signed_in(f)?;
+        self.save_rotated(&sign_in);
+        Ok(value)
     }
 }
 
@@ -479,6 +496,59 @@ mod tests {
         let callback = client.fake_callback_url(session.url()).unwrap();
         client.finish_sign_in(session, callback).unwrap();
         assert!(client.is_signed_in());
+    }
+
+    #[test]
+    fn calls_share_one_access_token_and_a_refused_one_is_replaced_before_signing_out() {
+        use std::sync::atomic::AtomicU32;
+
+        #[derive(Default)]
+        struct Counting {
+            tokens: AtomicU32,
+            /// How many `/v1` calls to refuse.
+            refuse: AtomicU32,
+            ended: AtomicBool,
+        }
+        struct Watched(Fake, Arc<Counting>);
+
+        impl Transport for Watched {
+            fn send(&self, method: sync::Method, url: &str, headers: &[(&str, &str)], body: Option<(&str, &[u8])>) -> Result<sync::Response, sync::Error> {
+                let refused = |status, body: &[u8]| Ok(sync::Response { status, body: body.to_vec() });
+                if url.ends_with("/oauth/token") {
+                    self.1.tokens.fetch_add(1, Ordering::Relaxed);
+                    if self.1.ended.load(Ordering::Relaxed) {
+                        return refused(400, br#"{"error":"invalid_grant"}"#);
+                    }
+                }
+                if url.contains("/v1/") && self.1.refuse.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+                    return refused(401, b"{}");
+                }
+                self.0.send(method, url, headers, body)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Counting::default());
+        let mut client = SyncClient::open_fake(dir.path().to_string_lossy().into_owned(), "mac".into(), dir.path().join("server.json").to_string_lossy().into_owned());
+        Arc::get_mut(&mut client).unwrap().transport = Arc::new(Watched(Fake::at(dir.path().join("server.json")), seen.clone()));
+        sign_in_device(&client);
+        let tokens = || seen.tokens.swap(0, Ordering::Relaxed);
+        tokens();
+
+        client.fetch().unwrap();
+        client.newsletter_senders().unwrap();
+        client.feeds().unwrap();
+        assert_eq!(tokens(), 1);
+
+        seen.refuse.store(1, Ordering::Relaxed);
+        client.fetch().unwrap();
+        assert!(client.is_signed_in());
+        assert_eq!(tokens(), 1, "a refused token is replaced once");
+
+        seen.refuse.store(1, Ordering::Relaxed);
+        seen.ended.store(true, Ordering::Relaxed);
+        assert!(matches!(client.feeds(), Err(InklingError::SignedOut)));
+        assert!(!client.is_signed_in());
     }
 
     #[test]

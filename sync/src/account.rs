@@ -26,7 +26,21 @@ pub struct SignIn {
     pub server: String,
     pub client_id: String,
     pub refresh_token: String,
+    /// The access token in use. It lives in memory only: the key store keeps just the refresh token.
+    #[serde(skip)]
+    pub access: Option<Access>,
 }
+
+/// An access token, and when to stop using it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Access {
+    token: String,
+    /// Milliseconds since the Unix epoch.
+    until: u64,
+}
+
+/// How long before an access token ends a new one is asked for.
+const EARLY: u64 = 60_000;
 
 impl SignIn {
     pub fn load(keys: &dyn KeyStore) -> Option<SignIn> {
@@ -37,9 +51,14 @@ impl SignIn {
         keys.set(Secret::ServerSignIn, &serde_json::to_string(self).expect("a sign-in serialises"))
     }
 
-    /// A fresh access token for `/v1`. The server may hand back a new refresh token as well, and
-    /// then that one is the one to keep.
+    /// An access token for `/v1`: the one in use until it is about to end, then a fresh one. The
+    /// server may hand back a new refresh token as well, and then that one is the one to keep.
     pub fn token(&mut self, transport: &dyn Transport) -> Result<String, Error> {
+        if let Some(access) = &self.access
+            && crate::now_millis() < access.until
+        {
+            return Ok(access.token.clone());
+        }
         let metadata = discover(transport, &self.server)?;
         let tokens = token(
             transport,
@@ -49,6 +68,10 @@ impl SignIn {
         if let Some(rotated) = tokens.refresh_token {
             self.refresh_token = rotated;
         }
+        self.access = tokens.expires_in.map(|seconds| Access {
+            token: tokens.access_token.clone(),
+            until: (crate::now_millis() + seconds * 1000).saturating_sub(EARLY),
+        });
         Ok(tokens.access_token)
     }
 
@@ -69,6 +92,8 @@ struct Metadata {
 struct Tokens {
     access_token: String,
     refresh_token: Option<String>,
+    /// Seconds. An access token with no end given is used once.
+    expires_in: Option<u64>,
 }
 
 /// A sign-in under way: the page to show the writer, and what the answer is checked against.
@@ -147,7 +172,7 @@ impl Begun {
             status: 200,
             message: "The server signed this device in without a refresh token, so it would be signed out within the hour.".into(),
         })?;
-        Ok(SignIn { server: self.server.clone(), client_id: self.client_id.clone(), refresh_token })
+        Ok(SignIn { server: self.server.clone(), client_id: self.client_id.clone(), refresh_token, access: None })
     }
 }
 

@@ -12,7 +12,7 @@ mod transport;
 
 use std::fmt;
 
-pub use account::{Begun, Loopback, SignIn};
+pub use account::{Access, Begun, Loopback, SignIn};
 pub use api::Api;
 pub use fake::{FAKE_SERVER, Fake, fake_way_back, HeldLetter};
 pub use transport::{Method, Net, Response, Transport};
