@@ -9,7 +9,7 @@ ROOT="$(cd ../../../.. && pwd)"
 rm -rf target/ffi target/runner
 mkdir -p target/ffi target/runner/migrate_sync target/runner/importing
 cp -R "$ROOT/ffi/src" target/ffi/src
-sed -i '' -e '/^#\[cfg(target_vendor = "apple")\]$/d' -e '/^mod kokoro;$/d' target/ffi/src/lib.rs
+sed -e '/^#\[cfg(target_vendor = "apple")\]$/d' -e '/^mod kokoro;$/d' "$ROOT/ffi/src/lib.rs" > target/ffi/src/lib.rs
 cat >> target/ffi/src/sync.rs <<'END'
 
 impl SyncClient {

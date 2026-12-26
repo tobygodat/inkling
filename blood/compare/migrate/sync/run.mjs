@@ -78,6 +78,8 @@ async function check(t) {
   assert.deepEqual(a.documents(), b.documents(), "documents differ");
   const rows = Object.fromEntries((await worker.sql("SELECT * FROM documents WHERE deleted = 0")).map((r) => [r.id, r]));
   const listed = Object.fromEntries((await worker.sql("SELECT * FROM books")).map((r) => [r.id, r]));
+  const kept = Object.groupBy(await worker.sql("SELECT book_id, chapter, start_byte AS start, end_byte AS end, words, made FROM highlights ORDER BY chapter, start_byte, made"), (h) => h.book_id);
+  const gone = Object.groupBy(await worker.sql("SELECT book_id, id, at FROM highlight_removals ORDER BY id"), (h) => h.book_id);
   for (const d of t.devices) {
     const docs = d.documents(), who = `${d.name} (${d.engine})`;
     assert.deepEqual(Object.fromEntries(Object.entries(rows).map(([id, r]) => [id, r.text]).sort(([x], [y]) => (x < y ? -1 : 1))), docs, `${who} differs from the server`);
@@ -88,13 +90,12 @@ async function check(t) {
     for (const e of d.index()) {
       const r = listed[e.id];
       assert.deepEqual([e.title, e.author, e.format, e.chapters, e.cover, e.position_at], [r.title, r.author, r.format, r.chapters, r.cover, r.position_at], `${who}: ${e.title}`);
+      assert.deepEqual([e.position.chapter, Math.fround(e.position.fraction)], [r.chapter, Math.fround(r.fraction)], `${who}: place in ${e.title}`);
       // Two devices that import the same waiting page each keep their own second, as the original does.
       assert.ok(Math.abs(e.added - r.added) < 60, `${who}: when ${e.title} was added`);
       const marks = d.marks(e.id);
-      const kept = await worker.sql("SELECT chapter, start_byte AS start, end_byte AS end, words, made FROM highlights WHERE book_id = ? ORDER BY chapter, start_byte, made", e.id);
-      assert.deepEqual(marks.highlights, kept, `${who}: highlights of ${e.title}`);
-      const gone = await worker.sql("SELECT id, at FROM highlight_removals WHERE book_id = ? ORDER BY id", e.id);
-      assert.deepEqual([...(marks.removed ?? [])].sort((x, y) => (x.id < y.id ? -1 : 1)), gone, `${who}: removals of ${e.title}`);
+      assert.deepEqual(marks.highlights, (kept[e.id] ?? []).map(({ book_id, ...h }) => h), `${who}: highlights of ${e.title}`);
+      assert.deepEqual([...(marks.removed ?? [])].sort((x, y) => (x.id < y.id ? -1 : 1)), (gone[e.id] ?? []).map(({ id, at }) => ({ id, at })), `${who}: removals of ${e.title}`);
     }
   }
 }
@@ -273,7 +274,7 @@ const scenarios = {
     assert.ok(entry(a, books[1]).archived > 0);
   },
 
-  async "clocks that agree to the millisecond"({ a, b, engines }) {
+  async "clocks that agree to the millisecond"({ a, b, engines, converge }) {
     const book = await a.do("add", { path: `${tmp}/book0.epub` });
     await a.sync();
     await b.sync();
@@ -298,10 +299,13 @@ const scenarios = {
       assert.deepEqual(d.marks(book).highlights.map((h) => h.words), ["lamps"]);
       assert.equal(entry(d, book).position_at, at);
     }
+    const [stored] = await worker.sql("SELECT chapter, fraction FROM books WHERE id = ?", book);
+    if ([a, b].some((d) => entry(d, book).position.chapter !== stored.chapter)) {
+      console.log(`tie   [${a.engine}, ${b.engine}] same-millisecond places differ until the next move: chapters ${entry(a, book).position.chapter}, ${entry(b, book).position.chapter}, Worker ${stored.chapter}`);
+    }
     // One place read later settles it.
     await a.do("position", { id: book, chapter: 1, fraction: 0.1 });
-    await a.sync();
-    await b.sync();
+    await converge();
     assert.deepEqual(entry(b, book).position, entry(a, book).position);
   },
 
@@ -486,9 +490,9 @@ const scenarios = {
 
   async "the refresh token turning over"({ a, b, converge }) {
     await a.do("write", { id: "1", text: "x" });
-    // Every sync and request turns it; the kept one must always be one the server takes.
     for (let i = 0; i < 4; i++) {
       for (const d of [a, b]) {
+        await d.open(d.engine);
         const before = d.signIn_();
         await d.sync();
         const after = d.signIn_();
@@ -496,6 +500,7 @@ const scenarios = {
         assert.notEqual(after.refresh_token, before.refresh_token);
         assert.deepEqual({ ...after, refresh_token: 0 }, { ...before, refresh_token: 0 });
         await d.do("feeds");
+        if (d.engine === "blood") assert.equal(d.signIn_().refresh_token, after.refresh_token, "the next job reuses the access token");
       }
     }
     await converge();
@@ -506,6 +511,7 @@ const scenarios = {
     await converge();
     for (const d of [a, b]) {
       for (const fault of ["lost", "kill"]) {
+        await d.open(d.engine);
         d.fault = (m) => (m.url.endsWith("/oauth/token") ? fault : undefined);
         await d.do("write", { id: "1", text: `${d.name} ${fault}` });
         if (fault === "lost") assert.equal((await d.trySync()).ok, false);
@@ -524,12 +530,36 @@ const scenarios = {
   async "an answer lost at every request of a sync"(t) { await everyRequest(t, "lost"); },
   async "offline from every request of a sync"(t) { await everyRequest(t, "offline"); },
 
+  async "an interrupted import receipt"({ a, b, converge }) {
+    for (const fault of ["offline", "lost", "kill"]) {
+      const url = `https://saved.example/${fault}`;
+      const html = page(fault, { art: false });
+      assert.ok((await fetch(`${worker.origin}/save`, { method: "POST", headers: { authorization: "Bearer test-save-token", "content-type": "application/json" }, body: JSON.stringify({ url, html }) })).ok);
+      assert.equal((await a.sync()).imported, 1);
+      const receipt = () => worker.sql("SELECT state, book_id FROM incoming WHERE url = ?", url);
+      assert.deepEqual(await receipt(), [{ state: "waiting", book_id: null }]);
+      a.fault = (m) => m.method === "POST" && m.url.includes("/v1/incoming/") ? fault : undefined;
+      if (fault === "kill") await assert.rejects(a.trySync(), Killed);
+      else assert.equal((await a.trySync()).ok, false);
+      const done = [{ state: "imported", book_id: sha(url) }];
+      assert.deepEqual(await receipt(), fault === "offline" ? [{ state: "waiting", book_id: null }] : done);
+      await a.open(a.engine);
+      await converge();
+      assert.deepEqual(await receipt(), done);
+      for (const d of [a, b]) assert.equal(d.index().filter((e) => e.id === sha(url)).length, 1);
+    }
+  },
+
   async "signed out, expired and revoked"({ a, b, converge }) {
+    const book = await a.do("add", { path: `${tmp}/book0.epub` });
+    const first = markIn(a, book, 0, "lamps");
+    await a.do("mark", { id: book, new: marksJson([first]), gone: marksJson([]) });
     await a.do("write", { id: "1", text: "kept" });
     await converge();
     for (const end of [{ expire: true }, { revoke: true }]) {
       await worker.test("grants", end);
       for (const d of [a, b]) {
+        await d.open(d.engine);
         await d.do("write", { id: d.name, text: `while signed out ${Object.keys(end)}` });
         const before = d.json("sync.json");
         assert.equal((await d.trySync()).error, "SignedOut");
@@ -545,53 +575,78 @@ const scenarios = {
       assert.equal(a.text("B"), `while signed out ${Object.keys(end)}`);
     }
     await a.do("out");
+    a.requests = [];
+    assert.equal((await a.trySync()).error, "SignedOut");
+    await a.open(a.engine);
     assert.equal(await a.do("signed"), false);
     assert.equal(a.text("1"), "kept");
+    await a.do("write", { id: "1", text: "edited while signed out" });
+    await a.do("position", { id: book, chapter: 2, fraction: 0.5 });
+    await a.do("mark", { id: book, new: marksJson([markIn(a, book, 1, "quiet")]), gone: marksJson([first]) });
+    assert.equal((await a.trySync()).error, "SignedOut");
+    assert.deepEqual(a.requests, []);
     await a.signIn();
     await converge();
+    assert.equal(b.text("1"), "edited while signed out");
+    assert.deepEqual(entry(b, book).position, { chapter: 2, fraction: 0.5 });
+    assert.deepEqual(b.marks(book).highlights.map((h) => h.words), ["quiet"]);
+    assert.equal(b.marks(book).removed.length, 1);
   },
 };
 
 /** One sync that does a bit of everything, cut short at its first request, then its second, and so on. */
-async function everyRequest({ a, b, converge, later }, fault) {
+async function everyRequest({ a, b, converge, later, cuts }, fault) {
   a.pages = b.pages = PAGES;
   const book = await a.do("add", { path: `${tmp}/book0.epub` });
   await a.do("write", { id: "shared", text: "start" });
   await a.do("write", { id: "gone", text: "to delete" });
+  await a.do("mark", { id: book, new: marksJson([markIn(a, book, 0, "quiet")]), gone: marksJson([]) });
   await converge();
   for (const [x, y] of [[a, b], [b, a]]) {
-    for (let n = 0, ran = false; !ran; n++) {
+    for (let n = 0; ; n++) {
       const tag = `${x.name}${n}`;
       await y.do("write", { id: "shared", text: `there ${tag}` });
       await y.do("write", { id: `gone${tag}`, text: `delete me ${tag}` });
       await y.sync();
       await x.do("write", { id: `new${tag}`, text: `new ${tag}` });
       await x.do("write", { id: "shared", text: `here ${tag}` });
+      await x.do("remove", { id: "gone" });
       await x.do("position", { id: book, chapter: n % 3, fraction: 0.25 });
-      await x.do("mark", { id: book, new: marksJson([{ chapter: 0, start: n, end: n + 3, words: tag, made: Date.now() }]), gone: marksJson([]) });
+      const before = x.marks(book);
+      await x.do("mark", { id: book, new: marksJson([{ chapter: 0, start: n, end: n + 3, words: tag, made: Date.now() }]), gone: marksJson(before.highlights) });
       const art = await x.do("page", { url: `https://shore.example/${tag}`, html: page(tag) });
       assert.ok((await fetch(`${worker.origin}/save`, { method: "POST", headers: { authorization: "Bearer test-save-token", "content-type": "application/json" }, body: JSON.stringify({ url: `https://saved.example/${tag}`, html: page(`Saved ${tag}`) }) })).ok);
+      await x.open(x.engine);
       let i = 0;
       x.fault = () => (i++ === n || (fault === "offline" && i > n) ? fault : undefined);
       try {
         await x.trySync();
       } catch (e) {
         if (!(e instanceof Killed)) throw e;
-        await x.open(x.engine);
       }
-      ran = i <= n;
+      if (i > n) counted++;
       x.fault = () => undefined;
+      await x.open(x.engine);
       // Pages the store and the clock would otherwise pile up: check, then clear the shelf for the next.
       await converge({ rounds: 2 });
       if (!entry(y, art)?.icon) await later();
       const all = Object.values(y.documents());
       for (const text of [`here ${tag}`, `there ${tag}`, `new ${tag}`, `delete me ${tag}`]) assert.ok(all.includes(text), `${fault} at request ${n}: lost "${text}"`);
       assert.ok(entry(y, art)?.icon, `${fault} at request ${n}: the article's icon`);
-      assert.ok(y.index().some((e) => e.title === `Saved ${tag}`), `${fault} at request ${n}: the saved page`);
-      assert.ok(y.marks(book).highlights.some((h) => h.words === tag), `${fault} at request ${n}: the highlight`);
+      assert.deepEqual(await worker.sql("SELECT state, book_id FROM incoming WHERE url = ?", `https://saved.example/${tag}`), [{ state: "imported", book_id: sha(`https://saved.example/${tag}`) }]);
+      assert.equal(y.index().filter((e) => e.title === `Saved ${tag}`).length, 1);
+      assert.equal(y.text("gone"), null);
+      assert.deepEqual(entry(y, book).position, { chapter: n % 3, fraction: 0.25 });
+      assert.deepEqual(y.marks(book).highlights.map((h) => h.words), [tag]);
+      assert.equal(y.marks(book).removed.length, (before.removed ?? []).length + 1);
       for (const [id, text] of Object.entries(x.documents())) if (text !== `here ${tag}`) await x.do("remove", { id });
+      await x.do("write", { id: "gone", text: `to delete after ${tag}` });
       await converge({ rounds: 2 });
-      counted++;
+      // Swift refreshes again for senders. Give each pair the same edits even when Blood finishes earlier.
+      if (i <= n && n >= (cuts[x.name] ?? 0)) {
+        cuts[x.name] = n;
+        break;
+      }
     }
   }
 }
@@ -815,13 +870,14 @@ const S = "swift", B = "blood";
 if (!flags.seed) {
   for (const [name, scenario] of Object.entries(scenarios)) {
     const left = {};
-    const pairs = name.includes("every request") ? [[S, B], [B, S]] : [[S, S], [B, B], [S, B], [B, S]];
+    const cuts = {};
+    const pairs = [[S, S], [B, B], [S, B], [B, S]];
     for (const [x, y] of pairs) {
       const title = `${name} [${x}, ${y}]`;
       left[title] = await run(title, async () => {
         const t = await twoDevices(title, { A: x, B: y });
         try {
-          await scenario({ a: t.devices[0], b: t.devices[1], engines: t.engines, converge: (o) => converge(t, o), later: () => aDayLater(t) });
+          await scenario({ a: t.devices[0], b: t.devices[1], engines: t.engines, cuts, converge: (o) => converge(t, o), later: () => aDayLater(t) });
           // Only the device that imported a page keeps its original, and a cut decides which that is.
           return t.devices.map((d) => holds(d)).map((h) => (name.includes("every request") ? { ...h, files: h.files.filter(([f]) => !f.startsWith("library/originals/")) } : h));
         } finally { await close(t); }
