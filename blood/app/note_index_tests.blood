@@ -81,6 +81,73 @@ test "note index batches bodies atomically and hides stale results" {
     }
 }
 
+test "note index fast create, rename and post-save updates keep the correct history" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-index")?
+        defer { let _ = try temp.close() }
+        let db = temp.join("index.sqlite")?
+        let folder = NoteFile { path: "📖", folder: true, stamp: "1", identity: "d" }
+        let file = index_file("📖/a.md","1","a")
+        assert note_add(db,folder).is_some() && note_add(db,file).is_some()
+        assert note_add(db,file).is_none()
+        assert note_add(db,index_file("b.md","2","b")).is_some()
+        let directory = note_rows(db,"","").get(0)?
+        let row = note_rows(db,"📖","").get(0)?
+        assert note_record(db,row,"before")
+        directory.file.path = "Work"
+        assert note_relocate(db,directory)
+        assert note_rows(db,"📖","").is_empty()
+        assert note_rows(db,"Work","").get(0)?.file.path == "Work/a.md"
+        assert !note_update(db,row,"stale")
+        row.file.path = "Work/a.md"
+        row.file.identity = "2"
+        assert !note_update(db,row,"swap")
+        row.file.identity = "3"
+        row.file.stamp = "zzz"
+        assert note_update(db,row,"after")
+        assert note_lookup(db,row.id) is .Some(current) && current.file.stamp == "zzz"
+        assert note_rows(db,"","before").is_empty()
+        assert note_rows(db,"","after").get(0)?.id == row.id
+        let versions = note_versions(db,row.id)
+        assert versions.len() == 2
+        assert note_version(db,row.id,versions[1].seq) == .Some("before")
+        row.file.path = "b.md"
+        assert !note_relocate(db,row)
+        row.file.path = "moved.md"
+        assert note_relocate(db,row)
+        assert note_pending(db,10).len() == 1
+        assert note_rows(db,"","after").get(0)?.file.path == "moved.md"
+    }
+}
+
+test "note index journals exact bytes independently of history and missing files" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-index")?
+        defer { let _ = try temp.close() }
+        let db = temp.join("index.sqlite")?
+        let body = "\u{FEFF}A\0🌎\r\n a note much longer than one inline string"
+        let intent = NoteIntent { id: "draft", path: "a/b's.md", stage: "mine", base: "", body: body.clone() }
+        assert note_begin(db,intent)
+        assert !note_begin(db,NoteIntent { id: "draft", path: "b.md", stage: "", base: "", body: "unsafe" })
+        assert note_preserve(db,intent.id,body)
+        assert note_version(db,intent.id,note_versions(db,intent.id).get(0)?.seq) == .Some(body.clone())
+        for n in 0u64..51u64 { assert note_preserve(db,intent.id,"version $n") }
+        let versions = note_versions(db,intent.id)
+        assert versions.len() == 50 && note_version(db,intent.id,versions[0].seq) == .Some("version 50")
+        let empty: Vec<NoteFile> = []
+        assert note_index(db,empty)
+        let pending = note_intents(db).get(0)?
+        assert pending.id == intent.id && pending.path == intent.path && pending.body == body
+        assert pending.base.is_empty() && pending.stage == intent.stage
+        assert !note_keep_typing(db,"other","not in conflict")
+        assert note_keep_typing(db,intent.id,"more words")
+        assert note_intent(db,intent.id) is .Some(edit) && edit.body == "more words" && edit.path == intent.path && edit.stage == intent.stage
+        assert note_finish(db,intent.id) && note_intents(db).is_empty()
+        assert note_intent(db,intent.id).is_none() && !note_keep_typing(db,intent.id,"late")
+        assert !note_begin(temp.path(),intent)
+    }
+}
+
 test "note index drains pending batches without dropping children at the search limit" {
     provide { native.Apple, std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("inkling-index")?

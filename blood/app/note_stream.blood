@@ -53,7 +53,7 @@ pub fn note_changed(root: native.Obj,token: native.Obj) needs { native.Apple,Lib
     let db = store(root)
     if token != node(db,"notes.db") || !note_enabled(db) { return }
     save(db,"notes.queued",0.0)
-    if note_selected(db) && value(db,"notes.full") == 0.0 { note_refresh(root) }
+    if note_selected(db) { note_refresh(root) }
     if node(db,"notes.scanning") != native.nil() { save(db,"notes.deferred",1.0); return }
     let job = native.make(c"NSMutableDictionary")
     native.put(job,"root",root)
@@ -162,25 +162,46 @@ pub fn note_scanned(move job: native.Obj) {
 
 pub fn note_refresh(root: native.Obj) needs { native.Apple,Library } {
     let db = store(root)
-    let item = node(db,"notes.item")
+    if !note_browsing(db) || value(db,"writer.saving") != 0.0 || node(db,"writer.disk") == native.nil() || value(db,"notes.conflict") != 0.0 { return }
+    let item = node(db,"writer.item")
     let index = note_database(db)
-    let .Some(row) = note_lookup(index,native.text(node(item,"note"))) else {
-        text(node(db,"writer.status"),native.string("Note moved or removed · Showing last copy"))
-        return
+    let id = native.text(node(item,"note"))
+    let row = note_lookup(index,id)
+    let path = native.text(node(item,"path"))
+    if row is .Some(latest) {
+        path = latest.file.path.clone()
+        native.put(item,"path",native.string(path))
+        native.put(item,"title",native.get(native.string(path),c"lastPathComponent"))
     }
-    let .Some(body) = note_read(note_local(db),row.file.path) else {
-        text(node(db,"writer.status"),native.string("Note unavailable · Showing last copy"))
-        return
-    }
-    native.put(item,"title",native.get(native.string(row.file.path),c"lastPathComponent"))
-    if body == native.text(node(db,"writer.disk")) || value(db,"writer.dirty") != 0.0 { return }
+    let observed = note_read(note_local(db),path)
+    let base = native.text(node(db,"writer.disk"))
+    if observed == .Some(base.clone()) { return }
     let editor = node(db,"writer.editor")
+    if observed.is_none() && (value(db,"notes.full") == 1.0 || node(db,"notes.scanning") != native.nil()) { return }
+    if observed.is_none() || value(db,"writer.dirty") != 0.0 || composing(editor) || value(db,"review.active") != 0.0 || node(db,"ask.token") != native.nil() {
+        let body = nsstring_utf8(writer_kept(db)) ?? return
+        if !note_conflicted(index,id,path,DraftChange { id: "note:$id",base,body }) {
+            issue(db,"Can’t save recovery text. Check free space.")
+            return
+        }
+        save(db,"writer.dirty",1.0)
+        note_notice(db)
+        return
+    }
+    let body = observed ?? return
+    if !note_preserve(index,id,body) { issue(db,"Can’t save local history. Check free space."); return }
+    let scroll = node(db,"writer.scroll")
+    let clip = native.get(scroll,c"contentView")
+    let offset = bounds(clip).y
     let caret = native.Apple.range(editor,native.Apple.sel(c"selectedRange"))
     native.put(db,"writer.disk",native.string(body))
     if value(db,"tab") == 2.0 { native.put(db,"content",node(db,"writer.disk")) }
     writer_replace(db,body,false)
-    text(node(db,"writer.status"),native.string("Read only · On this Mac"))
+    hidden(node(db,"writer.placeholder"),!body.is_empty())
     let length = native.get(node(db,"writer.disk"),c"length").bits()
     let start = std.num.min(length,caret.location)
     native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: start,length: std.num.min(caret.length,length-start) })
+    let last = std.f64.max(0.0,bounds(editor).h-bounds(clip).h)
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.min(offset,last) })
+    native.set(scroll,c"reflectScrolledClipView:",clip)
 }

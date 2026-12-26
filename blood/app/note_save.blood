@@ -1,0 +1,139 @@
+namespace app
+
+@derive(Copy,Eq,Show)
+pub enum NoteSave { Saved, Conflict, Failed }
+
+priv fn note_uuid() -> str needs { native.Apple } {
+    native.text(native.get(native.get(native.Apple.cls(c"NSUUID"),c"UUID"),c"UUIDString"))
+}
+
+priv fn note_stage_path(index: str, folder: NoteRoot) -> Option<str> needs { native.Apple } {
+    let dir = std.path.parent(index) ?? return .None
+    let local = note_root(dir) ?? return .None
+    if (local.find(":") ?? 0) != 36 || !folder.identity.starts_with(local[0..37]) {
+        dir = note_staging_dir(folder)?
+    }
+    .Some("$dir/Inkling-swap-${note_uuid()}")
+}
+
+pub fn note_conflicted(index: str,id: str,path: str,change: DraftChange) -> bool needs { native.Apple } {
+    if note_intent(index,id).is_some() { return note_keep_typing(index,id,change.body) }
+    note_begin(index,NoteIntent { id: id.clone(),path: path.clone(),stage: "",base: change.base.clone(),body: change.body.clone() })
+}
+
+priv fn note_retire(index: str, intent: NoteIntent) -> bool needs { native.Apple } {
+    let late = NoteIntent {
+        id: "retired:${intent.id}:${note_uuid()}", path: intent.path.clone(), stage: intent.stage.clone(),
+        base: intent.base.clone(),body: ""
+    }
+    note_begin(index,late) && note_finish(index,intent.id)
+}
+
+pub fn note_sweep(index: str) -> bool needs { native.Apple } {
+    let pending = false
+    for intent in note_intents(index) {
+        if !intent.id.starts_with("retired:") { pending = true; continue }
+        let parts = std.text.split_views(intent.id,":")
+        if parts.len() != 3 { continue }
+        let id = parts[1].to_owned()
+        let .Some(bytes) = note_displaced(intent.stage) else { continue }
+        if bytes != intent.base {
+            if !note_preserve(index,id,bytes) { continue }
+            if !note_begin(index,NoteIntent { id,path: intent.path.clone(),stage: "",base: intent.base.clone(),body: bytes.clone() }) { continue }
+            pending = true
+        }
+        if note_discard_stage(intent.stage,bytes) { let _ = note_finish(index,intent.id) }
+    }
+    pending
+}
+
+pub fn note_complete(index: str,folder: NoteRoot,intent: NoteIntent) -> NoteSave needs { native.Apple } {
+    let displaced = note_displaced(intent.stage) ?? return .Failed
+    if !note_preserve(index,intent.id,displaced) || !note_preserve(index,intent.id,intent.body) { return .Failed }
+    let file = note_stat(folder,intent.path) ?? return .Conflict
+    let current = note_read(folder,intent.path) ?? return .Conflict
+    if !note_update(index,NoteRow { id: intent.id.clone(),file },current) { return .Failed }
+    if displaced != intent.base || current != intent.body { return .Conflict }
+    if note_retire(index,intent) { .Saved } else { .Failed }
+}
+
+pub fn note_commit(db: native.Obj,change: DraftChange) -> NoteSave needs { native.Apple } {
+    let index = note_database(db)
+    let folder = note_local(db)
+    let id = native.text(node(node(db,"writer.item"),"note"))
+    if !note_enabled(db) || id.is_empty() || change.id != "note:$id" || change.body.len() > 8388608 { return .Failed }
+    if note_intent(index,id).is_some() {
+        return if note_keep_typing(index,id,change.body) { .Conflict } else { .Failed }
+    }
+    let .Some(row) = note_lookup(index,id) else {
+        let path = native.text(node(node(db,"writer.item"),"path"))
+        return if note_conflicted(index,id,path,change) { .Conflict } else { .Failed }
+    }
+    let path = row.file.path
+    let file = note_stat(folder,path)
+    let current = note_read(folder,path)
+    if current == .Some(change.body.clone()) {
+        return if note_preserve(index,id,change.body) { .Saved } else { .Failed }
+    }
+    if current != .Some(change.base.clone()) || file.is_none() {
+        if !note_conflicted(index,id,path,change) { return .Failed }
+        if current is .Some(body) { let _ = note_preserve(index,id,body) }
+        return .Conflict
+    }
+    let stage = note_stage_path(index,folder) ?? return .Failed
+    let intent = NoteIntent { id: id.clone(),path: path.clone(),stage,base: change.base.clone(),body: change.body.clone() }
+    if !note_preserve(index,id,change.base) || !note_begin(index,intent) { return .Failed }
+    if !note_swap(folder,file ?? return .Failed,change.body,intent.stage) {
+        let observed = note_read(folder,path)
+        if observed != current { return .Conflict }
+        if note_displaced(intent.stage) is .Some(staged) {
+            if staged != change.body || !note_discard_stage(intent.stage,staged) { return .Failed }
+        }
+        let _ = note_finish(index,id)
+        return .Failed
+    }
+    note_complete(index,folder,intent)
+}
+
+pub fn note_background(job: native.Obj,mut gate: WriterGate,epoch: u64,rev: u64,change: DraftChange) -> BackgroundOutcome needs { native.Apple } {
+    if gate.epoch != epoch { return .Stale }
+    let active = DraftChange {
+        id: change.id.clone(),base: if gate.committed_rev > 0 { gate.committed_disk.clone() } else { change.base.clone() },body: change.body.clone()
+    }
+    match note_commit(job,active) {
+        .Saved => {
+            gate.committed_rev = rev
+            gate.committed_id = active.id.clone()
+            gate.committed_disk = active.body.clone()
+            .Saved { key: active.id,forked: false }
+        },
+        .Failed => .Failed { reason: "check folder access and free space" },
+        .Conflict => {
+            save(job,"notes.conflict",1.0)
+            .Failed { reason: "changed outside Inkling" }
+        },
+    }
+}
+
+pub fn note_autosave(db: native.Obj,job: native.Obj) needs { native.Apple } {
+    for key in ["notes.db","notes.path","notes.identity","notes.enabled"] { native.put(job,key,node(db,key)) }
+    native.put(job,"writer.item",native.Apple.auto(native.get(node(db,"writer.item"),c"copy")))
+}
+
+pub fn note_schedule_sweep(db: native.Obj) needs { native.Apple } {
+    let root = node(db,"mac.root")
+    if root == native.nil() || value(db,"notes.sweeping") != 0.0 { return }
+    save(db,"notes.sweeping",1.0)
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"notesSweep:"),node(db,"notes.db"),3.0)
+}
+
+pub fn note_sweep_now(root: native.Obj,token: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    if node(db,"notes.db") != token { return }
+    save(db,"notes.sweeping",0.0)
+    lock_index()
+    let pending = note_sweep(note_database(db))
+    unlock_index()
+    save(db,"notes.recover",if pending { 1.0 } else { 0.0 })
+    hidden(node(db,"notes.recoverButton"),!pending || !note_browsing(db))
+}

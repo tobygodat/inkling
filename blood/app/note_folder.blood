@@ -83,11 +83,16 @@ priv fn note_attach(root: native.Obj, folder: NoteRoot) needs { native.Apple,Eve
     native.put(db,"notes.db",native.string("$data/Folders/$slug.sqlite"))
     native.put(db,"notes.name",native.get(native.string(folder.path),c"lastPathComponent"))
     save(db,"notes.show",1.0)
+    save(db,"notes.writable",0.0)
+    save(db,"notes.sweeping",0.0)
+    save(db,"notes.recover",0.0)
     if note_root(folder.path) != .Some(folder.identity.clone()) || !note_watch(root) {
         note_status(db,"Folder unavailable. Choose it again.")
         return
     }
     note_status(db,"Indexing…")
+    save(db,"notes.writable",1.0)
+    note_schedule_sweep(db)
     note_schedule(root,true)
 }
 
@@ -150,7 +155,12 @@ pub fn note_command(root: native.Obj, action: str, id: str, arg: str) needs { na
         return
     }
     if !note_browsing(db) { return }
-    if action == "open" { note_show(root,id) }
+    if action == "open" { note_show(root,id); return }
+    if !writer_leave(db) || value(db,"notes.writable") != 1.0 { return }
+    if !note_organize(root,action,id,arg) {
+        issue(db,"Couldn’t change this item. Check its name, location and permissions, then try again.")
+        note_schedule(root,true)
+    }
 }
 
 pub fn note_show(root: native.Obj,id: str) needs { native.Apple,Library } {
@@ -158,10 +168,16 @@ pub fn note_show(root: native.Obj,id: str) needs { native.Apple,Library } {
     if !writer_leave(db) { return }
     let .Some(row) = note_lookup(note_database(db),id) else { issue(db,"That note is no longer available."); return }
     if row.file.folder { return }
+    note_open_item(root,id,row.file.path)
+}
+
+pub fn note_open_item(root: native.Obj,id: str,path: str) needs { native.Apple,Library } {
+    let db = store(root)
     let item = native.make(c"NSMutableDictionary")
     native.put(item,"id",native.string("note:$id"))
     native.put(item,"note",native.string(id))
-    native.put(item,"title",native.get(native.string(row.file.path),c"lastPathComponent"))
+    native.put(item,"path",native.string(path))
+    native.put(item,"title",native.get(native.string(path),c"lastPathComponent"))
     native.put(db,"notes.item",item)
     save(db,"writer.reload",1.0)
     save(db,"panel.overlay",0.0)
@@ -178,8 +194,14 @@ pub fn note_show(root: native.Obj,id: str) needs { native.Apple,Library } {
 pub fn note_load(db: native.Obj) -> bool needs { native.Apple } {
     if !note_enabled(db) { return false }
     let index = note_database(db)
-    let row = note_lookup(index,native.text(node(node(db,"notes.item"),"note"))) ?? return false
+    let id = native.text(node(node(db,"notes.item"),"note"))
     let folder = note_local(db)
+    if note_intent(index,id) is .Some(intent) {
+        native.put(db,"writer.disk",native.string(note_read(folder,intent.path) ?? intent.base))
+        native.put(db,"notes.resume",native.string(intent.body))
+        return true
+    }
+    let row = note_lookup(index,id) ?? return false
     let file = note_stat(folder,row.file.path) ?? return false
     let body = note_read(folder,row.file.path) ?? return false
     if file == row.file {
@@ -205,11 +227,17 @@ pub fn note_panel(root: native.Obj,l: Layout,p: native.Palette) needs { native.A
     hidden(node(db,"rows"),browsing)
     hidden(node(db,"panel.search"),browsing)
     hidden(node(db,"add"),browsing)
+    hidden(node(db,"notes.recoverButton"),true)
     if !browsing { return }
     hidden(node(db,"search"),true)
     hidden(node(db,"settings.searchPlate"),true)
     hidden(node(db,"page-heading"),false)
     if parent == native.nil() { parent = box(db,list,"notes.panel") }
+    let recover = node(db,"notes.recoverButton")
+    if recover == native.nil() { recover = button(root,list,"notes.recoverButton","Recover edits",968) }
+    hidden(recover,value(db,"notes.recover") != 1.0)
+    place(recover,l.list-135.0,7.0,119.0,33.0)
+    shade(recover,p,true)
     place(parent,0.0,48.0,l.list,bounds(node(db,"rows")).h)
     native.fill(parent,p.surface,0.0)
     note_tree(root,parent,p)

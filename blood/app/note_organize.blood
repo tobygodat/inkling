@@ -1,0 +1,53 @@
+namespace app
+
+priv fn note_parent_path(folder: NoteRoot,index: str,id: str) -> Option<str> needs { native.Apple } {
+    if id.is_empty() { return .Some("") }
+    let row = note_lookup(index,id)?
+    let file = note_stat(folder,row.file.path)?
+    if !file.folder || file.identity != row.file.identity { return .None }
+    .Some(file.path.clone())
+}
+
+pub fn note_child(parent: str,name: str) -> str {
+    if parent.is_empty() || parent == "." { name.clone() } else { "$parent/$name" }
+}
+
+pub fn note_organize(root: native.Obj,action: str,id: str,arg: str) -> bool needs { native.Apple,Library } {
+    let db = store(root)
+    let folder = note_local(db)
+    let index = note_database(db)
+    if arg.contains("/") { return false }
+    if action == "new" || action == "folder" {
+        let parent = note_parent_path(folder,index,id) ?? return false
+        let path = note_child(parent,arg)
+        if !note_create(folder,path,action == "folder","") { return false }
+        note_schedule(root,true)
+        let file = note_stat(folder,path) ?? return false
+        let row = note_add(index,file) ?? note_at(index,path) ?? return false
+        note_tree_reload(root)
+        if action == "new" { note_show(root,row.id) }
+        return true
+    }
+    let row = note_lookup(index,id) ?? return false
+    let file = note_stat(folder,row.file.path) ?? return false
+    if file.identity != row.file.identity || (!file.folder && file != row.file) || note_intent(index,id).is_some() { return false }
+    if action == "trash" {
+        if isolated() || !note_trash(folder,file) { return false }
+        if native.text(node(node(db,"notes.item"),"note")) == id {
+            forget(db,"notes.item")
+            go(root,0.0)
+        }
+    } else {
+        let dest = if action == "rename" {
+            note_child(std.path.parent(file.path) ?? "",arg)
+        } else if action == "move" {
+            note_child(note_parent_path(folder,index,arg) ?? return false,std.path.file_name(file.path) ?? return false)
+        } else { return false }
+        if !note_move(folder,file,dest) { return false }
+        let moved = note_stat(folder,dest) ?? return false
+        if moved.identity != file.identity || !note_relocate(index,NoteRow { id: id.clone(),file: moved }) { return false }
+        note_tree_reload(root)
+    }
+    note_schedule(root,true)
+    true
+}

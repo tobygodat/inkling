@@ -34,7 +34,11 @@ def browse(work):
     before = {p: p.read_bytes() for p in vault.rglob("*") if p.is_file()}
     run(data)
     run(data)
-    before[note] = body + b"\n\nAcross the river, a heron settles on a post."
+    changed = body + b"\n\nAcross the river, a heron settles on a post."
+    before[note] = changed + b"\n\nThe river glows in the moonlight."
+    before[note.with_name("A walk at dusk (Inkling).md")] = changed + b"\n\nThe river falls quiet."
+    before[vault / "Sketches" / "Morning.md"] = "朝".encode()
+    before[vault / "Field guide.md"] += b"crosses the grain, i dont want, which holds."
     assert {p: p.read_bytes() for p in vault.rglob("*") if p.is_file()} == before
     assert list(docs.iterdir()) == [draft] and draft.read_bytes() == b"# First draft\n\nThis stays in Inkling.\n"
     frames = out / "frames"
