@@ -142,7 +142,7 @@ def inspect(app, signer):
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     detail = subprocess.run(["codesign", "-dvv", "-r-", app], check=True, capture_output=True)
     lines = (detail.stdout + detail.stderr).decode().splitlines()
-    identity = next((s[10:] for s in lines if s.startswith("Authority=")), "ad hoc or unsigned")
+    identity = next((s[10:] for s in lines if s.startswith("Authority=")), "ad hoc" if "Signature=adhoc" in lines else "unknown")
     print(f"{app}: {info.get('CFBundleDisplayName', info.get('CFBundleName'))} "
           f"{info.get('CFBundleVersion')} ({info.get('CFBundleIdentifier')}), {identity}")
     run("codesign", "--verify", "--deep", "--strict", app)
@@ -150,9 +150,11 @@ def inspect(app, signer):
             and info["CFBundleExecutable"] == "Inkling", "Not the shipping Mac identity.")
     if signer == "-":
         require("Signature=adhoc" in lines, "Expected the test signature.")
-    else:
-        require(identity == signer and "TeamIdentifier=Q6NAWA42Y2" in lines, "Unexpected signing identity.")
-    return info, next(line.split(" => ", 1)[1] for line in lines if line.startswith("designated => "))
+        return info, f'identifier "{BUNDLE}"'
+    require(identity == signer and "TeamIdentifier=Q6NAWA42Y2" in lines, "Unexpected signing identity.")
+    requirement = next((s.split(" => ", 1)[1] for s in lines if s.lstrip("# ").startswith("designated => ")), None)
+    require(requirement, "Missing designated requirement.")
+    return info, requirement
 
 
 def swap(a, b):
@@ -230,6 +232,7 @@ class Trial:
         self.domain = domain
 
     def preflight(self):
+        stopped()
         info, requirement = inspect(self.app, self.signer)
         current = stores(self.support)
         require("Inkling" in current, "No shipping library. Check which installation you use.")
@@ -238,7 +241,6 @@ class Trial:
         updater(self.home)
         print(f"Plan: sign Blood as {self.signer} ({BUNDLE}), keep the entire app, defaults and {', '.join(current)} "
               f"in {self.active}, then swap apps. No beta import. No launch.")
-        stopped()
         require(not os.path.lexists(self.active), "Trial or interrupted install present. Run back first.")
         require("InklingDataFolder" not in info, "Not the original shipping app.")
         require(self.support.stat().st_dev == self.app.stat().st_dev, "Need one volume for the atomic swap.")
@@ -261,9 +263,8 @@ class Trial:
             info, replacement = inspect(new, self.signer)
             require(info["InklingDataFolder"] == "Inkling" and info["InklingSnapshots"] is False
                     and info["InklingAppGroup"] == "group." + BUNDLE, "Incorrect Blood configuration.")
-            if self.signer != "-":
-                run("codesign", "--verify", "-R=" + requirement, new)
-                run("codesign", "--verify", "-R=" + replacement, self.app)
+            run("codesign", "--verify", "-R=" + requirement, new)
+            run("codesign", "--verify", "-R=" + replacement, self.app)
             folder = self.support / "Inkling"
             verify_mcp(stage / "inkling-mcp", folder, books, drafts)
             entry = {"command": str(self.active / "inkling-mcp"), "args": ["--stdio"],
@@ -298,6 +299,7 @@ class Trial:
             run("ditto", before / name, recovery / name)
         require(stores(recovery) == saved, "Restore copy mismatch.")
         print(f"Kept all pre-restore work in {recovery / 'after'}", flush=True)
+        (self.active / "restoring").touch()
         os.sync()
         for name in STORES:
             stopped()
@@ -308,6 +310,7 @@ class Trial:
                 src.rename(dst)
             elif name in live:
                 dst.rename(src)
+        stopped()
         run("defaults", "import", self.domain, prefs)
         require(stores(self.support) == saved and preferences(self.domain) == plistlib.loads(prefs.read_bytes()),
                 "Restore incomplete. Keep both backups and retry back --restore before opening Inkling.")
@@ -315,6 +318,7 @@ class Trial:
     def back(self, restore):
         stopped()
         require(self.active.is_dir() and not self.active.is_symlink(), "No active trial.")
+        require(restore or not (self.active / "restoring").exists(), "Restore interrupted. Retry back --restore.")
         apps = json.loads((self.active / "apps.json").read_text())
         installed, spare = inventory(self.app), inventory(self.slot)
         switched = installed == apps["new"] and spare == apps["old"]
@@ -361,5 +365,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError, StopIteration, plistlib.InvalidFileException) as e:
+    except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError, plistlib.InvalidFileException) as e:
         sys.exit(f"Stopped: {e}. Keep backups and check the trial state before opening either app.")

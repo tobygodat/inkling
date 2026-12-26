@@ -54,6 +54,24 @@ class Inventory(unittest.TestCase):
         with self.assertRaises(ValueError):
             trial.inventory(self.folder)
 
+    def test_installed_beta_updater_is_separate_unless_modified(self):
+        home = self.folder.parent
+        script = home / ".local/share/inkling-blood/update.sh"
+        script.parent.mkdir(parents=True)
+        shutil.copyfile(trial.BLOOD / "ship/update.sh", script)
+        agent = home / f"Library/LaunchAgents/{trial.UPDATER}.plist"
+        agent.parent.mkdir(parents=True)
+        agent.write_bytes(plistlib.dumps({"ProgramArguments": [str(script), "plain"]}))
+        with patch("subprocess.run") as launchctl:
+            launchctl.return_value.returncode = 0
+            launchctl.return_value.stdout = os.fsencode(script)
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                trial.updater(home)
+            self.assertIn("no conflict", log.getvalue())
+            script.write_text("name=Inkling")
+            with self.assertRaisesRegex(ValueError, "Unrecognized"):
+                trial.updater(home)
+
 
 @unittest.skipUnless(sys.platform == "darwin" and os.getenv("INKLING_TRIAL_TEST") == "1", "hosted Mac rehearsal")
 class MacTrial(unittest.TestCase):
@@ -126,7 +144,11 @@ class MacTrial(unittest.TestCase):
 
     def test_check_switch_edit_back(self):
         initial = trial.inventory(self.home)
-        self.t.preflight()
+        with patch.object(trial, "Trial", return_value=self.t), patch.object(sys, "argv", ["trial.py", "check"]), \
+                patch.dict(os.environ, clear=False):
+            for key in ("INKLING_DATA_DIR", "INKLING_FAKE_AI", "INKLING_MEMORY_KEYS", "INKLING_SNAPSHOTS"):
+                os.environ.pop(key, None)
+            trial.main()
         self.assertEqual(initial, trial.inventory(self.home))
         self.t.switch()
         self.assertEqual(self.original, trial.inventory(self.t.slot))
@@ -193,6 +215,25 @@ class MacTrial(unittest.TestCase):
             self.t.switch()
         self.intact(self.before)
         self.assertFalse(self.t.active.exists())
+
+    def test_interrupted_restore_keeps_complete_trial_copy(self):
+        self.t.switch()
+        changed = self.edit()
+        swap = trial.swap
+
+        def cut(a, b):
+            swap(a, b)
+            raise KeyboardInterrupt
+
+        with patch.object(trial, "swap", cut), self.assertRaises(KeyboardInterrupt):
+            self.t.back(True)
+        after = next(self.t.active.glob("recovery-*/after"))
+        self.assertEqual(changed, trial.stores(after))
+        with self.assertRaisesRegex(ValueError, "Restore interrupted"):
+            self.t.back(False)
+        self.t.back(True)
+        self.intact(self.before)
+        self.assertIn(changed, [trial.stores(p) for p in self.t.support.glob("Inkling Trial Archive */recovery-*/after")])
 
     def test_running_app(self):
         with subprocess.Popen([self.t.app / "Contents/MacOS/Inkling"]) as process:
