@@ -78,7 +78,8 @@ class Inventory(unittest.TestCase):
                     trial.updater(home)
                     self.assertIn("no conflict", log.getvalue())
                     self.assertIn(commit, log.getvalue())
-                    self.assertEqual("older" in log.getvalue(), data != current)
+                    age = "same as checkout" if data == current else "older than checkout"
+                    self.assertIn(f"({age})", log.getvalue())
             script.write_bytes(current + b"\n")
             with contextlib.redirect_stdout(io.StringIO()) as log:
                 with self.assertRaisesRegex(ValueError, "Unrecognized"):
