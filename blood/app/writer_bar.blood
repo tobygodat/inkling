@@ -1,0 +1,211 @@
+namespace app
+
+priv const CELL: f64 = 46.0
+priv const ORDER_KEY: str = "inkling.writer.toolbar"
+priv const DEFAULT_ORDER: [u64;17] = [0,1,2,6,10,8,9,11,12,3,4,5,7,13,14,15,16]
+
+priv fn tool_name(i: u64) -> str {
+    if i >= 18 && i <= 22 { return "Heading ${i-16}" }
+    if i == 23 { return "Toggle Checkbox" }
+    ["Heading 1","Bold","Italic","Strikethrough","Highlight","Inline Code","Link","Quote","Bulleted List","Numbered List","Task List","Outdent","Indent","Move Line Up","Move Line Down","Undo","Redo","Hide Keyboard"][i].clone()
+}
+
+priv fn tool_icon(i: u64) -> str {
+    ["textformat.size","bold","italic","strikethrough","highlighter","chevron.left.forwardslash.chevron.right","link","text.quote","list.bullet","list.number","checklist","decrease.indent","increase.indent","arrow.up","arrow.down","arrow.uturn.backward","arrow.uturn.forward","keyboard.chevron.compact.down"][i].clone()
+}
+
+priv fn format_shortcut(i: u64) -> (str,u64) {
+    let cmd = 1048576u64
+    let shift = cmd+131072
+    let alt = cmd+524288
+    if i == 0 { return ("1",alt) }
+    if i >= 18 && i <= 22 { return ("${i-16}",alt) }
+    if i == 23 { return ("\r",cmd) }
+    let key = ["","b","i","x","m","`","k","'","8","7","9","[","]","",""][i].clone()
+    (key,match i {
+        3 | 7 | 8 | 9 | 10 => shift,
+        4 | 5 => alt,
+        13 | 14 => alt,
+        _ => cmd,
+    })
+}
+
+pub fn format_menu(bar: native.Obj, root: native.Obj) needs { native.Apple } {
+    let menu = submenu(bar,"Format")
+    for i in [0u64,18,19,20,21,22,1,2,3,4,5,6,7,8,9,10,23,11,12,13,14] {
+        if i == 1 || i == 7 || i == 11 || i == 13 {
+            native.set(menu,c"addItem:",native.get(native.Apple.cls(c"NSMenuItem"),c"separatorItem"))
+        }
+        let (key,mask) = format_shortcut(i)
+        command(menu,root,tool_name(i),key,430+i,false)
+        native.set(native.send(menu,c"itemWithTag:",native.num(430+i)),c"setKeyEquivalentModifierMask:",native.num(mask))
+    }
+}
+
+pub fn format_validate(db: native.Obj, item: native.Obj, i: u64) -> bool needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let live = value(db,"tab") == 2.0 && native.get(native.get(editor,c"window"),c"firstResponder") == editor &&
+        native.get(editor,c"isEditable").bits() != 0 && !composing(editor) && value(db,"review.active") == 0.0
+    let on = false
+    if live {
+        for mark in writer_marks(db) { if mark.kind == format_kind(i) { on = true } }
+    }
+    native.set(item,c"setState:",native.num(if on { 1 } else { 0 }))
+    live
+}
+
+priv fn tool_order(db: native.Obj) -> Vec<u64> needs { native.Apple } {
+    let saved = std.json.decode<Vec<u64>>(native.text(node(db,ORDER_KEY))) ?? []
+    let order: Vec<u64> = []
+    for i in saved { if i < 17 && !order.contains(i) { order.push(i) } }
+    for i in DEFAULT_ORDER { if !order.contains(i) { order.push(i) } }
+    order
+}
+
+priv fn arrange_tools(db: native.Obj) needs { native.Apple } {
+    let x = 4.0f64
+    for i in tool_order(db) {
+        place(node(db,"format.$i"),x,1.0,CELL,CELL)
+        x += CELL
+    }
+    native.Apple.size(node(db,"format.scroll"),native.Apple.sel(c"setContentSize:"),native.Size { w: x+4.0,h: CELL+2.0 })
+}
+
+pub fn reorder_tools(db: native.Obj, tag: u64) needs { native.Apple } {
+    let order = tool_order(db)
+    let moved: Vec<u64> = []
+    let i = (tag-900)%17
+    let action = (tag-900)/17
+    let index = for j in 0u64..order.len() { if order[j] == i { break j } } else { return }
+    let target = if action == 0 { 0u64 } else if action == 1 { std.num.max(1u64,index)-1 } else { std.num.min(16u64,index+1) }
+    if tag != 951 {
+        for j in 0u64..order.len() {
+            if j == target { moved.push(i) }
+            else { moved.push(order[if j < target && j >= index { j+1 } else if j > target && j <= index { j-1 } else { j }]) }
+        }
+    }
+    let data = native.string(std.json.encode(moved))
+    native.put(db,ORDER_KEY,data)
+    if !native.snapshots() { native.put(native.preferences(),ORDER_KEY,data) }
+    arrange_tools(db)
+    let scroll = node(db,"format.scroll")
+    if action == 0 || tag == 951 { native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: 0.0 }) }
+    else {
+        let x = frame_of(node(db,"format.$i")).x
+        let left = std.f64.min(x,std.f64.max(bounds(scroll).x,x+CELL-bounds(scroll).w))
+        native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: left,h: 0.0 })
+    }
+}
+
+pub fn writer_tools(root: native.Obj, editor: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    if !native.snapshots() {
+        let saved = native.lookup(native.preferences(),ORDER_KEY)
+        if saved != native.nil() { native.put(db,ORDER_KEY,saved) }
+    }
+    let w = bounds(root).w
+    let bar = native.view(.Box,native.frame(0.0,0.0,w,CELL+2.0))
+    native.set(bar,c"setAutoresizingMask:",native.num(2))
+    let scroll = native.view(.Scroll,native.frame(0.0,0.0,w-CELL-4.0,CELL+2.0))
+    native.set(scroll,c"setAutoresizingMask:",native.num(2))
+    native.set(scroll,c"setShowsHorizontalScrollIndicator:",native.nil())
+    native.set(scroll,c"setContentInsetAdjustmentBehavior:",native.num(2))
+    native.set(scroll,c"setScrollsToTop:",native.nil())
+    native.add(bar,scroll)
+    native.put(db,"format.bar",bar)
+    native.put(db,"format.scroll",scroll)
+    let rule = native.view(.Box,native.frame(w-CELL-4.0,11.0,0.5,CELL-20.0))
+    native.set(rule,c"setAutoresizingMask:",native.num(1))
+    native.put(db,"format.rule",rule)
+    native.add(bar,rule)
+    for i in 0u64..18 {
+        let button = native.view(.Button,native.frame(w-CELL-2.0,1.0,CELL,CELL))
+        native.action(button,root,c"act:")
+        native.set(button,c"setTag:",native.num(430+i))
+        native.identify(button,"format-$i",tool_name(i))
+        native.put(db,"format.$i",button)
+        if i == 17 {
+            native.set(button,c"setAutoresizingMask:",native.num(1))
+            native.add(bar,button)
+        } else {
+            native.add(scroll,button)
+            hold(root,button)
+            native.set(button,c"setAccessibilityHint:",native.string(if i == 0 { "Hold for heading levels or to reorder" } else { "Hold to reorder" }))
+            let actions = native.make(c"NSMutableArray")
+            for (title,tag) in [("Move to Start",900u64+i),("Move Left",917+i),("Move Right",934+i),("Reset Toolbar",951)] {
+                spoken_action(root,actions,title,tag,c"writerTool",native.nil())
+            }
+            if i == 0 {
+                for level in 2u64..7 { spoken_action(root,actions,"Heading $level",446+level,c"writerTool",native.nil()) }
+            }
+            if i == 10 { spoken_action(root,actions,"Toggle Checkbox",453,c"writerTool",native.nil()) }
+            native.set(button,c"setAccessibilityCustomActions:",actions)
+        }
+    }
+    arrange_tools(db)
+    native.set(editor,c"setInputAccessoryView:",bar)
+    for i in [0u64,1,2,3,4,5,6,7,8,9,10,11,12,13,14,18,19,20,21,22,23] {
+        let (key,mask) = format_shortcut(i)
+        let input = if i == 13 { "UIKeyInputUpArrow" } else if i == 14 { "UIKeyInputDownArrow" } else { key.clone() }
+        let key_cmd = native.msg_three(native.Apple.cls(c"UIKeyCommand"),native.Apple.sel(c"keyCommandWithInput:modifierFlags:action:"),native.string(input),native.num(mask),native.Apple.sel(c"writerKey:"))
+        native.Apple.associate(key_cmd,native.Apple.sel(c"writerTool"),native.number(i.to_f64()),1)
+        native.set(key_cmd,c"setDiscoverabilityTitle:",native.string(tool_name(i)))
+        native.set(editor,c"addKeyCommand:",key_cmd)
+    }
+}
+
+pub fn writer_tool_colors(db: native.Obj, p: native.Palette) needs { native.Apple } {
+    let size = std.f64.min(23.0,native.scaled_size(18.0))
+    let config = native.Apple.symbol_weight(native.Apple.cls(c"UIImageSymbolConfiguration"),native.Apple.sel(c"configurationWithPointSize:weight:"),size,5)
+    native.fill(node(db,"format.bar"),p.ground,0.0)
+    native.fill(node(db,"format.rule"),p.muted,0.0)
+    for i in 0u64..18 {
+        let b = node(db,"format.$i")
+        let image = native.msg_two(native.Apple.cls(c"UIImage"),native.Apple.sel(c"systemImageNamed:withConfiguration:"),native.string(tool_icon(i)),config)
+        let _ = native.msg_two(b,native.Apple.sel(c"setImage:forState:"),image,native.nil())
+        native.set(b,c"setTintColor:",native.color(p.ink))
+        let _ = native.Apple.scalar(native.get(b,c"layer"),native.Apple.sel(c"setCornerRadius:"),12.0)
+    }
+    forget(db,"format.mask")
+    writer_tool_state(db)
+}
+
+pub fn writer_tool_state(db: native.Obj) needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    if !native.phone() || composing(editor) || value(db,"writer.styling") != 0.0 { return }
+    let mask = 0u64
+    let marks = writer_marks(db)
+    for mark in marks {
+        for i in 0u64..13 {
+            if mark.kind == format_kind(i) || (i == 0 && mark.kind is .Heading { .. }) { mask |= 1u64 << i }
+        }
+    }
+    let manager = native.get(editor,c"undoManager")
+    if native.get(manager,c"canUndo").bits() != 0 { mask |= 1u64 << 15 }
+    if native.get(manager,c"canRedo").bits() != 0 { mask |= 1u64 << 16 }
+    if node(db,"format.mask") != native.nil() && value(db,"format.mask") == mask.to_f64() { return }
+    save(db,"format.mask",mask.to_f64())
+    let p = writer_palette(db)
+    for i in 0u64..17 {
+        let button = node(db,"format.$i")
+        let on = mask & (1u64 << i) != 0
+        if i >= 15 {
+            native.set(button,c"setEnabled:",native.num(if on { 1 } else { 0 }))
+            continue
+        }
+        native.set(button,c"setSelected:",native.num(if on { 1 } else { 0 }))
+        native.set(button,c"setBackgroundColor:",if on { native.color(p.highlight) } else { native.get(native.Apple.cls(c"UIColor"),c"clearColor") })
+    }
+}
+
+pub fn writer_tool(db: native.Obj, i: u64) needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    if i == 17 { let _ = native.get(editor,c"resignFirstResponder"); return }
+    if composing(editor) || value(db,"review.active") != 0.0 || value(db,"tab") != 2.0 { return }
+    if i == 15 || i == 16 {
+        let _ = native.get(native.get(editor,c"undoManager"),if i == 15 { c"undo" } else { c"redo" })
+    } else if i < 24 {
+        let _ = writer_format(db,format_kind(i))
+    }
+    writer_tool_state(db)
+}
