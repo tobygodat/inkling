@@ -5,11 +5,8 @@ pub const PAGE_GONE: f64 = 1.0/2.3
 
 pub fn ramp(t: f64,from: f64,to: f64) -> f64 { clamp((t-from)/(to-from)) }
 
-/// A reading page's bar goes and comes with the page under the finger. The
-/// writing page changes its bar once, with a crossfade, and so does Reduce
-/// Motion when no finger holds the page.
 pub fn bar_follows(db: native.Obj) -> bool needs { native.Apple } {
-    value(db,"tab") != 2.0 && value(db,"pin") == 0.0 && (value(db,"reduced") == 0.0 || value(db,"page.held") == 1.0)
+    value(db,"pin") == 0.0 && (value(db,"reduced") == 0.0 || value(db,"page.held") == 1.0)
 }
 /// Which of the two bars is up. They change over on the empty paper.
 pub fn bar_page(db: native.Obj) -> bool needs { native.Apple } {
@@ -24,7 +21,7 @@ pub fn bar_travel(root: native.Obj,t: f64) needs { native.Apple } {
         save(db,"bar.page",if page { 1.0 } else { 0.0 })
         nav_items(db,page)
         bar_name(db,bar)
-        reader_header_sync(root)
+        reader_chrome_sync(root)
     }
     let shown = if t <= 0.0 || t >= 1.0 || !bar_follows(db) || value(db,"slide") == 1.0 { 1.0 } else if page { ramp(t,PAGE_GONE,0.86) } else { 1.0-t/PAGE_GONE }
     // A swipe can begin on folded bars. Their return is an animation that would
@@ -78,7 +75,7 @@ priv fn slide_shot(db: native.Obj,bar: native.Obj,page: bool) -> native.Obj need
 }
 /// What the list's bar looks like, for a picture kept while its page is read.
 pub fn slide_key(db: native.Obj) -> str needs { native.Apple } {
-    let (p,_,_) = reader_chrome_palette(native.get(node(db,"list"),c"superview"))
+    let p = home_palette(db)
     "${value(db,"tab")}|${p.ground}|${p.ink}|${value(db,"searching")}|${value(db,"size")}"
 }
 /// The list's bar lies on the list, under the page.
@@ -93,7 +90,7 @@ priv fn slide_bar(root: native.Obj,page: bool) needs { native.Apple } {
     save(db,"bar.page",if page { 1.0 } else { 0.0 })
     nav_items(db,page)
     bar_name(db,node(db,"nav.bar"))
-    reader_header_sync(root)
+    reader_chrome_sync(root)
 }
 
 /// The whole page comes over the list or goes off it, and takes its bar along.
@@ -106,7 +103,8 @@ pub fn slide_begin(root: native.Obj) needs { native.Apple } {
     let bar = node(db,"nav.bar")
     let layer = native.get(bar,c"layer")
     let kept = native.make(c"NSMutableDictionary")
-    let (ground,paper,_) = reader_chrome_palette(root)
+    let s = surfaces(root)
+    let (ground,paper) = (s.home,s.paper)
     let coming = value(db,"page") == 0.0
     let shot = if value(db,"folded") == 1.0 { native.nil() } else { slide_shot(db,bar,!coming) }
     native.set(layer,c"removeAnimationForKey:",native.string("slide.hold"))
@@ -167,8 +165,23 @@ pub fn slide_begin(root: native.Obj) needs { native.Apple } {
     }
     native.put(db,"slide.kept",kept)
     save(kept,"bar",frame_of(shot).x)
+    let dock = node(db,"tab-bar")
+    if ground.ground!=paper.ground && value(db,"motion.covered")==0.0 {
+        let copy = native.send(dock,c"snapshotViewAfterScreenUpdates:",native.nil())
+        if copy!=native.nil() {
+            native.set(copy,c"setUserInteractionEnabled:",native.nil())
+            native.set(copy,c"setAccessibilityElementsHidden:",native.num(1))
+            let mask = native.make(c"CALayer")
+            native.set(mask,c"setBackgroundColor:",native.get(native.color(0),c"CGColor"))
+            native.set(native.get(copy,c"layer"),c"setMask:",mask)
+            native.add(dock,copy)
+            native.put(kept,"dock",copy)
+            native.put(kept,"dockClip",mask)
+        }
+    }
     save(db,"slide",1.0)
     save(db,"slide.page",if coming { 1.0 } else { 0.0 })
+    save(kept,"statusPage",value(db,"page"))
     slide_bar(root,coming)
     native.fill(root,ground.ground,0.0)
     slide_move(root,value(db,"page"))
@@ -200,6 +213,14 @@ pub fn slide_move(root: native.Obj,t: f64) needs { native.Apple } {
     if cover != native.nil() { let c = frame_of(cover); place(cover,back,c.y,c.w,c.h) }
     let layer = native.get(node(db,"nav.bar"),c"layer")
     let page = value(db,"slide.page") == 1.0
+    if (t>=0.5)!=(value(kept,"statusPage")==1.0) {
+        save(kept,"statusPage",if t>=0.5 { 1.0 } else { 0.0 })
+        reader_status_turn(root)
+    }
+    let clip = node(kept,"dockClip")
+    if clip!=native.nil() {
+        let _ = native.Apple.rect(clip,native.Apple.sel(c"setFrame:"),native.frame(if page { 0.0 } else { edge },0.0,if page { edge } else { w-edge },60.0))
+    }
     slide_shift(layer,"transform.translation.x",if page { edge } else { back })
     // A bar's own buttons answer once its page or list is on its way in.
     let wanted = if page { 1.0 } else { 0.0 }
@@ -249,7 +270,7 @@ pub fn slide_end(root: native.Obj) needs { native.Apple } {
     if page == gone { slide_bar(root,!gone) }
     slide_shift(native.get(node(db,"tab-bar"),c"layer"),"transform.translation.y",0.0)
     native.set(node(db,"nav.bar"),c"setUserInteractionEnabled:",native.num(if value(db,"page") > 0.0 && value(db,"folded") == 1.0 { 0 } else { 1 }))
-    for key in ["back","sheet","cover"] { let _ = native.get(node(kept,key),c"removeFromSuperview") }
+    for key in ["back","sheet","cover","dock"] { let _ = native.get(node(kept,key),c"removeFromSuperview") }
     let shot = node(kept,"shot")
     if page == gone && shot != native.nil() {
         // The real bar turns back into the one in the picture. UIKit draws its
@@ -263,10 +284,8 @@ pub fn slide_end(root: native.Obj) needs { native.Apple } {
     } else { let _ = native.get(shot,c"removeFromSuperview") }
     let _ = native.get(node(kept,"shade"),c"removeFromSuperlayer")
     reader_drop(db,"slide.kept")
-    if value(db,"page") > 0.0 {
-        let (_,paper,_) = reader_chrome_palette(root)
-        native.fill(root,paper.ground,0.0)
-    }
+    reader_chrome_sync(root)
+    reader_status_turn(root)
 }
 /// A row was tapped before the page was gone. The list goes on settling from where it is.
 pub fn slide_leave(root: native.Obj) needs { Library,native.Apple } {
