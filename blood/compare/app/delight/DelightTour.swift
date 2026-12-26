@@ -86,7 +86,7 @@ extension PhoneSnapshots {
         /// Twice, so a sheet closed by its key also opens again.
         func sheet(_ id: String, _ part: XCUIElement) {
             for _ in 0..<2 {
-                app.buttons[id].firstMatch.tap()
+                if id == "ask" { openAsk(app) } else { app.buttons[id].firstMatch.tap() }
                 guard part.waitForExistence(timeout: 5) else { notes += "\(id): did not open\n"; return }
                 usleep(700_000)
                 escape(id, shuts: part)
@@ -170,6 +170,7 @@ extension PhoneSnapshots {
         // Swift's Search and Cancel have a name and no identifier.
         let words = ["list-search": "Search", "cancel": "Cancel"]
         func press(_ id: String) -> Bool {
+            if id == "ask" { openAsk(app); return app.buttons["ask-close"].waitForExistence(timeout: 5) }
             let named = app.buttons[id].firstMatch
             return tap(named.exists ? named : app.buttons[words[id] ?? id].firstMatch, id)
         }

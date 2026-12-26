@@ -2,13 +2,24 @@ import XCTest
 
 /// Ask and edits at a real model's pace. Film them by name with film.sh and INKLING_FAKE_DELAY_MS=60.
 extension PhoneSnapshots {
+    @MainActor func openAsk(_ app: XCUIApplication) {
+        let reference = app.buttons["ask"]
+        if reference.exists { reference.tap(); return }
+        let active = app.otherElements["tab-bar"].buttons.matching(NSPredicate(format: "selected == YES")).firstMatch
+        XCTAssertTrue(active.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        active.press(forDuration: 0.8)
+        let ask = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Ask'")).firstMatch
+        XCTAssertTrue(ask.waitForExistence(timeout: 5))
+        ask.tap()
+    }
+
     @MainActor func filmAsk(
         _ app: XCUIApplication, data: String, wanted: Set<String>, film: (String, () throws -> Void) throws -> Void
     ) throws {
         func wants(_ clips: String...) -> Bool { !wanted.isDisjoint(with: clips) }
         guard wants("ask-wait", "ask-twice", "ask-fails", "edit-wait", "edit-stop", "edit-fails") else { return }
         continueAfterFailure = true
-        let (send, close, ask) = (app.buttons["ask-send"], app.buttons["ask-close"], app.buttons["ask"])
+        let (send, close) = (app.buttons["ask-send"], app.buttons["ask-close"])
         let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
         let fix = app.buttons["suggest-fixGrammar"], problem = app.staticTexts["ask-problem"]
         func pause(_ seconds: Double) { usleep(useconds_t(seconds * 1_000_000)) }
@@ -19,7 +30,7 @@ extension PhoneSnapshots {
         /// The wait before the first word, and what goes wrong.
         func next(_ wait: Int, _ fault: String = "") throws { try Data("\(wait) \(fault)".utf8).write(to: URL(filePath: "\(data)/fake.txt")) }
         func compose(_ question: String) {
-            ask.tap()
+            openAsk(app)
             shown(field)
             pause(0.7)
             field.tap()
@@ -36,7 +47,7 @@ extension PhoneSnapshots {
             pause(0.8)
             /// Once Ask has an answer it offers this only with the keyboard.
             func offer() {
-                ask.tap()
+                openAsk(app)
                 if !fix.waitForExistence(timeout: 1.5) { field.tap() }
                 shown(fix)
                 pause(0.5)
@@ -61,7 +72,7 @@ extension PhoneSnapshots {
                     pause(0.9)
                     tap(app.buttons["Cancel"])
                     pause(0.9)
-                    shown(ask)
+                    shown(app.otherElements["tab-bar"].buttons["Writing"])
                 }
             }
             if wants("edit-wait") {

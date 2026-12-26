@@ -66,7 +66,7 @@ final class FoundationJourney: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment = [
-            "INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": tone,
+            "INKLING_FAKE_AI": "1", "INKLING_FAKE_DELAY_MS": "180", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": tone,
             "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString,
         ]
         app.launch()
@@ -102,38 +102,74 @@ final class FoundationJourney: XCTestCase {
             preview.buttons["Writing"].tap()
             XCTAssertTrue(preview.buttons["Writing"].isSelected)
             capture("\(tone)-preview")
+            let labels = app.switches["tab-labels"]
+            XCTAssertEqual(labels.value as? String, "0")
+            if tone == "light" { continue }
+            labels.tap()
+            XCTAssertEqual(labels.value as? String, "1")
+            app.buttons["edit-archive"].tap()
+            XCTAssertTrue(preview.buttons["Archive"].waitForExistence(timeout: 3))
+            app.buttons["Done"].tap()
+            let archive = tabs.buttons["tab-pin-archive"]
+            XCTAssertTrue(archive.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            archive.tap()
+            XCTAssertTrue(archive.isSelected)
+            capture("\(tone)-labels")
+            archive.press(forDuration: 1)
+            app.buttons["Ask"].tap()
+            XCTAssertTrue(app.buttons["ask-close"].waitForExistence(timeout: 5))
+            app.buttons["ask-close"].tap()
+            XCTAssertTrue(archive.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            buttons[0].tap()
+            app.navigationBars.buttons["open-profile"].tap()
+            app.buttons["hub-edit-tabs"].tap()
+            XCTAssertEqual(labels.value as? String, "1")
+            labels.tap()
+            app.buttons["edit-archive"].tap()
+            XCTAssertTrue(preview.buttons["Archive"].waitForNonExistence(timeout: 3))
         }
     }
 
     @MainActor func testAskOnSelection() {
         let app = demo()
         defer { app.terminate() }
-        app.buttons["item-An Apology for Idlers"].tap()
+        app.buttons["item-Walking"].tap()
         let reader = app.textViews["reader"]
-        XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        XCTAssertTrue(reader.wait(for: \.isHittable, toEqual: true, timeout: 10))
         sleep(1)
-        reader.coordinate(withNormalizedOffset: .init(dx: 0.35, dy: 0.62)).press(forDuration: 1.2)
+        app.coordinate(withNormalizedOffset: .init(dx: 0.38, dy: 0.326)).press(forDuration: 1.2)
         let ask = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Ask'")).firstMatch
-        XCTAssertTrue(ask.waitForExistence(timeout: 5))
         capture("reader-selection")
+        XCTAssertTrue(ask.waitForExistence(timeout: 5))
         ask.tap()
         XCTAssertTrue(app.buttons["ask-selection"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["suggest-explain"].isHittable)
         XCTAssertFalse(app.keyboards.firstMatch.exists)
         capture("reader-question")
         app.buttons["ask-close"].tap()
+        XCTAssertTrue(reader.wait(for: \.isHittable, toEqual: true, timeout: 5))
+    }
+
+    @MainActor func testAskOnDraftSelection() {
+        let app = demo()
+        defer { app.terminate() }
         app.buttons["tab-writing"].tap()
-        app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'doc-'")).firstMatch.tap()
+        app.buttons["doc-On Keeping a Quiet Desk"].tap()
         let editor = app.textViews["editor"]
-        XCTAssertTrue(editor.waitForExistence(timeout: 5))
-        sleep(1)
-        editor.coordinate(withNormalizedOffset: .init(dx: 0.3, dy: 0.28)).doubleTap()
-        XCTAssertTrue(ask.waitForExistence(timeout: 5))
+        XCTAssertTrue(editor.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        let word = app.coordinate(withNormalizedOffset: .init(dx: 0.35, dy: 0.30))
+        word.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        word.doubleTap()
+        let ask = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Ask'")).firstMatch
         capture("draft-selection")
+        XCTAssertTrue(ask.waitForExistence(timeout: 5))
         ask.tap()
         XCTAssertTrue(app.buttons["ask-selection"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["suggest-fixGrammar"].isHittable)
         capture("draft-question")
+        app.buttons["ask-close"].tap()
+        XCTAssertTrue(editor.wait(for: \.isHittable, toEqual: true, timeout: 5))
     }
 
     @MainActor func testAskFromMenus() {
@@ -152,6 +188,21 @@ final class FoundationJourney: XCTestCase {
         capture("tab-menu")
         ask.tap()
         XCTAssertTrue(app.buttons["suggest-summarize"].waitForExistence(timeout: 5))
+        app.buttons["suggest-summarize"].tap()
+        app.buttons["ask-close"].tap()
+        let inbox = app.buttons["tab-inbox"]
+        XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        inbox.press(forDuration: 1)
+        ask.tap()
+        XCTAssertTrue(app.otherElements["ask-turn"].firstMatch.waitForExistence(timeout: 30))
+        capture("reopened-answer")
+        app.buttons["ask-close"].tap()
+        let reader = app.textViews["reader"]
+        reader.swipeUp()
+        XCTAssertTrue(inbox.waitForNonExistence(timeout: 5))
+        capture("folded-progress")
+        reader.swipeDown(velocity: .slow)
+        XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 5))
     }
 
     @MainActor func capture(_ name: String) {
