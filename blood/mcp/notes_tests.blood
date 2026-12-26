@@ -1,0 +1,44 @@
+namespace mcp_tests
+
+priv layer Capture: mcp.NoteConnection {
+    fn send(request: mcp.NoteRequest) -> mcp.NoteReply {
+        mcp.NoteReply { text: std.json.encode(request),error: request.tool == "move_note" }
+    }
+}
+
+test "notes and the read-only library have disjoint MCP sessions" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,mcp.Folder("/isolated"),Capture,mcp.NoteSession } {
+        let list = r#"{"id":1,"method":"tools/list"}"#
+        let library = mcp.handle_line(list) ?? ""
+        let notes = mcp.Session.reply(list) ?? ""
+        for name in ["list_books","list_documents","read_document","read_draft","search_library","read_book","list_highlights"] {
+            assert library.contains(name) && !notes.contains(name)
+            let request = "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\"}}"
+            assert (mcp.Session.reply(request) ?? "").contains("no tool")
+        }
+        for name in ["list_notes","read_note","search_notes","create_note","edit_note","move_note"] {
+            assert notes.contains(name) && !library.contains(name)
+            let request = "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\"}}"
+            assert (mcp.handle_line(request) ?? "").contains("no tool")
+        }
+        assert !notes.contains("delete") && !notes.contains("trash")
+        assert !(mcp.Session.reply(r#"{"id":1,"method":"initialize"}"#) ?? "").contains("draft")
+    }
+}
+
+test "notes require explicit text, version and policy and never accept an approval flag" {
+    provide { Capture,mcp.NoteSession } {
+        for args in [r#"{}"#,r#"{"body":"new","path":"A.md","policy":"p"}"#,
+            r#"{"body":42,"path":"A.md","version":"v","policy":"p"}"#,
+            r#"{"body":"new","path":"A.md","version":"v","policy":"p","approved":"yes"}"#] {
+            let req = "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"edit_note\",\"arguments\":$args}}"
+            assert (mcp.Session.reply(req) ?? "").contains("\"isError\":true")
+        }
+        let edit = r#"{"id":1,"method":"tools/call","params":{"name":"edit_note","arguments":{"body":"雨","path":"A.md","version":"v","policy":"p"}}}"#
+        let result = mcp.Session.reply(edit) ?? ""
+        assert result.contains("雨") && result.contains("A.md") && !result.contains("isError")
+        let rejected = r#"{"id":1,"method":"tools/call","params":{"name":"move_note","arguments":{"destination":"B.md","path":"A.md","version":"v","policy":"p"}}}"#
+        let reply = mcp.Session.reply(rejected) ?? ""
+        assert reply.contains("B.md") && reply.contains("\"isError\":true")
+    }
+}

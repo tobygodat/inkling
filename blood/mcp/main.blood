@@ -9,7 +9,15 @@ priv const USAGE: str = "Usage:
 Add it to Claude Code with:
   claude mcp add inkling -- inkling-mcp --stdio"
 
-priv fn stdio_loop() needs { std.sys.Stdio, Store, std.sys.Clock } {
+pub service Session {
+    fn reply(line: str) -> Option<str>
+}
+
+priv layer LibrarySession: Session needs { Store,std.sys.Clock } {
+    fn reply(line: str) -> Option<str> { handle_line(line) }
+}
+
+pub fn stdio_loop() needs { std.sys.Stdio, Session } {
     let buf = std.bytes.Bytes.new()
     let pos: u64 = 0
     loop {
@@ -25,7 +33,7 @@ priv fn stdio_loop() needs { std.sys.Stdio, Store, std.sys.Clock } {
                 if end > 0 && tail[end - 1] == '\r' { end -= 1 }
                 let rem = std.text.from_utf8_slice(tail[0..end]) ?? return
                 if !books.book.trim_unicode_ws(rem).is_empty() {
-                    if handle_line(rem) is .Some(reply) {
+                    if Session.reply(rem) is .Some(reply) {
                         let out = "$reply\n"
                         try {
                             std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
@@ -56,7 +64,7 @@ priv fn stdio_loop() needs { std.sys.Stdio, Store, std.sys.Clock } {
             if books.book.trim_unicode_ws(line).is_empty() {
                 continue
             }
-            if handle_line(line) is .Some(reply) {
+            if Session.reply(line) is .Some(reply) {
                 let out = "$reply\n"
                 let wrote = try {
                     std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
@@ -87,7 +95,7 @@ pub fn main() {
         if args.len() == 1 && args[0] == "--stdio" {
             let dir = core.store.mac()
             std.sys.Stdio.eprintln("inkling-mcp: reading $dir")
-            provide { Folder(dir) } {
+            provide { Folder(dir), LibrarySession } {
                 stdio_loop()
             }
             return
