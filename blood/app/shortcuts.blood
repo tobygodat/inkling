@@ -64,6 +64,7 @@ pub fn shortcut_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palet
 pub fn switch_tab(root: native.Obj, tag: u64) needs { Library, Settings, native.Apple } {
     let db = store(root)
     let old = value(db,"tab").to_u64()
+    forget(db,"ask.openItem")
     if native.phone() && value(db,"searching") > 0.0 { let _ = native.get(node(db,"search"),c"resignFirstResponder") }
     // A dock drag and a pinned shortcut can both bypass the button dispatcher.
     if old == 2 && value(db,"pin") == 0.0 {
@@ -134,23 +135,12 @@ pub fn dock_drag(root: native.Obj, gesture: native.Obj) needs { Library, Setting
     let delta = native.Apple.point(gesture,native.Apple.sel(c"translationInView:"),bar)
     if state == 1 {
         haptics_ready()
-        let ask = std.f64.abs(point.w-delta.w-width/2.0) < 32.0
-        save(db,"scrubbing",if ask { -2.0 } else { 0.0 })
+        save(db,"scrubbing",0.0)
         save(db,"preview",0.0)
     }
     let phase = value(db,"scrubbing")
     let dy = std.f64.abs(delta.h)
     let dx = std.f64.abs(delta.w)
-    // A rolling tap can finish outside the round button but still in
-    // Ask's slot. Never preview a tab or hand that gesture to the page.
-    if phase == -2.0 {
-        let distance = if native.get(gesture,c"numberOfTouches").bits() == 0 { dx } else { std.f64.abs(point.w-width/2.0) }
-        if !sample && state == 3 && distance <= 32.0 && dy < 32.0 {
-            dock_ask(db)
-            refresh(root,false)
-        }
-        return
-    }
     if dy >= 72.0 || (phase == 0.0 && dy > 1.15*dx) || state > 3 { phase = -1.0 }
     if phase == 0.0 && dx > 1.15*dy {
         phase = 1.0
@@ -161,10 +151,9 @@ pub fn dock_drag(root: native.Obj, gesture: native.Obj) needs { Library, Setting
     save(db,"scrubbing",phase)
     if phase < 0.0 {
         if value(db,"motion.title")!=0.0 {
-            dock_lift(db,bar,0.0,0,false)
+            dock_lift(db,bar,0,false)
             if sample { update_preview(root); return }
             save(db,"motion.release",1.0)
-            save(db,"motion.velocity",0.0)
             refresh(root,false)
         }
         return
@@ -176,7 +165,7 @@ pub fn dock_drag(root: native.Obj, gesture: native.Obj) needs { Library, Setting
     let previous = value(db,"preview").to_u64()
     for i in 0u64..count {
         if i == 3 { continue }
-        let (x,w) = dock_cell(width,count,i)
+        let (x,w) = dock_frame(bar,count,i)
         let distance = std.f64.abs(x+w/2.0-point.w)-(if i+1 == previous { 8.0 } else { 0.0 })
         if distance < best { best = distance; nearest = i }
     }
@@ -189,35 +178,18 @@ pub fn dock_drag(root: native.Obj, gesture: native.Obj) needs { Library, Setting
     if nearest != (if previous>0 { previous-1 } else { active.to_u64() }) { tick_feel() }
     save(db,"preview",(nearest+1).to_f64())
     if state == 3 {
-        dock_lift(db,bar,0.0,nearest,false)
-        let speed = native.Apple.point(gesture,native.Apple.sel(c"velocityInView:"),bar).w
+        dock_lift(db,bar,nearest,false)
         if sample {
-            save(db,"motion.sampleVelocity",speed)
             save(db,"profile.sample",nearest.to_f64())
             update_preview(root)
-            save(db,"motion.sampleVelocity",0.0)
             return
         }
         save(db,"motion.release",1.0)
-        save(db,"motion.velocity",speed)
         if active != nearest.to_f64() {
             switch_tab(root,if nearest < 3 { nearest+1 } else { nearest+60 })
         }
         refresh(root,false)
-    } else {
-        let (a,left) = dock_cell(width,count,0)
-        let (b,right) = dock_cell(width,count,if count==4 { 2 } else { count-1 })
-        let center = std.f64.max(a+left/2.0,std.f64.min(b+right/2.0,point.w))
-        dock_lift(db,bar,center,nearest,true)
-        if value(db,"reduced")!=0.0 { return }
-        let mark = node(db,if sample { "profile.sampleMark" } else { "line" })
-        let wash = node(db,if sample { "profile.sampleWash" } else { "settings.tabWash" })
-        if previous==0 {
-            for v in [mark,wash] { let _ = native.get(native.get(v,c"layer"),c"removeAllAnimations") }
-        }
-        place(mark,center-20.0,if sample { -1.0 } else { value(db,"foot")-1.0 },40.0,3.0)
-        place(wash,center-31.0,0.0,62.0,31.0)
-    }
+    } else if previous!=nearest+1 { dock_lift(db,bar,nearest,true) }
 }
 
 /// On the native navigation stack a button can keep tracking a touch
@@ -235,7 +207,7 @@ pub fn dock_release(move root: native.Obj,move cmd: native.Obj,move button: nati
         let count = value(db,"slotCount").to_u64()
         for i in 0u64..count {
             if i == 3 { continue }
-            let (x,w) = dock_cell(bounds(bar).w,count,i)
+            let (x,w) = dock_frame(bar,count,i)
             if point.w < x || point.w > x+w { continue }
             let active = dock_slot(db)
             if i.to_f64() != active { switch_tab(root,if i < 3 { i+1 } else { i+60 }); refresh(root,false) }

@@ -13,9 +13,9 @@ final class FoundationJourney: XCTestCase {
         XCTAssertTrue(walking.waitForExistence(timeout: 15))
         capture("inbox")
         let dock = app.otherElements["tab-bar"]
-        // Its line and captions are buttons to XCUITest too, but have no name.
-        XCTAssertEqual(dock.buttons.matching(NSPredicate(format: "identifier != ''")).count, 5)
-        for id in ["tab-inbox", "tab-library", "ask", "tab-writing", "tab-pin-appearance"] {
+        XCTAssertFalse(app.buttons["ask"].exists)
+        XCTAssertEqual(dock.buttons.matching(NSPredicate(format: "identifier != ''")).count, 4)
+        for id in ["tab-inbox", "tab-library", "tab-writing", "tab-pin-appearance"] {
             let frame = app.buttons[id].frame
             XCTAssertGreaterThanOrEqual(min(frame.width, frame.height), 44)
         }
@@ -62,6 +62,98 @@ final class FoundationJourney: XCTestCase {
         capture("largest-detail")
         app.terminate()
     }
+    @MainActor private func demo(_ tone: String = "light") -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": tone,
+            "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString,
+        ]
+        app.launch()
+        XCTAssertTrue(app.buttons["item-Walking"].waitForExistence(timeout: 20))
+        return app
+    }
+
+    @MainActor func testTabBar() {
+        for tone in ["light", "dark"] {
+            let app = demo(tone)
+            defer { app.terminate() }
+            let tabs = app.otherElements["tab-bar"]
+            let buttons = ["Inbox", "Library", "Writing", "Appearance"].map { tabs.buttons[$0] }
+            XCTAssertFalse(app.buttons["ask"].exists)
+            XCTAssertEqual(tabs.buttons.matching(NSPredicate(format: "identifier != ''")).count, buttons.count)
+            let pitch = buttons[1].frame.midX - buttons[0].frame.midX
+            for (i, button) in buttons.enumerated() {
+                XCTAssertGreaterThanOrEqual(min(button.frame.width, button.frame.height), 44)
+                XCTAssertEqual(button.frame.midX, buttons[0].frame.midX + CGFloat(i) * pitch, accuracy: 1)
+            }
+            capture("\(tone)-tabs")
+            buttons[0].press(forDuration: 0.12, thenDragTo: buttons[2], withVelocity: 170, thenHoldForDuration: 0.45)
+            XCTAssertTrue(buttons[2].wait(for: \.isSelected, toEqual: true, timeout: 5))
+            buttons[1].tap()
+            buttons[0].tap()
+            XCTAssertTrue(buttons[0].isSelected)
+            app.navigationBars.buttons["open-profile"].tap()
+            app.buttons["hub-edit-tabs"].tap()
+            let preview = app.otherElements["tab-bar-preview"]
+            XCTAssertTrue(preview.waitForExistence(timeout: 5))
+            XCTAssertEqual(preview.buttons.matching(NSPredicate(format: "identifier != ''")).count, 4)
+            XCTAssertFalse(preview.buttons["Ask"].exists)
+            preview.buttons["Writing"].tap()
+            XCTAssertTrue(preview.buttons["Writing"].isSelected)
+            capture("\(tone)-preview")
+        }
+    }
+
+    @MainActor func testAskOnSelection() {
+        let app = demo()
+        defer { app.terminate() }
+        app.buttons["item-An Apology for Idlers"].tap()
+        let reader = app.textViews["reader"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        sleep(1)
+        reader.coordinate(withNormalizedOffset: .init(dx: 0.35, dy: 0.62)).press(forDuration: 1.2)
+        let ask = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Ask'")).firstMatch
+        XCTAssertTrue(ask.waitForExistence(timeout: 5))
+        capture("reader-selection")
+        ask.tap()
+        XCTAssertTrue(app.buttons["ask-selection"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["suggest-explain"].isHittable)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        capture("reader-question")
+        app.buttons["ask-close"].tap()
+        app.buttons["tab-writing"].tap()
+        app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'doc-'")).firstMatch.tap()
+        let editor = app.textViews["editor"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        editor.coordinate(withNormalizedOffset: .init(dx: 0.3, dy: 0.28)).doubleTap()
+        XCTAssertTrue(ask.waitForExistence(timeout: 5))
+        capture("draft-selection")
+        ask.tap()
+        XCTAssertTrue(app.buttons["ask-selection"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["suggest-fixGrammar"].isHittable)
+        capture("draft-question")
+    }
+
+    @MainActor func testAskFromMenus() {
+        let app = demo()
+        defer { app.terminate() }
+        let ask = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Ask'")).firstMatch
+        app.buttons["item-Walking"].press(forDuration: 1)
+        XCTAssertTrue(ask.waitForExistence(timeout: 5))
+        capture("row-menu")
+        ask.tap()
+        XCTAssertTrue(app.buttons["suggest-summarize"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["ask-selection"].exists)
+        app.buttons["ask-close"].tap()
+        app.buttons["tab-inbox"].press(forDuration: 1)
+        XCTAssertTrue(ask.waitForExistence(timeout: 5))
+        capture("tab-menu")
+        ask.tap()
+        XCTAssertTrue(app.buttons["suggest-summarize"].waitForExistence(timeout: 5))
+    }
+
     @MainActor func capture(_ name: String) {
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         shot.name = name

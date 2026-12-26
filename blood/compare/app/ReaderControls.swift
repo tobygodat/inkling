@@ -39,7 +39,8 @@ final class ReaderControls: XCTestCase {
         let reader = app.textViews["reader"]
         XCTAssertTrue(reader.waitForExistence(timeout: 10))
         sleep(1)
-        for id in ["place", "appearance", "ask"] {
+        XCTAssertFalse(app.buttons["ask"].exists)
+        for id in ["place", "appearance"] {
             let button = app.buttons[id]
             XCTAssertTrue(button.isHittable)
             XCTAssertGreaterThanOrEqual(min(button.frame.width, button.frame.height), 43.999, id)

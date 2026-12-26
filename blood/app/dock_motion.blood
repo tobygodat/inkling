@@ -29,9 +29,7 @@ pub fn haze_place(db:native.Obj,key:str,p:native.Palette,w:f64,y:f64) needs { na
     let _ = native.get(txn,c"commit")
 }
 
-/// Both glyphs are always there and a window shows one. It moves at once, so
-/// two tabs are never lit together.
-priv fn ink_glyph(host:native.Obj,idle:str,full:str,on:bool,p:native.Palette,still:bool) needs { native.Apple } {
+priv fn ink_glyph(host:native.Obj,idle:str,full:str,on:bool,p:native.Palette) needs { native.Apple } {
     for i in 0u64..2 {
         let key = native.Apple.sel(if i==0 { c"inkEmpty" } else { c"inkFull" })
         let image = native.Apple.associated(host,key)
@@ -40,124 +38,70 @@ priv fn ink_glyph(host:native.Obj,idle:str,full:str,on:bool,p:native.Palette,sti
             native.set(image,c"setContentMode:",native.num(1))
             native.add(host,image)
             native.Apple.associate(host,key,image,1)
-            let mask = native.make(c"CALayer")
-            native.set(mask,c"setBackgroundColor:",native.get(native.color(0),c"CGColor"))
-            native.set(native.get(image,c"layer"),c"setMask:",mask)
-            native.set(image,c"setImage:",native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string(if i==0 { idle } else { full })))
+            let kind = native.Apple.cls(c"UIImageSymbolConfiguration")
+            let weight = native.send(kind,c"configurationWithWeight:",native.num(if i==0 { 4 } else { 6 }))
+            let symbol = native.msg_two(native.Apple.cls(c"UIImage"),native.Apple.sel(c"systemImageNamed:withConfiguration:"),native.string(if i==0 { idle } else { full }),weight)
+            native.set(image,c"setImage:",symbol)
         }
-        native.set(image,c"setTintColor:",native.color(if i==0 { p.muted } else { native.navigation(p) }))
+        native.set(image,c"setTintColor:",native.color(if i==0 { p.muted } else { p.ink }))
     }
-    glyph_selected(host,on,still)
+    glyph_selected(host,on)
 }
 
-priv fn glyph_selected(host:native.Obj,on:bool,still:bool) needs { native.Apple } {
+priv fn glyph_selected(host:native.Obj,on:bool) needs { native.Apple } {
     let old = native.get(host,c"tag").bits()
     let tag = if on { 2u64 } else { 1u64 }
     if old == tag { return }
     native.set(host,c"setTag:",native.num(tag))
-    let txn = native.Apple.cls(c"CATransaction")
-    let _ = native.get(txn,c"begin")
-    native.set(txn,c"setDisableActions:",native.num(1))
-    defer { let _ = native.get(txn,c"commit") }
-    for i in 0u64..2 {
-        let key = native.Apple.sel(if i==0 { c"inkEmpty" } else { c"inkFull" })
-        let image = native.Apple.associated(host,key)
-        let mask = native.get(native.get(image,c"layer"),c"mask")
-        place(mask,0.0,(if on { 24.0 } else { 0.0 })-i.to_f64()*24.0,24.0,24.0)
+    for full in [false,true] {
+        let image = native.Apple.associated(host,native.Apple.sel(if full { c"inkFull" } else { c"inkEmpty" }))
+        alpha(image,if full==on { 1.0 } else { 0.0 })
+        if old!=0 { native.settle(native.get(image,c"layer"),"opacity",if full==on { -1.0 } else { 1.0 },native.INKLINGMOTION_REDUCEDDURATION) }
     }
-    if old != 0 && still { native.fade(host,native.INKLINGMOTION_REDUCEDDURATION) }
 }
 
-pub fn dock_arrival(db:native.Obj,old:native.Rect,slot:f64,asking:bool) needs { native.Apple } {
-    let before = value(db,"motion.slot")
-    let changed = before != slot
-    let ask = asking != (value(db,"motion.ask")==1.0)
-    let released = value(db,"motion.release") != 0.0
-    let mounted = node(db,"motion.slot") != native.nil()
-    let line = node(db,"line")
-    let wash = node(db,"settings.tabWash")
-    let was_hidden = value(db,"motion.lineHidden")!=0.0
-    let is_hidden = native.get(line,c"isHidden").bits()!=0
-    save(db,"motion.lineHidden",if is_hidden { 1.0 } else { 0.0 })
-    save(db,"motion.slot",slot)
-    save(db,"motion.ask",if asking { 1.0 } else { 0.0 })
-    save(db,"motion.release",0.0)
-    ask_line(db,line)
-    if !mounted || (!changed && !ask && !released && value(db,"motion.pins")==value(db,"slotCount")) {
-        save(db,"motion.pins",value(db,"slotCount"))
-        return
-    }
-    save(db,"motion.pins",value(db,"slotCount"))
-    let still = value(db,"reduced") != 0.0
-    if is_hidden { return }
-    if value(db,"motion.sheetAway")!=0.0 { return }
-    if value(db,"motion.landed")!=0.0 {
-        save(db,"motion.landed",0.0)
-        native.settle(native.get(line,c"layer"),"opacity",-1.0,0.30)
-        return
-    }
-    if still || was_hidden {
-        // It fades in where it belongs, and nothing else does: a fade of the whole
-        // screen would print two pages over one another.
-        native.settle(native.get(line,c"layer"),"opacity",-1.0,0.15)
-        return
-    }
-    let now = frame_of(line)
-    let middle = value(db,"layoutWidth")/2.0
-    let past = (old.x+old.w/2.0 < middle) != (now.x+now.w/2.0 < middle)
-    // A page's progress runs in front of Ask's circle until it has drawn in past it. The mark goes
-    // behind the circle in one length, so it is never seen on both sides.
-    if !ask && old.w > 56.0 { native.steps(native.get(node(db,"lineGap"),c"layer"),"opacity",[-1.0],[0.0,0.13]) }
-    native.edges(line,wash,old,ask || (past && old.w <= 56.0),if released { value(db,"motion.velocity") } else { 0.0 })
+pub fn dock_pill(db:native.Obj,bar:native.Obj,prefix:str,slot:u64,labels:bool,mount:bool) needs { native.Apple } {
+    let pill = node(db,"${prefix}dock.pill")
+    let old = frame_of(pill)
+    let (x,cell) = dock_frame(bar,value(db,"slotCount").to_u64(),slot)
+    let width = std.f64.min(cell-4.0,if labels { 92.0 } else { 68.0 })
+    let h = if labels { 52.0f64 } else { 44.0 }
+    let left = x+(cell-width)/2.0
+    place(pill,left,29.0-h/2.0,width,h)
+    let _ = native.Apple.scalar(native.get(pill,c"layer"),native.Apple.sel(c"setCornerRadius:"),h/2.0)
+    if mount || (old.x==left && old.w==width && old.h==h) { return }
+    if value(db,"reduced")!=0.0 { native.fade(bar,native.INKLINGMOTION_REDUCEDDURATION) }
+    else { native.edges(pill,native.nil(),old,false,0.0) }
 }
 
-pub fn dock_lift(db:native.Obj,bar:native.Obj,center:f64,nearest:u64,held:bool) needs { native.Apple } {
-    let count = value(db,"slotCount").to_u64()
-    let w = bounds(bar).w
+pub fn dock_lift(db:native.Obj,bar:native.Obj,nearest:u64,held:bool) needs { native.Apple } {
     let prefix = if bar==node(db,"tab-bar") { "" } else { "profile.sample" }
     let title = node(db,"${prefix}dock.title")
     let still = value(db,"reduced")!=0.0
     let showing = value(db,"motion.title")==1.0
     if showing != held {
         save(db,"motion.title",if held { 1.0 } else { 0.0 })
-        // The paper comes before the name and goes after it, so the name
-        // never crosses the words of the page.
-        let sheet = node(db,"${prefix}dock.paper")
-        for v in [title,sheet] {
-            alpha(v,if held { 1.0 } else { 0.0 })
-            native.glide(native.get(v,c"layer"),"opacity",if held { -1.0 } else { 1.0 },0.10,0.0,if (v==title)==held { 0.05 } else { 0.0 })
-        }
+        alpha(title,if held { 1.0 } else { 0.0 })
+        native.settle(native.get(title,c"layer"),"opacity",if held { -1.0 } else { 1.0 },native.INKLINGMOTION_REDUCEDDURATION)
     }
-    if held {
-        let (x,cell) = dock_cell(w,count,nearest)
-        let (name,_,_) = shortcut(native.text(node(db,"pin$nearest")))
-        text(title,native.string(if nearest<3 { ["Inbox","Library","Writing"][nearest].clone() } else { name }))
-        let span = std.f64.min(w,native.Apple.dimensions(title,native.Apple.sel(c"intrinsicContentSize")).w+24.0)
-        place(title,std.f64.max(0.0,std.f64.min(w-span,x+(cell-span)/2.0)),-48.0,span,48.0)
-    }
+    if !held { return }
+    let count = value(db,"slotCount").to_u64()
+    let (x,cell) = dock_frame(bar,count,nearest)
+    let (name,_,_) = shortcut(native.text(node(db,"pin$nearest")))
+    text(title,native.string(if nearest<3 { ["Inbox","Library","Writing"][nearest].clone() } else { name }))
+    let w = bounds(bar).w
+    let span = std.f64.min(w-16.0,std.f64.max(68.0,native.Apple.dimensions(title,native.Apple.sel(c"intrinsicContentSize")).w+28.0))
+    let old = frame_of(title)
+    let left = std.f64.max(8.0,std.f64.min(w-span-8.0,x+(cell-span)/2.0))
+    place(title,left,-34.0,span,30.0)
+    if showing && !still { native.settle(native.get(title,c"layer"),"position.x",old.x+old.w/2.0-left-span/2.0,native.INKLINGMOTION_TOUCHSPRING) }
+    dock_pill(db,bar,prefix,nearest,tab_labels(),false)
     for i in 0u64..count {
         if i==3 { continue }
-        let (x,cell) = dock_cell(w,count,i)
         let host = node(db,"${prefix}icon$i")
         let selected = i==nearest
-        if held && native.get(host,c"tag").bits()!=(if selected { 2u64 } else { 1u64 }) {
-            glyph_selected(host,selected,still)
-            let p = if value(db,"night")==1.0 { native.DARK } else { native.LIGHT }
-            style(node(db,"${prefix}caption$i"),if selected { "Inter-SemiBold" } else { "Inter-Medium" },
-                std.f64.min(11.5,native.scaled_size(10.5)),if selected { native.navigation(p) } else { p.muted })
-        }
-        let t = if held && !still { clamp(1.0-std.f64.abs(center-x-cell/2.0)/cell) } else { 0.0 }
-        let lift = t*t*(3.0-2.0*t)
-        let previous = value(db,"motion.lift$i")
-        if previous == lift { continue }
-        save(db,"motion.lift$i",lift)
-        let layer = native.get(host,c"layer")
-        if held && previous == 0.0 { let _ = native.get(layer,c"removeAllAnimations") }
-        let _ = native.msg_two(layer,native.Apple.sel(c"setValue:forKeyPath:"),native.number(1.0+0.16*lift),native.string("transform.scale"))
-        let _ = native.msg_two(layer,native.Apple.sel(c"setValue:forKeyPath:"),native.number(-1.75*lift),native.string("transform.translation.y"))
-        if !held && !still {
-            native.settle(layer,"transform.translation.y",-1.75*previous,0.30)
-            native.settle(layer,"transform.scale",0.16*previous,0.30)
-        }
+        glyph_selected(host,selected)
+        let caption = node(db,"${prefix}caption$i")
+        native.set(caption,c"setTextColor:",native.get(native.Apple.associated(host,native.Apple.sel(if selected { c"inkFull" } else { c"inkEmpty" })),c"tintColor"))
     }
 }
