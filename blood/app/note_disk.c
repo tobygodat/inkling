@@ -19,6 +19,11 @@ struct note_info {
     uint64_t folder;
 };
 
+bool ink_note_vacant(int dir, const char *name) {
+    struct stat st;
+    return fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT;
+}
+
 bool ink_note_info(int dir, const char *name, struct note_info *info) {
     struct stat st;
     if (*name ? fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) : fstat(dir, &st)) return false;

@@ -1,5 +1,5 @@
 /// Inkling's MCP server: answers one JSON-RPC 2.0 message at a time and knows nothing about
-/// the transport; `main.blood` serves it over stdio. Every tool only reads through `Store`.
+/// the transport; `main.blood` serves the read-only library over stdio.
 namespace mcp
 
 /// The protocol versions this server speaks, newest first. A client asking for another one gets
@@ -192,7 +192,7 @@ priv fn failure_json(id_json: str, code: i64, message: str) -> str {
     w.finish()
 }
 
-priv fn initialize_json(params_raw: Option<str>) -> str {
+priv fn initialize_json(params_raw: Option<str>) -> str needs { Tools } {
     let asked: Option<str> = match params_raw {
         .Some(pr) => {
             let pb = std.bytes.of_str(pr)
@@ -218,7 +218,7 @@ priv fn initialize_json(params_raw: Option<str>) -> str {
     w.begin_object()
     w.end_object()
     w.end_object()
-    w.field_str("instructions", INSTRUCTIONS)
+    w.field_str("instructions", Tools.instructions())
     w.field_str("protocolVersion", version)
     w.key("serverInfo")
     w.begin_object()
@@ -232,6 +232,25 @@ priv fn initialize_json(params_raw: Option<str>) -> str {
 
 /// Answers one line of JSON-RPC input. A notification, or a response the client sent us, gets none.
 pub fn handle_line(line: str) -> Option<str> needs { Store, std.sys.Clock } {
+    provide { LibraryTools } { dispatch_line(line) }
+}
+
+pub service Tools {
+    fn instructions() -> str
+    fn list() -> str
+    fn call(name: str, args: str) -> Option<str>
+}
+
+pub layer LibraryTools: Tools needs { Store, std.sys.Clock } {
+    fn instructions() -> str { INSTRUCTIONS }
+    fn list() -> str { tools_list_json() }
+    fn call(name: str, args: str) -> Option<str> {
+        let bytes = std.bytes.of_str(args)
+        call_tool(name,std.json.Cursor.new(bytes.view_of()))
+    }
+}
+
+pub fn dispatch_line(line: str) -> Option<str> needs { Tools } {
     let bytes = std.bytes.of_str(line)
     let slice = bytes.view_of()
     let valid = try {
@@ -247,7 +266,7 @@ pub fn handle_line(line: str) -> Option<str> needs { Store, std.sys.Clock } {
     handle_cursor(cur)
 }
 
-priv fn handle_cursor(cur: std.json.Cursor) -> Option<str> needs { Store, std.sys.Clock } {
+priv fn handle_cursor(cur: std.json.Cursor) -> Option<str> needs { Tools } {
     let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
     if !(kind is .Object) {
         return .None
@@ -310,7 +329,7 @@ priv fn handle_cursor(cur: std.json.Cursor) -> Option<str> needs { Store, std.sy
         return .Some(success_json(id_json, "{}"))
     }
     if method == "tools/list" {
-        return .Some(success_json(id_json, "{\"tools\":${tools_list_json()}}"))
+        return .Some(success_json(id_json, "{\"tools\":${Tools.list()}}"))
     }
     if method == "tools/call" {
         let name_opt: Option<str> = match params_raw {
@@ -330,9 +349,7 @@ priv fn handle_cursor(cur: std.json.Cursor) -> Option<str> needs { Store, std.sy
             }
             .None => "{}"
         }
-        let ab = std.bytes.of_str(args_str)
-        let args_cur = std.json.Cursor.new(ab.view_of())
-        return match call_tool(name, args_cur) {
+        return match Tools.call(name, args_str) {
             .Some(result_json) => .Some(success_json(id_json, result_json))
             .None => .Some(failure_json(id_json, INVALID_PARAMS, "There is no tool called $name."))
         }

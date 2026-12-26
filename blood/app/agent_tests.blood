@@ -1,0 +1,143 @@
+namespace app
+
+priv fn agent_fixture(dir: str) -> native.Obj needs { native.Apple,std.sys.Fs } fails { std.sys.IoError,NoteError } {
+    let root = native.make(c"NSObject")
+    let db = native.make(c"NSMutableDictionary")
+    native.Apple.associate(root,native.Apple.sel(c"inkStore"),db,1)
+    let path = "$dir/Notes"
+    std.sys.Fs.make_dir_all("$path/A/Nested")?
+    std.sys.Fs.make_dir_all("$path/B")?
+    std.sys.write_text("$path/A/Nested/Note.md","Original")?
+    std.sys.write_text("$path/B/Private.md","Private")?
+    let folder = NoteRoot { path: path.clone(),identity: note_root(path) ?? fail NoteError {} }
+    native.put(db,"notes.path",native.string(path))
+    native.put(db,"notes.identity",native.string(folder.identity))
+    native.put(db,"notes.db",native.string("$dir/index.sqlite"))
+    for key in ["notes.enabled","notes.queued","notes.ready","notes.writable"] { save(db,key,1.0) }
+    let walk = note_walk(folder) ?? fail NoteError {}
+    if !note_index(note_database(db),walk.files) { fail NoteError {} }
+    root
+}
+
+test "agent access is inherited independently, follows the folder and fails closed on replacement" {
+    provide { Services,native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","inkling-agents")?
+        defer { let _ = try tmp.close() }
+        let root = agent_fixture(tmp.join("App")?)?
+        let db = store(root)
+        let index = note_database(db)
+        let folder = note_local(db)
+        let initial = agent_rule(index,"")?
+        assert !initial.reading && initial.editing == 0
+        assert agent_set(index,initial,"allow")?
+        let path = "A/Nested/Note.md"
+        let row = note_at(index,path).unwrap_or(NoteRow { id: "",file: index_file("","","") })
+        let policy = agent_rule(index,"")?.policy
+        let version = agent_version(row)
+        for tool in ["create_note","edit_note","move_note","read_note"] {
+            let r = mcp.NoteRequest { tool: tool.clone(),path: if tool == "create_note" { "A/Other.md" } else { path.clone() },
+                policy: policy.clone(),version: version.clone(),body: "Invisible",destination: "A/Moved.md" }
+            assert agent_handle(root,r,false).error
+        }
+        assert !agent_set(index,initial,"read")?
+        assert agent_set(index,agent_rule(index,"")?,"read")?
+        assert agent_set(index,agent_rule(index,"A")?,"ask")?
+        let child = agent_rule(index,"A/Nested")?
+        assert child.reading && child.editing == 1 && !child.own_read && !child.own_edit
+        assert agent_set(index,child,"read")?
+        assert !agent_rule(index,"A/Nested")?.reading
+        assert agent_set(index,agent_rule(index,"A")?,"only")?
+        assert agent_rule(index,"A/Nested")?.editing == 0
+        assert agent_set(index,agent_rule(index,"A/Nested")?,"parent")?
+        assert agent_rule(index,"A/Nested")?.reading
+        assert agent_set(index,agent_rule(index,"A")?,"parent")?
+        assert agent_rule(index,"A/Nested")?.editing == 2
+        assert agent_set(index,agent_rule(index,"B")?,"read")?
+        std.sys.Fs.rename("${folder.path}/B","${folder.path}/Archive")?
+        let .Some(walk) = note_walk(folder) else { assert false; return }
+        assert note_index(index,walk.files)
+        assert !agent_rule(index,"Archive")?.reading
+        std.sys.Fs.rename("${folder.path}/Archive","${folder.path}.old")?
+        std.sys.Fs.make_dir_all("${folder.path}/Archive")?
+        let .Some(replaced) = note_walk(folder) else { assert false; return }
+        assert note_index(index,replaced.files)
+        assert !agent_rule(index,"Archive")?.reading && agent_rule(index,"Archive")?.editing == 0
+        assert note_read(folder,path) == .Some("Original")
+    }
+}
+
+test "MCP moves require both ends and use the stricter rule in either direction" {
+    provide { Services,native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","inkling-agents")?
+        defer { let _ = try tmp.close() }
+        let root = agent_fixture(tmp.join("App")?)?
+        let db = store(root)
+        let index = note_database(db)
+        let folder = note_local(db)
+        assert agent_set(index,agent_rule(index,"")?,"read")?
+        let source = "A/Nested/Note.md"
+        let target = "B/Moved.md"
+        let .Some(row) = note_at(index,source) else { assert false; return }
+        for a in ["only","ask","allow"] {
+            for b in ["only","ask","allow"] {
+                assert agent_set(index,agent_rule(index,"A")?,a)?
+                assert agent_set(index,agent_rule(index,"B")?,b)?
+                let r = mcp.NoteRequest { tool: "move_note",path: source.clone(),destination: target.clone(),
+                    policy: agent_rule(index,"")?.policy,version: agent_version(row) }
+                let reply = agent_handle(root,r,false)
+                if a == "only" || b == "only" {
+                    assert reply.error && reply.text.contains("Only me")
+                } else if a == "ask" || b == "ask" {
+                    assert !reply.error && reply.text.contains("Suggested")
+                    let .Some(next) = agent_next(index) else { assert false; return }
+                    assert next.1.path == source && next.1.destination == target
+                    assert note_change(index,"DELETE FROM suggestions WHERE id=?",next.0)?
+                } else {
+                    assert !reply.error && note_read(folder,target) == .Some("Original")
+                    assert note_read(folder,source).is_none()
+                    assert note_versions(index,row.id).get(0)?.date.contains("Agent moved")
+                    continue
+                }
+                assert note_read(folder,source) == .Some("Original") && note_read(folder,target).is_none()
+            }
+        }
+    }
+}
+
+test "agent commit rejects revoked access after preparation and competing saves" {
+    provide { Services,native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","inkling-agents")?
+        defer { let _ = try tmp.close() }
+        let root = agent_fixture(tmp.join("App")?)?
+        let db = store(root)
+        let index = note_database(db)
+        let folder = note_local(db)
+        assert agent_set(index,agent_rule(index,"")?,"read")?
+        assert agent_set(index,agent_rule(index,"")?,"allow")?
+        let path = "A/Nested/Note.md"
+        let .Some(row) = note_at(index,path) else { assert false; return }
+        let r = mcp.NoteRequest { tool: "edit_note",path: path.clone(),version: agent_version(row),
+            policy: agent_rule(index,"")?.policy,body: "Proposed" }
+        assert agent_set(index,agent_rule(index,"A")?,"only")?
+        assert !agent_stage(index,r,row.id,r.path,r.body)?
+        assert agent_handle(root,r,true).error
+        assert agent_set(index,agent_rule(index,"A")?,"allow")?
+        assert agent_handle(root,r,false).error
+        r.policy = agent_rule(index,"")?.policy
+        let change = DraftChange { id: "note:${row.id}",base: "Original",body: "Toby" }
+        assert note_exchange(index,folder,row.id,row.file,change) == .Saved
+        assert agent_handle(root,r,false).error && note_read(folder,path) == .Some("Toby")
+        let .Some(new) = note_at(index,path) else { assert false; return }
+        r.version = agent_version(new)
+        save(db,"notes.enabled",0.0)
+        assert agent_handle(root,r,false).error
+        assert agent_handle(root,mcp.NoteRequest { tool: "list_notes" },false).error
+        assert note_read(folder,path) == .Some("Toby")
+    }
+}

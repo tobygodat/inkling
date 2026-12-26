@@ -1,0 +1,108 @@
+namespace mcp
+
+@derive(std.Json)
+pub struct NoteRequest {
+    tool: str, path: str = "", body: str = "", destination: str = "",
+    policy: str = "", version: str = "", query: str = "", after: str = ""
+}
+
+@derive(std.Json)
+pub struct NoteReply { text: str, error: bool = false }
+
+pub service NoteConnection {
+    fn send(request: NoteRequest) -> NoteReply
+}
+
+priv const NOTES: [str;6] = ["list_notes","read_note","search_notes","create_note","edit_note","move_note"]
+
+priv fn fields(name: str) -> Vec<str> {
+    if name == "list_notes" { return ["after"] }
+    if name == "search_notes" { return ["query","after"] }
+    if name == "read_note" { return ["path"] }
+    if name == "create_note" { return ["path","body","policy"] }
+    ["path",if name == "move_note" { "destination" } else { "body" },"policy","version"]
+}
+
+priv fn note_tools() -> str {
+    let descriptions = [
+        "List readable folders and Markdown notes recursively. Pass the last path as after for another page.",
+        "Read a note, its version and the current policy token.",
+        "Search readable filenames and indexed text. Pass the last path as after for another page.",
+        "Create a Markdown note in an existing folder. Use the policy token from list_notes.",
+        "Replace a note’s Markdown using the policy and version from read_note.",
+        "Move or rename one note to an unused relative .md path using the policy and version from read_note."
+    ]
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0u64..NOTES.len() {
+        let args = fields(NOTES[i])
+        w.begin_object()
+        w.field_str("name",NOTES[i])
+        w.field_str("description",descriptions[i])
+        w.key("annotations")
+        w.begin_object()
+        w.field_bool("readOnlyHint",i<3)
+        w.field_bool("openWorldHint",false)
+        w.end_object()
+        w.key("inputSchema")
+        w.begin_object()
+        w.field_str("type","object")
+        w.field_bool("additionalProperties",false)
+        w.key("properties")
+        w.begin_object()
+        for field in args {
+            w.key(field)
+            w.begin_object()
+            w.field_str("type","string")
+            w.end_object()
+        }
+        w.end_object()
+        w.key("required")
+        w.begin_array()
+        for field in args { if field != "after" { w.str(field) } }
+        w.end_array()
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub layer NoteSession: Session needs { NoteConnection } {
+    fn reply(line: str) -> Option<str> { provide { NoteTools } { dispatch_line(line) } }
+}
+
+priv layer NoteTools: Tools needs { NoteConnection } {
+    fn instructions() -> str {
+        "Inkling Blood’s local Markdown folder. Use exact relative paths. Writes may require approval: a suggestion has not changed the file. On a conflict, read again before trying another change."
+    }
+    fn list() -> str { note_tools() }
+    fn call(name: str,args: str) -> Option<str> {
+        let known = for tool in NOTES { if name == tool { break true } } else { false }
+        if !known { return .None }
+        let bytes = std.bytes.of_str(args)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let allowed = fields(name)
+        let scan = cur
+        let invalid = tool_response(.Err("Supply only the named string arguments for $name."))
+        let count = 0u64
+        loop {
+            let field = scan.next_field() ?? return .Some(invalid)
+            let .Some(next) = field else { break }
+            let expected = for key in allowed { if next.key_eq(key) { break true } } else { false }
+            count += 1
+            if !expected || count > allowed.len() || !((next.value.kind() ?? return .Some(invalid)) is .Str) { return .Some(invalid) }
+        }
+        for key in allowed {
+            if key != "after" && arg_str(cur,key).is_none() {
+                return .Some(tool_response(.Err("Supply $key as a string.")))
+            }
+        }
+        let reply = NoteConnection.send(NoteRequest {
+            tool: name.clone(), path: arg_str(cur,"path") ?? "", destination: arg_str(cur,"destination") ?? "",
+            body: arg_str(cur,"body") ?? "", version: arg_str(cur,"version") ?? "", policy: arg_str(cur,"policy") ?? "",
+            query: arg_str(cur,"query") ?? "", after: arg_str(cur,"after") ?? ""
+        })
+        .Some(tool_response(if reply.error { .Err(reply.text) } else { .Ok(reply.text) }))
+    }
+}

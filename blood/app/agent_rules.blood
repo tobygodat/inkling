@@ -1,0 +1,177 @@
+namespace app
+
+priv fn agent_schema(conn: u64) needs { native.Apple } fails { NoteError } {
+    note_exec(conn,r#"
+        ALTER TABLE history ADD COLUMN actor TEXT NOT NULL DEFAULT '';
+        CREATE TABLE agent_state(link TEXT NOT NULL,policy TEXT NOT NULL);
+        INSERT INTO agent_state VALUES(lower(hex(randomblob(16))),lower(hex(randomblob(16))));
+        CREATE TABLE agent_rules(
+            id TEXT PRIMARY KEY,identity TEXT NOT NULL,reading INTEGER,editing INTEGER
+        );
+        CREATE TABLE suggestions(id TEXT PRIMARY KEY,request TEXT NOT NULL);
+        CREATE TABLE agent_write(path TEXT PRIMARY KEY,id TEXT NOT NULL,body TEXT NOT NULL,seq INTEGER NOT NULL,actor TEXT NOT NULL);
+        CREATE VIEW agent_folders AS
+        WITH RECURSIVE tree(path,id,identity,reading,editing,depth) AS (
+            SELECT '','','',coalesce(r.reading,0),coalesce(r.editing,0),0
+            FROM agent_state LEFT JOIN agent_rules r ON r.id=''
+            UNION ALL
+            SELECT n.path,n.id,n.identity,
+                CASE WHEN r.identity<>n.identity THEN 0 ELSE coalesce(r.reading,t.reading) END,
+                CASE WHEN r.identity<>n.identity THEN 0 ELSE coalesce(r.editing,t.editing) END,t.depth+1
+            FROM tree t JOIN notes n ON n.parent=t.path AND n.gone=0 AND n.folder=1
+            LEFT JOIN agent_rules r ON r.id=n.id WHERE t.depth<48
+        ) SELECT * FROM tree;
+        PRAGMA user_version=2;"#)?
+}
+
+priv struct AgentRule {
+    path: str, id: str, identity: str, reading: bool, editing: u64,
+    own_read: bool, own_edit: bool, policy: str
+}
+
+priv fn agent_title(mode: u64) -> str {
+    if mode == 2 { "Agents can edit" } else if mode == 1 { "Ask me first" } else { "Only me" }
+}
+
+priv fn agent_query(conn: u64,sql: str,args: [str]) -> u64 needs { native.Apple } fails { NoteError } {
+    let stmt = note_prepare(conn,sql)?
+    errdefer { let _ = native.Apple.sql_finalize(stmt) }
+    for i in 0u64..args.len() { note_bind(stmt,(i+1).to_i32(),args[i])? }
+    stmt
+}
+
+priv fn agent_exec(conn: u64,sql: str,args: [str]) needs { native.Apple } fails { NoteError } {
+    let stmt = agent_query(conn,sql,args)?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    note_apply(stmt)?
+}
+
+priv fn agent_scalar(index: str,sql: str) -> Option<str> needs { native.Apple } {
+    let conn = note_open(index) ?? return .None
+    defer { let _ = native.Apple.sql_close(conn) }
+    let stmt = note_prepare(conn,sql) ?? return .None
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    if !(note_step(stmt) ?? false) { return .None }
+    .Some(note_column(stmt,0) ?? return .None)
+}
+
+priv fn agent_rule(index: str,path: str) -> AgentRule needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let stmt = agent_query(conn,r#"
+        SELECT t.id,t.identity,t.reading,t.editing,r.reading IS NOT NULL,r.editing IS NOT NULL,policy
+        FROM agent_folders t LEFT JOIN agent_rules r ON t.id=r.id CROSS JOIN agent_state WHERE t.path=?"#,[path.clone()])?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    if !note_step(stmt)? { fail NoteError {} }
+    AgentRule { path: path.clone(),id: note_column(stmt,0)?,identity: note_column(stmt,1)?,
+        reading: note_column(stmt,2)? == "1",editing: std.num.parse_u64(note_column(stmt,3)?) ?? 0,
+        own_read: note_column(stmt,4)? == "1",own_edit: note_column(stmt,5)? == "1",policy: note_column(stmt,6)? }
+}
+
+priv fn agent_set(index: str,rule: AgentRule,choice: str) -> bool needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    let current = agent_rule(index,rule.path)?
+    if current.id != rule.id || current.identity != rule.identity || current.policy != rule.policy { return false }
+    let read = if rule.own_read { if rule.reading { "1" } else { "0" } } else { "" }
+    let edit = if rule.own_edit { "${rule.editing}" } else { "" }
+    match choice {
+        "read" => read = if rule.reading { "0" } else { "1" },
+        "only" => edit = "0",
+        "ask" => edit = "1",
+        "allow" => edit = "2",
+        "parent" => { read = ""; edit = "" },
+        _ => return false,
+    }
+    agent_exec(conn,"DELETE FROM agent_rules WHERE id=?",[rule.id.clone()])?
+    if !read.is_empty() || !edit.is_empty() {
+        agent_exec(conn,"INSERT INTO agent_rules VALUES(?,?,NULLIF(?,''),NULLIF(?,''))",
+            [rule.id.clone(),rule.identity.clone(),read,edit])?
+    }
+    note_exec(conn,"UPDATE agent_state SET policy=lower(hex(randomblob(16))); COMMIT")?
+    true
+}
+
+priv fn agent_enqueue(index: str,request: mcp.NoteRequest) -> bool needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    agent_exec(conn,r#"
+        INSERT INTO suggestions SELECT lower(hex(randomblob(16))),?1
+        WHERE (SELECT policy FROM agent_state)=?2 AND (SELECT count(*) FROM suggestions)<20
+        AND (SELECT coalesce(sum(length(CAST(request AS BLOB))),0) FROM suggestions)+length(CAST(?1 AS BLOB))<=16777216"#,
+        [std.json.encode(request),request.policy.clone()])?
+    native.Apple.sql_changes(conn) == 1
+}
+
+priv fn agent_next(index: str) -> Option<(str,mcp.NoteRequest)> needs { native.Apple } {
+    let conn = note_open(index) ?? return .None
+    defer { let _ = native.Apple.sql_close(conn) }
+    let stmt = note_prepare(conn,"SELECT id,request FROM suggestions ORDER BY rowid LIMIT 1") ?? return .None
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    if !(note_step(stmt) ?? false) { return .None }
+    .Some((note_column(stmt,0) ?? return .None,std.json.decode<mcp.NoteRequest>(note_column(stmt,1) ?? return .None) ?? return .None))
+}
+
+priv fn agent_stage(index: str,r: mcp.NoteRequest,id: str,path: str,body: str) -> bool needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let actor = if r.tool == "move_note" { " · Agent moved from ${r.path}" }
+        else if r.tool == "create_note" { " · Agent created" } else { " · Agent" }
+    note_exec(conn,"PRAGMA fullfsync=ON")?
+    agent_exec(conn,r#"
+        INSERT INTO agent_write SELECT ?,?,?,(SELECT coalesce(max(seq),0) FROM history),?
+        FROM agent_state WHERE policy=? AND NOT EXISTS(SELECT 1 FROM agent_write)"#,
+        [path.clone(),id.clone(),body.clone(),actor,r.policy.clone()])?
+    native.Apple.sql_changes(conn) == 1
+}
+
+priv fn agent_attribute(index: str,folder: NoteRoot) -> bool needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let pending = note_prepare(conn,"SELECT path,id,body FROM agent_write")?
+    defer { let _ = native.Apple.sql_finalize(pending) }
+    if !note_step(pending)? { return true }
+    let path = note_column(pending,0)?
+    let id = note_column(pending,1)?
+    let body = note_column(pending,2)?
+    if note_step(pending)? { fail NoteError {} }
+    let row = note_at(index,path) ?? return false
+    if (!id.is_empty() && id != row.id) || note_read(folder,path) != .Some(body.clone()) { return false }
+    if !id.is_empty() && note_intent(index,id) is .Some(intent) && intent.body == body && intent.path == path &&
+        !intent.stage.is_empty() && note_displaced(intent.stage) == .Some(intent.base.clone()) {
+        if !note_retire(index,intent) { fail NoteError {} }
+    }
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    agent_exec(conn,r#"
+        UPDATE history SET actor=(SELECT actor FROM agent_write)
+        WHERE seq=(SELECT min(h.seq) FROM history h,agent_write a WHERE h.id=? AND h.seq>a.seq AND h.body=a.body)"#,[row.id.clone()])?
+    if native.Apple.sql_changes(conn) == 0 {
+        agent_exec(conn,"INSERT INTO history(id,body,bytes,actor) SELECT ?,body,length(CAST(body AS BLOB)),actor FROM agent_write",[row.id.clone()])?
+    }
+    note_exec(conn,"DELETE FROM agent_write; COMMIT")?
+    true
+}
+
+priv fn agent_recover(db: native.Obj) needs { native.Apple } {
+    let index = note_database(db)
+    if agent_scalar(index,"SELECT path FROM agent_write").is_none() { return }
+    lock_index()
+    defer unlock_index()
+    let folder = note_local(db)
+    if note_root(folder.path) != .Some(folder.identity.clone()) { return }
+    let complete = agent_attribute(index,folder) ?? return
+    if complete { note_schedule_sweep(db) }
+    if !complete && node(db,"notes.scanning") == native.nil() && value(db,"notes.queued") == 0.0 {
+        let conn = note_open(index) ?? return
+        defer { let _ = native.Apple.sql_close(conn) }
+        note_exec(conn,"DELETE FROM agent_write") ?? return
+    }
+}
+
+priv fn agent_badge(db: native.Obj) needs { native.Apple } {
+    let count = agent_scalar(note_database(db),"SELECT count(*) FROM suggestions") ?? "0"
+    let button = node(db,"tree.review")
+    hidden(button,count == "0")
+    native.set(button,c"setTitle:",native.string("Review ($count)"))
+}

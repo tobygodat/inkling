@@ -1,0 +1,170 @@
+namespace app
+
+priv const AGENT_DENIED: str = "This path isn’t available to agents. Check reading access in Inkling Blood."
+priv const AGENT_STALE: str = "The note, folder or its permissions changed. Read again before trying another change."
+priv const AGENT_BUSY: str = "Inkling is editing or recovering this note. Wait for the writer to finish, then read again."
+priv const AGENT_FAILED: str = "Couldn’t confirm the change. Check the note and recovery status in Inkling Blood before retrying."
+
+priv fn agent_path(path: str) -> bool {
+    if path.is_empty() || path.len() >= 1024 || !std.text.lower(path).ends_with(".md") { return false }
+    let parts = std.text.split_views(path,"/")
+    if parts.len() > NOTE_DEPTH { return false }
+    for part in parts { if !note_component(part) { return false } }
+    for i in 0u64..path.len() { if path.byte(i) < 32 || path.byte(i) == 127 { return false } }
+    true
+}
+
+priv fn agent_parent(index: str,folder: NoteRoot,path: str) -> Option<AgentRule> needs { native.Apple } {
+    if !agent_path(path) { return .None }
+    let parent = if path.contains("/") { std.path.parent(path) ?? return .None } else { "" }
+    let rule = agent_rule(index,parent) ?? return .None
+    if !rule.reading { return .None }
+    if !parent.is_empty() {
+        let actual = note_stat(folder,parent)?
+        if !actual.folder || actual.identity != rule.identity { return .None }
+    }
+    .Some(rule)
+}
+
+priv fn agent_vacant(folder: NoteRoot,path: str) -> bool needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let slot = note_slot(folder,path) ?? return false
+        defer { let _ = native.Apple.note_close(slot.dir.fd) }
+        native.Apple.note_vacant(slot.dir.fd,std.ffi.CStr.from_str(slot.name) ?? return false)
+    }
+}
+
+priv fn agent_list(index: str,folder: NoteRoot,r: mcp.NoteRequest) -> mcp.NoteReply needs { native.Apple } fails { NoteError } {
+    let needle = books.narration.unicode.to_lowercase(r.query.trim())
+    if needle.len() > 4096 || needle.contains("\0") || r.after.len() > 1024 ||
+        (r.tool == "search_notes" && needle.is_empty()) { return agent_error("Supply a short search phrase.") }
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let stmt = agent_query(conn,r#"
+        SELECT n.path,n.identity,n.stamp,n.folder,f.editing FROM notes n
+        JOIN agent_folders f ON f.path=CASE WHEN n.folder THEN n.path ELSE n.parent END
+        WHERE f.reading=1 AND n.gone=0 AND n.path>?1
+        AND (?2='' OR instr(n.name,?2)>0 OR (n.pending=0 AND (instr(n.preview,?2)>0 OR
+            n.pk IN (SELECT rowid FROM note_fts WHERE note_fts MATCH ?3))))
+        ORDER BY n.path LIMIT 500"#,[r.after.clone(),needle.clone(),"\"${needle.replace("\"","\"\"")}\"*"])?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("policy",agent_scalar(index,"SELECT policy FROM agent_state") ?? fail NoteError {})
+    w.key("items")
+    w.begin_array()
+    let n = 0u64
+    while note_step(stmt)? {
+        let path = note_column(stmt,0)?
+        let file = note_stat(folder,path) ?? continue
+        if file.identity != note_column(stmt,1)? || file.folder != (note_column(stmt,3)? == "1") ||
+            (!file.folder && file.stamp != note_column(stmt,2)?) { continue }
+        w.begin_object()
+        w.field_str("path",path)
+        w.field_bool("folder",file.folder)
+        w.field_str("changes",agent_title(std.num.parse_u64(note_column(stmt,4)?) ?? 0))
+        w.end_object()
+        n += 1
+        if n == 100 { break }
+    }
+    w.end_array()
+    w.end_object()
+    mcp.NoteReply { text: w.finish() }
+}
+
+priv fn agent_version(row: NoteRow) -> str {
+    "${row.id}:${row.file.stamp}"
+}
+
+priv fn agent_current(index: str,folder: NoteRoot,path: str) -> Option<(NoteRow,str)> needs { native.Apple } {
+    let row = note_at(index,path)?
+    if row.file.folder || note_stat(folder,path) != .Some(row.file.clone()) { return .None }
+    let body = note_read(folder,path)?
+    if note_stat(folder,path) != .Some(row.file.clone()) { return .None }
+    .Some((row,body))
+}
+
+priv fn agent_handle(root: native.Obj,r: mcp.NoteRequest,approved: bool) -> mcp.NoteReply needs { native.Apple,Library } {
+    let db = store(root)
+    if !note_enabled(db) || value(db,"notes.writable") != 1.0 || value(db,"notes.ready") != 1.0 {
+        return agent_error("The writing folder isn’t ready. Open it in Inkling Blood.")
+    }
+    let index = note_database(db)
+    let folder = note_local(db)
+    if note_root(folder.path) != .Some(folder.identity.clone()) { return agent_error(AGENT_DENIED) }
+    if r.tool == "list_notes" || r.tool == "search_notes" {
+        return agent_list(index,folder,r) ?? agent_error("Couldn’t search this folder.")
+    }
+    lock_index()
+    defer unlock_index()
+    let rule = agent_parent(index,folder,r.path) ?? return agent_error(AGENT_DENIED)
+    if r.tool == "read_note" {
+        let (row,body) = agent_current(index,folder,r.path) ?? return agent_error(AGENT_DENIED)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("body",body)
+        w.field_str("version",agent_version(row))
+        w.field_str("policy",rule.policy)
+        w.field_str("changes",agent_title(rule.editing))
+        w.end_object()
+        return mcp.NoteReply { text: w.finish() }
+    }
+    let moving = r.tool == "move_note"
+    let creating = r.tool == "create_note"
+    if !moving && !creating && r.tool != "edit_note" { return agent_error("Unsupported note operation.") }
+    let mode = rule.editing
+    if moving {
+        let target = agent_parent(index,folder,r.destination) ?? return agent_error(AGENT_DENIED)
+        mode = std.num.min(mode,target.editing)
+    }
+    if mode == 0 { return agent_error("Only me: agents can’t change notes in this folder.") }
+    if rule.policy != r.policy { return agent_error(AGENT_STALE) }
+    if r.body.len() > NOTE_LIMIT { return agent_error("Notes must be at most 8 MiB.") }
+    let dest = if moving { r.destination.clone() } else { r.path.clone() }
+    if (moving || creating) && (note_at(index,dest).is_some() || !agent_vacant(folder,dest)) {
+        return agent_error("Choose an unused .md path.")
+    }
+    let existing: Option<NoteRow> = .None
+    let body = r.body.clone()
+    let base = ""
+    let id = ""
+    if !creating {
+        let (row,old) = agent_current(index,folder,r.path) ?? return agent_error(AGENT_STALE)
+        if agent_version(row) != r.version { return agent_error(AGENT_STALE) }
+        if !moving && old == body { return agent_error("The note already has this text.") }
+        id = row.id.clone()
+        if note_intent(index,id).is_some() || note_intent(index,"move:$id").is_some() { return agent_error(AGENT_BUSY) }
+        if native.text(node(node(db,"writer.item"),"note")) == id &&
+            (value(db,"writer.dirty") != 0.0 || value(db,"writer.saving") != 0.0 ||
+            composing(node(db,"writer.editor")) || value(db,"review.active") != 0.0 ||
+            node(db,"ask.token") != native.nil() || node(db,"notes.preview") != native.nil() ||
+            writer_body(db) != .Some(old.clone())) { return agent_error(AGENT_BUSY) }
+        if moving { body = old.clone() }
+        base = old
+        existing = .Some(row)
+    }
+    if mode == 1 && !approved {
+        if !(agent_enqueue(index,r) ?? false) { return agent_error("Couldn’t queue a suggestion. Review pending changes in Inkling Blood.") }
+        agent_badge(db)
+        return mcp.NoteReply { text: "Suggested. Nothing changed on disk. Waiting for review in Inkling Blood." }
+    }
+    if moving && !note_preserve(index,id,base) { return agent_error(AGENT_FAILED) }
+    if !(agent_stage(index,r,id,dest,body) ?? false) { return agent_error(AGENT_STALE) }
+    let saved = if creating {
+        note_create(folder,dest,false,body)
+    } else {
+        let row = existing ?? return agent_error(AGENT_FAILED)
+        if moving { note_move_saved(index,folder,id,row.file,dest) }
+        else { note_exchange(index,folder,id,row.file,DraftChange { id: "note:$id",base,body: body.clone() }) == .Saved }
+    }
+    note_schedule_sweep(db)
+    if creating || moving || !saved { note_schedule(root,true) }
+    if !saved { return agent_error(AGENT_FAILED) }
+    if creating && note_stat(folder,dest) is .Some(file) { let _ = note_add(index,file) }
+    if !(agent_attribute(index,folder) ?? false) { return agent_error(AGENT_FAILED) }
+    if !creating && native.text(node(node(db,"writer.item"),"note")) == id {
+        writer_bump_epoch(db)
+        note_refresh(root)
+    }
+    mcp.NoteReply { text: "Saved." }
+}

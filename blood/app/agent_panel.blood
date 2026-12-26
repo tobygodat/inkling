@@ -1,0 +1,128 @@
+namespace app
+
+priv fn agent_badges(db: native.Obj,index: str) needs { native.Apple } {
+    forget(db,"agent.badges")
+    if value(db,"agent.panelOpen") != 1.0 { return }
+    let conn = note_open(index) ?? return
+    defer { let _ = native.Apple.sql_close(conn) }
+    let stmt = note_prepare(conn,"SELECT id,reading,editing FROM agent_folders") ?? return
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    let badges = native.make(c"NSMutableDictionary")
+    while note_step(stmt) ?? false {
+        let key = note_column(stmt,0) ?? return
+        let read = note_column(stmt,1) ?? return
+        let mode = note_column(stmt,2) ?? return
+        let label = if read == "0" { "Private" } else if mode == "0" { "Read only" }
+            else if mode == "1" { "Ask me first" } else { "Agents can edit" }
+        native.put(badges,key,native.string(label))
+    }
+    native.put(db,"agent.badges",badges)
+}
+
+priv fn agent_mount(db: native.Obj,parent: native.Obj) needs { native.Apple } {
+    tree_button(db,parent,"tree.agents","Agents")
+    tree_button(db,parent,"tree.review","Review")
+    let panel = box(db,parent,"agent.panel")
+    let title = label(db,panel,"agent.title","")
+    native.set(title,c"setLineBreakMode:",native.num(5))
+    native.set(title,c"setUsesSingleLineMode:",native.num(1))
+    let _ = label(db,panel,"agent.source","")
+    let _ = label(db,panel,"agent.change","Changes")
+    let detail = label(db,panel,"agent.detail","These settings apply through Inkling’s MCP. Agents with direct file access can bypass them.")
+    wrapping(detail)
+    for (key,title) in [("read","Allow reading"),("only","Only me"),("ask","Ask me first"),("allow","Agents can edit"),
+        ("parent","Use parent"),("copy","Copy MCP config"),("done","Done")] {
+        tree_button(db,panel,"agent.$key",title)
+    }
+    native.set(node(db,"agent.copy"),c"setToolTip:",native.string("Paste the JSON into your agent’s MCP settings. Keep Inkling Blood open."))
+    hidden(panel,true)
+}
+
+priv fn agent_selection(db: native.Obj) -> str needs { native.Apple } {
+    let item = tree_selection(node(db,"tree.outline"))
+    let path = native.text(node(item,"path"))
+    if node(item,"folder") != native.nil() || !path.contains("/") { return if node(item,"folder") != native.nil() { path } else { "" } }
+    std.path.parent(path) ?? ""
+}
+
+priv fn agent_panel(db: native.Obj,p: native.Palette) needs { native.Apple } {
+    let panel = node(db,"agent.panel")
+    let open = value(db,"agent.panelOpen") == 1.0
+    hidden(panel,!open)
+    if !open { return }
+    let r = bounds(native.get(panel,c"superview"))
+    let w = r.w-28.0
+    place(panel,14.0,r.h-203.0,w,202.0)
+    native.fill(panel,p.ground,0.0)
+    let path = agent_selection(db)
+    let title = if path.is_empty() { native.text(node(db,"notes.name")) } else { path.clone() }
+    let name = node(db,"agent.title")
+    text(name,native.string(title))
+    native.set(name,c"setToolTip:",native.string(title))
+    style(name,"Inter-SemiBold",14.0,p.ink)
+    place(name,0.0,3.0,w-90.0,21.0)
+    place(node(db,"agent.parent"),w-88.0,0.0,88.0,26.0)
+    hidden(node(db,"agent.parent"),path.is_empty())
+    place(node(db,"agent.read"),0.0,28.0,131.0,26.0)
+    place(node(db,"agent.source"),139.0,32.0,w-139.0,18.0)
+    place(node(db,"agent.change"),0.0,59.0,w,18.0)
+    place(node(db,"agent.only"),0.0,78.0,78.0,27.0)
+    place(node(db,"agent.ask"),80.0,78.0,101.0,27.0)
+    place(node(db,"agent.allow"),183.0,78.0,120.0,27.0)
+    place(node(db,"agent.detail"),0.0,109.0,w,49.0)
+    place(node(db,"agent.copy"),0.0,164.0,141.0,28.0)
+    place(node(db,"agent.done"),w-60.0,164.0,60.0,28.0)
+    for key in ["source","detail","change"] { style(node(db,"agent.$key"),"Inter-Regular",12.0,p.muted) }
+    for key in ["parent","done","copy"] { tint(node(db,"agent.$key"),p,key == "done") }
+    tree_enable(db,"agent.copy",node(db,"agent.link") != native.nil())
+    let current = try agent_rule(note_database(db),path)
+    for key in ["parent","read","only","ask","allow"] { tree_enable(db,"agent.$key",current is .Ok(_)) }
+    let .Ok(rule) = current else { text(node(db,"agent.source"),native.string("Folder unavailable")); return }
+    let source = if path.is_empty() { "Whole folder" } else if !rule.own_read && !rule.own_edit { "From parent" }
+        else if rule.own_edit && rule.own_read { "Custom" } else if rule.own_edit { "Reading from parent" } else { "Changes from parent" }
+    text(node(db,"agent.source"),native.string(source))
+    text(node(db,"agent.change"),native.string(if rule.reading { "Changes" } else { "Changes require reading access" }))
+    tree_enable(db,"agent.parent",rule.own_read || rule.own_edit)
+    let read = node(db,"agent.read")
+    native.set(read,c"setTitle:",native.string(if rule.reading { "✓ Allow reading" } else { "Allow reading" }))
+    tint(read,p,rule.reading)
+    for (key,n) in [("only",0u64),("ask",1),("allow",2)] {
+        let button = node(db,"agent.$key")
+        tint(button,p,rule.editing == n)
+        native.identify(button,"agent.$key",if rule.editing == n { "${agent_title(n)}, selected" } else { agent_title(n) })
+    }
+}
+
+priv fn agent_toggle(root: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    save(db,"agent.panelOpen",1.0-value(db,"agent.panelOpen"))
+    native.set(node(db,"agent.copy"),c"setTitle:",native.string("Copy MCP config"))
+    note_tree_reload(root)
+    refresh(root,false)
+}
+
+priv fn agent_action(root: native.Obj,sender: native.Obj) -> bool needs { native.Apple,Library } {
+    let db = store(root)
+    if !note_browsing(db) || !note_enabled(db) || node(db,"tree.mode") != native.nil() { return false }
+    if sender == node(db,"tree.agents") || sender == node(db,"agent.done") { agent_toggle(root); return true }
+    if sender == node(db,"tree.review") { agent_review(root); return true }
+    if value(db,"agent.panelOpen") == 0.0 { return false }
+    if sender == node(db,"agent.copy") {
+        if node(db,"agent.link") == native.nil() { return true }
+        mac_copy(agent_config(db))
+        native.set(sender,c"setTitle:",native.string("Copied"))
+        return true
+    }
+    for key in ["read","only","ask","allow","parent"] {
+        if sender != node(db,"agent.$key") { continue }
+        let index = note_database(db)
+        let path = agent_selection(db)
+        let rule = agent_rule(index,path) ?? return true
+        if (!path.is_empty() && (note_stat(note_local(db),path) ?? return true).identity != rule.identity) ||
+            !(agent_set(index,rule,key) ?? false) { issue(db,"Couldn’t save these settings. Check the folder and try again.") }
+        native.set(node(db,"agent.copy"),c"setTitle:",native.string("Copy MCP config"))
+        note_tree_reload(root)
+        return true
+    }
+    false
+}
