@@ -1,6 +1,7 @@
 # Share links with Inkling Blood
 
 For the separate, reversible Mac upgrade, see [Try Blood in place of Inkling](TRIAL.md).
+For the simulator rehearsal and backup checks, see [Plan an iPhone upgrade and return](iphone/README.md).
 
 The default iPhone download uses a wildcard profile. It cannot share a queue with an extension.
 CI also builds `blood-phone-share`, which requires two explicit development profiles.
