@@ -311,9 +311,13 @@ class Trial:
             elif name in live:
                 dst.rename(src)
         stopped()
-        run("defaults", "import", self.domain, prefs)
-        require(stores(self.support) == saved and preferences(self.domain) == plistlib.loads(prefs.read_bytes()),
-                "Restore incomplete. Keep both backups and retry back --restore before opening Inkling.")
+        old = plistlib.loads(prefs.read_bytes())
+        if preferences(self.domain):
+            run("defaults", "delete", self.domain)
+        if old:
+            run("defaults", "import", self.domain, prefs)
+        require(stores(self.support) == saved, "Restored files differ. Keep backups and retry back --restore.")
+        require(preferences(self.domain) == old, "Restored preferences differ. Keep backups and retry back --restore.")
 
     def back(self, restore):
         stopped()

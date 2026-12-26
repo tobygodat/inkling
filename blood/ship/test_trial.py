@@ -73,13 +73,14 @@ class Inventory(unittest.TestCase):
                 trial.updater(home)
 
 
-@unittest.skipUnless(sys.platform == "darwin" and os.getenv("INKLING_TRIAL_TEST") == "1", "hosted Mac rehearsal")
+@unittest.skipUnless(sys.platform == "darwin" and os.getenv("INKLING_TRIAL_TEST"), "run with ship/rehearse.sh")
 class MacTrial(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
-        cls.cache = Path(tmp.name)
+        cls.swift = Path(os.environ["INKLING_TRIAL_TEST"])
+        cls.cache = Path(tmp.name) / "Application Support"
         trial.build(cls.cache, "-")
         cls.driver = cls.cache / "edit"
         subprocess.run(["blood", "build", "migratedata.main", "-o", cls.driver], check=True, cwd=trial.BLOOD)
@@ -92,15 +93,8 @@ class MacTrial(unittest.TestCase):
         self.t = trial.Trial(self.home, self.home / "Applications", "-", domain)
         self.addCleanup(subprocess.run, ["defaults", "delete", domain], capture_output=True)
         trial.run("defaults", "write", domain, "appearance", "light")
-        mac = self.t.app / "Contents/MacOS"
-        mac.mkdir(parents=True)
-        (mac.parent / "Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleIdentifier": trial.BUNDLE, "CFBundleExecutable": "Inkling", "CFBundleName": "Inkling",
-            "CFBundleVersion": "1", "CFBundlePackageType": "APPL",
-        }))
-        trial.run("xcrun", "clang", "-x", "c", "-", "-o", mac / "Inkling",
-                  input=b'#include <unistd.h>\nint main(void) {sleep(30);}\n')
-        trial.run("codesign", "-f", "-s", "-", self.t.app)
+        self.t.app.parent.mkdir()
+        trial.run("ditto", self.swift / "Inkling.app", self.t.app)
         self.original = trial.inventory(self.t.app)
         self.library = self.t.support / "Inkling"
         (self.library / "documents").mkdir(parents=True)
@@ -109,7 +103,10 @@ class MacTrial(unittest.TestCase):
         (self.library / ".hidden").write_bytes(b"preserve")
         (self.library / "settings.json").write_text('{"provider":"Claude"}')
         (self.library / "library").mkdir()
-        (self.library / "library/library.json").write_text('{"books":[]}')
+        self.books = {"demo": {"id": "demo", "title": "A book", "format": "Article", "added": 123}}
+        (self.library / "library/library.json").write_text(json.dumps({"books": list(self.books.values())}))
+        (self.library / "library/books").mkdir()
+        (self.library / "library/books/demo.json").write_text(json.dumps(dict(self.books["demo"], chapters=[])))
         self.beta = self.t.support / "Inkling Blood"
         self.beta.mkdir()
         (self.beta / "draft.md").write_text("A different draft")
@@ -157,8 +154,9 @@ class MacTrial(unittest.TestCase):
         changed = self.edit()
         entry = json.loads((self.t.active / "mcp.json").read_text())
         self.assertEqual(entry["env"]["INKLING_DATA_DIR"], str(self.library))
-        trial.verify_mcp(entry["command"], self.library, {}, {"documents/demo.md": ""})
+        trial.verify_mcp(entry["command"], self.library, self.books, {"documents/demo.md": ""})
         self.t.back(False)
+        trial.verify_mcp(self.swift / "inkling-mcp", self.library, self.books, {"documents/demo.md": ""})
         self.intact(changed)
         self.assertEqual(trial.preferences(self.t.domain)["appearance"], "dark")
 
@@ -236,7 +234,10 @@ class MacTrial(unittest.TestCase):
         self.assertIn(changed, [trial.stores(p) for p in self.t.support.glob("Inkling Trial Archive */recovery-*/after")])
 
     def test_running_app(self):
-        with subprocess.Popen([self.t.app / "Contents/MacOS/Inkling"]) as process:
+        sleeper = self.home / "Inkling"
+        trial.run("xcrun", "clang", "-x", "c", "-", "-o", sleeper,
+                  input=b'#include <unistd.h>\nint main(void) {sleep(30);}\n')
+        with subprocess.Popen([sleeper]) as process:
             try:
                 with self.assertRaisesRegex(ValueError, "Quit both"):
                     self.t.switch()
