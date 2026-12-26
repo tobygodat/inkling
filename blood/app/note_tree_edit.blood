@@ -1,0 +1,282 @@
+namespace app
+
+priv const TREE_TYPE: str = "com.tobygodat.inkling.note-id"
+
+priv fn tree_writable(db: native.Obj) -> bool needs { native.Apple } {
+    value(db,"notes.writable") == 1.0 && !native.text(node(db,"notes.db")).is_empty()
+}
+
+priv fn tree_edit_mount(db: native.Obj,parent: native.Obj,outline: native.Obj) needs { native.Apple } {
+    let types = native.send(native.Apple.cls(c"NSArray"),c"arrayWithObject:",native.string(TREE_TYPE))
+    native.set(outline,c"registerForDraggedTypes:",types)
+    let _ = native.msg_two(outline,native.Apple.sel(c"setDraggingSourceOperationMask:forLocal:"),native.num(16),native.num(1))
+    let _ = native.msg_two(outline,native.Apple.sel(c"setDraggingSourceOperationMask:forLocal:"),native.nil(),native.nil())
+    let bar = box(db,parent,"tree.bar")
+    for (key,name) in [("new","New note"),("folder","New folder"),("rename","Rename"),("move","Move"),("trash","Trash")] {
+        tree_button(db,bar,"tree.$key",name)
+    }
+    native.set(node(db,"tree.move"),c"setToolTip:",native.string("Move to a folder (⇧⌘M)"))
+    let form = box(db,parent,"tree.form")
+    for key in ["tree.title","tree.hint"] {
+        let field = label(db,form,key,"")
+        native.set(field,c"setLineBreakMode:",native.num(5))
+        native.set(field,c"setUsesSingleLineMode:",native.num(1))
+    }
+    let name = native.make(c"NSTextField")
+    native.identify(name,"tree.name","Filename")
+    native.set(name,c"setDelegate:",outline)
+    native.set(name,c"setUsesSingleLineMode:",native.num(1))
+    native.set(name,c"setFont:",native.font("Inter-Regular",13.0))
+    native.add(form,name)
+    native.put(db,"tree.name",name)
+    tree_button(db,form,"tree.cancel","Cancel")
+    tree_button(db,form,"tree.confirm","Create")
+}
+
+priv fn tree_edit_layout(db: native.Obj,parent: native.Obj,p: native.Palette) needs { native.Apple } {
+    let r = bounds(parent)
+    place(node(db,"tree.bar"),8.0,r.h-84.0,r.w-16.0,27.0)
+    let start = 0.0
+    for (key,w) in [("new",68.0f64),("folder",77.0),("rename",67.0),("move",53.0),("trash",53.0)] {
+        let b = node(db,"tree.$key")
+        tint(b,p,false)
+        place(b,start,0.0,w,26.0)
+        start += w
+    }
+    let width = r.w-28.0
+    place(node(db,"tree.form"),14.0,r.h-82.0,width,76.0)
+    style(node(db,"tree.title"),"Inter-Medium",12.5,p.ink)
+    style(node(db,"tree.hint"),"Inter-Regular",11.5,p.muted)
+    place(node(db,"tree.title"),0.0,0.0,width,18.0)
+    place(node(db,"tree.hint"),0.0,20.0,width,18.0)
+    place(node(db,"tree.name"),0.0,44.0,width-155.0,24.0)
+    tint(node(db,"tree.cancel"),p,false)
+    tint(node(db,"tree.confirm"),p,true)
+    place(node(db,"tree.cancel"),width-151.0,42.0,60.0,28.0)
+    place(node(db,"tree.confirm"),width-88.0,42.0,88.0,28.0)
+    tree_edit_show(db)
+}
+
+priv fn tree_edit_show(db: native.Obj) needs { native.Apple } {
+    let editing = node(db,"tree.mode") != native.nil()
+    let writable = tree_writable(db)
+    hidden(node(db,"tree.bar"),!writable || editing)
+    hidden(node(db,"tree.form"),!editing)
+    for key in ["tree.status","tree.open","tree.local"] { hidden(node(db,key),editing) }
+    for key in ["tree.drafts","tree.choose"] { tree_enable(db,key,!editing) }
+    let scroll = node(db,"tree.scroll")
+    let r = bounds(native.get(scroll,c"superview"))
+    place(scroll,8.0,64.0,r.w-16.0,r.h-if writable { 150.0 } else { 120.0 })
+}
+
+priv fn tree_real_item(item: native.Obj) -> bool needs { native.Apple } {
+    let id = native.text(node(item,"id"))
+    !id.is_empty() && id != "recent"
+}
+
+priv fn tree_move_allowed(source: str,destination: str) -> bool {
+    !source.is_empty() && source != destination && (std.path.parent(source) ?? "") != destination && !destination.starts_with("$source/")
+}
+
+test "tree moves reject cycles and no-ops, not sibling paths with the same prefix" {
+    assert !tree_move_allowed("Essays","Essays")
+    assert !tree_move_allowed("Essays","Essays/Working")
+    assert !tree_move_allowed("Essays/A.md","Essays")
+    assert !tree_move_allowed("A.md","")
+    assert tree_move_allowed("Essays","Essays 2")
+    assert tree_move_allowed("Essays/A.md","")
+}
+
+priv fn tree_destination(source: native.Obj,target: native.Obj) -> bool needs { native.Apple } {
+    node(target,"folder") != native.nil() && native.text(node(target,"id")) != "recent" &&
+        tree_move_allowed(native.text(node(source,"path")),native.text(node(target,"path")))
+}
+
+priv fn tree_prompt(db: native.Obj,title: str,hint: str) needs { native.Apple } {
+    text(node(db,"tree.title"),native.string(title))
+    native.set(node(db,"tree.title"),c"setToolTip:",native.string(title))
+    text(node(db,"tree.hint"),native.string(hint))
+}
+
+priv fn tree_edit_selection(db: native.Obj,item: native.Obj) needs { native.Apple } {
+    let can_edit = tree_real_item(item)
+    for key in ["tree.rename","tree.move","tree.trash"] { tree_enable(db,key,can_edit) }
+    if native.text(node(db,"tree.mode")) != "move" { return }
+    let source = node(db,"tree.source")
+    let name = native.text(node(source,"path"))
+    let valid = tree_destination(source,item)
+    let dest = if native.text(node(item,"id")).is_empty() { native.text(node(db,"notes.name")) } else { native.text(node(item,"path")) }
+    let title = if valid { "Move “$name” to “$dest”?" } else { "Choose a folder for “$name”" }
+    tree_prompt(db,title,"Relative links may break. Inkling won’t update them.")
+    tree_enable(db,"tree.confirm",valid)
+}
+
+priv fn tree_reset_edit(db: native.Obj) needs { native.Apple } {
+    for key in ["tree.mode","tree.source","tree.drag"] { forget(db,key) }
+}
+
+priv fn tree_cancel(db: native.Obj) needs { native.Apple } {
+    tree_reset_edit(db)
+    tree_edit_show(db)
+    let outline = node(db,"tree.outline")
+    native.set(native.get(outline,c"window"),c"makeFirstResponder:",outline)
+}
+
+priv fn tree_parent(db: native.Obj,item: native.Obj) -> Option<native.Obj> needs { native.Apple } {
+    if item == native.nil() || native.text(node(item,"id")) == "recent" { return .Some(native.nil()) }
+    if node(item,"folder") != native.nil() { return .Some(item) }
+    let path = std.path.parent(native.text(node(item,"path"))) ?? ""
+    if path.is_empty() { return .Some(native.nil()) }
+    let folder = node(node(db,"tree.items"),native.text(node(item,"parent")))
+    if native.text(node(folder,"path")) == path { return .Some(folder) }
+    let rows = note_rows(native.text(node(db,"notes.db")),std.path.parent(path) ?? "","")
+    for row in rows {
+        if row.file.folder && row.file.path == path {
+            let target = native.make(c"NSMutableDictionary")
+            native.put(target,"id",native.string(row.id))
+            native.put(target,"path",native.string(path))
+            save(target,"folder",1.0)
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+priv fn tree_begin(db: native.Obj,action: str,item: native.Obj) needs { native.Apple } {
+    if !tree_writable(db) || node(db,"tree.mode") != native.nil() { return }
+    let create = action == "new" || action == "folder"
+    if !create && !tree_real_item(item) { return }
+    let source = item
+    if create {
+        let .Some(parent) = tree_parent(db,item) else { note_tree_reload(tree_root(node(db,"tree.outline"))); return }
+        source = parent
+    }
+    if source != native.nil() { native.put(db,"tree.source",source) }
+    native.put(db,"tree.mode",native.string(action))
+    let path = native.text(node(source,"path"))
+    let folder = node(source,"folder") != native.nil()
+    let name = node(db,"tree.name")
+    let typing = create || action == "rename"
+    hidden(name,!typing)
+    text(name,native.string(if action == "rename" { std.path.file_name(path) ?? path } else { "" }))
+    let confirm = if create { "Create" } else if action == "rename" { "Rename" } else if action == "move" { "Move here" } else { "Trash" }
+    native.set(node(db,"tree.confirm"),c"setTitle:",native.string(confirm))
+    native.identify(node(db,"tree.confirm"),"tree.confirm",confirm)
+    tree_enable(db,"tree.confirm",true)
+    if create {
+        let dest = if path.is_empty() { native.text(node(db,"notes.name")) } else { path.clone() }
+        let kind = if action == "new" { "New note" } else { "New folder" }
+        tree_prompt(db,"$kind in “$dest”",if action == "new" { "Inkling adds .md to the filename." } else { "Enter a folder name." })
+    } else if action == "rename" {
+        tree_prompt(db,"Rename “$path”","Relative links may break. Inkling won’t update them.")
+    } else if action == "trash" {
+        if folder && !note_rows(native.text(node(db,"notes.db")),path,"").is_empty() {
+            tree_prompt(db,"“$path” isn’t empty.","Only empty folders can go to the Trash.")
+            tree_enable(db,"tree.confirm",false)
+        } else {
+            tree_prompt(db,"Move “$path” to the Trash?",if folder { "Only empty folders can go to the Trash." } else { "Links to this note will stop working." })
+        }
+    }
+    let outline = node(db,"tree.outline")
+    tree_edit_selection(db,tree_selection(outline))
+    tree_edit_show(db)
+    native.set(native.get(outline,c"window"),c"makeFirstResponder:",if typing { name } else { outline })
+}
+
+priv fn tree_current(path: str,item: native.Obj) -> bool needs { native.Apple } {
+    let id = native.text(node(item,"id"))
+    if id.is_empty() { return true }
+    let .Some(row) = note_lookup(path,id) else { return false }
+    row.file.path == native.text(node(item,"path")) && row.file.folder == (node(item,"folder") != native.nil())
+}
+
+priv fn tree_commit(root: native.Obj) needs { native.Apple, Library, Events, std.sys.Fs } {
+    let db = store(root)
+    if !tree_writable(db) || !native.yes(node(db,"tree.confirm"),c"isEnabled") { return }
+    let action = native.text(node(db,"tree.mode"))
+    if action.is_empty() { return }
+    let source = node(db,"tree.source")
+    let id = native.text(node(source,"id"))
+    let path = native.text(node(db,"notes.db"))
+    let arg = ""
+    let dest = native.nil()
+    if action == "move" {
+        dest = tree_selection(node(db,"tree.outline"))
+        if !tree_destination(source,dest) { return }
+        arg = native.text(node(dest,"id"))
+    } else if action != "trash" {
+        arg = native.text(native.get(node(db,"tree.name"),c"stringValue"))
+        if arg.trim().is_empty() || arg.contains("/") {
+            text(node(db,"tree.hint"),native.string("Enter one name without a slash."))
+            return
+        }
+        if (action == "new" || (action == "rename" && node(source,"folder") == native.nil())) && !arg.lower().ends_with(".md") { arg.push(".md") }
+    }
+    if !tree_current(path,source) || !tree_current(path,dest) {
+        tree_prompt(db,"The folder changed.","Cancel and select the item again.")
+        tree_enable(db,"tree.confirm",false)
+        return
+    }
+    if action == "trash" && node(source,"folder") != native.nil() && !note_rows(path,native.text(node(source,"path")),"").is_empty() {
+        tree_prompt(db,"The folder isn’t empty.","Only empty folders can go to the Trash.")
+        tree_enable(db,"tree.confirm",false)
+        return
+    }
+    if action == "move" || action == "new" || action == "folder" {
+        native.set(node(db,"tree.expanded"),c"addObject:",native.string(if action == "move" { arg } else { id }))
+    }
+    tree_cancel(db)
+    note_command(root,action,id,arg)
+}
+
+@c_fn("ink_tree_command")
+pub fn tree_command(move outline: native.Obj,move cmd: native.Obj,move field: native.Obj,move editor: native.Obj,move action: native.Obj) -> bool {
+    provide { Services, native.Apple, Events } {
+        if native.yes(editor,c"hasMarkedText") { return false }
+        if action == native.Apple.sel(c"cancelOperation:") { tree_cancel(store(tree_root(outline))); return true }
+        if action == native.Apple.sel(c"insertNewline:") { tree_commit(tree_root(outline)); return true }
+        false
+    }
+}
+
+@c_fn("ink_tree_drag")
+pub fn tree_drag(move receiver: native.Obj,move cmd: native.Obj,move outline: native.Obj,move item: native.Obj) -> native.Obj {
+    provide { native.Apple } {
+        let db = store(tree_root(outline))
+        if !tree_writable(db) || !tree_real_item(item) || node(db,"tree.mode") != native.nil() { return native.nil() }
+        let board = native.make(c"NSPasteboardItem")
+        let _ = native.msg_two(board,native.Apple.sel(c"setString:forType:"),node(item,"id"),native.string(TREE_TYPE))
+        native.put(db,"tree.drag",item)
+        board
+    }
+}
+
+priv fn tree_drop_allowed(outline: native.Obj,info: native.Obj,target: native.Obj) -> bool needs { native.Apple } {
+    let db = store(tree_root(outline))
+    if !tree_writable(db) || node(db,"tree.mode") != native.nil() || native.get(info,c"draggingSource") != outline { return false }
+    let source = node(db,"tree.drag")
+    let id = native.send(native.get(info,c"draggingPasteboard"),c"stringForType:",native.string(TREE_TYPE))
+    tree_destination(source,target) && native.yes_to(id,c"isEqualToString:",node(source,"id"))
+}
+
+@c_fn("ink_tree_drop")
+pub fn tree_drop(move receiver: native.Obj,move cmd: native.Obj,move outline: native.Obj,move info: native.Obj,move item: native.Obj,index: u64) -> u64 {
+    provide { native.Apple } {
+        if !tree_drop_allowed(outline,info,item) { return 0 }
+        let _ = native.msg_two(outline,native.Apple.sel(c"setDropItem:dropChildIndex:"),item,native.num(0xffffffffffffffff))
+        16
+    }
+}
+
+@c_fn("ink_tree_accept")
+pub fn tree_accept(move receiver: native.Obj,move cmd: native.Obj,move outline: native.Obj,move info: native.Obj,move item: native.Obj,index: u64) -> bool {
+    provide { native.Apple } {
+        if !tree_drop_allowed(outline,info,item) { return false }
+        let row = native.send(outline,c"rowForItem:",item)
+        if row.bits() >= native.get(outline,c"numberOfRows").bits() { return false }
+        let db = store(tree_root(outline))
+        tree_select(outline,row)
+        tree_begin(db,"move",node(db,"tree.drag"))
+        true
+    }
+}

@@ -80,9 +80,9 @@ X
     sim_entitlements=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker "$out/Inkling.entitlements")
   fi
   blood build scene --emit staticlib --target "$target" -o "$out/phone.a"
-  xcrun --sdk "$sdk" clang -target "$triple" ${sim_entitlements[@]+"${sim_entitlements[@]}"} -fblocks native/phone/main.c native/image_info.c speech/ort.c "$out/phone.a" "speech/.ort/$1/libonnxruntime.a" \
+  xcrun --sdk "$sdk" clang -target "$triple" ${sim_entitlements[@]+"${sim_entitlements[@]}"} -fblocks native/phone/main.c native/image_info.c app/note_stream.c app/note_disk.c speech/ort.c "$out/phone.a" "speech/.ort/$1/libonnxruntime.a" \
     -framework PhotosUI -framework UniformTypeIdentifiers -framework AuthenticationServices -framework Foundation -framework UIKit -framework QuartzCore -framework CoreText -framework CoreGraphics \
-    -framework ImageIO -framework Security -framework CoreML -lobjc -lc++ -o "$bin/Inkling"
+    -framework ImageIO -framework Security -framework CoreML -lobjc -lsqlite3 -lc++ -o "$bin/Inkling"
   # The extension needs an App Group, which only Apple's website can make. INKLING_SHARE=NO leaves it
   # out of a build whose bundle ID has none.
   rm -rf "$app/PlugIns"

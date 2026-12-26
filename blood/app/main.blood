@@ -80,6 +80,8 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
         if cmd == native.Apple.sel(c"writerEdit:") { writer_edited(root,native.get(sender,c"object")); return }
         if cmd == native.Apple.sel(c"writerCount:") { writer_count(root); return }
         if cmd == native.Apple.sel(c"writerSave:") { writer_save(root); return }
+        if cmd == native.Apple.sel(c"notesChanged:") { note_changed(root,sender); return }
+        if cmd == native.Apple.sel(c"notesSweep:") { note_sweep_now(root,sender); return }
         if cmd == native.Apple.sel(c"writerFlush:") {
             if sender == root && native.phone() && native.snapshots() { phone_exits(root); return }
             let _ = writer_flush(store(root))
@@ -190,6 +192,18 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
     // A tap on the list puts an open row away before it opens anything.
     if tag>=1000 && native.phone() && node(db,"profile.reveal")!=native.nil() { close_reveal(db,true); return }
     if !native.phone() {
+        if tag == 960 && note_enabled(db) {
+            if value(db,"tab") != 2.0 { switch_tab(root,3); refresh(root,false) }
+            note_command(root,"browse","","")
+            return
+        }
+        if tag >= 961 && tag <= 968 && note_enabled(db) { note_tool(root,tag); return }
+        if note_browsing(db) && (tag>=1000 || (tag>=10 && tag<=12) || tag==404 || tag==405) { return }
+        if tag==400 && value(db,"notes.show")==1.0 {
+            if !writer_leave(db) { return }
+            forget(db,"notes.item")
+            save(db,"notes.show",0.0)
+        }
         reader_settle(root,tag>=1000)
         if reader_mac_dispatch(root,tag) { return }
     }
@@ -274,6 +288,8 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     if cls == native.nil() {
         cls = native.subclass(if native.phone() { c"UIView" } else { c"NSView" }, c"InkShell")
         if cls != native.nil() {
+            if !native.phone() && !native.method(cls,c"notesChanged:",Events.event(),c"v@:@") { return native.nil() }
+            if !native.phone() && !native.method(cls,c"notesSweep:",Events.event(),c"v@:@") { return native.nil() }
             for selector in [c"pressDown:",c"pressUp:",c"warmRows:",c"writerEdit:",c"writerCount:",c"writerSave:",c"providerChanged:",c"commitModel:",c"modelEnded:",c"profileSearch:",c"rowSwipe:",c"sheetDrag:",c"linkChanged:",c"sourceChanged:",c"itemSearch:",c"accountTick:",c"accountActive:",c"accountInactive:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"askChanged:",c"showIssue:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"filterTick:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:", c"sightChanged:", c"keyboardFrame:"] {
                 if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
             }
@@ -313,6 +329,7 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     let dir = directory(db)
     Settings.load(db,dir)
     reload(db)
+    if !native.phone() { note_boot(root) }
     start_account(root)
     let pace = value(env, "INKLING_PAGE_PACE")
     save(db, "pace", if pace > 0.0 { pace } else { 1.0 })
@@ -359,10 +376,11 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     root
 }
 pub fn main() -> u8 {
-    provide { Services, native.Apple, native.Graphics, Events } {
+    provide { Services, native.Apple, native.Graphics, Events, TreeEvents } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         native.register_fonts()
+        if note_identity_enabled() && !tree_class() { return 3 }
         if native.snapshots() { return snapshots() }
         if native.get(native.bundle(), c"bundleIdentifier") == native.nil() { return 2 }
         desktop()

@@ -1,0 +1,244 @@
+namespace app
+
+priv fn note_build(bundle: str, folder: str, phone: bool, isolated_run: bool, dir: str) -> bool {
+    if phone || folder != "Inkling Blood" || dir.is_empty() { return false }
+    if isolated_run {
+        return bundle == "com.tobygodat.inkling.noteproof" && dir.starts_with("/private/tmp/inkling-notes.") && dir.ends_with("/Data")
+    }
+    bundle == "com.tobygodat.inkling.blood" && dir.ends_with("/Library/Application Support/Inkling Blood")
+}
+
+pub fn note_identity_enabled() -> bool needs { native.Apple } {
+    let id = native.text(native.get(native.bundle(),c"bundleIdentifier"))
+    id == "com.tobygodat.inkling.blood" || (id == "com.tobygodat.inkling.noteproof" && native.snapshots())
+}
+
+test "only the side by side Mac identity can open a writing folder" {
+    let data = "/Users/example/Library/Application Support/Inkling Blood"
+    let proof = "/private/tmp/inkling-notes.example/Data"
+    assert note_build("com.tobygodat.inkling.blood","Inkling Blood",false,false,data)
+    for id in ["com.tobygodat.inkling","com.tobygodat.inkling.dev","com.tobygodat.inkling.native","com.tobygodat.inkling.blood","com.tobygodat.inkling.noteproof"] {
+        for snapshots in [false,true] {
+            assert !note_build(id,"Inkling",false,snapshots,data)
+            assert !note_build(id,"Inkling Blood",false,snapshots,"/Users/example/Library/Application Support/Inkling")
+            assert !note_build(id,"Inkling Blood",true,snapshots,data)
+            if !id.ends_with(".blood") { assert !note_build(id,"Inkling Blood",false,snapshots,data) }
+            if !id.ends_with(".noteproof") { assert !note_build(id,"Inkling Blood",false,snapshots,proof) }
+        }
+    }
+}
+
+pub fn note_enabled(db: native.Obj) -> bool needs { native.Apple } {
+    value(db,"notes.enabled") == 1.0
+}
+
+pub fn note_browsing(db: native.Obj) -> bool needs { native.Apple } {
+    value(db,"tab") == 2.0 && value(db,"notes.show") == 1.0
+}
+
+pub fn note_selected(db: native.Obj) -> bool needs { native.Apple } {
+    node(node(db,"writer.item"),"note") != native.nil()
+}
+
+pub fn note_local(db: native.Obj) -> NoteRoot needs { native.Apple } {
+    NoteRoot { path: native.text(node(db,"notes.path")),identity: native.text(node(db,"notes.identity")) }
+}
+
+pub fn note_database(db: native.Obj) -> str needs { native.Apple } {
+    native.text(node(db,"notes.db"))
+}
+
+pub fn note_valid_folder(path: str, data: str) -> bool needs { native.Apple } {
+    if !path.starts_with("/") || path == "/" || data.is_empty() { return false }
+    let name = native.text(native.get(native.string(path),c"lowercaseString"))
+    let library = native.text(native.get(native.string(data),c"lowercaseString"))
+    if name == library || name.starts_with("$library/") || library.starts_with("$name/") { return false }
+    !name.contains("/library/application support/inkling") && !name.contains("/library/cloudstorage/") &&
+        !name.contains("/library/mobile documents/") && !name.contains("/../") && !name.contains("/./")
+}
+
+pub fn note_boot(root: native.Obj) needs { native.Apple,Events } {
+    let db = store(root)
+    let data = directory(db)
+    let bundle = native.text(native.get(native.bundle(),c"bundleIdentifier"))
+    let folder = native.text(native.send(native.bundle(),c"objectForInfoDictionaryKey:",native.string("InklingDataFolder")))
+    if !note_build(bundle,folder,native.phone(),isolated(),data) { return }
+    save(db,"notes.enabled",1.0)
+    let config = native.send(native.Apple.cls(c"NSDictionary"),c"dictionaryWithContentsOfFile:",native.string("$data/Folders/selected.plist"))
+    let path = native.text(node(config,"path"))
+    let identity = native.text(node(config,"identity"))
+    if identity.is_empty() || !note_valid_folder(path,data) { return }
+    note_attach(root,NoteRoot { path,identity })
+    save(db,"page2",0.0)
+}
+
+priv fn note_attach(root: native.Obj, folder: NoteRoot) needs { native.Apple,Events } {
+    let db = store(root)
+    note_stop(db)
+    forget(db,"notes.item")
+    let data = directory(db)
+    let slug = native.text(native.send(native.send(native.string(folder.identity),c"dataUsingEncoding:",native.num(4)),c"base64EncodedStringWithOptions:",native.nil())).replace("/","_")
+    native.put(db,"notes.path",native.string(folder.path))
+    native.put(db,"notes.identity",native.string(folder.identity))
+    native.put(db,"notes.db",native.string("$data/Folders/$slug.sqlite"))
+    native.put(db,"notes.name",native.get(native.string(folder.path),c"lastPathComponent"))
+    save(db,"notes.show",1.0)
+    save(db,"notes.writable",0.0)
+    save(db,"notes.sweeping",0.0)
+    save(db,"notes.recover",0.0)
+    note_arm_sweep(root,0.1)
+    if note_root(folder.path) != .Some(folder.identity.clone()) || !note_watch(root) {
+        note_status(db,"Folder unavailable. Choose it again.")
+        return
+    }
+    note_status(db,"Indexing…")
+    save(db,"notes.writable",1.0)
+    note_schedule(root,true)
+}
+
+pub fn note_choose(root: native.Obj, path: str) -> bool needs { native.Apple,Library,Events,std.sys.Fs } {
+    let db = store(root)
+    let data = directory(db)
+    if !note_enabled(db) || !note_valid_folder(path,data) || !writer_leave(db) { return false }
+    let identity = note_root(path) ?? return false
+    let config = native.make(c"NSMutableDictionary")
+    native.put(config,"path",native.string(path))
+    native.put(config,"identity",native.string(identity))
+    let base = "$data/Folders"
+    std.sys.Fs.make_dir_all(data) ?? return false
+    if !(std.sys.Fs.exists(base) ?? return false) { std.sys.Fs.create_dir_mode(base,0o700u32) ?? return false }
+    if native.msg_two(config,native.Apple.sel(c"writeToFile:atomically:"),native.string("$base/selected.plist"),native.num(1)).bits() & 1 == 0 { return false }
+    note_attach(root,NoteRoot { path: path.clone(),identity })
+    note_tree_reload(root)
+    save(db,"panel.overlay",0.0)
+    save(db,"sidebarHidden",0.0)
+    go(root,0.0)
+    true
+}
+
+priv fn note_pick(root: native.Obj) needs { native.Apple,Library,Events,std.sys.Fs } {
+    if isolated() { return }
+    let fm = native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager")
+    let documents = native.get(native.msg_two(fm,native.Apple.sel(c"URLsForDirectory:inDomains:"),native.num(9),native.num(1)),c"firstObject")
+    let panel = native.get(native.Apple.cls(c"NSOpenPanel"),c"openPanel")
+    native.set(panel,c"setDirectoryURL:",documents)
+    native.set(panel,c"setTitle:",native.string("Writing folder"))
+    native.set(panel,c"setPrompt:",native.string("Use Folder"))
+    native.set(panel,c"setMessage:",native.string("Create an Inkling folder in Documents with New Folder, or choose a local folder. Notes don’t sync. Your drafts stay where they are."))
+    native.set(panel,c"setCanChooseFiles:",native.nil())
+    native.set(panel,c"setCanChooseDirectories:",native.num(1))
+    native.set(panel,c"setCanCreateDirectories:",native.num(1))
+    native.set(panel,c"setResolvesAliases:",native.nil())
+    if native.get(panel,c"runModal").bits() != 1 { return }
+    if !note_choose(root,native.text(native.get(native.get(panel,c"URL"),c"path"))) {
+        issue(store(root),"Choose a readable local folder outside the app’s library.")
+    }
+}
+
+pub fn note_status(db: native.Obj, status: str) needs { native.Apple } {
+    native.put(db,"notes.status",native.string(status))
+}
+
+pub fn note_command(root: native.Obj, action: str, id: str, arg: str) needs { native.Apple,Library,Events,std.sys.Fs } {
+    let db = store(root)
+    if !note_enabled(db) || value(db,"tab") != 2.0 { return }
+    if action == "choose" { note_pick(root); return }
+    if action == "drafts" || action == "browse" {
+        if !writer_leave(db) { return }
+        if action == "browse" && node(db,"notes.db") == native.nil() { note_pick(root); return }
+        save(db,"notes.show",if action == "browse" { 1.0 } else { 0.0 })
+        if action == "drafts" { forget(db,"notes.item") }
+        save(db,"sidebarHidden",0.0)
+        save(db,"panel.overlay",0.0)
+        go(root,0.0)
+        if action == "browse" { note_tree_reload(root) }
+        return
+    }
+    if !note_browsing(db) { return }
+    if action == "open" { note_show(root,id); return }
+    if !writer_leave(db) || value(db,"notes.writable") != 1.0 { return }
+    if !note_organize(root,action,id,arg) {
+        issue(db,"Couldn’t change this item. Check its name, location and permissions, then try again.")
+        note_schedule(root,true)
+    }
+}
+
+pub fn note_show(root: native.Obj,id: str) needs { native.Apple,Library } {
+    let db = store(root)
+    if !writer_leave(db) { return }
+    let .Some(row) = note_lookup(note_database(db),id) else { issue(db,"That note is no longer available."); return }
+    if row.file.folder { return }
+    note_open_item(root,id,row.file.path)
+}
+
+pub fn note_open_item(root: native.Obj,id: str,path: str) needs { native.Apple,Library } {
+    let db = store(root)
+    let item = native.make(c"NSMutableDictionary")
+    native.put(item,"id",native.string("note:$id"))
+    native.put(item,"note",native.string(id))
+    native.put(item,"path",native.string(path))
+    native.put(item,"title",native.get(native.string(path),c"lastPathComponent"))
+    native.put(db,"notes.item",item)
+    save(db,"writer.reload",1.0)
+    save(db,"panel.overlay",0.0)
+    save(db,"page",1.0)
+    save(db,"target",1.0)
+    refresh(root,false)
+    if node(db,"writer.disk") != native.nil() {
+        let _ = note_visit(note_database(db),id)
+        note_tree_reload(root)
+        mac_focus_back(root)
+    }
+}
+
+pub fn note_load(db: native.Obj) -> bool needs { native.Apple } {
+    if !note_enabled(db) { return false }
+    let index = note_database(db)
+    let id = native.text(node(node(db,"notes.item"),"note"))
+    let folder = note_local(db)
+    if note_intent(index,id) is .Some(intent) {
+        native.put(db,"writer.disk",native.string(note_read(folder,intent.path) ?? intent.base))
+        native.put(db,"notes.resume",native.string(intent.body))
+        return true
+    }
+    let row = note_lookup(index,id) ?? return false
+    let file = note_stat(folder,row.file.path) ?? return false
+    let body = note_read(folder,row.file.path) ?? return false
+    if file == row.file {
+        if !note_record(index,row,body) { return false }
+    } else if !note_update(index,NoteRow { id: row.id,file },body) { return false }
+    native.put(db,"writer.disk",native.string(body))
+    true
+}
+
+pub fn note_panel(root: native.Obj,l: Layout,p: native.Palette) needs { native.Apple } {
+    let db = store(root)
+    if !note_enabled(db) { return }
+    let writing = value(db,"tab") == 2.0
+    let browsing = note_browsing(db)
+    let list = node(db,"list")
+    let folder = node(db,"notes.button")
+    if folder == native.nil() { folder = button(root,list,"notes.button","",960) }
+    hidden(folder,!writing || browsing || value(db,"searching") == 1.0)
+    place(folder,l.list-126.0,7.0,34.0,34.0)
+    panel_icon(folder,"folder","notes.button",if node(db,"notes.db") == native.nil() { "Choose Writing Folder…" } else { "Show Writing Folder" },15.0,p.muted,p.surface)
+    let parent = node(db,"notes.panel")
+    hidden(parent,!browsing)
+    hidden(node(db,"rows"),browsing)
+    hidden(node(db,"panel.search"),browsing)
+    hidden(node(db,"add"),browsing)
+    hidden(node(db,"notes.recoverButton"),true)
+    if !browsing { return }
+    hidden(node(db,"search"),true)
+    hidden(node(db,"settings.searchPlate"),true)
+    hidden(node(db,"page-heading"),false)
+    if parent == native.nil() { parent = box(db,list,"notes.panel") }
+    let recover = node(db,"notes.recoverButton")
+    if recover == native.nil() { recover = button(root,list,"notes.recoverButton","Recover edits",968) }
+    hidden(recover,value(db,"notes.recover") != 1.0)
+    place(recover,l.list-135.0,7.0,119.0,33.0)
+    shade(recover,p,true)
+    place(parent,0.0,48.0,l.list,bounds(node(db,"rows")).h)
+    native.fill(parent,p.surface,0.0)
+    note_tree(root,parent,p)
+}
