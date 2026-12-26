@@ -88,7 +88,7 @@ pub fn header(root: native.Obj, mount: bool, l: Layout, p: native.Palette, secti
     if !phone { return panel_header(db,l,p) }
     let heading = node(db, "page-heading")
     hidden(heading,false)
-    if phone { display_portrait(db,l,p) }
+    if phone { display_portrait(db,l,if reader_pinned(db) { reader_palette(db,p) } else { p }) }
     if phone {
         let bar = node(db,"nav.bar")
         if native.get(native.get(root,c"subviews"),c"lastObject") != bar { native.set(root,c"bringSubviewToFront:",bar) }
@@ -173,6 +173,7 @@ pub fn header(root: native.Obj, mount: bool, l: Layout, p: native.Palette, secti
         native.set(panel,c"bringSubviewToFront:",strip)
         native.set(strip,c"bringSubviewToFront:",node(db,"underline"))
     } else { place(node(db,"divider"),0.0,start-1.0,l.list,1.0) }
+    hidden(node(db,"divider"),phone && tab==2)
     native.fill(node(db, "divider"), p.hairline, 0.0)
     if phone && tab < 2 { start += 3.0 }
     save(db, "start", start)
@@ -257,11 +258,28 @@ pub fn reader_system_dark(root: native.Obj) -> bool needs { native.Apple } {
     native.get(native.get(screen, c"traitCollection"), c"userInterfaceStyle").bits() == 2
 }
 
-pub fn reader_chrome_palette(root: native.Obj) -> (native.Palette, native.Palette, bool) needs { native.Apple } {
+priv fn app_palette(db:native.Obj) -> native.Palette needs { native.Apple } {
+    let dark = value(db,"tone")==2.0 || (value(db,"tone")==0.0 && value(db,"systemDark")==1.0)
+    if dark { native.DARK } else { native.LIGHT }
+}
+
+pub fn home_palette(db:native.Obj) -> native.Palette needs { native.Apple } {
+    let p = app_palette(db)
+    if native.phone() && value(db,"reader.match")==1.0 { reader_palette(db,p) } else { p }
+}
+
+pub struct Surfaces {
+    home: native.Palette,
+    paper: native.Palette,
+    chrome: native.Palette,
+    reading: bool,
+}
+
+pub fn surfaces(root: native.Obj) -> Surfaces needs { native.Apple } {
     let db = store(root)
-    let night = value(db, "tone") == 2.0 || (value(db, "tone") == 0.0 && reader_system_dark(root))
-    let p = if night { native.DARK } else { native.LIGHT }
-    let paper = if value(db, "paperTone") == 0.0 { p.clone() } else if value(db, "paperTone") == 1.0 { native.LIGHT } else { native.DARK }
+    let home = home_palette(db)
+    let base = app_palette(db)
+    let paper = if value(db, "paperTone") == 0.0 { base.clone() } else if value(db, "paperTone") == 1.0 { native.LIGHT } else { native.DARK }
     if value(db, "paperTone") == 3.0 {
         let background = value(db, "paperBackground").to_u64()
         paper.ground = background
@@ -270,11 +288,12 @@ pub fn reader_chrome_palette(root: native.Obj) -> (native.Palette, native.Palett
         paper.surface = value(db, "paperForeground").to_u64()
         paper.ink = value(db, "paperText").to_u64()
     }
-    if value(db, "tab") != 2.0 { paper = reader_palette(db, paper) }
-    if native.phone() && value(db, "reader.match") == 1.0 { p = reader_palette(db, p) }
-    let reading = native.phone() && value(db, "tab") != 2.0 && value(db, "pin") == 0.0
-        && (value(db, "page") > 0.0 || value(db, "target") == 1.0 || value(db, "reader.opening") == 1.0)
-    (p.clone(), if reading { paper } else { p }, reading)
+    let writing = value(db,"tab")==2.0
+    if !writing { paper = reader_palette(db,paper) }
+    else if native.phone() { paper = paper_palette(value(db,"writer.tone").to_u64(),paper) }
+    let page = native.phone() && value(db,"pin")==0.0 && bar_page(db)
+    let chrome = if native.phone() && reader_pinned(db) { reader_palette(db,base) } else if page { paper.clone() } else { home.clone() }
+    Surfaces { home, paper, chrome, reading: page && !writing }
 }
 
 priv fn reader_pin(view: native.Obj, anchor_a: std.ffi.CStr, target: native.Obj, anchor_b: std.ffi.CStr, constant: f64) needs { native.Apple } {
@@ -367,7 +386,9 @@ pub fn reader_status_turn(root: native.Obj) needs { native.Apple } {
 pub fn reader_header_sync(root: native.Obj) needs { native.Apple } {
     if !native.phone() { return }
     let db = store(root)
-    let (_, chrome, reading) = reader_chrome_palette(root)
+    let s = surfaces(root)
+    let chrome = s.chrome
+    let reading = s.reading
     let bar = node(db,"nav.bar")
     let size = value(db, "size")
     if size <= 0.0 { size = native.scaled_size(17.0) }
@@ -375,9 +396,9 @@ pub fn reader_header_sync(root: native.Obj) needs { native.Apple } {
         let dark = native.dark(chrome)
         let (nav_style, bar_dark) = reader_chrome_style(ChromeContext {
             tone: value(db, "tone").to_u64(),
-            paper_tone: value(db, "reader.tone").to_u64(),
+            paper_tone: if bar_page(db) && value(db,"tab")==2.0 { value(db,"writer.tone").to_u64() } else { value(db,"reader.tone").to_u64() },
             chrome_dark: dark,
-            reading,
+            reading: bar_page(db) || reader_pinned(db),
             match_paper: value(db, "reader.match") == 1.0,
         })
         // Keep the reader's place size. Inline settings titles follow
@@ -390,7 +411,7 @@ pub fn reader_header_sync(root: native.Obj) needs { native.Apple } {
             save(db,"reader.barDark",if bar_dark { 1.0 } else { 0.0 })
             let ink = native.color(chrome.ink)
             bar_style(bar,ink,title_size)
-            for key in ["backItem", "reader.barContents", "reader.barLook"] {
+            for key in ["backItem", "reader.barContents", "reader.barLook","writer.look","writer.done"] {
                 let btn = node(db, key)
                 if btn != native.nil() {
                     native.set(btn, c"setTintColor:", ink)
@@ -475,11 +496,13 @@ pub fn reader_header_sync(root: native.Obj) needs { native.Apple } {
 pub fn reader_chrome_sync(root: native.Obj) needs { native.Apple } {
     if !native.phone() { return }
     let db = store(root)
-    let (_, chrome, _) = reader_chrome_palette(root)
-    native.fill(root, chrome.ground, 0.0)
+    let s = surfaces(root)
+    if value(db,"slide")==0.0 { native.fill(root, s.chrome.ground, 0.0) }
     reader_header_sync(root)
     let bar = node(db, "tab-bar")
-    if bar != native.nil() { native.fill(bar, chrome.ground, 0.0) }
+    if bar != native.nil() && value(db,"dock.ground")!=s.chrome.ground.to_f64() {
+        dock_colors(root,bar,s.chrome,.Update)
+    }
 }
 
 pub fn bar_name(db: native.Obj,bar: native.Obj) needs { native.Apple } {
@@ -540,7 +563,7 @@ pub fn nav_items(db: native.Obj, page: bool) needs { native.Apple } {
     if item == native.nil() { return }
     // The way back is named for the list it goes to, apart from a sheet's own Back.
     if page { native.set(node(db,"backItem"),c"setAccessibilityLabel:",native.string(["Inbox","Library","Writing"][std.num.min(value(db,"tab").to_u64(),2u64)].clone())) }
-    if value(db,"tab") == 2.0 && value(db,"pin") == 0.0 {
+    if value(db,"tab") == 2.0 && value(db,"pin") == 0.0 && (page || draft_search(db)) {
         // Writing sets one item on the left, which leaves a book's contents button standing beside it.
         if value(db,"reader.navChapters") == 1.0 {
             native.set(item,c"setLeftBarButtonItems:",native.nil())
