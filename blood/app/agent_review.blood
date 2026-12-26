@@ -1,0 +1,101 @@
+namespace app
+
+priv fn agent_reviewing(db: native.Obj) -> bool needs { native.Apple } {
+    node(node(db,"writer.item"),"proposal") != native.nil()
+}
+
+priv fn agent_diff(r: mcp.NoteRequest,base: str) -> Option<core.review.Review> {
+    if r.tool == "move_note" {
+        return core.review.alternatives(r.path,0,r.path.len(),[r.destination.clone()])
+    }
+    if r.tool == "create_note" {
+        let title = "Create ${r.path}\n\n"
+        let body = if r.body.is_empty() { "Empty note" } else { r.body.clone() }
+        return core.review.alternatives(title,title.len(),title.len(),[body])
+    }
+    if base.len()+r.body.len() > 100000 {
+        return core.review.alternatives(base,0,base.len(),[r.body.clone()])
+    }
+    let diff = core.review.Review.new(base,r.body)
+    if diff.changes.len() > 256 { return core.review.alternatives(base,0,base.len(),[r.body.clone()]) }
+    .Some(diff)
+}
+
+priv fn agent_dismiss(db: native.Obj,token: str) needs { native.Apple } {
+    if !(note_change(note_database(db),"DELETE FROM suggestions WHERE id=?",token) ?? false) {
+        issue(db,"Couldn’t dismiss this suggestion.")
+    }
+    agent_badge(db)
+}
+
+priv fn agent_review(root: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    if !writer_leave(db) { return }
+    if value(db,"review.active") != 0.0 && !agent_reviewing(db) {
+        issue(db,"Finish the current review first.")
+        return
+    }
+    let index = note_database(db)
+    let (token,r) = agent_next(index) ?? return
+    let folder = note_local(db)
+    let create = r.tool == "create_note"
+    let moving = r.tool == "move_note"
+    let base = ""
+    let policy = agent_scalar(index,"SELECT policy FROM agent_state") ?? return
+    let stale = policy != r.policy
+    if note_root(folder.path) != .Some(folder.identity.clone()) { issue(db,"Reconnect the writing folder before reviewing."); return }
+    if !create {
+        if agent_current(index,folder,r.path) is .Some(pair) {
+            if agent_version(pair.0) != r.version { stale = true }
+            base = pair.1
+        } else { stale = true }
+    }
+    if stale {
+        agent_dismiss(db,token)
+        issue(db,"This suggestion expired because the note or permissions changed. Nothing was applied.")
+        return
+    }
+    let diff = agent_diff(r,base) ?? return
+    let item = native.make(c"NSMutableDictionary")
+    let action = if moving { "Move" } else if create { "Create" } else { "Edit" }
+    native.put(item,"id",native.string("proposal:$token"))
+    native.put(item,"note",native.string("proposal:$token"))
+    native.put(item,"proposal",native.string(token))
+    native.put(item,"title",native.string("$action · ${r.path}"))
+    native.put(item,"session",native.string(pack_review(diff)))
+    native.put(item,"base",native.string(diff.draft))
+    native.put(db,"notes.item",item)
+    save(db,"writer.reload",1.0)
+    save(db,"panel.overlay",0.0)
+    save(db,"page",1.0)
+    save(db,"target",1.0)
+    refresh(root,false)
+}
+
+priv fn agent_finish(db: native.Obj,diff: core.review.Review,discard: bool) needs { native.Apple,Library } {
+    let root = node(db,"mac.root")
+    let index = note_database(db)
+    let item = node(db,"writer.item")
+    let token = native.text(node(item,"proposal"))
+    let next = agent_next(index)
+    forget(db,"notes.item")
+    if note_browsing(db) && next is .Some(pair) && pair.0 == token {
+        let r = pair.1
+        if !discard && diff.stats().accepted > 0 {
+            if r.tool == "edit_note" { r.body = diff.result() }
+            let reply = agent_handle(root,r,true)
+            if reply.error {
+                if agent_scalar(index,"SELECT policy FROM agent_state") is .Some(policy) && r.policy != policy {
+                    agent_dismiss(db,token)
+                }
+                issue(db,reply.text)
+                go(root,0.0)
+                return
+            }
+            agent_dismiss(db,token)
+            let path = if r.tool == "move_note" { r.destination.clone() } else { r.path.clone() }
+            if note_at(index,path) is .Some(row) { note_show(root,row.id); return }
+        } else { agent_dismiss(db,token) }
+    }
+    go(root,0.0)
+}

@@ -1,0 +1,93 @@
+namespace app
+
+@derive(std.Json)
+priv struct AgentMessage { dir: str, link: str, request: mcp.NoteRequest }
+
+priv fn agent_error(text: str) -> mcp.NoteReply {
+    mcp.NoteReply { text: text.clone(),error: true }
+}
+
+priv layer AgentPort(dir: str,link: str): mcp.NoteConnection needs { native.Apple,Events,std.sys.Fs } {
+    fn send(request: mcp.NoteRequest) -> mcp.NoteReply {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let offline = agent_error("Open this writing folder in Inkling Blood on the Mac and try again.")
+        let path = "$dir/Folders/agent.port"
+        if (std.sys.Fs.stat(path) ?? return offline).len != 36 { return offline }
+        let token = std.sys.Fs.read_text(path) ?? return offline
+        let message = std.json.encode(AgentMessage { dir: dir.clone(),link: link.clone(),request: request.clone() })
+        if message.len() > 10485760 { return agent_error("The request is too large.") }
+        let data = Events.agent_request(native.string("inkling.blood.$token"),native.data(message))
+        if data == native.nil() { return offline }
+        defer native.Apple.dispose(data)
+        if native.get(data,c"length").bits() > 67108864 { return agent_error("The reply is too large.") }
+        std.json.decode<mcp.NoteReply>(std.text.from_utf8(native.bytes(data)) ?? return offline) ?? offline
+    }
+}
+
+priv fn agent_stdio(args: Vec<str>) -> u8 needs { native.Apple,Events,std.sys.Env,std.sys.Fs,std.sys.Stdio } {
+    let dir = std.sys.Env.var("INKLING_DATA_DIR") ?? ""
+    let bundle = native.text(native.get(native.bundle(),c"bundleIdentifier"))
+    let folder = native.text(native.send(native.bundle(),c"objectForInfoDictionaryKey:",native.string("InklingDataFolder")))
+    if args.len() != 3 || args[1] != "--notes" || args[2].len() != 32 ||
+        !note_build(bundle,folder,native.phone(),native.snapshots(),dir) {
+        std.sys.Stdio.eprintln("Use Copy MCP config in Inkling Blood’s writing folder.")
+        return 2
+    }
+    provide { AgentPort(dir,args[2]),mcp.NoteSession } { mcp.stdio_loop() }
+    0
+}
+
+priv fn agent_config(db: native.Obj) -> str needs { native.Apple } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("mcpServers")
+    w.begin_object()
+    w.key("inkling-notes")
+    w.begin_object()
+    w.field_str("command",native.text(native.get(native.bundle(),c"executablePath")))
+    w.key("args")
+    w.begin_array()
+    w.str("--stdio"); w.str("--notes"); w.str(native.text(node(db,"agent.link")))
+    w.end_array()
+    w.key("env")
+    w.begin_object()
+    w.field_str("INKLING_DATA_DIR",directory(db))
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn agent_listen(root: native.Obj) needs { native.Apple,Events } {
+    let db = store(root)
+    if !note_enabled(db) { return }
+    let link = agent_scalar(note_database(db),"SELECT link FROM agent_state") ?? return
+    let token = note_uuid()
+    if token.len() != 36 || link.len() != 32 { return }
+    let port = Events.agent_listen(root,native.string("inkling.blood.$token"),Events.agent_receive())
+    if port == 0 { return }
+    let path = "${directory(db)}/Folders/agent.port"
+    if native.msg_two(native.data(token),native.Apple.sel(c"writeToFile:atomically:"),native.string(path),native.num(1)).bits() & 1 == 0 {
+        Events.agent_close(port)
+        return
+    }
+    native.put(db,"agent.port",native.string("$port"))
+    native.put(db,"agent.link",native.string(link))
+}
+
+@c_fn("ink_agent_receive")
+pub fn agent_receive(move port: native.Obj,number: i32,move data: native.Obj,move root: native.Obj) -> native.Obj {
+    provide { native.Apple,Services } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let db = store(root)
+        if number != 1 || !note_enabled(db) || native.get(data,c"length").bits() > 10485760 ||
+            port.bits() != (std.num.parse_u64(native.text(node(db,"agent.port"))) ?? 0) { return native.nil() }
+        let message = std.json.decode<AgentMessage>(std.text.from_utf8(native.bytes(data)) ?? return native.nil()) ?? return native.nil()
+        if message.dir != directory(db) || message.link != native.text(node(db,"agent.link")) { return native.nil() }
+        let reply = agent_handle(root,message.request,false)
+        native.Apple.retain(native.data(std.json.encode(reply)))
+    }
+}

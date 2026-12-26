@@ -9,6 +9,9 @@ pub fn note_watch(root: native.Obj) -> bool needs { native.Apple,Events } {
 }
 
 pub fn note_stop(db: native.Obj) needs { native.Apple,Events } {
+    let port = std.num.parse_u64(native.text(node(db,"agent.port"))) ?? 0
+    if port != 0 { Events.agent_close(port) }
+    for key in ["agent.port","agent.link","agent.panelOpen"] { forget(db,key) }
     let stream = std.num.parse_u64(native.text(node(db,"notes.stream"))) ?? 0
     if stream != 0 { Events.note_stop(stream) }
     for key in ["notes.stream","notes.paths","notes.scanning","notes.deferred","notes.full","notes.ready","notes.queued"] { forget(db,key) }
@@ -147,6 +150,7 @@ pub fn note_scanned(move job: native.Obj) {
             forget(db,"notes.scanning")
             let ok = value(job,"ok") == 1.0
             save(db,"notes.ready",if ok { 1.0 } else { 0.0 })
+            if ok { agent_recover(db) }
             if node(job,"skipped") != native.nil() { save(db,"notes.skipped",value(job,"skipped")) }
             let skipped = value(db,"notes.skipped").to_u64()
             note_status(db,if !ok { "Folder or history unavailable. Reconnect." } else if skipped > 0 { "$skipped unsupported" } else { "" })
@@ -162,6 +166,7 @@ pub fn note_scanned(move job: native.Obj) {
 
 pub fn note_refresh(root: native.Obj) needs { native.Apple,Library } {
     let db = store(root)
+    if agent_reviewing(db) { return }
     if !note_browsing(db) || value(db,"target") == 0.0 || value(db,"writer.saving") != 0.0 || node(db,"writer.disk") == native.nil() || value(db,"notes.conflict") != 0.0 { return }
     let item = node(db,"writer.item")
     let index = note_database(db)

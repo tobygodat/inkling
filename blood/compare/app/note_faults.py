@@ -1,3 +1,4 @@
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -60,8 +61,14 @@ def run(work, mode):
                 app.kill()
                 app.wait(5)
                 assert paper.read_bytes() == (b"original" if mode == "before" else b"typed")
-                subprocess.run([binary], env=dict(settings, INKLING_NOTE_FAULT="recover"), timeout=20, check=True)
+                recovery = "agent-recover" if mode == "agent" else "recover"
+                subprocess.run([binary], env=dict(settings, INKLING_NOTE_FAULT=recovery), timeout=20, check=True)
                 assert sorted(f.read_bytes() for f in vault.iterdir()) == ([b"original", b"typed"] if mode == "before" else [b"typed"])
+                if mode == "agent":
+                    with sqlite3.connect(next((data / "Folders").glob("*.sqlite"))) as db:
+                        assert db.execute("SELECT body,actor FROM history ORDER BY seq").fetchall() == [
+                            ("original", ""), ("typed", " · Agent")]
+                        assert not db.execute("SELECT * FROM agent_write").fetchall()
         finally:
             if app.poll() is None:
                 app.kill()
@@ -72,6 +79,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="inkling-notes.", dir="/private/tmp") as tmp:
         work = Path(tmp)
         subprocess.run([root / "build.sh", "mac"], cwd=root, env=dict(env, INKLING_DATA_DIR=str(work / "Data")), check=True)
-        for case in ("disconnect", "before", "after", "late", "checkout"):
+        for case in ("disconnect", "before", "after", "agent", "late", "checkout"):
             (work / case).mkdir()
             run(work / case, case)

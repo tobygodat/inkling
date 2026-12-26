@@ -57,7 +57,36 @@ void ink_note_stop(void *stream) {
     FSEventStreamInvalidate(stream);
     FSEventStreamRelease(stream);
 }
+
+void *ink_agent_listen(void *root, void *name, CFMessagePortCallBack callback) {
+    CFMessagePortContext context = { .info = root, .retain = CFRetain, .release = CFRelease };
+    Boolean unused = false;
+    CFMessagePortRef port = CFMessagePortCreateLocal(NULL, name, callback, &context, &unused);
+    if (!port || unused) {
+        if (port) CFRelease(port);
+        return NULL;
+    }
+    CFMessagePortSetDispatchQueue(port, dispatch_get_main_queue());
+    return port;
+}
+
+void ink_agent_close(CFMessagePortRef port) {
+    CFMessagePortInvalidate(port);
+    CFRelease(port);
+}
+
+void *ink_agent_request(void *name, void *request) {
+    CFMessagePortRef port = CFMessagePortCreateRemote(NULL, name);
+    if (!port) return NULL;
+    CFDataRef reply = NULL;
+    CFMessagePortSendRequest(port, 1, request, 2, 15, kCFRunLoopDefaultMode, &reply);
+    CFRelease(port);
+    return (void *)reply;
+}
 #else
 void *ink_note_watch(void *root, void *path, InkNoteEvents events) { return 0; }
 void ink_note_stop(void *stream) {}
+void *ink_agent_listen(void *root, void *name, void *callback) { return 0; }
+void ink_agent_close(void *port) {}
+void *ink_agent_request(void *name, void *request) { return 0; }
 #endif

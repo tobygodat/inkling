@@ -161,7 +161,8 @@ pub fn tree_cell(move receiver: native.Obj,move cmd: native.Obj,move outline: na
             place(field,0.0,5.0,200.0,18.0)
             native.set(cell,c"setTextField:",field)
         }
-        text(native.get(cell,c"textField"),native.string(title))
+        let badge = if folder && id != "recent" { native.text(node(node(db,"agent.badges"),id)) } else { "" }
+        text(native.get(cell,c"textField"),native.string(if badge.is_empty() { title } else { "$title  ·  $badge" }))
         native.set(cell,c"setToolTip:",native.string(if path.is_empty() { title } else { path }))
         cell
     }
@@ -179,6 +180,7 @@ priv fn tree_selected(db: native.Obj) needs { native.Apple } {
     native.identify(node(db,"tree.open"),"tree.open",title)
     tree_enable(db,"tree.open",item != native.nil())
     tree_edit_selection(db,item)
+    if value(db,"agent.panelOpen") == 1.0 { agent_panel(db,home_palette(db)) }
 }
 
 priv fn tree_open(root: native.Obj,outline: native.Obj) needs { native.Apple, Library, Events, std.sys.Fs } {
@@ -210,6 +212,7 @@ pub fn tree_event(move outline: native.Obj,move cmd: native.Obj,move sender: nat
         if cmd == native.Apple.sel(c"keyDown:") {
             let code = native.get(sender,c"keyCode").bits()
             let mods = native.get(sender,c"modifierFlags").bits() & 1966080
+            if code == 53 && value(db,"agent.panelOpen") == 1.0 { agent_toggle(root); return }
             if code == 53 && node(db,"tree.mode") != native.nil() { tree_cancel(db); return }
             if code == 46 && mods == 1179648 { tree_begin(db,"move",tree_selection(outline)); return }
             if mods == 0 && (code == 36 || code == 76) {
@@ -220,6 +223,7 @@ pub fn tree_event(move outline: native.Obj,move cmd: native.Obj,move sender: nat
             native.set(outline,c"inkOutlineKey:",sender)
             return
         }
+        if agent_action(root,sender) { return }
         if sender == node(db,"tree.search") {
             if tree_selection(outline) == native.nil() && native.get(outline,c"numberOfRows").bits() > 0 { tree_select(outline,native.nil()) }
             native.set(native.get(outline,c"window"),c"makeFirstResponder:",outline)
@@ -278,6 +282,7 @@ priv fn tree_mount(root: native.Obj,parent: native.Obj) needs { native.Apple } {
     tree_button(db,parent,"tree.drafts","Drafts")
     tree_button(db,parent,"tree.choose","Choose folder…")
     tree_button(db,parent,"tree.open","Open")
+    agent_mount(db,parent)
     let status = label(db,parent,"tree.status","")
     native.set(status,c"setLineBreakMode:",native.num(4))
     let _ = label(db,parent,"tree.local","This folder doesn’t sync.")
@@ -297,6 +302,10 @@ pub fn note_tree(root: native.Obj,parent: native.Obj,p: native.Palette) needs { 
     for key in ["tree.drafts","tree.open","tree.choose"] { tint(node(db,key),p,false) }
     place(node(db,"tree.drafts"),8.0,0.0,56.0,26.0)
     place(node(db,"tree.choose"),r.w-124.0,0.0,116.0,26.0)
+    place(node(db,"tree.agents"),66.0,0.0,65.0,26.0)
+    place(node(db,"tree.review"),132.0,0.0,82.0,26.0)
+    tint(node(db,"tree.agents"),p,value(db,"agent.panelOpen") == 1.0)
+    tint(node(db,"tree.review"),p,true)
     place(node(db,"tree.search"),14.0,32.0,width,24.0)
     place(node(db,"tree.open"),r.w-62.0,r.h-33.0,52.0,26.0)
     style(node(db,"tree.local"),"Inter-Regular",11.5,p.muted)
@@ -304,6 +313,7 @@ pub fn note_tree(root: native.Obj,parent: native.Obj,p: native.Palette) needs { 
     style(node(db,"tree.status"),"Inter-Regular",12.0,p.ink)
     place(node(db,"tree.status"),14.0,r.h-53.0,width,18.0)
     tree_edit_layout(db,parent,p)
+    agent_panel(db,p)
     let _ = native.Apple.scalar(node(db,"tree.column"),native.Apple.sel(c"setWidth:"),std.f64.max(1.0,bounds(native.get(node(db,"tree.scroll"),c"contentView")).w-3.0))
     if mount { note_tree_reload(root) }
 }
@@ -320,6 +330,8 @@ pub fn note_tree_reload(root: native.Obj) needs { native.Apple } {
     let query = native.text(native.get(node(db,"tree.search"),c"stringValue")).trim()
     let previous = native.text(node(db,"tree.query"))
     let path = native.text(node(db,"notes.db"))
+    agent_badge(db)
+    agent_badges(db,path)
     if node(db,"tree.expanded") == native.nil() || path != native.text(node(db,"tree.db")) {
         tree_reset_edit(db)
         let expanded = native.make(c"NSMutableSet")
