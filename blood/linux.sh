@@ -29,10 +29,12 @@ blood() {
 }
 # xcrun --sdk <name> clang <args>
 xcrun() {
-  local name=iPhoneOS
-  [[ $2 = iphoneos ]] || name=iPhoneSimulator
+  local name=iPhoneOS runtime=ios
+  [[ $2 = iphoneos ]] || name=iPhoneSimulator runtime=iossim
   shift 3
-  "$shims/clang" -isysroot "$(sdk_path "$name")" "$@"
+  # ONNX Runtime's @available checks need Apple's compiler runtime, which Linux's clang has no copy of.
+  "$shims/clang" -isysroot "$(sdk_path "$name")" "$@" \
+    "$sdks"/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/*/lib/darwin/"libclang_rt.$runtime.a"
 }
 actool() { "$sdks/Developer/Platforms/iPhoneOS.platform/Developer/usr/bin/actool" "$@"; }
 # plutil -insert <key> -<type> <value> <file>
