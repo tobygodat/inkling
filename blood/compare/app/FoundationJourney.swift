@@ -96,6 +96,18 @@ final class FoundationJourney: XCTestCase {
             buttons[1].tap()
             buttons[0].tap()
             XCTAssertTrue(buttons[0].isSelected)
+            app.buttons["item-Walking"].tap()
+            let reader = app.textViews["reader"]
+            XCTAssertTrue(reader.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            let inbox = buttons[0].coordinate(withNormalizedOffset: center)
+            for dx in [14.0, -14.0] {
+                inbox.press(forDuration: 0.05, thenDragTo: inbox.withOffset(.init(dx: dx, dy: 0)),
+                            withVelocity: .slow, thenHoldForDuration: 0.1)
+                XCTAssertTrue(buttons[0].isSelected)
+                XCTAssertTrue(reader.isHittable, "Ending a slide on the same tab must not pop the page")
+            }
+            buttons[0].tap()
+            XCTAssertTrue(reader.waitForNonExistence(timeout: 5), "A tap still returns to the list")
             app.navigationBars.buttons["open-profile"].tap()
             app.buttons["hub-edit-tabs"].tap()
             let preview = app.otherElements["tab-bar-preview"]
