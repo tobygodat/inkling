@@ -238,6 +238,20 @@ fn verify_cli(rust_bin: &Path, blood_bin: &Path) {
     println!("[CLI] {}/{} exact exit-code & stdio match", cases.len(), cases.len());
 }
 
+fn verify_invalid_utf8(bin: &Path, data_dir: &Path) {
+    let invalid = b"{\"id\":\"\xff\",\"method\":\"ping\"}";
+    for suffix in [b"".as_slice(), b"\n{\"id\":2,\"method\":\"ping\"}\n"] {
+        let mut server = McpProc::spawn(bin, data_dir, None);
+        server.send_line(r#"{"id":1,"method":"ping"}"#);
+        server.stdin.write_all(&[invalid.as_slice(), suffix].concat()).unwrap();
+        drop(server.stdin);
+        let mut replies = server.stdout.lines();
+        assert_eq!(replies.next().unwrap().unwrap(), r#"{"id":1,"jsonrpc":"2.0","result":{}}"#);
+        assert_eq!(server.child.wait().unwrap().code(), Some(0));
+        assert!(replies.next().is_none(), "{} dispatched malformed UTF-8 or a later request", bin.display());
+    }
+}
+
 enum CaseKind {
     ExpectReply { parse_error: bool },
     ExpectNoReply,
@@ -630,6 +644,10 @@ fn main() {
     let tmp = tempfile::tempdir().unwrap();
     let book_ids = build_rich_data_dir(tmp.path());
     let before = snapshot_tree(tmp.path());
+
+    verify_invalid_utf8(&rust_bin, tmp.path());
+    verify_invalid_utf8(&blood_bin, tmp.path());
+    println!("[UTF-8] both servers stop at invalid input, with or without a final newline");
 
     let cases = generate_cases(&book_ids, count);
     let mut total_mismatches = 0usize;
