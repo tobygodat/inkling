@@ -57,6 +57,11 @@ pub fn paragraph(db: native.Obj, block: markup.LiveBlockKind, p: native.Palette)
             native.put(attrs,"com.tobygodat.inkling.block",native.string("blockquote"))
             native.put(attrs,"writer.quote",native.Apple.scalar(native.color(p.muted),native.Apple.sel(c"colorWithAlphaComponent:"),if native.dark(p) { 0.42 } else { 0.34 }))
         },
+        .TableRow => {
+            font = measured_font("Menlo-Regular",s*0.78)
+            h = s*1.25
+            native.put(attrs,"NSBackgroundColor",native.color(p.segment))
+        },
         .CodeBlock { top,bottom,is_fence } => {
             font = measured_font("Menlo-Regular",s*0.78)
             h = s*0.78*1.48; indent = 16.0
@@ -96,8 +101,10 @@ priv fn draw_lines(db: native.Obj, storage: native.Obj, body: str, index: markup
         let range = index.range_to_utf16(body,line.line_range)
         let kind = line.block
         if origin != 0 && kind is .Heading { level,.. } { kind = .Heading { level,is_first: false } }
-        if kind is .CodeBlock { .. } {
-            native.Apple.set_range(node(db,"writer.fences"),native.Apple.sel(c"addIndexesInRange:"),native.Range { location: origin+range.location,length: range.length })
+        if kind is .CodeBlock { is_fence,.. } {
+            let line_range = native.Range { location: origin+range.location,length: range.length }
+            native.Apple.set_range(node(db,"writer.fences"),native.Apple.sel(c"addIndexesInRange:"),line_range)
+            if is_fence { native.Apple.set_range(node(db,"writer.delimiters"),native.Apple.sel(c"addIndexesInRange:"),line_range) }
         }
         let base = paragraph(db,kind,p)
         native.Apple.attributes(storage,native.Apple.sel(c"setAttributes:range:"),base,native.Range { location: offset+range.location,length: range.length })
@@ -107,9 +114,10 @@ priv fn draw_lines(db: native.Obj, storage: native.Obj, body: str, index: markup
             let r = index.range_to_utf16(body,run.range)
             let target = native.Range { location: offset+r.location,length: r.length }
             let cache = match run.op {
-                .Mark { hidden: true,.. } => "writer.maskAttrs",
+                .Mark { hidden: true,kind } if kind != .LinkTail => "writer.maskAttrs",
                 .Mark { kind,hidden: false } if kind != .LinkTail => "writer.markAttrs",
                 .Emphasis { style: .Bold } if kind is .Body => "writer.strongAttrs",
+                .Emphasis { style: .Italic } if kind is .Body => "writer.italicAttrs",
                 _ => "",
             }
             if !cache.is_empty() {
@@ -122,14 +130,9 @@ priv fn draw_lines(db: native.Obj, storage: native.Obj, body: str, index: markup
             let a = native.make(c"NSMutableDictionary")
             match run.op {
                 .Mark { kind,hidden } => {
-                    if hidden {
-                        native.put(a,"NSFont",measured_font("SourceSerif4-Regular",0.1))
-                        native.put(a,"NSColor",native.get(native.platform(c"NSColor",c"UIColor"),c"clearColor"))
-                        native.put(a,"NSKern",native.number(0.0))
-                    } else {
-                        native.put(a,"NSColor",native.color(p.muted))
-                        if kind == .LinkTail { native.put(a,"NSFont",measured_font("Inter-Regular",std.f64.max(11.0,s*0.68))) }
-                    }
+                    let ink = native.color(p.muted)
+                    native.put(a,"NSColor",if hidden { native.Apple.scalar(ink,native.Apple.sel(c"colorWithAlphaComponent:"),0.42) } else { ink })
+                    if kind == .LinkTail { native.put(a,"NSFont",measured_font("Inter-Regular",std.f64.max(11.0,s*0.68))) }
                 },
                 .ListMarker => native.put(a,"NSColor",native.color(p.muted)),
                 .Emphasis { style } => {
@@ -144,6 +147,7 @@ priv fn draw_lines(db: native.Obj, storage: native.Obj, body: str, index: markup
                     native.put(a,"NSStrikethrough",native.number(1.0))
                     native.put(a,"NSColor",native.color(p.muted))
                 },
+                .Highlight => native.put(a,"NSBackgroundColor",native.color(p.highlight)),
                 .LinkLabel { .. } => {
                     native.put(a,"NSColor",native.color(p.link))
                     native.put(a,"NSUnderline",native.number(1.0))
@@ -198,10 +202,17 @@ pub fn writer_edited(root: native.Obj, storage: native.Obj) needs { native.Apple
     if native.get(fences,c"count").bits() > 0 {
         let first = if r.location == 0 { 0u64 } else { r.location-1 }
         let old_end = previous-std.num.min(previous,n-r.location-r.length)
-        if native.Apple.substring(fences,native.Apple.sel(c"intersectsIndexesInRange:"),native.Range { location: first,length: std.num.max(first,old_end)-first+1 }).bits() != 0 {
+        let delimiters = node(db,"writer.delimiters")
+        let touch = native.Range { location: first,length: std.num.max(first,old_end)-first+1 }
+        let code = native.Apple.substring(fences,native.Apple.sel(c"intersectsIndexesInRange:"),touch).bits() != 0
+        if code && (native.Apple.substring(delimiters,native.Apple.sel(c"intersectsIndexesInRange:"),touch).bits() != 0 ||
+            native.Apple.substring(fences,native.Apple.sel(c"containsIndexesInRange:"),touch).bits() == 0) {
             save(db,"writer.full",1.0)
         } else if n != previous {
-            native.Apple.shift(fences,native.Apple.sel(c"shiftIndexesStartingAtIndex:by:"),old_end,n.to_i64()-previous.to_i64())
+            for set in [fences,delimiters] {
+                native.Apple.shift(set,native.Apple.sel(c"shiftIndexesStartingAtIndex:by:"),old_end,n.to_i64()-previous.to_i64())
+            }
+            if code { native.Apple.set_range(fences,native.Apple.sel(c"addIndexesInRange:"),r) }
         }
     }
     let before = node(db,"writer.edited")
@@ -241,12 +252,15 @@ pub fn restyle(db: native.Obj, body: str) needs { native.Apple } {
     forget(db,"writer.proseAttrs")
     forget(db,"writer.blankAttrs")
     forget(db,"writer.markAttrs")
+    forget(db,"writer.maskAttrs")
+    forget(db,"writer.italicAttrs")
     forget(db,"writer.strongAttrs")
     save(db,"writer.length",index.utf16_length().to_f64())
     save(db,"writer.full",0.0)
     forget(db,"writer.edited")
     forget(db,"writer.revealed")
     native.put(db,"writer.fences",native.make(c"NSMutableIndexSet"))
+    native.put(db,"writer.delimiters",native.make(c"NSMutableIndexSet"))
     let selection = selected_bytes(editor,body)
     let styler = markup.LiveStyler.new(true)
     if value(db,"writer.focus") == 1.0 {
@@ -262,7 +276,17 @@ pub fn restyle(db: native.Obj, body: str) needs { native.Apple } {
 
 priv fn style_span(db: native.Obj, storage: native.Obj, span: native.Range, sel: native.Range, reveal: bool) -> bool needs { native.Apple } {
     let body = native.text(native.Apple.substring(native.get(storage,c"string"),native.Apple.sel(c"substringWithRange:"),span))
-    if body.contains("```") || body.contains("~~~") || native.Apple.substring(node(db,"writer.fences"),native.Apple.sel(c"intersectsIndexesInRange:"),span).bits() != 0 { return false }
+    if body.contains("```") || body.contains("~~~") { return false }
+    let fences = node(db,"writer.fences")
+    if native.Apple.substring(fences,native.Apple.sel(c"intersectsIndexesInRange:"),span).bits() != 0 {
+        if native.Apple.substring(fences,native.Apple.sel(c"containsIndexesInRange:"),span).bits() == 0 { return false }
+        let attrs = paragraph(db,.CodeBlock { top: false,bottom: false,is_fence: false },writer_palette(db))
+        native.Apple.attributes(storage,native.Apple.sel(c"setAttributes:range:"),attrs,span)
+        if sel.location >= span.location && sel.location < span.location+span.length {
+            native.set(node(db,"writer.editor"),c"setTypingAttributes:",attrs)
+        }
+        return true
+    }
     let index = markup.Utf16Index.build(body)
     if index.utf16_length() != span.length { return false }
     let styler = markup.LiveStyler.new(true)
