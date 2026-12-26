@@ -2,6 +2,7 @@
 # Starts or stops the automatic installs in update.sh on this Mac.
 #
 #   blood/ship/install.sh          copy update.sh into place, check every 2 minutes, serve the iPhone page
+#   blood/ship/install.sh --share  use both App Group profiles (see README.md)
 #   blood/ship/install.sh --off    stop checking and take the page down; installed apps stay
 #
 # Run it again after changing update.sh: the copy keeps working when this checkout is gone.
@@ -13,6 +14,11 @@ agents=$HOME/Library/LaunchAgents
 port=10443
 page=com.tobygodat.inkling-blood-page
 local=19443
+case ${1:-} in
+  ""|--off) mode=plain ;;
+  --share) mode=share ;;
+  *) echo "usage: $0 [--share|--off]" >&2; exit 2 ;;
+esac
 stop() { launchctl bootout "gui/$UID/$1" 2>/dev/null || true; }
 stop $label
 stop $page
@@ -23,6 +29,7 @@ if [[ ${1:-} == --off ]]; then
 fi
 mkdir -p "$state/site"
 install -m 755 update.sh "$state/update.sh"
+install -m 644 phone.py "$state/phone.py"
 # agent <label> <log> <launchd keys> <argument>...
 agent() {
   local to="$agents/$1.plist" log=$2 keys=$3 argument
@@ -42,5 +49,5 @@ agent() {
 agent $page /dev/null "<key>KeepAlive</key><true/>" \
   /usr/bin/python3 -m http.server $local --bind 127.0.0.1 --directory "$state/site"
 tailscale serve --bg --https=$port http://127.0.0.1:$local >/dev/null
-agent $label "$state/update.log" "<key>StartInterval</key><integer>120</integer>" "$state/update.sh"
+agent $label "$state/update.log" "<key>StartInterval</key><integer>120</integer>" "$state/update.sh" "$mode"
 echo "Checking every 2 minutes. Log: $state/update.log"

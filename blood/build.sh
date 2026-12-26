@@ -101,6 +101,7 @@ X
   key CFBundleShortVersionString string 0.1.0
   key MinimumOSVersion string 26.0
   key UIDeviceFamily json '[1]'
+  if [[ $1 = device ]]; then key CFBundleSupportedPlatforms json '["iPhoneOS"]'; fi
   blood build share --emit staticlib --target "$target" -o "$out/share.a"
   xcrun --sdk "$sdk" clang -target "$triple" ${sim_entitlements[@]+"${sim_entitlements[@]}"} -fapplication-extension -fblocks -Wl,-e,_NSExtensionMain \
     share/bootstrap.c native/image_info.c "$out/share.a" -framework Foundation -framework UIKit -framework QuartzCore \
