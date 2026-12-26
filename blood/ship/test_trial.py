@@ -111,6 +111,26 @@ class Inventory(unittest.TestCase):
                 self.assertIn(reason, str(error.exception))
             self.assertIn("0.0.18", log.getvalue())
 
+    def test_import_collision_stops_switch_before_build(self):
+        home = self.folder.parent
+        t = trial.Trial(home, home, "-")
+        t.support.mkdir(parents=True)
+        self.folder.rename(t.support / "Inkling")
+        beta = t.support / "Inkling Blood"
+        (beta / "documents").mkdir(parents=True)
+        (beta / "documents/story.md").write_text("Different story")
+        t.app.mkdir()
+        before = trial.inventory(home)
+        with patch.object(trial, "stopped"), patch.object(trial, "inspect", return_value=({}, "test")), \
+                patch.object(trial, "preferences"), patch.object(trial, "build") as build, \
+                patch.object(trial, "updater"), patch("shutil.which", return_value="tool"), \
+                patch.object(trial, "run", side_effect=[b"blood 0.0.19\n", b"clang"]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "collision"):
+                t.switch(bring_beta=True)
+            build.assert_not_called()
+        self.assertEqual(before, trial.inventory(home))
+
 
 @unittest.skipUnless(sys.platform == "darwin" and os.getenv("INKLING_TRIAL_TEST"), "run with ship/rehearse.sh")
 class MacTrial(unittest.TestCase):
@@ -198,6 +218,62 @@ class MacTrial(unittest.TestCase):
         trial.verify_mcp(self.swift / "inkling-mcp", self.library, self.books, {"documents/demo.md": ""})
         self.intact(changed)
         self.assertEqual(trial.preferences(self.t.domain)["appearance"], "dark")
+
+    def seed_beta(self):
+        key = "a" * 64
+        row = {"id": key, "title": "A beta article", "format": "Article", "added": 321, "chapters": 1,
+               "position": {"chapter": 0, "fraction": 0.5}, "position_at": 123456}
+        (self.beta / "library/books").mkdir(parents=True)
+        (self.beta / "library/library.json").write_text(json.dumps({"books": [row]}))
+        body = dict(row, chapters=[{"text": "A beta chapter"}])
+        (self.beta / f"library/books/{key}.json").write_text(json.dumps(body))
+        (self.beta / "settings.json").write_text('{"provider":"Gemini"}')
+        (self.beta / "sync.json").write_text('{"device":"beta","documents":{}}')
+        self.beta_before = trial.inventory(self.beta)
+        return {key: row, **self.books}
+
+    def test_bring_beta_check_switch_and_back(self):
+        combined = self.seed_beta()
+        before = trial.inventory(self.home)
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            self.t.preflight()
+        self.assertEqual(before, trial.inventory(self.home))
+        for title in ("A beta article", "A different draft", "--bring-beta"):
+            self.assertIn(title, log.getvalue())
+        self.t.switch(bring_beta=True)
+        self.assertEqual(self.before, trial.stores(self.t.active / "before"))
+        self.assertEqual((self.library / "documents/draft.md").read_bytes(), (self.beta / "draft.md").read_bytes())
+        self.assertFalse((self.library / "sync.json").exists())
+        self.assertEqual((self.library / "settings.json").read_text(), '{"provider":"Claude"}')
+        trial.verify_mcp(self.t.active / "inkling-mcp", self.library, combined, {"documents/draft.md": ""})
+        after = trial.stores(self.t.support)
+        self.t.back(False)
+        trial.verify_mcp(self.swift / "inkling-mcp", self.library, combined, {"documents/draft.md": ""})
+        self.intact(after)
+
+    def test_interrupted_beta_copy_and_restore_after_library_exchange(self):
+        combined = self.seed_beta()
+
+        def interrupt(src, dst):
+            dst.write(src.read(1))
+            raise KeyboardInterrupt
+
+        with patch("shutil.copyfileobj", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.t.switch(bring_beta=True)
+        self.intact(self.before)
+        self.assertFalse(self.t.active.exists())
+        swap = trial.swap
+
+        def cut(a, b):
+            swap(a, b)
+            raise KeyboardInterrupt
+
+        with patch.object(trial, "swap", cut), self.assertRaises(KeyboardInterrupt):
+            self.t.switch(bring_beta=True)
+        self.assertEqual(self.original, trial.inventory(self.t.app))
+        trial.verify_mcp(self.swift / "inkling-mcp", self.library, combined, {"documents/draft.md": ""})
+        self.t.back(True)
+        self.intact(self.before)
 
     def test_restore_checks_backup_and_saves_trial_edits(self):
         self.t.switch()

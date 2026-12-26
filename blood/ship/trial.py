@@ -4,7 +4,6 @@ import argparse
 from contextlib import contextmanager
 import ctypes
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,9 @@ import sys
 import tempfile
 import time
 from xml.parsers.expat import ExpatError
+
+sys.dont_write_bytecode = True
+import bring
 
 
 BLOOD = Path(__file__).resolve().parents[1]
@@ -43,11 +45,7 @@ def run(*args, **kwargs):
 
 
 def digest(path):
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(MIB), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return bring.digest(path).hex()
 
 
 def inventory(root):
@@ -84,20 +82,8 @@ def space(folder, needed):
 
 
 def items(folder, files):
-    books, drafts = {}, {}
-    index = "library/library.json"
-    if index in files:
-        require(files[index][0] <= 64 * MIB, "Library index exceeds the MCP limit.")
-        entries = json.loads((folder / index).read_bytes())["books"]
-        require(isinstance(entries, list), "Invalid book index.")
-        for book in entries:
-            key = book["id"]
-            require(isinstance(key, str) and key and key not in books
-                    and isinstance(book["title"], str) and book["format"] in ("Epub", "Pdf", "Article")
-                    and isinstance(book["added"], int), "Invalid or repeated library entry.")
-            books[key] = book
-    else:
-        require(not any(p.startswith("library/books/") for p in files), "Books without a library index.")
+    books = {book["id"]: book for book in bring.index(folder)["books"]}
+    drafts = {}
     for name in files:
         if name == "draft.md" or (Path(name).parent == Path("documents") and name.endswith(".md")
                                   and not Path(name).name.startswith(".")):
@@ -111,7 +97,7 @@ def items(folder, files):
 def differences(folder, main, books, drafts):
     if not os.path.lexists(folder):
         print("No separate Inkling Blood library.")
-        return
+        return {}
     beta = inventory(folder)
     other, texts = items(folder, beta)
     changed = {p for p, item in beta.items() if item and main.get(p) != item}
@@ -124,6 +110,22 @@ def differences(folder, main, books, drafts):
         print(f"Beta {label}: {len(titles)}")
         for title in titles:
             print("  " + json.dumps(title or "Untitled", ensure_ascii=False))
+    return beta
+
+
+def preview(main, beta, bring_beta):
+    print("Left out: beta settings, sign-in, sync records, history and deleted highlights.")
+    try:
+        plan = bring.plan(main, beta)
+    except ERRORS as error:
+        if bring_beta:
+            raise
+        print(f"--bring-beta unavailable: {error}")
+        return None
+    print(f"--bring-beta would add {len(plan.books)} books and articles, {len(plan.drafts)} drafts:")
+    for title in plan.books + plan.drafts:
+        print("  " + json.dumps(title, ensure_ascii=False))
+    return plan if bring_beta and plan.files else None
 
 
 def stopped():
@@ -250,13 +252,15 @@ class Trial:
     def __init__(self, home, apps, signer=SIGNER, domain=BUNDLE):
         self.home = home
         self.support = home / "Library/Application Support"
+        self.library = self.support / "Inkling"
+        self.beta = self.support / "Inkling Blood"
         self.app = apps / "Inkling.app"
         self.active = self.support / "Inkling Mac Trial"
         self.slot = self.active / "Inkling.app"
         self.signer = signer
         self.domain = domain
 
-    def preflight(self):
+    def preflight(self, bring_beta=False):
         blockers = []
 
         @contextmanager
@@ -280,11 +284,17 @@ class Trial:
             info, requirement = inspect(self.app, self.signer)
             require("InklingDataFolder" not in info, "Not the original shipping app.")
         current = None
+        additions = None
+        extra = 0
         with check("Library"):
             current = stores(self.support)
             require("Inkling" in current, "No shipping library. Check which installation you use.")
-            books, drafts = items(self.support / "Inkling", current["Inkling"])
-            differences(self.support / "Inkling Blood", current["Inkling"], books, drafts)
+            books, drafts = items(self.library, current["Inkling"])
+            beta = differences(self.beta, current["Inkling"], books, drafts)
+            if beta:
+                additions = preview(self.library, self.beta, bring_beta)
+                if additions:
+                    extra = size(current["Inkling"]) + size(beta)
         with check("Beta updater"):
             updater(self.home)
         with check("Trial folder"):
@@ -298,7 +308,7 @@ class Trial:
         with check("Free space"):
             if current is None:
                 raise ValueError(f"{shutil.disk_usage(self.support).free // MIB} MiB free; cannot size the backup.")
-            space(self.support, sum(map(size, current.values())) + 1024 * MIB)
+            space(self.support, sum(map(size, current.values())) + extra + 1024 * MIB)
         if self.signer != "-":
             with check(f"Signing identity {self.signer}"):
                 require(self.signer.encode() in run("security", "find-identity", "-v", "-p", "codesigning"),
@@ -314,12 +324,13 @@ class Trial:
             require(not missing, "Missing: " + ", ".join(missing))
         if blockers:
             raise ValueError("Blockers:\n- " + "\n- ".join(blockers))
+        action = "add the listed beta items, then swap apps" if additions else "swap apps without importing"
         print(f"Plan: sign Blood as {self.signer} ({BUNDLE}), keep the entire app, defaults and {', '.join(current)} "
-              f"in {self.active}, then swap apps. No beta import. No launch.")
-        return requirement, current, books, drafts
+              f"in {self.active}, then {action}. No launch.")
+        return requirement, current, books, drafts, additions, beta, extra
 
-    def switch(self):
-        requirement, current, books, drafts = self.preflight()
+    def switch(self, bring_beta=False):
+        requirement, current, books, drafts, additions, beta, extra = self.preflight(bring_beta)
         stage = Path(tempfile.mkdtemp(prefix=".inkling-stage-", dir=self.support))
         try:
             build(stage, self.signer)
@@ -329,14 +340,23 @@ class Trial:
                     and info["InklingAppGroup"] == "group." + BUNDLE, "Incorrect Blood configuration.")
             run("codesign", "--verify", "-R=" + requirement, new)
             run("codesign", "--verify", "-R=" + replacement, self.app)
-            folder = self.support / "Inkling"
-            verify_mcp(stage / "inkling-mcp", folder, books, drafts)
+            verify_mcp(stage / "inkling-mcp", self.library, books, drafts)
             entry = {"command": str(self.active / "inkling-mcp"), "args": ["--stdio"],
-                     "env": {"INKLING_DATA_DIR": str(folder)}}
+                     "env": {"INKLING_DATA_DIR": str(self.library)}}
             (stage / "mcp.json").write_text(json.dumps(entry, indent=2))
-            space(self.support, sum(map(size, current.values())) + 128 * MIB)
+            space(self.support, sum(map(size, current.values())) + extra + 128 * MIB)
             stopped()
             snapshot(self.support, self.domain, stage / "before", current)
+            if additions:
+                combined = stage / "combined"
+                run("ditto", stage / "before/Inkling", combined)
+                require(inventory(combined) == current["Inkling"], "Staging copy mismatch.")
+                require(inventory(self.beta) == beta, "Beta library changed. Retry.")
+                additions.apply(combined)
+                merged = inventory(combined)
+                require(all(merged.get(k) == v for k, v in current["Inkling"].items() if k != str(bring.INDEX)),
+                        "Import changed existing files.")
+                verify_mcp(stage / "inkling-mcp", combined, *items(combined, merged))
             (stage / "apps.json").write_text(json.dumps({"old": inventory(self.app), "new": inventory(new)}))
             stopped()
             stage.rename(self.active)
@@ -344,6 +364,12 @@ class Trial:
             if stage.exists():
                 shutil.rmtree(stage)
         os.sync()
+        if additions:
+            require(inventory(self.beta) == beta and inventory(self.library) == current["Inkling"],
+                    "Library changed during import. Run back before retrying.")
+            stopped()
+            swap(self.active / "combined", self.library)
+            os.sync()
         stopped()
         swap(self.slot, self.app)
         print(f"Blood installed. Kept the original in {self.active}. Local agent entry: {self.active / 'mcp.json'}")
@@ -407,9 +433,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "switch", "back"])
     parser.add_argument("--restore", action="store_true", help="with back only: restore files and defaults too")
+    parser.add_argument("--bring-beta", action="store_true", help="check or switch: include beta-only books and drafts")
     args = parser.parse_args()
     if args.restore and args.action != "back":
         parser.error("--restore requires back")
+    if args.bring_beta and args.action == "back":
+        parser.error("--bring-beta requires check or switch")
     require(sys.platform == "darwin" and os.getuid() != 0, "Run as your normal Mac user.")
     require(platform.machine() == "arm64" and int(platform.mac_ver()[0].split(".")[0]) >= 26, "Need Apple silicon and macOS 26+.")
     os.umask(0o077)
@@ -421,10 +450,10 @@ def main():
         trial.back(args.restore)
         return
     if args.action == "check":
-        trial.preflight()
+        trial.preflight(args.bring_beta)
         print("Check only. Nothing changed.")
     else:
-        trial.switch()
+        trial.switch(args.bring_beta)
 
 
 if __name__ == "__main__":
