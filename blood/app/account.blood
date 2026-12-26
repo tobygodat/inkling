@@ -294,9 +294,43 @@ pub fn landed(move job: native.Obj) {
     }
 }
 
+test "Follow and Connect each submit once while queued or running and can retry" {
+    provide { Services,native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let root = native.make(c"NSObject")
+        let db = native.make(c"NSMutableDictionary")
+        native.Apple.associate(root,native.Apple.sel(c"inkStore"),db,1)
+        native.put(db,"directory",native.string("demo"))
+        save(db,"account.signed",1.0)
+        save(db,"account.busy",1.0)
+        native.put(db,"account.now",native.string("sync"))
+        let queue = native.make(c"NSMutableArray")
+        native.put(db,"account.queue",queue)
+        for _ in 0u64..3 {
+            account_job(root,"follow","https://feed.example/")
+            account_job(root,"connect","fixture-only")
+        }
+        assert native.get(queue,c"count").bits() == 2
+        for op in ["follow","connect"] {
+            assert native.text(node(native.get(queue,c"firstObject"),"account.op")) == op
+            native.set(queue,c"removeObjectAtIndex:",native.nil())
+            native.put(db,"account.now",native.string(op))
+            let count = native.get(queue,c"count").bits()
+            account_job(root,op,"fixture-only")
+            assert native.get(queue,c"count").bits() == count
+        }
+        native.put(db,"account.now",native.string("sync"))
+        account_job(root,"connect","retry")
+        assert native.get(queue,c"count").bits() == 1
+    }
+}
+
 pub fn account_job(root: native.Obj, op: str, input: str) needs { native.Apple, Events, Library } {
     let db = store(root)
     if directory(db).is_empty() || (!signed_in(db) && op != "in") { return }
+    if (op == "follow" || op == "unfollow") && account_doing(db,["follow","unfollow"]) { return }
+    if (op == "connect" || op == "disconnect") && account_doing(db,["connect","disconnect"]) { return }
     let deciding = op == "approve" || op == "block"
     if op == "feeds" { save(db,"account.feedsLoading",1.0) }
     if deciding {
@@ -412,6 +446,7 @@ pub fn start_account(root: native.Obj) needs { native.Apple, Events, Library } {
 pub fn account_tick(root: native.Obj, launch: bool) needs { native.Apple, Events, Library } {
     let db = store(root)
     let now = wall()
+    if native.phone() { activity_tick(root,now,launch) }
     show_failure(root)
     if launch { schedule_finish(root) }
     if launch && native.phone() { request_import(root,if share_enabled() { "receive" } else { "automatic" }) }

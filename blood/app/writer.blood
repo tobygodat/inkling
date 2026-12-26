@@ -143,7 +143,7 @@ priv fn status_line(db: native.Obj, body: str, saved: bool) needs { native.Apple
     let count = draft_words(body)
     save(db,"writer.count",count.to_f64())
     set_writer_title(db,draft_title(body))
-    writer_status(db,if saved { "Saved" } else { "Couldn’t save" })
+    writer_status(db,if saved { "Saved" } else { save_failure(native.text(node(db,"writer.failure"))) })
 }
 
 priv fn writer_status(db: native.Obj, state: str) needs { native.Apple } {
@@ -292,7 +292,7 @@ priv fn read_reply_state(db: native.Obj) -> WriterReplyState needs { native.Appl
         failed: node(db,"writer.pending") != native.nil(),
         id: native.text(node(db,"writer.id")),
         words: value(db,"writer.count").to_u64(),
-        status: if value(db,"writer.dirty") == 0.0 { "Saved" } else if node(db,"writer.pending") != native.nil() { "Couldn’t save" } else { "Editing" },
+        status: if value(db,"writer.dirty") == 0.0 { "Saved" } else if node(db,"writer.pending") != native.nil() { save_failure(native.text(node(db,"writer.failure"))) } else { "Editing" },
     }
 }
 
@@ -319,7 +319,7 @@ pub fn writer_done(move job: native.Obj) {
         let key = native.text(node(job,"writer.key"))
         let outcome: BackgroundOutcome = if value(job,"writer.stale") != 0.0 { .Stale }
             else if ok { .Saved { key: key.clone(), forked } }
-            else { .Failed }
+            else { .Failed { reason: native.text(node(job,"writer.failure")) } }
         let effect = apply_save_reply(
             mut st,
             value(job,"writer.epoch").to_u64(),
@@ -364,6 +364,7 @@ pub fn writer_done(move job: native.Obj) {
             }
         } else if st.failed {
             native.put(db,"writer.pending",node(job,"writer.body"))
+            native.put(db,"writer.failure",native.string(native.text(node(job,"writer.failure"))))
             save(db,"writer.count",st.words.to_f64())
             set_writer_title(db,native.text(node(job,"writer.title")))
             writer_status(db,st.status)
@@ -396,6 +397,7 @@ pub fn writer_flush(db: native.Obj) -> bool needs { Library,native.Apple } {
     let snap = writer_kept(db)
     let .Some(body) = nsstring_utf8(snap) else { return false }
     native.put(db,"writer.pending",snap)
+    forget(db,"writer.failure")
     let ok = Library.writer(db,.Save)
     save(db,"writer.countGen",value(db,"writer.countGen")+1.0)
     status_line(db,body,ok)
@@ -686,7 +688,8 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     if node(db,"writer.pending") != native.nil() { hidden(retry,false) }
     // Keep the retry action above the dock and the haze over it, including when
     // the keyboard is up. A failed autosave must be recoverable without leaving the page.
-    let feedback = std.f64.max(0.0,std.f64.min(h-48.0,l.foot-l.top-(if !native.phone() { 128.0 } else if value(db,"writer.focus") == 1.0 { 56.0 } else { 92.0 })))
+    let bottom = if native.phone() { l.foot-l.top-(if value(db,"writer.focus") == 1.0 { 56.0 } else { 92.0 }) } else { h-174.0 }
+    let feedback = std.f64.max(0.0,std.f64.min(h-48.0,bottom))
     place(retry,(w-80.0)/2.0,if failed { center+96.0 } else { feedback },80.0,44.0)
     native.fill(retry,p.ink,22.0)
     caption(retry,"Retry",p.surface)
