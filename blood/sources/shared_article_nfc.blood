@@ -1,0 +1,72 @@
+namespace sources
+
+priv const MASK: u64 = 0x1fffff
+priv const MAX_DECOMPOSED_LABEL: u64 = 63 * 4
+
+priv fn lookup(table: [u64], key: u64, shift: u32) -> u64 {
+    let lo = 0u64
+    let hi = table.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let found = table[mid] >> shift
+        if found == key { return table[mid] & ((1u64 << shift) - 1) }
+        if found < key { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+priv fn combine(a: u64, b: u64) -> u64 {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return 0xac00 + ((a - 0x1100) * 21 + b - 0x1161) * 28
+    }
+    if a >= 0xac00 && a < 0xd7a4 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3 {
+        return a + b - 0x11a7
+    }
+    lookup(COMPOSE, (a << 21) | b, 21)
+}
+
+fn host_nfc(host: str) -> Option<str> {
+    let ordered: Vec<(u64, u64)> = []
+    let stack: Vec<u64> = []
+    for char in host.chars() {
+        stack.push(char.to_u64())
+        while !stack.is_empty() {
+            let c = stack.pop() ?? return .None
+            let split = lookup(DECOMPOSE, c, 42)
+            if split != 0 {
+                if split & MASK != 0 { stack.push(split & MASK) }
+                stack.push(split >> 21)
+                continue
+            }
+            let order = lookup(COMBINING, c, 8)
+            let i = ordered.len()
+            ordered.push((c, order))
+            if order == 0 { continue }
+            let end = i
+            while i > 0 && ordered[i-1].1 > order {
+                if end - i >= MAX_DECOMPOSED_LABEL { return .None }
+                ordered[i] = ordered[i-1]
+                i -= 1
+            }
+            ordered[i] = (c, order)
+        }
+    }
+    let composed: Vec<u64> = []
+    let starter = 0u64
+    let last = 0u64
+    for (c, order) in ordered {
+        if !composed.is_empty() && (last == 0 || last < order) {
+            let joined = combine(composed[starter], c)
+            if joined != 0 {
+                composed[starter] = joined
+                continue
+            }
+        }
+        if order == 0 { starter = composed.len() }
+        last = order
+        composed.push(c)
+    }
+    let result = ""
+    for c in composed { std.text.push_scalar(mut result, c.to_u32()) }
+    .Some(result)
+}

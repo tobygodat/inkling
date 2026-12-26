@@ -191,6 +191,7 @@ def original(folder, ops):
 
 def say(who, folder):
     said = subprocess.run([who, "dump", folder], capture_output=True, text=True, timeout=300)
+    if said.returncode: raise SystemExit(f"{who} dump failed: {said.stderr[-2000:]}")
     try: return json.loads(said.stdout)
     except ValueError: raise SystemExit(f"{who} dump of {folder}: {said.returncode} {said.stdout[:300]} {said.stderr[-2000:]}")
 
@@ -200,7 +201,12 @@ def dump(who, folder):
     with tempfile.TemporaryDirectory(dir=work) as t:
         spare = Path(t) / "data"
         copy(folder, spare)
-        return say(BLOOD, spare) if who == "blood" else say(RUST, spare) | say(SWIFT, spare)
+        result = say(BLOOD, spare) if who == "blood" else say(RUST, spare) | say(SWIFT, spare)
+        for key in ("sources", "reading", "voices"):
+            if not isinstance(result[key], dict): problems.append(f"{who} cannot open {key} in {folder.name}")
+        for key, ids in (("documents", [d["id"] for d in result["documents"]]), ("books", [b["entry"]["id"] for b in result["books"]])):
+            if len(set(ids)) != len(ids): problems.append(f"{who} has duplicate {key} in {folder.name}")
+        return result
 
 
 def settle(v, since, key=""):
@@ -248,7 +254,12 @@ def untouched(what, before, after, theirs=({}, {})):
     """Nothing the original left alone, given its folder before and `after` the same use, is changed, touched, dropped or added."""
     for name in sorted(before.keys() | after.keys()):
         if before.get(name) == after.get(name): checks[what] = checks.get(what, 0) + 1; continue
-        if theirs[0].get(name) != theirs[1].get(name): continue
+        if theirs[0].get(name) != theirs[1].get(name):
+            if (name in after) != (name in theirs[1]):
+                problems.append(f"{what}: only one app kept {name}")
+            elif name in after and not name.endswith(".json") and after[name][0] != theirs[1][name][0]:
+                problems.append(f"{what}: {name} differs in bytes")
+            continue
         if name == "documents/d1.tmp": continue  # The original's own name for a half-written d1, so a write of d1 takes it.
         kind = "gone" if name not in after else "new" if name not in before else "changed" if before[name][0] != after[name][0] else "touched"
         problems.append(f"{what}: {name} is {kind}")
@@ -294,6 +305,37 @@ def make(folder, m, pages, pictures, files_in):
         if p.is_file() and p.parent.name != "documents": os.utime(p, ns=(old, old))
 
 
+def damage(folder):
+    with tempfile.TemporaryDirectory(dir=work) as t:
+        damaged = Path(t) / "damaged"
+        copy(folder, damaged)
+        for name in ("sources.json", "reading-activity.json", "InklingVoices/preferences/narration.json", "library/library.json"):
+            (damaged / name).write_bytes(b'{"unfinished":')
+        before = files(damaged)
+        attempts = [{"op": "default", "kind": "share", "destination": "library"},
+                    {"op": "finished", "item": "book", "zone": "UTC", "date": 1_760_000_000},
+                    {"op": "cast", "book": "book", "on": True}]
+        for driver in (SWIFT, BLOOD, SWIFT):
+            for op in attempts:
+                if not run(driver, damaged, [op]).startswith("failed"):
+                    problems.append(f"{driver} accepted {op['op']} on a damaged store")
+            if driver == BLOOD and not run(driver, damaged, [{"op": "insert", "book": Maker(0).book()}]).startswith("failed"):
+                problems.append("Blood accepted an insert on a damaged index")
+            untouched("damaged stores after rejected edits", before, files(damaged))
+
+
+def legacy():
+    with tempfile.TemporaryDirectory(dir=work) as t:
+        folder = Path(t)
+        original(folder, [{"op": "write", "id": "draft", "text": "current"}])
+        (folder / "draft.md").write_text("older")
+        for driver in (BLOOD, RUST, BLOOD):
+            if run(driver, folder, [{"op": "migrate"}]): problems.append(f"{driver} failed to migrate")
+            texts = sorted(d["text"] for d in say(driver, folder)["documents"])
+            same("legacy draft collision", ["current", "older"], texts, time.time())
+        if (folder / "draft.md").exists(): problems.append("legacy draft left behind")
+
+
 def swap(seed, pages, pictures, books):
     m, since = Maker(seed), time.time()
     a = work / f"{seed}"; a.mkdir()
@@ -301,29 +343,34 @@ def swap(seed, pages, pictures, books):
     say(SWIFT, a)  # Opening deletes prepared audio that can't be resumed, in both apps.
     before = files(a)
     first = dump("original", a)
+    if seed == int(sys.argv[5]): damage(a)
     # Opened by Blood, read only.
     opened = work / f"{seed}-open"; copy(a, opened)
     seen = say(BLOOD, opened)
     same("Blood reads the original's folder", first, seen, since)
     untouched("files after Blood reads", before, files(opened))
     # Used by Blood, against the same use by the original.
-    by_blood, by_original = work / f"{seed}-blood", work / f"{seed}-original"
-    copy(a, by_blood); copy(a, by_original)
+    by_blood, by_original, control = work / f"{seed}-blood", work / f"{seed}-original", work / f"{seed}-control"
+    copy(a, by_blood); copy(a, by_original); copy(a, control)
     since = time.time()
     for turn in range(3):
         ops = m.edits(first, 40) + plain(m.state(first, 40)) + [m.page(pages, pictures), {"op": "file", "path": str(m.r.choice(books))}]
         m.r.shuffle(ops)
-        was, was_original = files(by_blood), files(by_original)
+        was, was_original, was_control = files(by_blood), files(by_original), files(control)
         hands = [("blood", by_blood), ("original", by_original)]
         # The second time each folder changes hands, as when the writer goes back.
         if turn == 1: hands = [("original", by_blood), ("blood", by_original)]
         said = [original(f, ops) if who == "original" else run(BLOOD, f, [o for o in ops if o["op"] in LIBRARY] + [o for o in ops if o["op"] not in LIBRARY]) for who, f in hands]
-        if said[0].count("failed") != said[1].count("failed"): problems.append(f"seed {seed} use {turn}: {said[0][:400]} | {said[1][:400]}")
-        first = dump("original", by_original)
+        said.append(original(control, ops))
+        if any(said): problems.append(f"seed {seed} use {turn}: {[s[:400] for s in said]}")
+        first = dump("original", control)
+        same(f"reverse handoff after use {turn + 1}", first, dump("original", by_original), since)
         same(f"the original reads use {turn + 1}", first, dump("original", by_blood), since)
         same(f"Blood reads use {turn + 1}", first, dump("blood", by_blood), since)
-        untouched(f"files after use {turn + 1}", was, files(by_blood), (was_original, files(by_original)))
-    for p in (a, opened, by_blood, by_original): shutil.rmtree(p)
+        reference = was_control, files(control)
+        untouched(f"files after use {turn + 1}", was, files(by_blood), reference)
+        untouched(f"reverse files after use {turn + 1}", was_original, files(by_original), reference)
+    for p in (a, opened, by_blood, by_original, control): shutil.rmtree(p)
 
 
 work = Path(tempfile.mkdtemp(prefix="inkling-migrate-"))
@@ -350,6 +397,7 @@ try:
     books = [fixtures / "rfc2616.pdf"]
     for i in range(3):
         epub(fixtures / "walden.epub", work / f"walden{i}.epub", b"copy %d" % i); books.append(work / f"walden{i}.epub")
+    legacy()
     for seed in range(int(sys.argv[5]), int(sys.argv[5]) + int(sys.argv[4])):
         swap(seed, pages, pictures, books)
         if len(problems) > 40: break
