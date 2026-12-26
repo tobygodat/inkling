@@ -328,6 +328,13 @@ def swap(seed, pages, pictures, books):
 
 work = Path(tempfile.mkdtemp(prefix="inkling-migrate-"))
 try:
+    os.environ["INKLING_DATA_DIR"] = str(work / "data")
+    if fixtures == Path("generated"):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "importing"))
+        from bench_limits import gen_epub, gen_text_pdf
+        fixtures = work
+        gen_epub(work / "walden.epub", num_chapters=4)
+        gen_text_pdf(work / "rfc2616.pdf", num_pages=3)
     pictures = work / "pictures"; pictures.mkdir()
     shutil.copy(demo / "pictures/haywain.jpg", pictures / "photo.jpg")
     shutil.copy(demo / "pictures/wikisource-icon.png", pictures / "icon.png")

@@ -82,11 +82,14 @@ for x in [0.0, 5, 10, 15, 20, 30, 45, 60, 90, 120] { number(keys[7], x); agree("
 for i in 15...40 { number(keys[8], Double(i) / 20); agree("Blood rate \(i)") }
 
 // One queue, each app adding a link the other must still find and name the same way.
-let folder = FileManager.default.temporaryDirectory.appending(path: domain)
+let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
 let queue = SharedArticleQueue(folder: folder)
+func bloodLinks(_ link: String = "") -> String {
+    answer { bloodQueue(Array(folder.path.utf8), folder.path.utf8.count, Array(link.utf8) + [0], link.utf8.count, $0, $1) }
+}
 func both(_ link: String, _ who: String) {
     let ours = (try? queue.pending().map(\.url.absoluteString).sorted().joined(separator: "\n")) ?? "unreadable"
-    let theirs = answer { bloodQueue(Array(folder.path.utf8), folder.path.utf8.count, [0], 0, $0, $1) }
+    let theirs = bloodLinks()
     expect("\(who) queued \(link)", ours, theirs.split(separator: "\n").sorted().joined(separator: "\n"))
     let files = (try? FileManager.default.contentsOfDirectory(atPath: folder.path).count) ?? 0
     expect("\(who) \(link) is found", "\(ours.split(separator: "\n").count)", "\(files)")
@@ -94,11 +97,32 @@ func both(_ link: String, _ who: String) {
 }
 for link in ["https://example.org/a?x=1#part", "HTTP://EXAMPLE.org", "https://example.org:8080/a%20b/", "https://example.org/caf\u{e9}?q=猫",
              "https://m\u{fc}nchen.example/a", "https://M\u{dc}NCHEN.example/a", "https://猫.example/", "https://xn--mnchen-3ya.example/a",
+             "https://mu\u{308}nchen.example/a", "https://mu%CC%88nchen.example/a", "https://cafe\u{301}.example/e%CC%81",
+             "https://か\u{3099}.example/", "https://\u{1100}\u{1161}\u{11A8}.example/",
              "https://example.org/a|b[c]?d={e}", "https://example.org/%zz", "http://[::1]:80/a", "https://e%78ample.org/", "https://example.org/?"] {
-    if let article = SharedArticle(link) { try? queue.enqueue(article); both(link, "Swift") }
-    _ = answer { bloodQueue(Array(folder.path.utf8), folder.path.utf8.count, Array(link.utf8), link.utf8.count, $0, $1) }
-    if FileManager.default.fileExists(atPath: folder.path) { both(link, "Blood") }
+    let article = SharedArticle(link)
+    if let article { try queue.enqueue(article); both(link, "Swift") }
+    expect("canonical address \(link)", article?.url.absoluteString ?? "", bloodLinks(link))
+    if article != nil || FileManager.default.fileExists(atPath: folder.path) { both(link, "Blood") }
 }
+
+let first = SharedArticle("https://münchen.example/a")!
+let next = SharedArticle("https://coast.example/tide")!
+try queue.enqueue(first)
+let broken = folder.appending(path: "damaged.link")
+let payload = Data("https://wrong.example/".utf8)
+try payload.write(to: broken)
+expect("Blood retries a Swift link", first.url.absoluteString, bloodLinks("https://MU\u{308}NCHEN.example/a#part"))
+_ = bloodLinks(next.url.absoluteString)
+expect("Swift reopens both", try queue.pending().map(\.url.absoluteString).sorted().joined(separator: "\n"),
+       [first, next].map(\.url.absoluteString).sorted().joined(separator: "\n"))
+try queue.remove(first)
+expect("Swift acknowledges one", next.url.absoluteString, bloodLinks())
+try queue.remove(next)
+expect("no duplicate receipts", try FileManager.default.contentsOfDirectory(atPath: folder.path).joined(), "damaged.link")
+let preserved = try Data(contentsOf: broken)
+precondition(preserved == payload)
+try FileManager.default.removeItem(at: folder)
 
 clear()
 defaults.removePersistentDomain(forName: domain)
