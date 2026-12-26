@@ -1,0 +1,346 @@
+namespace app
+
+pub struct NoteRow { id: str, file: NoteFile }
+pub struct NoteVersion { seq: str, date: str }
+
+@derive(Copy) priv struct NoteError {}
+
+priv fn note_exec(conn: u64, sql: str) needs { native.Apple } fails { NoteError } {
+    provide { std.mem.Arena } {
+        let command = std.ffi.CStr.from_str(sql) ?? fail NoteError {}
+        if native.Apple.sql_exec(conn,command,0,0,0) != 0 { fail NoteError {} }
+    }
+}
+
+priv fn note_prepare(conn: u64, sql: str) -> u64 needs { native.Apple } fails { NoteError } {
+    let stmt = 0u64
+    if native.Apple.sql_prepare(conn,sql,sql.len().to_i32(),mut stmt,0) != 0 || stmt == 0 { fail NoteError {} }
+    stmt
+}
+
+priv fn note_bind(stmt: u64, slot: i32, value: str) needs { native.Apple } fails { NoteError } {
+    if value.len() > 1000000000 || native.Apple.sql_bind(stmt,slot,value,value.len().to_i32(),-1) != 0 { fail NoteError {} }
+}
+
+priv fn note_step(stmt: u64) -> bool needs { native.Apple } fails { NoteError } {
+    match native.Apple.sql_step(stmt) {
+        100 => true
+        101 => false
+        _ => fail NoteError {}
+    }
+}
+
+priv fn note_apply(stmt: u64) needs { native.Apple } fails { NoteError } {
+    if note_step(stmt)? || native.Apple.sql_reset(stmt) != 0 { fail NoteError {} }
+}
+
+priv fn note_column(stmt: u64, index: i32) -> str needs { native.Apple } fails { NoteError } {
+    let ptr = native.Apple.sql_text(stmt,index)
+    if ptr == 0 { fail NoteError {} }
+    let size = native.Apple.sql_size(stmt,index).to_u64()
+    if size == 0 { return "" }
+    let bytes = std.bytes.Bytes.zeroed(size)
+    let _ = native.Apple.sql_copy(mut bytes.slice_mut(0,size),ptr,size)
+    bytes.into_str() ?? fail NoteError {}
+}
+
+priv fn note_schema(conn: u64) needs { native.Apple } fails { NoteError } {
+    let stmt = note_prepare(conn,"PRAGMA user_version")?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    if !note_step(stmt)? { fail NoteError {} }
+    let version = note_column(stmt,0)?
+    if note_step(stmt)? { fail NoteError {} }
+    if version == "1" { return }
+    if version != "0" { fail NoteError {} }
+    note_exec(conn,r#"
+        PRAGMA journal_mode=WAL;
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS notes(
+            pk INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, path TEXT NOT NULL,
+            parent TEXT NOT NULL, name TEXT NOT NULL, identity TEXT NOT NULL,
+            stamp TEXT NOT NULL, folder INTEGER NOT NULL, pending INTEGER NOT NULL,
+            gone INTEGER NOT NULL DEFAULT 0, visit INTEGER NOT NULL DEFAULT 0, preview TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS note_path ON notes(path) WHERE gone=0;
+        CREATE UNIQUE INDEX IF NOT EXISTS note_identity ON notes(identity) WHERE identity<>'';
+        CREATE INDEX IF NOT EXISTS note_parent ON notes(parent,folder DESC,name) WHERE gone=0;
+        CREATE INDEX IF NOT EXISTS note_pending ON notes(pk) WHERE gone=0 AND pending=1;
+        CREATE INDEX IF NOT EXISTS note_visit ON notes(visit DESC);
+        CREATE VIRTUAL TABLE IF NOT EXISTS note_fts USING fts5(body);
+        CREATE TRIGGER IF NOT EXISTS invalidate_body AFTER UPDATE OF pending ON notes
+            WHEN NEW.pending=1 AND OLD.pending=0 BEGIN
+            DELETE FROM note_fts WHERE rowid=OLD.pk;
+        END;
+        CREATE TABLE IF NOT EXISTS history(
+            seq INTEGER PRIMARY KEY, id TEXT NOT NULL, date TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            body TEXT NOT NULL, bytes INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS history_note ON history(id,seq DESC);
+        CREATE TRIGGER IF NOT EXISTS prune_history AFTER INSERT ON history BEGIN
+            DELETE FROM history WHERE seq IN (
+                SELECT seq FROM (
+                    SELECT seq,date,row_number() OVER newest AS n,sum(bytes) OVER newest AS total
+                    FROM history WHERE id=NEW.id WINDOW newest AS (ORDER BY seq DESC)
+                ) WHERE n>1 AND (n>50 OR total>16777216 OR date<datetime('now','-90 days'))
+            );
+        END;
+        CREATE TABLE IF NOT EXISTS intents(
+            id TEXT PRIMARY KEY NOT NULL, path TEXT NOT NULL, stage TEXT NOT NULL, base TEXT NOT NULL, body TEXT NOT NULL
+        );
+        PRAGMA user_version=1;
+        COMMIT;"#)?
+}
+
+priv fn note_open(db: str) -> u64 needs { native.Apple } fails { NoteError } {
+    if !db.starts_with("/") { fail NoteError {} }
+    let conn = 0u64
+    errdefer { let _ = native.Apple.sql_close(conn) }
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(db) ?? fail NoteError {}
+        if native.Apple.sql_open(path,mut conn,0x01000006,0) != 0 { fail NoteError {} }
+    }
+    if native.Apple.sql_timeout(conn,1500) != 0 { fail NoteError {} }
+    note_exec(conn,"PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY")?
+    note_schema(conn)?
+    conn
+}
+
+priv fn note_id() -> str needs { native.Apple } fails { NoteError } {
+    let pool = native.pool()
+    defer native.Apple.pop(pool)
+    let id = native.text(native.get(native.get(native.Apple.cls(c"NSUUID"),c"UUID"),c"UUIDString"))
+    if id.len() != 36 { fail NoteError {} }
+    books.narration.unicode.to_lowercase(id)
+}
+
+priv fn note_file_bind(stmt: u64, file: NoteFile) needs { native.Apple } fails { NoteError } {
+    let name = std.path.file_name(file.path) ?? fail NoteError {}
+    let parent = if file.path.contains("/") { std.path.parent(file.path) ?? fail NoteError {} } else { "" }
+    note_bind(stmt,1,file.path)?
+    note_bind(stmt,2,parent)?
+    note_bind(stmt,3,books.narration.unicode.to_lowercase(name))?
+    note_bind(stmt,4,file.identity)?
+    note_bind(stmt,5,file.stamp)?
+    note_bind(stmt,6,if file.folder { "1" } else { "0" })?
+}
+
+priv fn note_reconcile(db: str, files: Vec<NoteFile>) -> bool needs { native.Apple } fails { NoteError } {
+    let conn = note_open(db)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    note_exec(conn,r#"
+        CREATE TEMP TABLE scan(path TEXT PRIMARY KEY,parent TEXT,name TEXT,identity TEXT,stamp TEXT,folder INTEGER,pk INTEGER UNIQUE);
+        CREATE UNIQUE INDEX temp.scan_identity ON scan(identity) WHERE identity<>'';
+        BEGIN;"#)?
+    let put = note_prepare(conn,"INSERT INTO scan(path,parent,name,identity,stamp,folder) VALUES(?,?,?,?,?,?)")?
+    defer { let _ = native.Apple.sql_finalize(put) }
+    for file in files {
+        note_file_bind(put,file)?
+        note_apply(put)?
+    }
+    note_exec(conn,r#"
+        COMMIT;
+        BEGIN IMMEDIATE;
+        UPDATE scan SET pk=(SELECT pk FROM notes WHERE identity<>'' AND identity=scan.identity AND folder=scan.folder);
+        UPDATE scan SET pk=(
+            SELECT pk FROM notes WHERE gone=0 AND path=scan.path AND folder=scan.folder
+            AND NOT EXISTS (SELECT 1 FROM scan claimed WHERE claimed.pk=notes.pk)
+        ) WHERE pk IS NULL;
+        UPDATE notes SET gone=1,pending=1-folder
+            WHERE gone=0 AND NOT EXISTS (SELECT 1 FROM scan WHERE scan.pk=notes.pk);
+        UPDATE notes SET gone=1 WHERE gone=0 AND EXISTS (SELECT 1 FROM scan WHERE scan.pk=notes.pk AND scan.path<>notes.path);
+        UPDATE notes SET path=s.path,parent=s.parent,name=s.name,identity=s.identity,stamp=s.stamp,gone=0,
+            pending=CASE WHEN notes.identity<>s.identity OR notes.stamp<>s.stamp THEN 1-notes.folder ELSE notes.pending END
+            FROM scan s WHERE notes.pk=s.pk AND (notes.gone=1 OR notes.identity<>s.identity OR notes.stamp<>s.stamp);"#)?
+    let fresh = note_prepare(conn,"SELECT rowid FROM scan WHERE pk IS NULL")?
+    defer { let _ = native.Apple.sql_finalize(fresh) }
+    let add = note_prepare(conn,"INSERT INTO notes(id,path,parent,name,identity,stamp,folder,pending) SELECT ?,path,parent,name,identity,stamp,folder,1-folder FROM scan WHERE rowid=?")?
+    defer { let _ = native.Apple.sql_finalize(add) }
+    while note_step(fresh)? {
+        note_bind(add,1,note_id()?)?
+        note_bind(add,2,note_column(fresh,0)?)?
+        note_apply(add)?
+    }
+    note_exec(conn,"COMMIT")?
+    true
+}
+
+pub fn note_index(db: str, files: Vec<NoteFile>) -> bool needs { native.Apple } {
+    note_reconcile(db,files) ?? false
+}
+
+priv fn note_select(db: str, clause: str, args: [str]) -> Vec<NoteRow> needs { native.Apple } fails { NoteError } {
+    let conn = note_open(db)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let query = note_prepare(conn,"SELECT id,path,identity,stamp,folder FROM notes WHERE gone=0 AND $clause")?
+    defer { let _ = native.Apple.sql_finalize(query) }
+    for i in 0u64..args.len() { note_bind(query,(i+1).to_i32(),args[i])? }
+    let rows: Vec<NoteRow> = []
+    while note_step(query)? {
+        rows.push(NoteRow { id: note_column(query,0)?, file: NoteFile {
+            path: note_column(query,1)?, identity: note_column(query,2)?,
+            stamp: note_column(query,3)?, folder: note_column(query,4)? == "1"
+        } })
+    }
+    rows
+}
+
+pub fn note_pending(db: str, limit: u64) -> Vec<NoteRow> needs { native.Apple } {
+    note_select(db,"pending=1 ORDER BY pk LIMIT ?",["$limit"]) ?? []
+}
+
+pub fn note_rows(db: str, parent: str, query: str) -> Vec<NoteRow> needs { native.Apple } {
+    let needle = books.narration.unicode.to_lowercase(query.trim())
+    if needle.is_empty() {
+        return note_select(db,"parent=? ORDER BY folder DESC,name,path",[parent.clone()]) ?? []
+    }
+    if needle.contains("\0") || needle.len() > 4096 { return [] }
+    let phrase = "\"${needle.replace("\"","\"\"")}\"*"
+    note_select(db,r#"
+        (instr(name,?1)>0 OR (pending=0 AND (instr(preview,?1)>0 OR
+            pk IN (SELECT rowid FROM note_fts WHERE note_fts MATCH ?2))))
+        ORDER BY (instr(name,?1)>0) DESC,visit DESC,name,path LIMIT 100"#,[needle,phrase]) ?? []
+}
+
+pub fn note_recents(db: str) -> Vec<NoteRow> needs { native.Apple } {
+    let args: Vec<str> = []
+    note_select(db,"visit>0 AND folder=0 ORDER BY visit DESC LIMIT 20",args) ?? []
+}
+
+pub fn note_lookup(db: str, id: str) -> Option<NoteRow> needs { native.Apple } {
+    let rows = note_select(db,"id=?",[id.clone()]) ?? return .None
+    rows.get_cloned(0)
+}
+
+pub fn note_at(db: str, path: str) -> Option<NoteRow> needs { native.Apple } {
+    let rows = note_select(db,"path=?",[path.clone()]) ?? return .None
+    rows.get_cloned(0)
+}
+
+priv fn note_change(db: str, sql: str, id: str) -> bool needs { native.Apple } fails { NoteError } {
+    let conn = note_open(db)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let stmt = note_prepare(conn,sql)?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    note_bind(stmt,1,id)?
+    note_apply(stmt)?
+    native.Apple.sql_changes(conn) == 1
+}
+
+pub fn note_visit(db: str, id: str) -> bool needs { native.Apple } {
+    note_change(db,"UPDATE notes SET visit=1+(SELECT coalesce(max(visit),0) FROM notes) WHERE id=? AND gone=0 AND folder=0",id) ?? false
+}
+
+priv fn note_history_stmt(conn: u64) -> u64 needs { native.Apple } fails { NoteError } {
+    note_prepare(conn,r#"
+        INSERT INTO history(id,body,bytes) SELECT ?1,?2,length(CAST(?2 AS BLOB))
+        WHERE ?2 IS NOT (SELECT body FROM history WHERE id=?1 ORDER BY seq DESC LIMIT 1)"#)?
+}
+
+priv fn note_append(stmt: u64, id: str, body: str) needs { native.Apple } fails { NoteError } {
+    if id.is_empty() { fail NoteError {} }
+    note_bind(stmt,1,id)?
+    note_bind(stmt,2,body)?
+    note_apply(stmt)?
+}
+
+priv fn note_row_bind(stmt: u64, row: NoteRow) needs { native.Apple } fails { NoteError } {
+    if row.file.folder { fail NoteError {} }
+    note_bind(stmt,1,row.id)?
+    note_bind(stmt,2,row.file.path)?
+    note_bind(stmt,3,row.file.identity)?
+    note_bind(stmt,4,row.file.stamp)?
+}
+
+priv fn note_preview(body: str) -> str {
+    let end = body.floor_char_boundary(std.num.min(body.len(),4096))
+    let start = body[..end].clone().replace("\r\n","\n")
+    if start.starts_with("---\n") {
+        if (try start.find_from("\n---\n",3)) is .Ok(close) {
+            start = start[close+5..].clone()
+        }
+    }
+    books.narration.unicode.to_lowercase("${core.documents.title(start)}\n${draft_excerpt(start)}")
+}
+
+priv fn note_ingest(db: str, rows: [NoteRow], bodies: [str], replace: bool) -> bool needs { native.Apple } fails { NoteError } {
+    if rows.len() != bodies.len() { return false }
+    let conn = note_open(db)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let update = note_prepare(conn,if replace {
+        "UPDATE notes SET pending=0,identity=?3,stamp=?4,preview=?5 WHERE id=?1 AND path=?2 AND folder=0 AND gone=0"
+    } else {
+        "UPDATE notes SET pending=0,preview=?5 WHERE id=?1 AND path=?2 AND identity=?3 AND stamp=?4 AND folder=0 AND gone=0"
+    })?
+    defer { let _ = native.Apple.sql_finalize(update) }
+    let search = note_prepare(conn,"INSERT OR REPLACE INTO note_fts(rowid,body) SELECT pk,?2 FROM notes WHERE id=?1")?
+    defer { let _ = native.Apple.sql_finalize(search) }
+    let version = note_history_stmt(conn)?
+    defer { let _ = native.Apple.sql_finalize(version) }
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    for i in 0u64..rows.len() {
+        let row = rows[i]
+        note_row_bind(update,row)?
+        note_bind(update,5,note_preview(bodies[i]))?
+        note_apply(update)?
+        if native.Apple.sql_changes(conn) != 1 { return false }
+        note_append(search,row.id,bodies[i])?
+        note_append(version,row.id,bodies[i])?
+    }
+    note_exec(conn,"COMMIT")?
+    true
+}
+
+pub fn note_batch(db: str, rows: Vec<NoteRow>, bodies: Vec<str>) -> bool needs { native.Apple } {
+    note_ingest(db,rows,bodies,false) ?? false
+}
+
+pub fn note_record(db: str, row: NoteRow, body: str) -> bool needs { native.Apple } {
+    note_ingest(db,[row.clone()],[body.clone()],false) ?? false
+}
+
+pub fn note_update(db: str, row: NoteRow, body: str) -> bool needs { native.Apple } {
+    note_ingest(db,[row.clone()],[body.clone()],true) ?? false
+}
+
+priv fn note_mark_invalid(db: str, row: NoteRow) -> bool needs { native.Apple } fails { NoteError } {
+    let conn = note_open(db)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let stmt = note_prepare(conn,r#"
+        UPDATE notes SET pending=0,preview=''
+        WHERE id=?1 AND path=?2 AND identity=?3 AND stamp=?4 AND folder=0 AND gone=0 AND pending=1"#)?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    note_row_bind(stmt,row)?
+    note_apply(stmt)?
+    native.Apple.sql_changes(conn) == 1
+}
+
+pub fn note_skip(db: str, row: NoteRow) -> bool needs { native.Apple } {
+    note_mark_invalid(db,row) ?? false
+}
+
+priv fn note_history(db: str, id: str) -> Vec<NoteVersion> needs { native.Apple } fails { NoteError } {
+    let conn = note_open(db)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let stmt = note_prepare(conn,"SELECT seq,datetime(date,'localtime') FROM history WHERE id=? ORDER BY seq DESC")?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    note_bind(stmt,1,id)?
+    let result: Vec<NoteVersion> = []
+    while note_step(stmt)? {
+        result.push(NoteVersion { seq: note_column(stmt,0)?, date: note_column(stmt,1)? })
+    }
+    result
+}
+
+pub fn note_versions(db: str, id: str) -> Vec<NoteVersion> needs { native.Apple } {
+    note_history(db,id) ?? []
+}
+
+pub fn note_version(db: str, id: str, seq: str) -> Option<str> needs { native.Apple } {
+    let conn = note_open(db) ?? return .None
+    defer { let _ = native.Apple.sql_close(conn) }
+    let stmt = note_prepare(conn,"SELECT body FROM history WHERE id=? AND seq=?") ?? return .None
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    note_bind(stmt,1,id) ?? return .None
+    note_bind(stmt,2,seq) ?? return .None
+    if note_step(stmt) ?? false { .Some(note_column(stmt,0) ?? return .None) } else { .None }
+}

@@ -1,0 +1,186 @@
+namespace app
+
+pub fn note_watch(root: native.Obj) -> bool needs { native.Apple,Events } {
+    let db = store(root)
+    let stream = Events.note_start(root,node(db,"notes.path"),Events.note_events())
+    if stream == 0 { return false }
+    native.put(db,"notes.stream",native.string("$stream"))
+    true
+}
+
+pub fn note_stop(db: native.Obj) needs { native.Apple,Events } {
+    let stream = std.num.parse_u64(native.text(node(db,"notes.stream"))) ?? 0
+    if stream != 0 { Events.note_stop(stream) }
+    for key in ["notes.stream","notes.paths","notes.scanning","notes.deferred","notes.full","notes.ready","notes.queued"] { forget(db,key) }
+}
+
+@c_fn("ink_note_events")
+pub fn note_events(move root: native.Obj,move paths: native.Obj,full: bool) {
+    provide { native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let db = store(root)
+        let prefix = "${native.text(node(db,"notes.path"))}/"
+        let changed = node(db,"notes.paths")
+        if changed == native.nil() {
+            changed = native.make(c"NSMutableSet")
+            native.put(db,"notes.paths",changed)
+        }
+        if !full {
+            for i in 0u64..native.get(paths,c"count").bits() {
+                let path = native.text(native.send(paths,c"objectAtIndex:",native.num(i)))
+                if !path.starts_with(prefix) { note_schedule(root,true); return }
+                let name = path[prefix.len()..path.len()].clone()
+                if native.text(native.get(native.string(name),c"lowercaseString")).ends_with(".md") {
+                    native.set(changed,c"addObject:",native.string(name))
+                }
+            }
+        }
+        let count = native.get(changed,c"count").bits()
+        if full || count > 0 { note_schedule(root,full || count > 32) }
+    }
+}
+
+pub fn note_schedule(root: native.Obj,full: bool) needs { native.Apple } {
+    let db = store(root)
+    if full { save(db,"notes.full",1.0) }
+    if value(db,"notes.queued") == 1.0 { return }
+    save(db,"notes.queued",1.0)
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"notesChanged:"),node(db,"notes.db"),0.065)
+}
+
+pub fn note_changed(root: native.Obj,token: native.Obj) needs { native.Apple,Library,Events } {
+    let db = store(root)
+    if token != node(db,"notes.db") || !note_enabled(db) { return }
+    save(db,"notes.queued",0.0)
+    if note_selected(db) && value(db,"notes.full") == 0.0 { note_refresh(root) }
+    if node(db,"notes.scanning") != native.nil() { save(db,"notes.deferred",1.0); return }
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"root",root)
+    for key in ["notes.db","notes.path","notes.identity"] { native.put(job,key,node(db,key)) }
+    save(job,"full",value(db,"notes.full"))
+    if node(db,"notes.paths") != native.nil() {
+        native.put(job,"paths",native.get(node(db,"notes.paths"),c"allObjects"))
+        forget(db,"notes.paths")
+    }
+    save(db,"notes.full",0.0)
+    native.put(db,"notes.scanning",job)
+    native.Apple.post(native.Apple.background(0,0),native.Apple.retain(job),Events.note_scan())
+}
+
+priv fn note_incremental(job: native.Obj,folder: NoteRoot,index: str) -> bool needs { native.Apple } {
+    let paths = node(job,"paths")
+    let n = native.get(paths,c"count").bits()
+    if n == 0 { return false }
+    for i in 0u64..n {
+        let path = native.text(native.send(paths,c"objectAtIndex:",native.num(i)))
+        let row = note_at(index,path) ?? return false
+        let file = note_stat(folder,path) ?? return false
+        if file.folder { return false }
+        let body = note_read(folder,path) ?? return false
+        if !note_update(index,NoteRow { id: row.id,file },body) { return false }
+    }
+    true
+}
+
+priv fn note_rebuild(job: native.Obj,folder: NoteRoot,index: str) -> bool needs { native.Apple,Events } {
+    let walk = note_walk(folder) ?? return false
+    if !note_index(index,walk.files) { return false }
+    save(job,"skipped",walk.skipped.to_f64())
+    save(job,"listing",1.0)
+    let listing = native.get(job,c"copy")
+    native.Apple.post(native.Apple.queue(),listing,Events.note_scanned())
+    save(job,"listing",0.0)
+    let left = walk.files.len()
+    while left > 0 {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let rows = note_pending(index,128)
+        if rows.is_empty() { break }
+        let batch: Vec<NoteRow> = []
+        let bodies: Vec<str> = []
+        let bytes = 0u64
+        for row in rows {
+            if left == 0 { break }
+            left -= 1
+            let .Some(body) = note_read(folder,row.file.path) else {
+                if note_root(folder.path) != .Some(folder.identity.clone()) || !note_skip(index,row) { return false }
+                save(job,"skipped",value(job,"skipped")+1.0)
+                continue
+            }
+            bytes += body.len()
+            bodies.push(body)
+            batch.push(row.clone())
+            if bytes >= 8388608 { break }
+        }
+        if !batch.is_empty() && !note_batch(index,batch,bodies) { return false }
+    }
+    true
+}
+
+@c_fn("ink_note_scan")
+pub fn note_scan(move job: native.Obj) {
+    provide { native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let folder = note_local(job)
+        let index = note_database(job)
+        let ok = (value(job,"full") == 0.0 && note_incremental(job,folder,index)) || note_rebuild(job,folder,index)
+        save(job,"ok",if ok { 1.0 } else { 0.0 })
+        native.post(job,Events.note_scanned())
+    }
+}
+
+@c_fn("ink_note_scanned")
+pub fn note_scanned(move job: native.Obj) {
+    provide { Services,native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let root = node(job,"root")
+        let db = store(root)
+        if node(db,"notes.db") != node(job,"notes.db") { return }
+        if value(job,"listing") == 1.0 {
+            note_status(db,"Indexing…")
+        } else {
+            forget(db,"notes.scanning")
+            let ok = value(job,"ok") == 1.0
+            save(db,"notes.ready",if ok { 1.0 } else { 0.0 })
+            if node(job,"skipped") != native.nil() { save(db,"notes.skipped",value(job,"skipped")) }
+            let skipped = value(db,"notes.skipped").to_u64()
+            note_status(db,if !ok { "Folder or history unavailable. Reconnect." } else if skipped > 0 { "$skipped unsupported" } else { "" })
+            if value(db,"notes.deferred") == 1.0 {
+                save(db,"notes.deferred",0.0)
+                note_schedule(root,false)
+            }
+        }
+        if note_selected(db) { note_refresh(root) }
+        if note_browsing(db) { note_tree_reload(root) }
+    }
+}
+
+pub fn note_refresh(root: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    let item = node(db,"notes.item")
+    let index = note_database(db)
+    let .Some(row) = note_lookup(index,native.text(node(item,"note"))) else {
+        text(node(db,"writer.status"),native.string("Note moved or removed · Showing last copy"))
+        return
+    }
+    let .Some(body) = note_read(note_local(db),row.file.path) else {
+        text(node(db,"writer.status"),native.string("Note unavailable · Showing last copy"))
+        return
+    }
+    native.put(item,"title",native.get(native.string(row.file.path),c"lastPathComponent"))
+    if body == native.text(node(db,"writer.disk")) || value(db,"writer.dirty") != 0.0 { return }
+    let editor = node(db,"writer.editor")
+    let caret = native.Apple.range(editor,native.Apple.sel(c"selectedRange"))
+    native.put(db,"writer.disk",native.string(body))
+    if value(db,"tab") == 2.0 { native.put(db,"content",node(db,"writer.disk")) }
+    writer_replace(db,body,false)
+    text(node(db,"writer.status"),native.string("Read only · On this Mac"))
+    let length = native.get(node(db,"writer.disk"),c"length").bits()
+    let start = std.num.min(length,caret.location)
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: start,length: std.num.min(caret.length,length-start) })
+}
