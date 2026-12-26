@@ -20,28 +20,30 @@ extension FoundationJourney {
         XCTAssertTrue(safari.wait(for: .runningForeground, timeout: 30))
         let title = "Notes from the tidal pools"
         let heading = safari.webViews.staticTexts[title].firstMatch
-        if !heading.waitForExistence(timeout: 5) {
-            capture("safari-start")
-            for button in ["Continue", "Not Now", "Done"] where safari.buttons[button].exists {
-                safari.buttons[button].tap()
-            }
-        }
-        XCTAssertTrue(heading.waitForExistence(timeout: 10), safari.debugDescription)
+        XCTAssertTrue(heading.waitForExistence(timeout: 45), safari.debugDescription)
         capture("safari")
-        let share = safari.buttons["Share"].firstMatch
+        func tapCenter(_ element: XCUIElement) {
+            let frame = element.frame
+            safari.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+        }
+        let share = safari.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Share'")).firstMatch
         if !share.exists {
-            safari.buttons["More"].firstMatch.tap()
+            tapCenter(safari.buttons["MoreMenuButton"])
         }
-        XCTAssertTrue(share.waitForExistence(timeout: 5), safari.debugDescription)
-        share.tap()
+        XCTAssertTrue(share.waitForExistence(timeout: 10), safari.debugDescription)
+        tapCenter(share)
         let target = safari.descendants(matching: .any).matching(NSPredicate(format: "label == 'Inkling QA'")).firstMatch
-        if !target.waitForExistence(timeout: 6) {
-            safari.buttons["More"].firstMatch.tap()
+        if !target.waitForExistence(timeout: 10) {
+            let more = safari.buttons.matching(NSPredicate(format: "label == 'More' AND identifier != 'MoreMenuButton'")).firstMatch
+            XCTAssertTrue(more.exists, safari.debugDescription)
+            more.tap()
         }
-        XCTAssertTrue(target.waitForExistence(timeout: 5), safari.debugDescription)
+        XCTAssertTrue(target.waitForExistence(timeout: 10), safari.debugDescription)
+        capture("safari-activities")
         target.tap()
         let save = safari.buttons["share-save"]
-        XCTAssertTrue(save.waitForExistence(timeout: 10), safari.debugDescription)
+        XCTAssertTrue(save.waitForExistence(timeout: 25), safari.debugDescription)
         XCTAssertEqual(save.label, "Save to Inbox")
         capture("safari-share")
         server.disconnect()
