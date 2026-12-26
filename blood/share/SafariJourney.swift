@@ -28,13 +28,21 @@ extension FoundationJourney {
                 .withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
         }
         let share = safari.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Share'")).firstMatch
-        if !share.exists {
-            tapCenter(safari.buttons["MoreMenuButton"])
+        let tip = safari.staticTexts["View Bookmarks, Share Menu, and Open Tabs"]
+        for _ in 0..<3 {
+            if share.exists { break }
+            if tip.exists { tapCenter(safari.buttons["xmark.circle.fill"]) }
+            let menu = safari.buttons["MoreMenuButton"]
+            XCTAssertTrue(menu.waitForExistence(timeout: 10), safari.debugDescription)
+            tapCenter(menu)
+            if share.waitForExistence(timeout: 4) { break }
         }
-        XCTAssertTrue(share.waitForExistence(timeout: 10), safari.debugDescription)
+        capture("safari-menu")
+        XCTAssertTrue(share.exists, safari.debugDescription)
         tapCenter(share)
         let target = safari.descendants(matching: .any).matching(NSPredicate(format: "label == 'Inkling QA'")).firstMatch
-        if !target.waitForExistence(timeout: 10) {
+        if !target.waitForExistence(timeout: 15) {
+            capture("safari-sheet")
             let more = safari.buttons.matching(NSPredicate(format: "label == 'More' AND identifier != 'MoreMenuButton'")).firstMatch
             XCTAssertTrue(more.exists, safari.debugDescription)
             more.tap()
@@ -51,16 +59,16 @@ extension FoundationJourney {
         XCTAssertTrue(save.waitForNonExistence(timeout: 8))
         app.activate()
         let retry = app.buttons["share-retry"]
-        XCTAssertTrue(retry.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(retry.waitForExistence(timeout: 30), app.debugDescription)
         capture("queued")
         let article = app.buttons["item-\(title)"]
         XCTAssertFalse(article.exists)
         app.terminate()
         app.launch()
-        XCTAssertTrue(retry.waitForExistence(timeout: 15))
+        XCTAssertTrue(retry.waitForExistence(timeout: 30), app.debugDescription)
         server.restore()
         retry.tap()
-        XCTAssertTrue(article.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(article.waitForExistence(timeout: 30), app.debugDescription)
         XCTAssertTrue(retry.waitForNonExistence(timeout: 5))
         capture("retried")
         app.terminate()

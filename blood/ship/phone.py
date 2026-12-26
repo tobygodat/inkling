@@ -98,7 +98,7 @@ def signed_grant(archive, executable):
     with tempfile.TemporaryDirectory() as temp:
         binary = archive.extract(executable, temp)
         if sys.platform == "darwin":
-            return plistlib.loads(subprocess.check_output(["codesign", "-d", "--entitlements", "-", binary]))
+            return plistlib.loads(subprocess.check_output(["codesign", "-d", "--entitlements", ":-", binary]))
         return embedded_plist(subprocess.check_output(["rcodesign", "extract", "signature-raw", binary]))
 
 
