@@ -151,22 +151,13 @@ pub fn active_marks(line: str, sel: ByteRange) -> Vec<Mark> {
                     continue
                 },
                 .Strikethrough => (Format.Strike,2u64),
+                .Highlight => (Format.Highlight,2u64),
                 _ => continue,
             }
             if content.start >= width && content.end+width <= line.len() && covers(content,sel) {
                 result.push(Mark { kind,whole: ByteRange.new(content.start-width,content.end+width),content })
             }
         }
-    }
-    let pos = 0u64
-    while pos < line.len() {
-        let a = std.bytes.find(line,pos,line.len(),b"==")
-        if a == line.len() { break }
-        let b = std.bytes.find(line,a+2,line.len(),b"==")
-        if b == line.len() { break }
-        let content = ByteRange.new(a+2,b)
-        if covers(content,sel) { result.push(Mark { kind: .Highlight,whole: ByteRange.new(a,b+2),content }) }
-        pos = b+2
     }
     result
 }
@@ -263,7 +254,7 @@ priv fn format_line(line: str, kind: Format, remove: bool) -> str {
     let rest = line[p.end..]
     if kind == .Indent { return "  $line" }
     if kind == .Outdent { return outdent(line,p) }
-    if remove { return "$pad$rest" }
+    if remove { return if p.kind == .Some(kind) { "$pad$rest" } else { line.clone() } }
     let head = match kind {
         .Heading { level } => {
             if level < 1 || level > 6 { return line.clone() }
@@ -294,12 +285,13 @@ priv fn transform(edit: Edit, action: Format, original: str) -> Edit {
     let moving = action == .Up || action == .Down
     let remove = prefix(body[first.start..content_end(body,first)]).kind == .Some(action)
     let area = selected
-    while area.start > 0 {
+    let number = action == .Number || list_at(body,first)
+    while number && area.start > 0 {
         let prev = line_at(body,area.start-1)
         if !list_at(body,prev) { break }
         area.start = prev.start
     }
-    while area.end < body.len() {
+    while number && area.end < body.len() {
         let next = line_at(body,area.end)
         if !list_at(body,next) { break }
         area.end = next.end
@@ -320,7 +312,7 @@ priv fn transform(edit: Edit, action: Format, original: str) -> Edit {
         else if p.kind == .Some(.Number) {
             if counters.is_empty() || counters[counters.len()-1].indent != p.indent {
                 let initial = if p.indent > 0 && current && action == .Indent { 1u64 } else { p.number }
-                if moving && start == area.start {
+                if moving && start == area.start && original.is_char_boundary(start) {
                     let prior = prefix(original[start..line_at(original,start).end])
                     if prior.kind == .Some(.Number) { initial = prior.number }
                 }
