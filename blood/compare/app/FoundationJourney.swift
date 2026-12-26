@@ -70,7 +70,7 @@ final class FoundationJourney: XCTestCase {
             "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString,
         ]
         app.launch()
-        XCTAssertTrue(app.buttons["item-Walking"].waitForExistence(timeout: 20))
+        XCTAssertTrue(app.buttons["item-Walking"].wait(for: \.isHittable, toEqual: true, timeout: 20))
         return app
     }
 
@@ -181,7 +181,8 @@ final class FoundationJourney: XCTestCase {
         let app = demo()
         defer { app.terminate() }
         let ask = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Ask'")).firstMatch
-        app.buttons["item-Walking"].press(forDuration: 1)
+        sleep(1)
+        app.buttons["item-Walking"].press(forDuration: 1.5)
         XCTAssertTrue(ask.waitForExistence(timeout: 5))
         capture("row-menu")
         ask.tap()
@@ -203,11 +204,29 @@ final class FoundationJourney: XCTestCase {
         capture("reopened-answer")
         app.buttons["ask-close"].tap()
         let reader = app.textViews["reader"]
-        reader.swipeUp()
+        reader.swipeUp(velocity: .slow)
         XCTAssertTrue(inbox.waitForNonExistence(timeout: 5))
         capture("folded-progress")
         reader.swipeDown(velocity: .slow)
         XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 5))
+    }
+
+    @MainActor func testAskWithoutAPage() {
+        let app = demo()
+        defer { app.terminate() }
+        let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+        for onProfile in [false, true] {
+            if onProfile { app.navigationBars.buttons["open-profile"].tap() }
+            let inbox = app.buttons["tab-inbox"]
+            XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            inbox.press(forDuration: 1.5)
+            app.buttons["Ask"].tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertEqual(field.label, "Ask")
+            app.buttons["ask-close"].tap()
+            XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            if onProfile { XCTAssertTrue(app.navigationBars["Profile"].exists) }
+        }
     }
 
     @MainActor func capture(_ name: String) {
