@@ -11,7 +11,10 @@ as the account that owns the library. Don't use `sudo`. Leave the phone alone.
 3. Confirm `/Applications/Inkling.app`, `com.tobygodat.inkling.native`, Toby's Developer ID,
    and the expected counts. Check the titles unique to the beta and edits under shared IDs.
    The file count also includes differences without titles, such as settings. Resolve any
-   work you need first. The trial never merges or deletes the beta library.
+   work you need first. The trial never changes the beta library.
+   To include beta-only items, run `python3 blood/ship/trial.py check --bring-beta`.
+   This checks the extra space, files and IDs without writing. A damaged item or conflicting ID
+   blocks the import. Identical items already in Inkling are skipped.
 4. Proceed only after **Check only. Nothing changed.** The stock updater can stay on.
    It replaces `/Applications/Inkling Blood.app`, not Inkling. Investigate an unknown updater
    before proceeding. `blood/ship/install.sh --off` also takes down the phone download page.
@@ -21,6 +24,10 @@ as the account that owns the library. Don't use `sudo`. Leave the phone alone.
 1. Run `python3 blood/ship/trial.py switch`. Leave both apps closed until **Blood installed**.
    This builds locally, signs, checks both designated requirements, and verifies a SHA-256
    backup before exchanging the bundles. The live library stays in `~/Library/Application Support/Inkling`.
+   To add the previewed items, use `python3 blood/ship/trial.py switch --bring-beta` **instead**.
+   After backup it stages a copy of Inkling with the new books, articles, pictures, active highlights,
+   positions and drafts. It exchanges the whole library in one step before exchanging the apps.
+   Beta settings, sign-in, sync records and history stay behind. New items can upload on the next sync.
 2. Open **Inkling** from `/Applications`, not a backup. Check a known draft, reading position,
    settings, and account. Verify a provider shows its saved key without sending a request.
    Save a small test edit. Quit and reopen Inkling to check it survived.
@@ -42,6 +49,8 @@ as the account that owns the library. Don't use `sudo`. Leave the phone alone.
    Reopen Inkling and check the test edit (or the original text after an explicit restore).
 
 If interrupted, keep both apps closed. Run `back` if the trial folder exists.
+If the library exchange finished, `back` keeps the additions even if the app exchange didn't finish.
+`back --restore` returns to the local library from before the import. Both leave the beta copies intact.
 The app exchange is atomic. Before that folder exists, the original app hasn't moved.
 If a **restore** stopped, retry `back --restore` before launching either app.
 If checksums fail, stop and inspect the copies. Don't reinstall over them.
