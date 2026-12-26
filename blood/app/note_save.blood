@@ -29,9 +29,16 @@ priv fn note_retire(index: str, intent: NoteIntent) -> bool needs { native.Apple
     note_begin(index,late) && note_finish(index,intent.id)
 }
 
-pub fn note_sweep(index: str) -> bool needs { native.Apple } {
+pub fn note_sweep(index: str,folder: NoteRoot) -> bool needs { native.Apple } {
     let pending = false
     for intent in note_intents(index) {
+        if intent.id.starts_with("move:") {
+            let id = intent.id[5..].clone()
+            let .Some(row) = note_lookup(index,id) else { continue }
+            let .Some(file) = note_stat(folder,row.file.path) else { continue }
+            if row.file.identity == file.identity { let _ = note_finish(index,intent.id) }
+            continue
+        }
         if !intent.id.starts_with("retired:") { pending = true; continue }
         let parts = std.text.split_views(intent.id,":")
         if parts.len() != 3 { continue }
@@ -122,9 +129,17 @@ pub fn note_autosave(db: native.Obj,job: native.Obj) needs { native.Apple } {
 
 pub fn note_schedule_sweep(db: native.Obj) needs { native.Apple } {
     let root = node(db,"mac.root")
-    if root == native.nil() || value(db,"notes.sweeping") != 0.0 { return }
+    if root == native.nil() { return }
+    note_arm_sweep(root,3.0)
+}
+
+pub fn note_arm_sweep(root: native.Obj,delay: f64) needs { native.Apple } {
+    let db = store(root)
+    if value(db,"notes.sweeping") != 0.0 {
+        let _ = native.msg_three(native.Apple.cls(c"NSObject"),native.Apple.sel(c"cancelPreviousPerformRequestsWithTarget:selector:object:"),root,native.Apple.sel(c"notesSweep:"),node(db,"notes.db"))
+    }
     save(db,"notes.sweeping",1.0)
-    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"notesSweep:"),node(db,"notes.db"),3.0)
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"notesSweep:"),node(db,"notes.db"),delay)
 }
 
 pub fn note_sweep_now(root: native.Obj,token: native.Obj) needs { native.Apple } {
@@ -132,7 +147,7 @@ pub fn note_sweep_now(root: native.Obj,token: native.Obj) needs { native.Apple }
     if node(db,"notes.db") != token { return }
     save(db,"notes.sweeping",0.0)
     lock_index()
-    let pending = note_sweep(note_database(db))
+    let pending = note_sweep(note_database(db),note_local(db))
     unlock_index()
     save(db,"notes.recover",if pending { 1.0 } else { 0.0 })
     hidden(node(db,"notes.recoverButton"),!pending || !note_browsing(db))

@@ -1,0 +1,67 @@
+namespace app
+
+pub fn note_fault(root: native.Obj,mode: str) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    let dir = directory(db)
+    let folder = note_local(db)
+    let index = note_database(db)
+    let row = note_at(index,"Paper.md") ?? return 90
+    if mode == "recover" {
+        for _ in 0u64..400 {
+            if value(db,"notes.recover") == 1.0 { break }
+            proof_wait(0.01)
+        }
+        if value(db,"notes.recover") == 0.0 || native.yes(node(db,"notes.recoverButton"),c"isHidden") { return 91 }
+        dispatch(root,968)
+        if writer_body(db) != .Some("typed") || value(db,"notes.conflict") != 1.0 { return 92 }
+        dispatch(root,963)
+        if note_intent(index,row.id).is_some() || value(db,"writer.dirty") != 0.0 || value(db,"notes.recover") != 0.0 { return 93 }
+        return 0
+    }
+    note_show(root,row.id)
+    if writer_body(db) != .Some("original") { return 94 }
+    if mode == "disconnect" {
+        proof_type(node(db,"writer.editor")," typed",false)
+        std.sys.Fs.rename(folder.path,"${folder.path} moved") ?? return 107
+        if writer_leave(db) || value(db,"notes.conflict") != 1.0 { return 108 }
+        dispatch(root,963)
+        if value(db,"writer.dirty") != 0.0 || value(db,"notes.recover") != 1.0 || value(db,"target") != 0.0 { return 109 }
+        std.sys.Fs.rename("${folder.path} moved",folder.path) ?? return 110
+        if !note_choose(root,folder.path) || !note_await(db) { return 111 }
+        dispatch(root,968)
+        if writer_body(db) != .Some("original typed") { return 112 }
+        dispatch(root,963)
+        if note_read(folder,"Paper (Inkling).md") != .Some("original typed") { return 113 }
+        return 0
+    }
+    if mode == "checkout" {
+        proof_type(node(db,"writer.editor"),"朝",true)
+        if !composing(node(db,"writer.editor")) { return 95 }
+    } else {
+        let stage = "${std.path.parent(index) ?? return 96}/Inkling-swap-fixture"
+        let intent = NoteIntent { id: row.id.clone(),path: row.file.path.clone(),stage,base: "original",body: "typed" }
+        if !note_begin(index,intent) { return 97 }
+        if mode != "before" && !note_swap(folder,row.file,intent.body,intent.stage) { return 98 }
+        if mode == "late" && note_complete(index,folder,intent) != .Saved { return 99 }
+    }
+    if native.msg_two(native.data("ready"),native.Apple.sel(c"writeToFile:atomically:"),native.string("$dir/ready"),native.num(1)).bits() == 0 { return 100 }
+    for _ in 0u64..2000 {
+        proof_wait(0.005)
+        if mode == "checkout" && value(db,"notes.conflict") == 1.0 {
+            if !composing(node(db,"writer.editor")) || writer_body(db) != .Some("original朝") { return 101 }
+            let _ = native.get(node(db,"writer.editor"),c"unmarkText")
+            dispatch(root,963)
+            if note_read(folder,"Paper (Inkling).md") != .Some("original朝") { return 102 }
+            break
+        }
+        if mode == "late" && note_read(folder,"Paper.md") == .Some("typed") && (std.sys.Fs.exists("$dir/done") ?? false) {
+            note_sweep_now(root,node(db,"notes.db"))
+            let recovered = note_intent(index,row.id) ?? return 103
+            if recovered.body != "outside" { return 104 }
+            return 0
+        }
+    }
+    if mode != "checkout" || !note_await(db) { return 105 }
+    if note_rows(index,"","checkedout").len() != 100 || !note_rows(index,"","scratchmarker").is_empty() { return 106 }
+    0
+}

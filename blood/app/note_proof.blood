@@ -1,13 +1,62 @@
 namespace app
 
-priv fn proof_search(db: native.Obj,query: str) -> native.Obj needs { native.Apple } {
+@c_fn("ink_note_input")
+pub fn note_input(move receiver: native.Obj,move selector: native.Obj) -> native.Obj {
+    provide { native.Apple } {
+        let obj = native.Apple.associated(receiver,selector)
+        if selector == native.Apple.sel(c"keyCode") || selector == native.Apple.sel(c"modifierFlags") {
+            return native.get(obj,c"unsignedLongLongValue")
+        }
+        obj
+    }
+}
+
+priv fn proof_tree_item(tree: native.Obj,path: str) -> native.Obj needs { native.Apple } {
+    for row in 0u64..native.get(tree,c"numberOfRows").bits() {
+        let item = native.send(tree,c"itemAtRow:",native.num(row))
+        if native.text(node(item,"path")) != path || native.text(node(item,"key")).starts_with("recent") { continue }
+        tree_select(tree,native.num(row))
+        return item
+    }
+    native.nil()
+}
+
+priv fn proof_moves(tree: native.Obj,db: native.Obj) -> bool needs { native.Apple,Events } {
+    let cls = native.subclass(c"NSObject",c"InkNoteProofInput")
+    if !native.method(cls,c"keyCode",Events.note_input(),c"S@:") ||
+        !native.method(cls,c"modifierFlags",Events.note_input(),c"Q@:") ||
+        !native.method(cls,c"draggingSource",Events.note_input(),c"@@:") ||
+        !native.method(cls,c"draggingPasteboard",Events.note_input(),c"@@:") { return false }
+    native.Apple.register(cls)
+    let event = native.make(c"InkNoteProofInput")
+    if proof_tree_item(tree,"Morning.md") == native.nil() { return false }
+    native.Apple.associate(event,native.Apple.sel(c"keyCode"),native.number(46.0),1)
+    native.Apple.associate(event,native.Apple.sel(c"modifierFlags"),native.number(1179648.0),1)
+    native.set(tree,c"keyDown:",event)
+    if native.text(node(db,"tree.mode")) != "move" || proof_tree_item(tree,"Notebooks") == native.nil() { return false }
+    native.Apple.associate(event,native.Apple.sel(c"keyCode"),native.number(36.0),1)
+    native.Apple.associate(event,native.Apple.sel(c"modifierFlags"),native.number(0.0),1)
+    native.set(tree,c"keyDown:",event)
+    let source = proof_tree_item(tree,"Notebooks")
+    let board = native.msg_two(tree,native.Apple.sel(c"outlineView:pasteboardWriterForItem:"),tree,source)
+    if board == native.nil() { return false }
+    native.Apple.associate(event,native.Apple.sel(c"draggingSource"),tree,1)
+    native.Apple.associate(event,native.Apple.sel(c"draggingPasteboard"),board,1)
+    let target = proof_tree_item(tree,"Trips")
+    if native.msg_four(tree,native.Apple.sel(c"outlineView:validateDrop:proposedItem:proposedChildIndex:"),tree,event,target,native.nil()).bits() != 16 { return false }
+    if native.msg_four(tree,native.Apple.sel(c"outlineView:acceptDrop:item:childIndex:"),tree,event,target,native.nil()).bits() & 1 == 0 { return false }
+    native.set(tree,c"treeAction:",node(db,"tree.confirm"))
+    true
+}
+
+pub fn proof_search(db: native.Obj,query: str) -> native.Obj needs { native.Apple } {
     text(node(db,"tree.search"),native.string(query))
     let tree = node(db,"tree.outline")
     native.set(tree,c"treeSearch:",node(db,"tree.search"))
     native.send(tree,c"itemAtRow:",native.nil())
 }
 
-priv fn note_await(db: native.Obj) -> bool needs { native.Apple } {
+pub fn note_await(db: native.Obj) -> bool needs { native.Apple } {
     for _ in 0u64..6000 {
         if node(db,"notes.scanning") == native.nil() && value(db,"notes.queued") == 0.0 {
             return value(db,"notes.ready") == 1.0
@@ -53,6 +102,8 @@ pub fn note_proof(root: native.Obj,frame: native.Obj,env: native.Obj) -> u8 need
         if !note_choose(root,vault) { return 33 }
     }
     if !note_await(db) { return 34 }
+    if node(env,"INKLING_NOTE_BENCH") != native.nil() { return note_measure(root,frame,env) }
+    if node(env,"INKLING_NOTE_FAULT") != native.nil() { return note_fault(root,native.text(node(env,"INKLING_NOTE_FAULT"))) }
     let index = note_database(db)
     let row = note_at(index,path) ?? return 35
     let tree = node(db,"tree.outline")
@@ -91,6 +142,13 @@ pub fn note_proof(root: native.Obj,frame: native.Obj,env: native.Obj) -> u8 need
     let versions = note_versions(index,row.id)
     if versions.len() != 2 || note_version(index,row.id,versions[1].seq) != .Some(body.clone()) { return 52 }
     if !native.render(frame,false,"$dir/reload.png") { return 45 }
+    let moved = "Essays/Early evening.md"
+    std.sys.Fs.rename("$vault/$path","$vault/$moved") ?? return 75
+    proof_wait(0.4)
+    if !note_await(db) || (note_lookup(index,row.id) ?? return 76).file.path != moved || value(db,"notes.conflict") != 0.0 { return 77 }
+    std.sys.Fs.rename("$vault/$moved","$vault/$path") ?? return 78
+    proof_wait(0.4)
+    if !note_await(db) || native.text(node(node(db,"writer.item"),"path")) != path { return 79 }
     let editor = node(db,"writer.editor")
     let words = "\n\nI follow it home."
     proof_type(editor,words,false)
@@ -147,9 +205,9 @@ pub fn note_proof(root: native.Obj,frame: native.Obj,env: native.Obj) -> u8 need
     if !composing(editor) || !writer_leave(db) || note_read(note_local(db),"Spring.md") != .Some("朝") { return 66 }
     dispatch(root,20)
     note_command(root,"rename",spring.id,"Morning.md")
-    note_command(root,"move",spring.id,folder.id)
+    if !proof_moves(tree,db) { return 74 }
     note_command(root,"rename",folder.id,"Sketches")
-    if !note_await(db) || (note_at(index,"Sketches/Morning.md") ?? return 67).id != spring.id { return 68 }
+    if !note_await(db) || (note_at(index,"Trips/Sketches/Morning.md") ?? return 67).id != spring.id { return 68 }
     note_show(root,(note_at(index,"Field guide.md") ?? return 69).id)
     proof_type(editor,"crosses teh grain, i dont want, wich holds.",false)
     if !writer_leave(db) { return 70 }
