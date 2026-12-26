@@ -1,0 +1,229 @@
+namespace app
+
+priv extern service NoteFixture {
+    fn chmod(path: std.ffi.CStr, mode: u16) -> i32 = "chmod";
+    fn fifo(path: std.ffi.CStr, mode: u16) -> i32 = "mkfifo";
+    fn tag(path: std.ffi.CStr, key: std.ffi.CStr, data: [u8], position: u32, flags: i32) -> i32 = "setxattr";
+    fn get_tag(path: std.ffi.CStr, key: std.ffi.CStr, mut data: [u8], position: u32, flags: i32) -> i64 = "getxattr";
+}
+
+test "note disk refuses missing, unreadable, linked and replaced roots" {
+    provide { std.sys.Host, native.Apple, std.mem.Arena, NoteFixture } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-note-disk")?
+        defer { let _ = try temp.close() }
+        let path = temp.join("Writing")?
+        assert note_root(path) is .None
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        let root = NoteRoot { path: path.clone(), identity: note_root(path) ?? "" }
+        assert !root.identity.is_empty()
+        assert note_walk(root) is .Some(walk) && walk.files.is_empty()
+        std.sys.Fs.symlink(path, temp.join("Alias")?)?
+        assert note_root(temp.join("Alias")?) is .None
+        let name = std.ffi.CStr.from_str(path)?
+        assert NoteFixture.chmod(name, 0) == 0
+        assert note_root(path) is .None
+        assert note_walk(root) is .None
+        assert NoteFixture.chmod(name, 0o700) == 0
+        std.sys.Fs.rename(path, temp.join("Moved")?)?
+        assert note_walk(root) is .None
+        assert note_root(temp.join("Moved")?) == .Some(root.identity.clone())
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        assert note_walk(root) is .None
+        assert !note_create(root, "lost.md", false, "new")
+        assert !std.sys.Fs.exists("$path/lost.md")?
+    }
+}
+
+test "note disk walks only local markdown and folders; metadata never needs decodable bodies" {
+    provide { std.sys.Host, std.os.Libc, native.Apple, std.mem.Arena, NoteFixture } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-note-disk")?
+        defer { let _ = try temp.close() }
+        let path = temp.join("Writing")?
+        std.sys.Fs.make_dir_all("$path/one")?
+        let root = NoteRoot { path: path.clone(), identity: note_root(path) ?? "" }
+        let odd = "one/An «odd»\nname\t♥.MD"
+        let body = "\u{feff}---\r\na: b\r\n---\r\n# Café\0."
+        std.sys.write_text("$path/$odd", body)?
+        std.sys.Fs.write("$path/bad.md", [0xffu8])?
+        std.sys.write_text("$path/empty.md", "")?
+        std.sys.Fs.write("$path/large.md", Vec.zeroed_u8(8388609))?
+        std.sys.write_text("$path/file.jpg", "not text")?
+        std.sys.write_text("$path/.hidden.md", body)?
+        for folder in [".hidden", "Example.app", "Library.pages", "CloudStorage", "Mobile Documents"] {
+            std.sys.Fs.make_dir_all("$path/$folder")?
+            std.sys.write_text("$path/$folder/bypass.md", body)?
+            assert note_read(root, "$folder/bypass.md") is .None
+            assert note_root("$path/$folder") is .None || folder == ".hidden"
+        }
+        let outside = temp.join("outside.md")?
+        std.sys.write_text(outside, "private")?
+        std.sys.Fs.symlink(outside, "$path/link.md")?
+        std.sys.Fs.symlink(temp.path(), "$path/up")?
+        assert note_root("$path/up/Writing") is .None
+        std.os.link(outside, "$path/hard.md")?
+        assert NoteFixture.fifo(std.ffi.CStr.from_str("$path/pipe.md")?, 0o600) == 0
+        for file in ["", "/outside.md", "../outside.md", "one/../../outside.md", "one//a.md", "one/./a.md",
+            "hard.md", "link.md", "up/outside.md", "file.jpg", "pipe.md", ".hidden.md", "empty.md\0x"] {
+            assert note_read(root, file) is .None
+            assert note_stat(root, file) is .None
+        }
+        assert note_read(root, odd) == .Some(body.clone())
+        assert note_read(root, "empty.md") == .Some("")
+        assert note_read(root, "large.md") is .None
+        assert note_read(root, "bad.md") is .None
+        assert note_displaced("$path/link.md") is .None
+        assert note_displaced("$path/hard.md") is .None
+        assert note_displaced("$path/pipe.md") is .None
+        let walk = note_walk(root) ?? NoteWalk { files: [], skipped: 0 }
+        assert walk.files.len() == 5 && walk.skipped == 11
+        for file in walk.files {
+            assert note_stat(root, file.path) == .Some(file.clone())
+            assert file.folder == (file.path == "one")
+        }
+        let deep = "x"
+        for _ in 0..47 { deep = "$deep/x" }
+        std.sys.Fs.make_dir_all("$path/$deep")?
+        std.sys.write_text("$path/$deep/not-indexed.md", "below limit")?
+        assert note_read(root, "$deep/not-indexed.md") is .None
+        let bounded = note_walk(root) ?? NoteWalk { files: [], skipped: 0 }
+        assert bounded.files.len() == 53 && bounded.skipped == 12
+    }
+}
+
+priv fn note_disk_fixture(path: str) -> NoteRoot needs { std.sys.Fs, native.Apple } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    NoteRoot { path: path.clone(), identity: note_root(path) ?? "" }
+}
+priv fn note_disk_fixture_file(root: NoteRoot, path: str) -> NoteFile needs { native.Apple } fails { std.NotFound } {
+    note_stat(root, path) ?? fail std.NotFound {}
+}
+
+test "note disk creates and moves exclusively, preserving spelling, bytes and identity" {
+    provide { std.sys.Host, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-note-disk")?
+        defer { let _ = try temp.close() }
+        let root = note_disk_fixture(temp.join("Writing")?)?
+        assert note_create(root, "Essays", true, "")
+        assert !note_create(root, "Essays", true, "")
+        assert !note_create(root, "Example.app", true, "")
+        assert note_create(root, "Essays/first.md", false, "Hello")
+        assert note_create(root, "taken.md", false, "Keep")
+        assert !note_create(root, "taken.md", false, "Overwrite")
+        let file = note_disk_fixture_file(root, "Essays/first.md")?
+        for path in ["taken.md", "/bad.md", "./bad.md", "../bad.md", ".bad.md", "bad.md\0", "Essays/../bad.md", "bad.txt"] {
+            assert !note_move(root, file, path)
+            assert !note_create(root, path, false, "oops")
+        }
+        assert note_read(root, "taken.md") == .Some("Keep")
+        assert note_move(root, file, "Essays/First.md")
+        let walk = note_walk(root) ?? NoteWalk { files: [], skipped: 1 }
+        assert walk.files.len() == 3 && walk.skipped == 0
+        let found = false
+        for entry in walk.files {
+            if entry.path == "Essays/First.md" { found = entry.identity == file.identity }
+        }
+        assert found
+        assert note_move(root, note_disk_fixture_file(root, "Essays")?, "Archive")
+        assert note_move(root, note_disk_fixture_file(root, "Archive/First.md")?, "Saved.md")
+        assert note_read(root, "Saved.md") == .Some("Hello")
+        assert note_disk_fixture_file(root, "Saved.md")?.identity == file.identity
+    }
+}
+
+test "note disk swaps into a fresh private stage and preserves attributes and open writers" {
+    provide { std.sys.Host, native.Apple, std.mem.Arena, NoteFixture } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-note-disk")?
+        defer { let _ = try temp.close() }
+        let root = note_disk_fixture(temp.join("Writing")?)?
+        let stage = temp.join("stage")?
+        let text = "\u{feff}My first line\r\n"
+        assert note_create(root, "a.md", false, text)
+        let path = "${root.path}/a.md"
+        let original = std.ffi.CStr.from_str(path)?
+        assert NoteFixture.chmod(original, 0o640) == 0
+        assert NoteFixture.tag(original, c"com.example.inkling", "keep", 0, 0) == 0
+        let writer = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move writer)
+        let file = note_disk_fixture_file(root, "a.md")?
+        assert !note_swap(root, file, "new", "${root.path}/inside")
+        std.sys.write_text(stage, "existing")?
+        assert !note_swap(root, file, "new", stage)
+        assert note_displaced(stage) == .Some("existing")
+        std.sys.Fs.remove(stage)?
+        assert note_swap(root, file, "new", stage)
+        assert note_read(root, "a.md") == .Some("new")
+        assert note_displaced(stage) == .Some(text.clone())
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o640
+        let tag = [0u8; 4]
+        assert NoteFixture.get_tag(original, c"com.example.inkling", mut tag, 0, 0) == 4
+        assert std.bytes.to_str(tag)? == "keep"
+        std.sys.Fs.write_all(writer, "late")?
+        assert note_displaced(stage) == .Some("${text}late")
+        assert note_read(root, "a.md") == .Some("new")
+        assert note_disk_fixture_file(root, "a.md")?.identity != file.identity
+    }
+}
+
+test "note disk refuses stale stamps, replaced files, changed parents and linked staging paths" {
+    provide { std.sys.Host, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-note-disk")?
+        defer { let _ = try temp.close() }
+        let root = note_disk_fixture(temp.join("Writing")?)?
+        let stage = temp.join("stage")?
+        let child = "${root.path}/Folder"
+        std.sys.Fs.make_dir_all(child)?
+        let path = "Folder/a.md"
+        std.sys.write_text("$child/a.md", "old")?
+        let before = note_disk_fixture_file(root, path)?
+        std.sys.write_text("$child/a.md", "outside change")?
+        assert !note_swap(root, before, "new", stage)
+        assert !note_move(root, before, "b.md")
+        let current = note_disk_fixture_file(root, path)?
+        std.sys.write_text("$child/tmp", "atomic replacement")?
+        std.sys.Fs.rename("$child/tmp", "$child/a.md")?
+        assert !note_swap(root, current, "new", stage)
+        assert !note_move(root, current, "b.md")
+        assert !std.sys.Fs.exists(stage)?
+        let replaced = note_disk_fixture_file(root, path)?
+        std.sys.Fs.symlink(temp.path(), temp.join("alias")?)?
+        assert !note_swap(root, replaced, "new", temp.join("alias/stage")?)
+        std.sys.Fs.rename(child, temp.join("Moved")?)?
+        std.sys.Fs.symlink(temp.join("Moved")?, child)?
+        assert !note_create(root, "Folder/out.md", false, "outside")
+        assert !note_move(root, replaced, "b.md")
+        assert !note_swap(root, replaced, "overwritten", stage)
+        assert !std.sys.Fs.exists(stage)?
+        assert std.sys.Fs.read_text(temp.join("Moved/a.md")?)? == "atomic replacement"
+    }
+}
+
+test "note disk sends only files and genuinely empty folders to a simulated Trash" {
+    provide { std.sys.Host, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-note-disk")?
+        defer { let _ = try temp.close() }
+        let root = note_disk_fixture(temp.join("Writing")?)?
+        let trash = temp.join("Bin")?
+        std.sys.Fs.make_dir_all(trash)?
+        assert note_create(root, "a.md", false, "mine")
+        std.sys.write_text("$trash/a.md", "old")?
+        assert note_to_trash(root, note_disk_fixture_file(root, "a.md")?, trash)
+        assert note_stat(root, "a.md") is .None
+        assert std.sys.Fs.read_text("$trash/a.md")? == "old"
+        assert std.sys.Fs.list(trash)?.len() == 2
+        assert note_create(root, "folder", true, "")
+        let hidden = "${root.path}/folder/.hidden"
+        std.sys.write_text(hidden, "not empty")?
+        assert !note_to_trash(root, note_disk_fixture_file(root, "folder")?, trash)
+        std.sys.Fs.remove(hidden)?
+        assert note_to_trash(root, note_disk_fixture_file(root, "folder")?, trash)
+        assert std.sys.Fs.exists("$trash/folder")?
+    }
+}

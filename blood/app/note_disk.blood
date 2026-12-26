@@ -1,0 +1,375 @@
+namespace app
+
+@derive(Eq, Show)
+pub struct NoteRoot { path: str, identity: str }
+@derive(Eq, Show)
+pub struct NoteFile { path: str, identity: str, stamp: str, folder: bool }
+pub struct NoteWalk { files: Vec<NoteFile>, skipped: u64 }
+
+priv const NOTE_LIMIT: u64 = 8388608
+priv const NOTE_DEPTH: u64 = 48
+
+priv struct NoteDir { fd: i32, device: i64, volume: str }
+priv struct NoteSlot { dir: NoteDir, name: str }
+
+priv fn note_info(fd: i32, leaf: str) -> Option<native.NoteInfo> needs { native.Apple, std.mem.Arena } {
+    let facts = native.NoteInfo { device: 0, inode: 0, size: 0, born: 0, born_ns: 0,
+        modified: 0, modified_ns: 0, changed: 0, changed_ns: 0, folder: 0 }
+    let name = std.ffi.CStr.from_str(leaf) ?? return .None
+    if !native.Apple.note_info(fd, name, mut facts) { return .None }
+    .Some(facts)
+}
+priv fn note_identity(volume: str, info: native.NoteInfo) -> str {
+    "$volume:${info.inode}:${info.born}:${info.born_ns}"
+}
+priv fn note_disk_entry(dir: NoteDir, path: str, info: native.NoteInfo) -> NoteFile {
+    NoteFile { path: path.clone(), folder: info.folder == 1, identity: note_identity(dir.volume, info),
+        stamp: "${info.size}:${info.modified}:${info.modified_ns}:${info.changed}:${info.changed_ns}" }
+}
+priv fn note_component(name: str) -> bool {
+    !name.is_empty() && !name.starts_with(".") && !name.contains("\0") && !name.contains("/")
+}
+priv fn note_markdown(name: str) -> bool {
+    note_component(name) && std.text.lower(name).ends_with(".md")
+}
+priv fn note_folder_name(name: str) -> bool needs { native.Apple } {
+    let lower = std.text.lower(name)
+    if lower == "cloudstorage" || lower == "mobile documents" || lower == "icloud drive" ||
+        lower == "dropbox" || lower.starts_with("dropbox (") || lower.starts_with("onedrive") ||
+        lower == "google drive" { return false }
+    let dot = name.rfind(".") ?? return true
+    let ext = name[dot+1..name.len()].clone()
+    let pool = native.pool()
+    defer native.Apple.pop(pool)
+    let types = native.Apple.cls(c"UTType")
+    let package = native.send(types, c"typeWithIdentifier:", native.string("com.apple.package"))
+    let directory = native.send(types, c"typeWithIdentifier:", native.string("public.directory"))
+    let type = native.msg_two(types, native.Apple.sel(c"typeWithFilenameExtension:conformingToType:"), native.string(ext), directory)
+    package != native.nil() && native.send(type, c"conformsToType:", package).bits() & 1 == 0
+}
+priv fn note_absolute(path: str) -> Option<str> {
+    if path.len() < 2 || path.len() >= 1024 || !path.starts_with("/") || path.contains("\0") { return .None }
+    let tail = path[1..path.len()].clone()
+    for part in std.text.split_views(tail, "/") {
+        if part.is_empty() || part == "." || part == ".." { return .None }
+    }
+    if path.starts_with("/var/") || path.starts_with("/tmp/") { return .Some("/private$path") }
+    .Some(path.clone())
+}
+priv fn note_directory(path: str, identity: str, private_dir: bool) -> Option<NoteDir> needs { native.Apple, std.mem.Arena } {
+    let absolute = note_absolute(path)?
+    if !private_dir {
+        let tail = absolute[1..absolute.len()].clone()
+        for part in std.text.split_views(tail, "/") {
+            if !note_folder_name(part) { return .None }
+        }
+    }
+    let fd = native.Apple.note_folder(-1, std.ffi.CStr.from_str(absolute) ?? return .None)
+    if fd < 0 { return .None }
+    let uuid = [0u8; 37]
+    if native.Apple.note_volume(fd, mut uuid) && note_info(fd, "") is .Some(info) {
+        let volume = std.text.from_utf8_lossy(uuid[0..36])
+        if identity.is_empty() || note_identity(volume, info) == identity {
+            return .Some(NoteDir { fd, device: info.device, volume })
+        }
+    }
+    let _ = native.Apple.note_close(fd)
+    .None
+}
+pub fn note_root(path: str) -> Option<str> needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let dir = note_directory(path, "", false)?
+        defer { let _ = native.Apple.note_close(dir.fd) }
+        .Some(note_identity(dir.volume, note_info(dir.fd, "")?))
+    }
+}
+priv fn note_subdir(dir: NoteDir, name: str, info: native.NoteInfo) -> Option<NoteDir> needs { native.Apple, std.mem.Arena } {
+    if info.folder != 1 || info.device != dir.device || !note_folder_name(name) { return .None }
+    let fd = native.Apple.note_folder(dir.fd, std.ffi.CStr.from_str(name) ?? return .None)
+    if fd < 0 { return .None }
+    if note_info(fd, "") != .Some(info) {
+        let _ = native.Apple.note_close(fd)
+        return .None
+    }
+    .Some(NoteDir { fd, device: dir.device, volume: dir.volume.clone() })
+}
+priv fn note_slot(root: NoteRoot, path: str) -> Option<NoteSlot> needs { native.Apple, std.mem.Arena } {
+    if root.identity.is_empty() || path.len() >= 1024 || root.path.len() + path.len() + 1 >= 1024 { return .None }
+    let parts = std.text.split_views(path, "/")
+    if parts.is_empty() || parts.len() > NOTE_DEPTH { return .None }
+    for name in parts { if !note_component(name) { return .None } }
+    let dir = note_directory(root.path, root.identity, false)?
+    for i in 0..parts.len()-1 {
+        let name = parts[i]
+        let child: Option<NoteDir> = if note_info(dir.fd, name) is .Some(info) { note_subdir(dir, name, info) } else { .None }
+        let _ = native.Apple.note_close(dir.fd)
+        dir = child?
+    }
+    .Some(NoteSlot { dir, name: parts[parts.len()-1].to_owned() })
+}
+priv fn note_stage(stage: str) -> Option<NoteSlot> needs { native.Apple, std.mem.Arena } {
+    let path = note_absolute(stage)?
+    let slash = path.rfind("/") ?? return .None
+    let dir = note_directory(path[0..slash], "", true)?
+    .Some(NoteSlot { dir, name: path[slash+1..path.len()].clone() })
+}
+priv fn note_disk_at(slot: NoteSlot, path: str) -> Option<NoteFile> needs { native.Apple, std.mem.Arena } {
+    let info = note_info(slot.dir.fd, slot.name)?
+    if info.device != slot.dir.device { return .None }
+    if info.folder == 1 {
+        let child = note_subdir(slot.dir, slot.name, info)?
+        let _ = native.Apple.note_close(child.fd)
+    } else if !note_markdown(slot.name) { return .None }
+    .Some(note_disk_entry(slot.dir, path, info))
+}
+pub fn note_stat(root: NoteRoot, path: str) -> Option<NoteFile> needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let slot = note_slot(root, path)?
+        defer { let _ = native.Apple.note_close(slot.dir.fd) }
+        note_disk_at(slot, path)
+    }
+}
+
+priv fn note_disk_scan(dir: NoteDir, prefix: str, depth: u64, max_path: u64, mut walk: NoteWalk) -> bool needs { native.Apple, std.mem.Arena } {
+    let stream = native.Apple.note_list(dir.fd)
+    if stream.is_null() { return false }
+    defer { let _ = native.Apple.note_finish(stream) }
+    let buf = Vec.zeroed_u8(1024)
+    while walk.files.len() + walk.skipped < 100000 {
+        let n = native.Apple.note_next(stream, mut buf)
+        if n <= 0 { return n == 0 }
+        let name = std.bytes.to_str(buf[0..n.to_u64()]) ?? ""
+        if name == "." || name == ".." { continue }
+        walk.skipped += 1
+        if depth > NOTE_DEPTH || !note_component(name) || prefix.len() + name.len() > max_path { continue }
+        let info = note_info(dir.fd, name) ?? continue
+        if info.device != dir.device { continue }
+        let path = "$prefix$name"
+        if info.folder == 1 {
+            let child = note_subdir(dir, name, info) ?? continue
+            defer { let _ = native.Apple.note_close(child.fd) }
+            walk.files.push(note_disk_entry(dir, path, info))
+            if !note_disk_scan(child, "$path/", depth + 1, max_path, mut walk) { return false }
+        } else if note_markdown(name) {
+            walk.files.push(note_disk_entry(dir, path, info))
+        } else { continue }
+        walk.skipped -= 1
+    }
+    false
+}
+pub fn note_walk(root: NoteRoot) -> Option<NoteWalk> needs { native.Apple } {
+    provide { std.mem.Arena } {
+        if root.identity.is_empty() { return .None }
+        let dir = note_directory(root.path, root.identity, false)?
+        defer { let _ = native.Apple.note_close(dir.fd) }
+        let walk = NoteWalk { files: [], skipped: 0 }
+        if !note_disk_scan(dir, "", 1, 1022 - root.path.len(), mut walk) { return .None }
+        let check = note_directory(root.path, root.identity, false)?
+        let _ = native.Apple.note_close(check.fd)
+        .Some(walk)
+    }
+}
+
+priv fn note_contents(slot: NoteSlot) -> Option<str> needs { native.Apple, std.mem.Arena } {
+    let info = note_info(slot.dir.fd, slot.name)?
+    if info.device != slot.dir.device || info.folder != 0 || info.size > NOTE_LIMIT { return .None }
+    let fd = native.Apple.note_file(slot.dir.fd, std.ffi.CStr.from_str(slot.name) ?? return .None, false, false)
+    if fd < 0 { return .None }
+    defer { let _ = native.Apple.note_close(fd) }
+    if note_info(fd, "") != .Some(info) { return .None }
+    let data = std.bytes.Bytes.zeroed(info.size)
+    let at = 0u64
+    while at < info.size {
+        let n = native.Apple.note_read(fd, mut data.slice_mut(at, info.size))
+        if n <= 0 { return .None }
+        at += n.to_u64()
+    }
+    if note_info(fd, "") != .Some(info) || note_info(slot.dir.fd, slot.name) != .Some(info) { return .None }
+    .Some(std.bytes.Bytes.into_str(move data) ?? return .None)
+}
+pub fn note_read(root: NoteRoot, path: str) -> Option<str> needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let slot = note_slot(root, path)?
+        defer { let _ = native.Apple.note_close(slot.dir.fd) }
+        if !note_markdown(slot.name) { return .None }
+        let text = note_contents(slot)?
+        if !note_still_here(root, path, slot) { return .None }
+        .Some(text)
+    }
+}
+pub fn note_displaced(stage: str) -> Option<str> needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let slot = note_stage(stage)?
+        defer { let _ = native.Apple.note_close(slot.dir.fd) }
+        note_contents(slot)
+    }
+}
+
+pub fn note_discard_stage(stage: str, expected: str) -> bool needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let slot = note_stage(stage) ?? return false
+        defer { let _ = native.Apple.note_close(slot.dir.fd) }
+        if !slot.name.starts_with("Inkling-swap-") { return false }
+        let info = note_info(slot.dir.fd,slot.name) ?? return false
+        if note_contents(slot) != .Some(expected.clone()) || !note_still_staged(stage,slot,info) { return false }
+        native.Apple.note_unlink(slot.dir.fd,std.ffi.CStr.from_str(slot.name) ?? return false,0) == 0
+    }
+}
+
+pub fn note_staging_dir(root: NoteRoot) -> Option<str> needs { native.Apple } {
+    let manager = native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager")
+    let url = native.Apple.note_trash(manager,native.Apple.sel(c"URLForDirectory:inDomain:appropriateForURL:create:error:"),
+        99,1,native.file(root.path),true,0)
+    let path = native.text(native.get(native.get(url,c"URLByResolvingSymlinksInPath"),c"path"))
+    if path.is_empty() || path == root.path || path.starts_with("${root.path}/") { return .None }
+    .Some(path)
+}
+
+priv fn note_write_all(fd: i32, body: [u8]) -> bool needs { native.Apple } {
+    let at = 0u64
+    while at < body.len() {
+        let n = native.Apple.note_write(fd, body[at..body.len()])
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+priv fn note_disk_uuid() -> str needs { native.Apple } {
+    native.text(native.get(native.get(native.Apple.cls(c"NSUUID"), c"UUID"), c"UUIDString"))
+}
+priv fn note_still_here(root: NoteRoot, path: str, slot: NoteSlot) -> bool needs { native.Apple, std.mem.Arena } {
+    let current = note_slot(root, path) ?? return false
+    defer { let _ = native.Apple.note_close(current.dir.fd) }
+    let info = note_info(slot.dir.fd, "") ?? return false
+    note_info(current.dir.fd, "") == .Some(info)
+}
+priv fn note_still_staged(stage: str, slot: NoteSlot, info: native.NoteInfo) -> bool needs { native.Apple, std.mem.Arena } {
+    let current = note_stage(stage) ?? return false
+    defer { let _ = native.Apple.note_close(current.dir.fd) }
+    note_info(current.dir.fd, current.name) == .Some(info) && note_info(slot.dir.fd, slot.name) == .Some(info)
+}
+pub fn note_create(root: NoteRoot, path: str, folder: bool, body: str) -> bool needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let slot = note_slot(root, path) ?? return false
+        let dir = slot.dir.fd
+        defer { let _ = native.Apple.note_close(dir) }
+        let name = std.ffi.CStr.from_str(slot.name) ?? return false
+        if folder {
+            return body.is_empty() && note_folder_name(slot.name) &&
+                native.Apple.note_mkdir(dir, name, 0o700) == 0 && native.Apple.note_flush(dir) == 0
+        }
+        if !note_markdown(slot.name) || body.len() > NOTE_LIMIT { return false }
+        let staging = note_staging_dir(root) ?? return false
+        let parent = note_directory(staging,"",true) ?? return false
+        defer { let _ = native.Apple.note_close(parent.fd) }
+        if parent.device != slot.dir.device { return false }
+        let temp = "Inkling-swap-${note_disk_uuid()}"
+        let leaf = std.ffi.CStr.from_str(temp) ?? return false
+        let fd = native.Apple.note_file(parent.fd, leaf, true, true)
+        if fd < 0 { return false }
+        defer { let _ = native.Apple.note_close(fd) }
+        let published = false
+        defer {
+            if !published && note_info(fd, "") is .Some(info) && note_info(parent.fd, temp) == .Some(info) {
+                let _ = native.Apple.note_unlink(parent.fd, leaf, 0)
+            }
+        }
+        if !note_write_all(fd, body) || !native.Apple.note_sync(fd) || !note_still_here(root, path, slot) { return false }
+        let info = note_info(fd, "") ?? return false
+        if note_info(parent.fd, temp) != .Some(info) { return false }
+        published = native.Apple.note_rename(parent.fd, leaf, dir, name, false)
+        published && native.Apple.note_flush(dir) == 0
+    }
+}
+pub fn note_move(root: NoteRoot, file: NoteFile, dest: str) -> bool needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let source = note_slot(root, file.path) ?? return false
+        defer { let _ = native.Apple.note_close(source.dir.fd) }
+        let target = note_slot(root, dest) ?? return false
+        defer { let _ = native.Apple.note_close(target.dir.fd) }
+        if file.folder {
+            if !note_folder_name(target.name) { return false }
+        } else if !note_markdown(target.name) { return false }
+        let from = std.ffi.CStr.from_str(source.name) ?? return false
+        let to = std.ffi.CStr.from_str(target.name) ?? return false
+        if !note_still_here(root, file.path, source) || !note_still_here(root, dest, target) ||
+            note_disk_at(source, file.path) != .Some(file.clone()) { return false }
+        native.Apple.note_rename(source.dir.fd, from, target.dir.fd, to, false) &&
+            native.Apple.note_flush(target.dir.fd) == 0 && native.Apple.note_flush(source.dir.fd) == 0
+    }
+}
+pub fn note_swap(root: NoteRoot, file: NoteFile, body: str, stage: str) -> bool needs { native.Apple } {
+    provide { std.mem.Arena } {
+        if file.folder || body.len() > NOTE_LIMIT { return false }
+        let source = note_slot(root, file.path) ?? return false
+        defer { let _ = native.Apple.note_close(source.dir.fd) }
+        if !note_markdown(source.name) { return false }
+        let info = note_info(source.dir.fd, source.name) ?? return false
+        if info.device != source.dir.device || info.size > NOTE_LIMIT || note_disk_entry(source.dir, file.path, info) != file { return false }
+        let from = std.ffi.CStr.from_str(source.name) ?? return false
+        let fd = native.Apple.note_file(source.dir.fd, from, true, false)
+        if fd < 0 { return false }
+        defer { let _ = native.Apple.note_close(fd) }
+        if note_info(fd, "") != .Some(info) { return false }
+        let target = note_stage(stage) ?? return false
+        defer { let _ = native.Apple.note_close(target.dir.fd) }
+        let base = note_directory(root.path, root.identity, false) ?? return false
+        defer { let _ = native.Apple.note_close(base.fd) }
+        if target.dir.device != base.device || !native.Apple.note_outside(base.fd, target.dir.fd) { return false }
+        let to = std.ffi.CStr.from_str(target.name) ?? return false
+        let next = native.Apple.note_file(target.dir.fd, to, true, true)
+        if next < 0 { return false }
+        defer { let _ = native.Apple.note_close(next) }
+        if !note_write_all(next, body) || !native.Apple.note_permissions(fd, next) ||
+            !native.Apple.note_sync(next) || native.Apple.note_flush(target.dir.fd) != 0 { return false }
+        let staged = note_info(next, "") ?? return false
+        if !note_still_staged(stage, target, staged) || !note_still_here(root, file.path, source) ||
+            note_info(source.dir.fd, source.name) != .Some(info) { return false }
+        if !native.Apple.note_rename(source.dir.fd, from, target.dir.fd, to, true) { return false }
+        let saved = native.Apple.note_flush(source.dir.fd)
+        let displaced = native.Apple.note_flush(target.dir.fd)
+        saved == 0 && displaced == 0 && native.Apple.note_sync(next)
+    }
+}
+
+priv fn note_disk_empty(slot: NoteSlot) -> bool needs { native.Apple, std.mem.Arena } {
+    let info = note_info(slot.dir.fd, slot.name) ?? return false
+    let dir = note_subdir(slot.dir, slot.name, info) ?? return false
+    defer { let _ = native.Apple.note_close(dir.fd) }
+    let stream = native.Apple.note_list(dir.fd)
+    if stream.is_null() { return false }
+    defer { let _ = native.Apple.note_finish(stream) }
+    let buf = Vec.zeroed_u8(1024)
+    for _ in 0..3 {
+        let n = native.Apple.note_next(stream, mut buf)
+        if n <= 0 { return n == 0 }
+        let name = std.bytes.to_str(buf[0..n.to_u64()]) ?? return false
+        if name != "." && name != ".." { return false }
+    }
+    false
+}
+priv fn note_to_trash(root: NoteRoot, file: NoteFile, trash: str) -> bool needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let slot = note_slot(root, file.path) ?? return false
+        defer { let _ = native.Apple.note_close(slot.dir.fd) }
+        let path = note_absolute(trash) ?? return false
+        let target = native.Apple.note_bin(std.ffi.CStr.from_str(path) ?? return false)
+        if target < 0 { return false }
+        defer { let _ = native.Apple.note_close(target) }
+        let from = std.ffi.CStr.from_str(slot.name) ?? return false
+        for name in [slot.name.clone(), "${note_disk_uuid()}-${slot.name}"] {
+            let to = std.ffi.CStr.from_str(name) ?? return false
+            if !note_still_here(root, file.path, slot) || (file.folder && !note_disk_empty(slot)) ||
+                note_disk_at(slot, file.path) != .Some(file.clone()) { return false }
+            if native.Apple.note_rename(slot.dir.fd, from, target, to, false) { return true }
+        }
+        false
+    }
+}
+pub fn note_trash(root: NoteRoot, file: NoteFile) -> bool needs { native.Apple } {
+    if note_stat(root, file.path) != .Some(file.clone()) { return false }
+    let manager = native.get(native.Apple.cls(c"NSFileManager"), c"defaultManager")
+    let url = native.Apple.note_trash(manager, native.Apple.sel(c"URLForDirectory:inDomain:appropriateForURL:create:error:"),
+        102, 1, native.file(root.path), true, 0)
+    note_to_trash(root, file, native.text(native.get(url, c"path")))
+}

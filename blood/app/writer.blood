@@ -128,7 +128,7 @@ pub fn writer_snapshot(db: native.Obj) -> native.Obj needs { native.Apple } {
 }
 
 /// What is to be saved: the draft, with what an open review of it has accepted so far.
-priv fn writer_kept(db: native.Obj) -> native.Obj needs { native.Apple } {
+pub fn writer_kept(db: native.Obj) -> native.Obj needs { native.Apple } {
     let live = writer_snapshot(db)
     if value(db,"review.active") != 2.0 { return live }
     let .Some(r) = unpack_review(native.text(node(db,"review.session"))) else { return live }
@@ -264,6 +264,7 @@ pub fn writer_save(root: native.Obj) needs { native.Apple, Events } {
     native.put(job,"writer.base",node(db,"writer.disk"))
     native.put(job,"writer.body",snap)
     native.put(job,"writer.gate",node(db,"writer.gate"))
+    if note_selected(db) { note_autosave(db,job) }
     save(job,"writer.rev",rev)
     save(job,"writer.epoch",value(db,"writer.epoch"))
     native.Apple.post(native.Apple.background(0,0),native.Apple.retain(job),Events.writer_worker())
@@ -351,11 +352,11 @@ pub fn writer_done(move job: native.Obj) {
                 draft_items(db,directory(db))
                 select_draft(db,st.id)
                 list_changed = true
-            } else {
+            } else if !note_selected(db) {
                 list_changed = update_draft_row(db,DraftRowUpdate { id: st.id.clone(), title: title.clone(), excerpt, time: native.text(node(job,"writer.time")) })
             }
             if value(db,"tab") == 2.0 { native.put(db,"content",node(db,"writer.disk")) }
-            sync_soon(db)
+            if note_selected(db) { note_schedule_sweep(db) } else { sync_soon(db) }
             if !st.dirty {
                 forget(db,"writer.pending")
                 save(db,"writer.count",st.words.to_f64())
@@ -377,6 +378,10 @@ pub fn writer_done(move job: native.Obj) {
             set_writer_title(db,native.text(node(job,"writer.title")))
             writer_status(db,st.status)
             hidden(node(db,"writer.retry"),false)
+        }
+        if note_selected(db) {
+            if value(job,"notes.conflict") == 1.0 { note_notice(db) }
+            note_refresh(root)
         }
         if effect == .SaveAgain { writer_save(root) }
     }
@@ -414,10 +419,11 @@ pub fn writer_flush(db: native.Obj) -> bool needs { Library,native.Apple } {
         save(db,"writer.dirty",0.0)
         forget(db,"writer.pending")
         let id = native.text(node(db,"writer.id"))
-        let _ = update_draft_row(db,DraftRowUpdate { id, title: draft_title(body), excerpt: draft_excerpt(body), time: "" })
+        if note_selected(db) { note_schedule_sweep(db) }
+        else { let _ = update_draft_row(db,DraftRowUpdate { id, title: draft_title(body), excerpt: draft_excerpt(body), time: "" }) }
         if value(db,"tab") == 2.0 { native.put(db,"content",node(db,"writer.disk")) }
     }
-    hidden(node(db,"writer.retry"),ok)
+    hidden(node(db,"writer.retry"),ok || value(db,"notes.conflict") == 1.0)
     ok
 }
 
@@ -582,11 +588,11 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
         hidden(node(db,"writer.title"),!writing)
         if !writing { hidden(node(db,"writer.message"),true) }
     }
-    hidden(node(db,"writer.undo"),!writing || node(db,"writer.deleted") == native.nil())
+    hidden(node(db,"writer.undo"),!writing || note_browsing(db) || node(db,"writer.deleted") == native.nil())
     place(node(db,"writer.undo"),16.0,l.foot-l.top-56.0,l.list-32.0,48.0)
     shade(node(db,"writer.undo"),p,true)
     let start = node(db,"writer.start")
-    hidden(start,!writing || native.get(node(db,"items2"),c"count").bits() > 0)
+    hidden(start,!writing || note_browsing(db) || native.get(node(db,"items2"),c"count").bits() > 0)
     place(start,(l.list-180.0)/2.0,(l.foot-l.top)/2.0+40.0,180.0,48.0)
     shade(start,p,true)
     writer_search(db,l,p,writing)
@@ -597,7 +603,7 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     let h = bounds(detail).h-(if native.phone() { 0.0 } else { 54.0 })
     place(page,0.0,if native.phone() { 0.0 } else { 54.0 },w,h)
     native.fill(page,p.ground,0.0)
-    let item = entry(db,2,value(db,"selection").to_u64())
+    let item = if note_browsing(db) { node(db,"notes.item") } else { entry(db,2,value(db,"selection").to_u64()) }
     let id = native.text(node(item,"id"))
     let editor = node(db,"writer.editor")
     let size = (21.0+value(db,"zoom"))*(if native.phone() { l.size/17.0*19.0/21.0 } else { 1.0 })
@@ -655,6 +661,8 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
         }
         if different {
             review_drop(db)
+            forget(db,"notes.conflict")
+            forget(db,"notes.preview")
             forget(db,"writer.notice")
             save(db,"review.version",1.0)
         }
@@ -668,6 +676,7 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
             let body = native.text(node(db,"writer.disk"))
             if different || writer_body(db) != .Some(body.clone()) { writer_replace(db,body,false) }
             else { status_line(db,body,true) }
+            if note_selected(db) { note_resume(db) }
         }
     } else if changed && writer_body(db) is .Some(body) { restyle(db,body) }
     let failed = node(db,"writer.disk") == native.nil()

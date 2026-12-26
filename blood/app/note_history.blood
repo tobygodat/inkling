@@ -1,0 +1,244 @@
+namespace app
+
+pub fn note_notice(db: native.Obj) needs { native.Apple } {
+    save(db,"notes.conflict",1.0)
+    let folder = note_local(db)
+    let missing = note_root(folder.path) != .Some(folder.identity.clone())
+    text(node(db,"notes.changed"),native.string(if missing { "Folder unavailable" } else { "Changed outside Inkling" }))
+    native.set(node(db,"notes.both"),c"setTitle:",native.string(if missing { "Keep locally" } else { "Keep both" }))
+    hidden(node(db,"writer.retry"),true)
+    hidden(node(db,"notes.history"),true)
+    hidden(node(db,"notes.compare"),value(db,"review.active") != 0.0)
+    hidden(node(db,"notes.both"),value(db,"review.active") != 0.0)
+    hidden(node(db,"notes.changed"),false)
+    hidden(node(db,"writer.title"),true)
+    hidden(node(db,"writer.status"),true)
+}
+
+pub fn note_resume(db: native.Obj) needs { native.Apple,Library } {
+    let saved = node(db,"notes.resume")
+    if saved == native.nil() { return }
+    writer_replace(db,native.text(saved),false)
+    forget(db,"notes.resume")
+    save(db,"writer.rev",value(db,"writer.rev")+1.0)
+    save(db,"writer.dirty",1.0)
+    note_notice(db)
+}
+
+priv fn note_other(folder: NoteRoot,intent: NoteIntent) -> Option<str> needs { native.Apple } {
+    if !intent.stage.is_empty() && note_displaced(intent.stage) is .Some(staged) {
+        if staged != intent.base && staged != intent.body { return .Some(staged) }
+    }
+    note_read(folder,intent.path)
+}
+
+priv fn note_sibling(folder: NoteRoot,path: str,body: str) -> Option<str> needs { native.Apple } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() && note_stat(folder,parent).is_none() { parent = "" }
+    let name = std.path.file_name(path) ?? "Note.md"
+    let stem = if name.len() > 3 { name[..name.floor_char_boundary(std.num.min(200,name.len()-3))].clone() } else { "Note" }
+    for n in 1u64..101 {
+        let suffix = if n == 1 { "Inkling" } else { "Inkling $n" }
+        let copy = note_child(parent,"$stem ($suffix).md")
+        if note_stat(folder,copy).is_some() { continue }
+        if !note_create(folder,copy,false,body) || note_read(folder,copy) != .Some(body.clone()) { return .None }
+        return .Some(copy)
+    }
+    .None
+}
+
+priv fn note_keep_both(root: native.Obj,id: str) -> bool needs { native.Apple,Library } {
+    let db = store(root)
+    let index = note_database(db)
+    let folder = note_local(db)
+    writer_bump_epoch(db)
+    let intent = note_intent(index,id) ?? return false
+    let local = nsstring_utf8(writer_kept(db)) ?? return false
+    if !note_keep_typing(index,id,local) || !note_preserve(index,id,local) { return false }
+    if note_root(folder.path) != .Some(folder.identity.clone()) {
+        save(db,"writer.dirty",0.0)
+        forget(db,"writer.pending")
+        forget(db,"notes.conflict")
+        forget(db,"notes.preview")
+        forget(db,"notes.item")
+        save(db,"notes.writable",0.0)
+        save(db,"notes.recover",1.0)
+        note_status(db,"Reconnect the folder to recover edits.")
+        go(root,0.0)
+        note_tree_reload(root)
+        return true
+    }
+    let current = note_read(folder,intent.path)
+    let open = intent.path.clone()
+    if current != .Some(local.clone()) {
+        open = note_sibling(folder,intent.path,local) ?? return false
+    }
+    if !intent.stage.is_empty() && note_displaced(intent.stage) is .Some(staged) {
+        if !note_preserve(index,id,staged) { return false }
+        if staged != intent.base && staged != local && current != .Some(staged.clone()) {
+            let _ = note_sibling(folder,intent.path,staged) ?? return false
+        }
+        if !note_discard_stage(intent.stage,staged) { return false }
+    }
+    let file = note_stat(folder,open) ?? return false
+    let row = note_at(index,open) ?? note_add(index,file) ?? return false
+    if note_read(folder,open) != .Some(local.clone()) || !note_finish(index,id) { return false }
+    save(db,"notes.recover",0.0)
+    for edit in note_intents(index) {
+        if !edit.id.contains(":") { save(db,"notes.recover",1.0); break }
+    }
+    save(db,"writer.dirty",0.0)
+    forget(db,"writer.pending")
+    forget(db,"notes.conflict")
+    forget(db,"notes.preview")
+    note_schedule(root,true)
+    note_schedule_sweep(db)
+    note_show(root,row.id)
+    true
+}
+
+pub fn note_tool(root: native.Obj,tag: u64) needs { native.Apple,Library } {
+    let db = store(root)
+    if !note_browsing(db) { return }
+    let index = note_database(db)
+    if tag == 968 {
+        if !writer_leave(db) { return }
+        for intent in note_intents(index) {
+            if intent.id.contains(":") { continue }
+            note_open_item(root,intent.id,intent.path)
+            return
+        }
+        note_schedule_sweep(db)
+        return
+    }
+    if !note_selected(db) { return }
+    let id = native.text(node(node(db,"writer.item"),"note"))
+    if tag == 967 {
+        forget(db,"notes.preview")
+        refresh(root,false)
+        mac_focus_back(root)
+        return
+    }
+    if composing(node(db,"writer.editor")) || value(db,"review.active") != 0.0 || node(db,"ask.token") != native.nil() {
+        issue(db,"Finish typing or reviewing first.")
+        return
+    }
+    if tag == 963 {
+        if !note_keep_both(root,id) { issue(db,"Couldn’t keep both copies. Check folder access and free space.") }
+        return
+    }
+    if tag == 962 {
+        let .Some(intent) = note_intent(index,id) else { issue(db,"Couldn’t read local history."); return }
+        native.put(db,"notes.preview",native.string(note_other(note_local(db),intent) ?? "File unavailable"))
+        native.put(db,"notes.caption",native.string("Outside Inkling"))
+    } else {
+        if value(db,"notes.conflict") != 0.0 || !writer_leave(db) { return }
+        if tag == 966 {
+            let preview = node(db,"notes.preview")
+            if preview == native.nil() { return }
+            forget(db,"notes.preview")
+            writer_replace(db,native.text(preview),true)
+            refresh(root,false)
+            return
+        }
+        let versions = note_versions(index,id)
+        if versions.is_empty() { issue(db,"No history available."); return }
+        let pos = value(db,"notes.position").to_u64()
+        if tag == 961 { pos = 1 }
+        if tag == 964 { pos += 1 }
+        if tag == 965 && pos > 0 { pos -= 1 }
+        pos = std.num.min(pos,versions.len()-1)
+        let version = versions[pos]
+        let .Some(body) = note_version(index,id,version.seq) else { issue(db,"Version unavailable."); return }
+        native.put(db,"notes.preview",native.string(body))
+        native.put(db,"notes.caption",native.string(version.date))
+        save(db,"notes.position",pos.to_f64())
+        save(db,"notes.total",versions.len().to_f64())
+    }
+    refresh(root,false)
+    native.set(native.get(root,c"window"),c"makeFirstResponder:",node(db,"notes.right"))
+}
+
+priv fn note_column_view(db: native.Obj,parent: native.Obj,key: str) needs { native.Apple } {
+    let scroll = native.view(.Scroll,native.frame(0.0,0.0,300.0,300.0))
+    let view = native.make(c"NSTextView")
+    native.put(db,key,view)
+    native.put(db,"$key.scroll",scroll)
+    native.add(parent,scroll)
+    native.set(view,c"setEditable:",native.nil())
+    native.set(view,c"setVerticallyResizable:",native.num(1))
+    native.set(view,c"setHorizontallyResizable:",native.nil())
+    native.set(view,c"setAutoresizingMask:",native.num(2))
+    native.set(native.get(view,c"textContainer"),c"setWidthTracksTextView:",native.num(1))
+    native.Apple.size(view,native.Apple.sel(c"setMaxSize:"),native.Size { w: 1e7,h: 1e7 })
+    native.scroll(scroll,view,native.Size { w: 300.0,h: 300.0 })
+    native.set(scroll,c"setHasVerticalScroller:",native.num(1))
+    native.set(scroll,c"setAutohidesScrollers:",native.num(1))
+    let _ = label(db,parent,"$key.title","")
+}
+
+pub fn note_tools(root: native.Obj,p: native.Palette) needs { native.Apple } {
+    let db = store(root)
+    let detail = node(db,"detail")
+    let preview = node(db,"notes.preview")
+    let active = note_browsing(db) && note_selected(db) && node(db,"writer.disk") != native.nil()
+    let conflict = value(db,"notes.conflict") != 0.0
+    let w = bounds(detail).w
+    if active && node(db,"notes.history") == native.nil() {
+        let _ = button(root,detail,"notes.history","History",961)
+        let _ = button(root,detail,"notes.compare","Compare",962)
+        let _ = button(root,detail,"notes.both","Keep both",963)
+        let _ = label(db,detail,"notes.changed","Changed outside Inkling")
+        let pane = box(db,detail,"notes.pane")
+        let _ = button(root,pane,"notes.older","Older",964)
+        let _ = button(root,pane,"notes.newer","Newer",965)
+        let _ = button(root,pane,"notes.restore","Restore",966)
+        let _ = button(root,pane,"notes.close","Done",967)
+        note_column_view(db,pane,"notes.left")
+        note_column_view(db,pane,"notes.right")
+    }
+    hidden(node(db,"notes.history"),!active || conflict || value(db,"review.active") != 0.0)
+    for key in ["notes.compare","notes.both","notes.changed"] { hidden(node(db,key),!active || !conflict) }
+    let pane = node(db,"notes.pane")
+    hidden(pane,!active || preview == native.nil())
+    if !active { return }
+    if conflict { note_notice(db) }
+    place(node(db,"writer.title"),132.0,11.0,w-282.0,24.0)
+    place(node(db,"writer.status"),132.0,33.0,w-282.0,20.0)
+    place(node(db,"notes.history"),w-141.0,14.0,80.0,36.0)
+    place(node(db,"notes.compare"),w-249.0,14.0,89.0,36.0)
+    place(node(db,"notes.both"),w-159.0,14.0,97.0,36.0)
+    place(node(db,"notes.changed"),132.0,19.0,std.f64.max(0.0,w-386.0),24.0)
+    style(node(db,"notes.changed"),"Inter-Medium",13.0,p.ink)
+    for key in ["notes.history","notes.compare","notes.both"] { shade(node(db,key),p,true) }
+    if preview == native.nil() { return }
+    let h = bounds(detail).h-54.0
+    place(pane,0.0,54.0,w,h)
+    native.fill(pane,p.ground,0.0)
+    for key in ["notes.left","notes.right"] {
+        let left = key == "notes.left"
+        let x = if left { 24.0 } else { w/2.0+16.0 }
+        let label = node(db,"$key.title")
+        place(label,x,60.0,w/2.0-40.0,24.0)
+        text(label,if left { native.string("Your text") } else { node(db,"notes.caption") })
+        style(label,"Inter-Medium",13.0,p.muted)
+        let view = node(db,key)
+        place(node(db,"$key.scroll"),x,96.0,w/2.0-40.0,h-200.0)
+        native.set(view,c"setBackgroundColor:",native.color(p.ground))
+        native.set(view,c"setTextColor:",native.color(p.ink))
+        native.set(view,c"setFont:",measured_font("SourceSerif4-Regular",18.0))
+        let body = if left { writer_kept(db) } else { preview }
+        if native.send(native.get(view,c"string"),c"isEqualToString:",body).bits() & 1 == 0 { native.set(view,c"setString:",body) }
+    }
+    place(node(db,"notes.older"),18.0,12.0,72.0,34.0)
+    place(node(db,"notes.newer"),90.0,12.0,72.0,34.0)
+    place(node(db,"notes.restore"),w-193.0,12.0,92.0,34.0)
+    place(node(db,"notes.close"),w-98.0,12.0,76.0,34.0)
+    for key in ["notes.older","notes.newer","notes.restore","notes.close"] {
+        hidden(node(db,key),conflict && key != "notes.close")
+        shade(node(db,key),p,true)
+    }
+    let pos = value(db,"notes.position")
+    native.set(node(db,"notes.older"),c"setEnabled:",native.num(if pos+1.0 < value(db,"notes.total") { 1 } else { 0 }))
+    native.set(node(db,"notes.newer"),c"setEnabled:",native.num(if pos > 0.0 { 1 } else { 0 }))
+}

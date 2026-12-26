@@ -519,7 +519,10 @@ pub fn writer_bg_save(job: native.Obj) needs { std.sys.Fs, std.sys.Clock, native
     lock_index()
     defer unlock_index()
     let g = read_gate(gate,true)
-    match background_checkpoint(dir,mut g,job_epoch,job_rev,DraftChange { id, base, body }) {
+    let change = DraftChange { id, base, body }
+    let outcome = if note_selected(job) { note_background(job,mut g,job_epoch,job_rev,change) }
+        else { background_checkpoint(dir,mut g,job_epoch,job_rev,change) }
+    match outcome {
         .Stale => save(job,"writer.stale",1.0),
         .Failed { reason } => native.put(job,"writer.failure",native.string(reason)),
         .Saved { key, forked } => {
@@ -539,6 +542,10 @@ pub fn writer_store(db: native.Obj, op: WriterIO) -> bool needs { std.sys.Fs,std
     if dir.is_empty() { return false }
     let docs = core.documents.Documents.new(dir)
     let id = native.text(node(db,"writer.id"))
+    if note_selected(db) {
+        if op is .Load { return note_load(db) }
+        if op is .Remember { return true }
+    }
     match op {
         .Load => {
             let file = docs.read(id) ?? return false
@@ -586,6 +593,17 @@ pub fn writer_store(db: native.Obj, op: WriterIO) -> bool needs { std.sys.Fs,std
             let edited = node(db,"writer.pending")
             if edited == native.nil() { return false }
             let body = nsstring_utf8(edited) ?? return false
+            if note_selected(db) {
+                match note_commit(db,DraftChange { id,base,body }) {
+                    .Saved => { native.put(db,"writer.disk",edited); return true },
+                    .Failed => native.put(db,"writer.failure",native.string("check folder access and free space")),
+                    .Conflict => {
+                        native.put(db,"writer.failure",native.string("changed outside Inkling"))
+                        note_notice(db)
+                    },
+                }
+                return false
+            }
             let key = match (try checkpoint(dir,DraftChange { id: id.clone(),base,body })) {
                 .Ok(key) => key,
                 .Err(error) => {
