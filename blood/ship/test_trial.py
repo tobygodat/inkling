@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -58,19 +59,57 @@ class Inventory(unittest.TestCase):
         home = self.folder.parent
         script = home / ".local/share/inkling-blood/update.sh"
         script.parent.mkdir(parents=True)
-        shutil.copyfile(trial.BLOOD / "ship/update.sh", script)
         agent = home / f"Library/LaunchAgents/{trial.UPDATER}.plist"
         agent.parent.mkdir(parents=True)
-        agent.write_bytes(plistlib.dumps({"ProgramArguments": [str(script), "plain"]}))
+        current = (trial.BLOOD / "ship/update.sh").read_bytes()
+        versions = {"": current}
+        git = ["git", "-C", trial.BLOOD.parent]
+        commits = trial.run(*git, "log", "--min-parents=1", "--format=%H", "--", "blood/ship/update.sh")
+        for rev in commits.decode().splitlines():
+            versions[rev[:7]] = trial.run(*git, "show", rev + ":blood/ship/update.sh")
         with patch("subprocess.run") as launchctl:
             launchctl.return_value.returncode = 0
-            launchctl.return_value.stdout = os.fsencode(script)
+            launchctl.return_value.stdout = b"\tprogram = " + os.fsencode(script) + b"\n"
+            for commit, data in versions.items():
+                with self.subTest(commit=commit), contextlib.redirect_stdout(io.StringIO()) as log:
+                    script.write_bytes(data)
+                    args = [str(script)] + (["plain"] if data == current else [])
+                    agent.write_bytes(plistlib.dumps({"ProgramArguments": args}))
+                    trial.updater(home)
+                    self.assertIn("no conflict", log.getvalue())
+                    self.assertIn(commit, log.getvalue())
+                    self.assertEqual("older" in log.getvalue(), data != current)
+            script.write_bytes(current + b"\n")
             with contextlib.redirect_stdout(io.StringIO()) as log:
-                trial.updater(home)
-            self.assertIn("no conflict", log.getvalue())
-            script.write_text("name=Inkling")
+                with self.assertRaisesRegex(ValueError, "Unrecognized"):
+                    trial.updater(home)
+            for detail in (str(script), hashlib.sha256(script.read_bytes()).hexdigest(), f"{script.stat().st_size} bytes"):
+                self.assertIn(detail, log.getvalue())
+            script.write_bytes(current)
+            launchctl.return_value.stdout = b"program = " + os.fsencode(script) + b".other\n"
             with self.assertRaisesRegex(ValueError, "Unrecognized"):
                 trial.updater(home)
+
+    def test_preflight_reports_independent_blockers_before_any_build(self):
+        home = self.folder.parent
+        t = trial.Trial(home, home)
+        t.support.mkdir(parents=True)
+        self.folder.rename(t.support / "Inkling")
+        t.app.mkdir()
+        with patch.object(trial, "stopped"), patch.object(trial, "inspect", return_value=({}, "test")), \
+                patch.object(trial, "preferences"), patch.object(trial, "build") as build, \
+                patch.object(trial, "updater", side_effect=ValueError("Unrecognized beta updater.")), \
+                patch("shutil.disk_usage") as disk, patch("subprocess.run") as command, \
+                patch.object(trial, "run", side_effect=[b"0 valid identities", b"blood 0.0.18\n", FileNotFoundError("clang")]), \
+                contextlib.redirect_stdout(io.StringIO()) as log:
+            command.return_value.stdout = b""
+            disk.return_value.free = 0
+            with self.assertRaises(ValueError) as error:
+                t.switch()
+            build.assert_not_called()
+            for reason in ("Unrecognized", "free space", "signing identity", "0.0.19", "clang"):
+                self.assertIn(reason, str(error.exception))
+            self.assertIn("0.0.18", log.getvalue())
 
 
 @unittest.skipUnless(sys.platform == "darwin" and os.getenv("INKLING_TRIAL_TEST"), "run with ship/rehearse.sh")
