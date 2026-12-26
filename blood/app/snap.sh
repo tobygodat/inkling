@@ -52,6 +52,9 @@ iphone)
 
   shift
   [[ $# -gt 0 ]] || set -- FoundationJourney
+  if [[ " $* " == *" FoundationJourney/testSafariShare "* ]]; then
+    cat ../apple/Snapshots/Phone/SharedPageServer.swift share/SafariJourney.swift >> "$temp/FoundationJourney.swift"
+  fi
   if [[ "$*" != *PhoneSnapshots* ]]; then
     # The foundation journey has no Swift core dependency.
     sed -i '' -e '/^packages:/,/^targets:/{ /^targets:/!d; }' -e '/- package: InklingCore/d' -e 's/Phone, FoundationJourney/FoundationJourney/' "$temp/project.yml"
