@@ -154,6 +154,7 @@ priv struct App {
     dir: str
     kind: str
     server: str
+    access: Option<sync.Access> = .None
     settled: Vec<sync.Settled> = []
     pending: Option<(sync.SyncClient, sync.PendingSync)> = .None
     /// The newsletter senders `perform` asked for.
@@ -181,6 +182,8 @@ priv fn App.run(mut a: App, line: str) -> str needs { sync.Transport, host.Secre
     let book = books.book.BookId.new(id.clone())
     // `perform` opens the client from disk for every job.
     let client = sync.SyncClient.open_with_server(a.dir, a.kind, a.server, false)
+    client.access = a.access.clone()
+    defer { a.access = client.access.clone() }
     let docs = core.documents.Documents.new(a.dir)
     let shelf = std.path.join(a.dir, "library")
     let w = std.json.Writer.new()
@@ -188,12 +191,13 @@ priv fn App.run(mut a: App, line: str) -> str needs { sync.Transport, host.Secre
         w.bool(client.is_signed_in())
     } else if op == "out" {
         client.sign_out()?
+        a.settled = []
         w.null()
     } else if op == "fetch" {
         client.settled = a.settled.clone()
         let pending = client.fetch()?
         a.senders = match (try client.newsletter_senders()) { .Ok(list) => .Some(list), .Err(_) => .None }
-        a.pending = .Some((client, pending))
+        a.pending = .Some((client.clone(), pending))
         w.null()
     } else if op == "apply" {
         let .Some((c, p)) = std.mem.take(mut a.pending) else { fail sync.ClientError.Cancelled }
