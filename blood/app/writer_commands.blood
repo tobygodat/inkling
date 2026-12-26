@@ -1,0 +1,103 @@
+namespace app
+
+pub fn format_kind(i: u64) -> markup.Format {
+    if i >= 18 && i <= 22 { return .Heading { level: i-16 } }
+    if i == 23 { return .Check }
+    let tools: Vec<markup.Format> = [.Heading { level: 1 },.Bold,.Italic,.Strike,.Highlight,.Code,.Link,.Quote,.Bullet,.Number,.Task,.Outdent,.Indent,.Up,.Down]
+    tools[i]
+}
+
+priv fn allowed(db: native.Obj, editor: native.Obj) -> bool needs { native.Apple } {
+    value(db,"tab") == 2.0 && value(db,"review.active") == 0.0 && value(db,"asking") == 0.0 &&
+        node(db,"writer.disk") != native.nil() && value(db,"writer.styling") == 0.0 &&
+        value(db,"writer.command") == 0.0 && native.get(editor,c"isEditable").bits() != 0 && !composing(editor)
+}
+
+priv fn in_code(db: native.Obj, at: u64) -> bool needs { native.Apple } {
+    native.send(node(db,"writer.fences"),c"containsIndex:",native.num(at)).bits() != 0
+}
+
+pub fn writer_marks(db: native.Obj) -> Vec<markup.Mark> needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let sel = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+    let text = native.get(native.get(editor,c"textStorage"),c"string")
+    if sel.location > native.get(text,c"length").bits() || in_code(db,sel.location) { return [] }
+    let line = native.Apple.range_for(text,native.Apple.sel(c"lineRangeForRange:"),native.Range { location: sel.location,length: 0 })
+    let body = native.text(native.Apple.substring(text,native.Apple.sel(c"substringWithRange:"),line))
+    let r = native.convert_range(body,native.Range { location: sel.location-line.location,length: std.num.min(sel.length,line.location+line.length-sel.location) },true) ?? return []
+    markup.active_marks(body,markup.ByteRange.new(r.location,r.location+r.length))
+}
+
+priv fn apply_edit(db: native.Obj, old: str, edit: markup.Edit) -> bool needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let (a,b,c) = changed(old,edit.body)
+    let span = native.convert_range(old,native.Range { location: a,length: b-a },false) ?? return false
+    let place = native.convert_range(edit.body,native.Range { location: edit.selection.start,length: edit.selection.len() },false) ?? return false
+    if a == b && a == c { return false }
+    let words = native.string(edit.body[a..c].clone())
+    save(db,"writer.command",1.0)
+    defer save(db,"writer.command",0.0)
+    if native.phone() {
+        native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),span)
+        if a == c { let _ = native.get(editor,c"deleteBackward") }
+        else { native.set(editor,c"insertText:",words) }
+    } else {
+        let _ = native.get(editor,c"breakUndoCoalescing")
+        if native.Apple.replace(editor,native.Apple.sel(c"shouldChangeTextInRange:replacementString:"),span,words).bits() & 255 == 0 { return false }
+        let _ = native.Apple.replace(native.get(editor,c"textStorage"),native.Apple.sel(c"replaceCharactersInRange:withString:"),span,words)
+        let _ = native.get(editor,c"didChangeText")
+        let _ = native.get(editor,c"breakUndoCoalescing")
+    }
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),place)
+    native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),place)
+    true
+}
+
+pub fn writer_format(db: native.Obj, kind: markup.Format) -> bool needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    if !allowed(db,editor) { return false }
+    let range = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+    if in_code(db,range.location) && kind != .Up && kind != .Down && kind != .Indent && kind != .Outdent { return false }
+    let body = writer_body(db) ?? return false
+    let sel = selected_bytes(editor,body) ?? return false
+    let edit = markup.markdown_edit(body,sel,kind) ?? return false
+    apply_edit(db,body,edit)
+}
+
+pub fn writer_input(db: native.Obj, editor: native.Obj, range: native.Range, text: native.Obj) -> bool needs { native.Apple } {
+    if editor != node(db,"writer.editor") || text == native.nil() || value(db,"writer.command") != 0.0 { return false }
+    if range.length == 0 && (native.get(text,c"length").bits() != 1 || native.send(text,c"characterAtIndex:",native.nil()).bits() & 65535 != 10) { return false }
+    if range != native.Apple.selection(editor,native.Apple.sel(c"selectedRange")) || !allowed(db,editor) || in_code(db,range.location) { return false }
+    let undo = native.get(editor,c"undoManager")
+    if native.get(undo,c"isUndoing").bits() != 0 || native.get(undo,c"isRedoing").bits() != 0 { return false }
+    let typed = native.text(text)
+    if typed == "\n" { return writer_format(db,.Return) }
+    let body = writer_body(db) ?? return false
+    let sel = selected_bytes(editor,body) ?? return false
+    let edit = markup.paired_input(body,sel,typed) ?? return false
+    apply_edit(db,body,edit)
+}
+
+pub fn writer_task(root: native.Obj, gesture: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let editor = node(db,"writer.editor")
+    if !allowed(db,editor) { return }
+    let point = native.Apple.point(gesture,native.Apple.sel(c"locationInView:"),editor)
+    let at = if native.phone() {
+        let pos = native.Apple.at(editor,native.Apple.sel(c"closestPositionToPoint:"),point)
+        if pos == native.nil() { return }
+        native.msg_two(editor,native.Apple.sel(c"offsetFromPosition:toPosition:"),native.get(editor,c"beginningOfDocument"),pos).bits()
+    } else { native.Apple.at(editor,native.Apple.sel(c"characterIndexForInsertionAtPoint:"),point).bits() }
+    let text = native.get(native.get(editor,c"textStorage"),c"string")
+    if at >= native.get(text,c"length").bits() || in_code(db,at) { return }
+    let line = native.Apple.range_for(text,native.Apple.sel(c"lineRangeForRange:"),native.Range { location: at,length: 0 })
+    let source = native.text(native.Apple.substring(text,native.Apple.sel(c"substringWithRange:"),line))
+    let range = markup.task_box(source) ?? return
+    if at < line.location+range.start || at > line.location+range.end { return }
+    let body = writer_body(db) ?? return
+    let caret = selected_bytes(editor,body) ?? return
+    let i = markup.utf16_to_utf8(body,at)
+    let edit = markup.markdown_edit(body,markup.ByteRange.new(i,i),.Check) ?? return
+    edit.selection = caret
+    let _ = apply_edit(db,body,edit)
+}

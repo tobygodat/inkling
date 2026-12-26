@@ -1,0 +1,363 @@
+namespace markup
+
+@derive(Copy,Eq,Show)
+pub enum Format {
+    Heading { level: u64 }
+    Bold
+    Italic
+    Strike
+    Highlight
+    Code
+    Link
+    Quote
+    Bullet
+    Number
+    Task
+    Check
+    Indent
+    Outdent
+    Up
+    Down
+    Return
+}
+
+pub struct Edit {
+    body: str
+    selection: ByteRange
+}
+
+@derive(Copy)
+struct Prefix {
+    indent: u64
+    end: u64
+    kind: Option<Format>
+    number: u64
+}
+
+priv fn space(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn prefix(line: str) -> Prefix {
+    let i = 0u64
+    while i < line.len() && space(line.byte(i)) { i += 1 }
+    let empty = Prefix { indent: i,end: i,kind: .None,number: 0 }
+    if i == line.len() { return empty }
+    let start = i
+    let ch = line.byte(i)
+    let kind: Format = .Bullet
+    let number = 0u64
+    if ch == '#' {
+        while i < line.len() && line.byte(i) == '#' { i += 1 }
+        if i-start > 6 { return empty }
+        kind = .Heading { level: i-start }
+    } else if ch == '>' {
+        kind = .Quote
+        i += 1
+    } else if ch == '-' || ch == '*' || ch == '+' {
+        i += 1
+    } else {
+        while i < line.len() && i-start < 9 && line.byte(i) >= '0' && line.byte(i) <= '9' {
+            number = number*10+line.byte(i).to_u64()-48
+            i += 1
+        }
+        if i == start || i == line.len() || (line.byte(i) != '.' && line.byte(i) != ')') { return empty }
+        i += 1
+        kind = .Number
+    }
+    if i < line.len() && space(line.byte(i)) { i += 1 }
+    else if kind != .Quote && !(kind is .Heading { .. } && i == line.len()) { return empty }
+    if kind == .Bullet && i+3 <= line.len() && line.byte(i) == '[' && line.byte(i+2) == ']' &&
+        (line.byte(i+1) == ' ' || line.byte(i+1) == 'x' || line.byte(i+1) == 'X') &&
+        (i+3 == line.len() || space(line.byte(i+3))) {
+        kind = .Task
+        i = std.num.min(i+4,line.len())
+    }
+    Prefix { indent: start,end: i,kind: .Some(kind),number }
+}
+
+pub fn task_box(line: str) -> Option<ByteRange> {
+    let p = prefix(line)
+    if p.kind != .Some(.Task) { return .None }
+    .Some(ByteRange.new(p.indent+2,p.indent+5))
+}
+
+priv fn replace(body: str, r: ByteRange, words: str, selection: ByteRange) -> Edit {
+    Edit { body: "${body[..r.start]}$words${body[r.end..]}",selection }
+}
+
+pub fn wrap_selection(body: str, r: ByteRange, left: str, right: str) -> Edit {
+    replace(body,r,"$left${body[r.start..r.end]}$right",ByteRange.new(r.start+left.len(),r.end+left.len()))
+}
+
+pub fn paired_input(body: str, r: ByteRange, typed: str) -> Option<Edit> {
+    if r.is_empty() { return .None }
+    let right = match typed {
+        "(" => ")", "[" => "]", "{" => "}", "<" => ">",
+        "\"" | "'" | "`" | "*" | "_" => typed.clone(),
+        _ => {
+            let head = if typed.starts_with("https://") { 8u64 } else if typed.starts_with("http://") { 7u64 } else { return .None }
+            if typed.len() <= head || typed.contains(" ") || typed.contains("\n") || typed.contains("\r") || typed.contains("\t") { return .None }
+            let url = if typed.contains("(") || typed.contains(")") { "<$typed>" } else { typed.clone() }
+            return .Some(wrap_selection(body,r,"[","]($url)"))
+        },
+    }
+    .Some(wrap_selection(body,r,typed,right))
+}
+
+priv fn covers(outer: ByteRange, inner: ByteRange) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+@derive(Copy)
+pub struct Mark {
+    kind: Format
+    whole: ByteRange
+    content: ByteRange
+}
+
+pub fn active_marks(line: str, sel: ByteRange) -> Vec<Mark> {
+    let result: Vec<Mark> = []
+    let p = prefix(line)
+    let full = ByteRange.new(0,line.len())
+    if p.kind is .Some(kind) { result.push(Mark { kind,whole: full,content: ByteRange.new(p.end,line.len()) }) }
+    if p.indent != 0 { result.push(Mark { kind: .Indent,whole: full,content: full }) }
+    let styler = LiveStyler.new(false)
+    let lines = styler.restyle_all(line)
+    for row in lines.lines {
+        for run in row.runs {
+            let content = run.range
+            let (kind,width) = match run.op {
+                .Emphasis { .. } => {
+                    let i = content.start
+                    if i == 0 { continue }
+                    let ch = line.byte(i-1)
+                    let n = if i >= 2 && line.byte(i-2) == ch { 2u64 } else { 1u64 }
+                    if n == 2 && i>=3 && line.byte(i-3) == ch && covers(content,sel) {
+                        result.push(Mark { kind: .Italic,whole: ByteRange.new(i-1,content.end+1),content })
+                    }
+                    (if n == 2 { Format.Bold } else { Format.Italic },n)
+                },
+                .InlineCode => {
+                    if !covers(content,sel) { continue }
+                    let ticks = 0u64
+                    while ticks*2 < content.len() && line.byte(content.start+ticks) == '`' { ticks += 1 }
+                    if ticks*2 <= content.len() {
+                        result.push(Mark { kind: .Code,whole: content,content: ByteRange.new(content.start+ticks,content.end-ticks) })
+                    }
+                    continue
+                },
+                .LinkLabel { target,.. } => {
+                    let whole = ByteRange.new(content.start-1,target.end+1)
+                    if covers(whole,sel) { result.push(Mark { kind: .Link,whole,content }) }
+                    continue
+                },
+                .Strikethrough => (Format.Strike,2u64),
+                _ => continue,
+            }
+            if content.start >= width && content.end+width <= line.len() && covers(content,sel) {
+                result.push(Mark { kind,whole: ByteRange.new(content.start-width,content.end+width),content })
+            }
+        }
+    }
+    let pos = 0u64
+    while pos < line.len() {
+        let a = std.bytes.find(line,pos,line.len(),b"==")
+        if a == line.len() { break }
+        let b = std.bytes.find(line,a+2,line.len(),b"==")
+        if b == line.len() { break }
+        let content = ByteRange.new(a+2,b)
+        if covers(content,sel) { result.push(Mark { kind: .Highlight,whole: ByteRange.new(a,b+2),content }) }
+        pos = b+2
+    }
+    result
+}
+
+priv fn inline_edit(body: str, r: ByteRange, kind: Format, delim: str) -> Edit {
+    let lr = line_range_for(body,r)
+    let relative = ByteRange.new(r.start-lr.start,r.end-lr.start)
+    for mark in active_marks(body[lr.start..lr.end],relative) {
+        if mark.kind != kind { continue }
+        let all = ByteRange.new(lr.start+mark.whole.start,lr.start+mark.whole.end)
+        let inner = ByteRange.new(lr.start+mark.content.start,lr.start+mark.content.end)
+        let a = std.num.min(std.num.max(inner.start,r.start),inner.end)-inner.start
+        let b = std.num.min(std.num.max(inner.start,r.end),inner.end)-inner.start
+        return replace(body,all,body[inner.start..inner.end],ByteRange.new(all.start+a,all.start+b))
+    }
+    if kind == .Link {
+        let edit = wrap_selection(body,r,"[","]()")
+        if !r.is_empty() { edit.selection = ByteRange.new(r.end+3,r.end+3) }
+        return edit
+    }
+    if r.is_empty() && r.start >= delim.len() && r.end+delim.len() <= body.len() && body[r.start-delim.len()..r.start] == delim && body[r.end..r.end+delim.len()] == delim {
+        let a = r.start-delim.len()
+        return replace(body,ByteRange.new(a,r.end+delim.len()),body[r.start..r.end],ByteRange.new(a,a+r.len()))
+    }
+    wrap_selection(body,r,delim,delim)
+}
+
+priv fn line_at(body: str, at: u64) -> ByteRange {
+    line_range_for(body,ByteRange.new(at,at))
+}
+
+priv fn content_end(body: str, lr: ByteRange) -> u64 {
+    let i = lr.end
+    if i > lr.start && body.byte(i-1) == '\n' { i -= 1 }
+    if i > lr.start && body.byte(i-1) == '\r' { i -= 1 }
+    i
+}
+
+priv fn is_list(p: Prefix) -> bool {
+    p.kind == .Some(.Number) || p.kind == .Some(.Bullet) || p.kind == .Some(.Task)
+}
+
+priv fn list_at(body: str, lr: ByteRange) -> bool {
+    is_list(prefix(body[lr.start..content_end(body,lr)]))
+}
+
+priv fn outdent(line: str, p: Prefix) -> str {
+    let take = if line.starts_with("  ") { 2u64 } else { std.num.min(p.indent,1u64) }
+    line[take..].clone()
+}
+
+priv fn enter(body: str, r: ByteRange) -> Option<Edit> {
+    let lr = line_at(body,r.start)
+    let last = content_end(body,lr)
+    let line = body[lr.start..last]
+    let p = prefix(line)
+    if (!is_list(p) && p.kind != .Some(.Quote)) || r.start < lr.start+p.end || r.end > last { return .None }
+    let pad = line[..p.indent]
+    if line[p.end..].trim().is_empty() {
+        let words = if p.indent == 0 { "" } else { outdent(line,p) }
+        let at = lr.start+words.len()
+        return .Some(replace(body,ByteRange.new(lr.start,last),words,ByteRange.new(at,at)))
+    }
+    let sep = if body[last..lr.end] == "\r\n" || (lr.start>=2 && body.byte(lr.start-2) == '\r' && body.byte(lr.start-1) == '\n') { "\r\n" } else { "\n" }
+    let head = match p.kind {
+        .Some(.Number) => "$pad${p.number+1}${line[p.end-2..p.end]}",
+        .Some(.Task) => "${line[..p.indent+2]}[ ] ",
+        _ => line[..p.end].clone(),
+    }
+    let at = r.start+sep.len()+head.len()
+    .Some(replace(body,r,"$sep$head",ByteRange.new(at,at)))
+}
+
+priv fn move_lines(body: str, r: ByteRange, up: bool) -> Option<Edit> {
+    let lr = line_range_for(body,r)
+    let last = content_end(body,lr)
+    if (up && lr.start == 0) || (!up && last == lr.end) { return .None }
+    let other = line_at(body,if up { lr.start-1 } else { lr.end })
+    let end = content_end(body,other)
+    let text = body[lr.start..last]
+    let next = body[other.start..end]
+    let at = if up { other.start } else { lr.start+next.len()+lr.end-last }
+    let sel = ByteRange.new(at+r.start-lr.start,at+std.num.min(last,r.end)-lr.start)
+    if up {
+        .Some(replace(body,ByteRange.new(other.start,last),"$text${body[end..other.end]}$next",sel))
+    } else {
+        .Some(replace(body,ByteRange.new(lr.start,end),"$next${body[last..lr.end]}$text",sel))
+    }
+}
+
+priv fn format_line(line: str, kind: Format, remove: bool) -> str {
+    let p = prefix(line)
+    let pad = line[..p.indent]
+    let rest = line[p.end..]
+    if kind == .Indent { return "  $line" }
+    if kind == .Outdent { return outdent(line,p) }
+    if remove { return "$pad$rest" }
+    let head = match kind {
+        .Heading { level } => {
+            if level < 1 || level > 6 { return line.clone() }
+            "${"######"[..level]} "
+        },
+        .Quote => "> ",
+        .Task => "- [ ] ",
+        .Bullet => "- ",
+        .Number => "1. ",
+        _ => return line.clone(),
+    }
+    if p.kind == .Some(kind) { return line.clone() }
+    "$pad$head$rest"
+}
+
+priv fn mapped(at: u64, old: ByteRange, start: u64, length: u64) -> u64 {
+    start+length-std.num.min(length,old.end-std.num.min(at,old.end))
+}
+
+@derive(Copy)
+struct Counter { indent: u64, next: u64 }
+
+priv fn transform(edit: Edit, action: Format, original: str) -> Edit {
+    let body = edit.body
+    let sel = edit.selection
+    let selected = line_range_for(body,sel)
+    let first = line_at(body,sel.start)
+    let moving = action == .Up || action == .Down
+    let remove = prefix(body[first.start..content_end(body,first)]).kind == .Some(action)
+    let area = selected
+    while area.start > 0 {
+        let prev = line_at(body,area.start-1)
+        if !list_at(body,prev) { break }
+        area.start = prev.start
+    }
+    while area.end < body.len() {
+        let next = line_at(body,area.end)
+        if !list_at(body,next) { break }
+        area.end = next.end
+    }
+    let counters: Vec<Counter> = []
+    let words = ""
+    let start = area.start
+    let result = sel
+    while start < area.end || (start == area.end && start == selected.start) {
+        let lr = line_at(body,start)
+        let end = content_end(body,lr)
+        let line = body[start..end].clone()
+        let current = start >= selected.start && (start < selected.end || selected.is_empty())
+        let next = if current && !moving && action != .Return { format_line(line,action,remove) } else { line.clone() }
+        let p = prefix(next)
+        while !counters.is_empty() && counters[counters.len()-1].indent > p.indent { counters.truncate(counters.len()-1) }
+        if !is_list(p) { counters.clear() }
+        else if p.kind == .Some(.Number) {
+            if counters.is_empty() || counters[counters.len()-1].indent != p.indent {
+                let initial = if p.indent > 0 && current && action == .Indent { 1u64 } else { p.number }
+                if moving && start == area.start {
+                    let prior = prefix(original[start..line_at(original,start).end])
+                    if prior.kind == .Some(.Number) { initial = prior.number }
+                }
+                counters.push(Counter { indent: p.indent,next: initial })
+            }
+            let n = counters.len()-1
+            let number = counters[n].next
+            if (moving || start >= selected.start) && number != p.number && number <= 999999999 { next = "${next[..p.indent]}$number${next[p.end-2..]}" }
+            counters[n].next = if !moving && start < selected.start { p.number+1 } else { number+1 }
+        } else if !counters.is_empty() && counters[counters.len()-1].indent == p.indent { counters.truncate(counters.len()-1) }
+        let dest = area.start+words.len()
+        let old = ByteRange.new(start,end)
+        if start <= sel.start && sel.start <= end { result.start = mapped(sel.start,old,dest,next.len()) }
+        if start <= sel.end && sel.end <= end { result.end = mapped(sel.end,old,dest,next.len()) }
+        words.push(next)
+        words.push(body[end..lr.end])
+        if sel.end == lr.end && end < lr.end { result.end = area.start+words.len() }
+        if lr.end == start { break }
+        start = lr.end
+    }
+    replace(body,area,words,result)
+}
+
+pub fn markdown_edit(body: str, r: ByteRange, kind: Format) -> Option<Edit> {
+    if r.start > r.end || r.end > body.len() || !body.is_char_boundary(r.start) || !body.is_char_boundary(r.end) { return .None }
+    let delim = match kind {
+        .Bold => "**", .Italic => "*", .Strike => "~~", .Highlight => "==", .Code => "`", .Link => "[",
+        _ => "",
+    }
+    if !delim.is_empty() { return .Some(inline_edit(body,r,kind,delim)) }
+    if kind == .Check {
+        let lr = line_at(body,r.start)
+        let box = task_box(body[lr.start..content_end(body,lr)])?
+        let at = lr.start+box.start+1
+        return .Some(replace(body,ByteRange.new(at,at+1),if body.byte(at) == ' ' { "x" } else { " " },r))
+    }
+    if kind == .Return { return .Some(transform(enter(body,r)?,kind,body)) }
+    if kind == .Up || kind == .Down { return .Some(transform(move_lines(body,r,kind == .Up)?,kind,body)) }
+    .Some(transform(Edit { body: body.clone(),selection: r },kind,body))
+}

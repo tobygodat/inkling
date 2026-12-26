@@ -1,0 +1,42 @@
+namespace markup
+
+priv fn required(move edit: Option<Edit>) -> Edit fails { std.Malformed } {
+    edit ?? fail std.Malformed { at: 0 }
+}
+
+test "format toggles at the caret and preserves Unicode selection" {
+    let bold = required(markdown_edit("🌿 café",ByteRange.new(5,10),.Bold))?
+    assert bold.body == "🌿 **café**" && bold.selection == ByteRange.new(7,12)
+    let plain = required(markdown_edit(bold.body,ByteRange.new(9,9),.Bold))?
+    assert plain.body == "🌿 café" && plain.selection == ByteRange.new(7,7)
+    let both = required(markdown_edit(bold.body,bold.selection,.Italic))?
+    assert both.body == "🌿 ***café***"
+    let r = ByteRange.new(0,4)
+    assert required(paired_input("🌿",r,"("))?.body == "(🌿)"
+    assert required(paired_input("🌿",r,"https://a.test"))?.body == "[🌿](https://a.test)"
+    assert paired_input("🌿",r,"https://a.test extra") is .None
+    let link = required(markdown_edit("🌿",r,.Link))?
+    assert link.body == "[🌿]()" && link.selection == ByteRange.new(7,7)
+    let codes = required(markdown_edit("`code`",ByteRange.new(2,2),.Code))?
+    assert codes.body == "code"
+}
+
+test "list edits continue, end, and number peers without numbering children" {
+    let at = ByteRange.new(4,4)
+    let items = required(markdown_edit("8. a\n  1. x\n9. b",at,.Return))?
+    assert items.body == "8. a\n9. \n  1. x\n10. b"
+    assert items.selection == ByteRange.new(8,8)
+    assert required(markdown_edit("- [x] a",ByteRange.new(7,7),.Return))?.body == "- [x] a\n- [ ] "
+    assert required(markdown_edit("- [ ] a",at,.Check))?.body == "- [x] a"
+    assert required(markdown_edit("  - ",at,.Return))?.body == "- "
+    assert required(markdown_edit("- ",ByteRange.new(2,2),.Return))?.body == ""
+    assert required(markdown_edit("猫\n- a",ByteRange.new(7,7),.Return))?.body == "猫\n- a\n- "
+    assert required(markdown_edit("a\r\nb\r\nc",ByteRange.new(0,6),.Number))?.body == "1. a\r\n2. b\r\nc"
+    assert required(markdown_edit("one\ntwo",at,.Up))?.body == "two\none"
+    assert required(markdown_edit("one\ntwo",ByteRange.new(1,1),.Down))?.selection == ByteRange.new(5,5)
+    assert required(markdown_edit("1. a\n2. b",at,.Down))?.body == "1. b\n2. a"
+    assert required(markdown_edit("1. a\n2. b",ByteRange.new(8,8),.Up))?.body == "1. b\n2. a"
+    assert required(markdown_edit("1. a\n2. b\n3. c",ByteRange.new(9,9),.Indent))?.body == "1. a\n  1. b\n2. c"
+    assert required(markdown_edit("1. a\n  1. b\n2. c",ByteRange.new(11,11),.Outdent))?.body == "1. a\n2. b\n3. c"
+    assert required(markdown_edit("back\n",ByteRange.new(5,5),.Task))?.body == "back\n- [ ] "
+}
