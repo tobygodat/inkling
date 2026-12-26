@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -58,19 +59,78 @@ class Inventory(unittest.TestCase):
         home = self.folder.parent
         script = home / ".local/share/inkling-blood/update.sh"
         script.parent.mkdir(parents=True)
-        shutil.copyfile(trial.BLOOD / "ship/update.sh", script)
         agent = home / f"Library/LaunchAgents/{trial.UPDATER}.plist"
         agent.parent.mkdir(parents=True)
-        agent.write_bytes(plistlib.dumps({"ProgramArguments": [str(script), "plain"]}))
+        current = (trial.BLOOD / "ship/update.sh").read_bytes()
+        versions = {"": current}
+        git = ["git", "-C", trial.BLOOD.parent]
+        commits = trial.run(*git, "log", "--min-parents=1", "--format=%H", "--", "blood/ship/update.sh")
+        for rev in commits.decode().splitlines():
+            versions[rev[:7]] = trial.run(*git, "show", rev + ":blood/ship/update.sh")
         with patch("subprocess.run") as launchctl:
             launchctl.return_value.returncode = 0
-            launchctl.return_value.stdout = os.fsencode(script)
+            launchctl.return_value.stdout = b"\tprogram = " + os.fsencode(script) + b"\n"
+            for commit, data in versions.items():
+                with self.subTest(commit=commit), contextlib.redirect_stdout(io.StringIO()) as log:
+                    script.write_bytes(data)
+                    args = [str(script)] + (["plain"] if data == current else [])
+                    agent.write_bytes(plistlib.dumps({"ProgramArguments": args}))
+                    trial.updater(home)
+                    self.assertIn("no conflict", log.getvalue())
+                    self.assertIn(commit, log.getvalue())
+                    age = "same as checkout" if data == current else "older than checkout"
+                    self.assertIn(f"({age})", log.getvalue())
+            script.write_bytes(current + b"\n")
             with contextlib.redirect_stdout(io.StringIO()) as log:
-                trial.updater(home)
-            self.assertIn("no conflict", log.getvalue())
-            script.write_text("name=Inkling")
+                with self.assertRaisesRegex(ValueError, "Unrecognized"):
+                    trial.updater(home)
+            for detail in (str(script), hashlib.sha256(script.read_bytes()).hexdigest(), f"{script.stat().st_size} bytes"):
+                self.assertIn(detail, log.getvalue())
+            script.write_bytes(current)
+            launchctl.return_value.stdout = b"program = " + os.fsencode(script) + b".other\n"
             with self.assertRaisesRegex(ValueError, "Unrecognized"):
                 trial.updater(home)
+
+    def test_preflight_reports_independent_blockers_before_any_build(self):
+        home = self.folder.parent
+        t = trial.Trial(home, home)
+        t.support.mkdir(parents=True)
+        self.folder.rename(t.support / "Inkling")
+        t.app.mkdir()
+        with patch.object(trial, "stopped"), patch.object(trial, "inspect", return_value=({}, "test")), \
+                patch.object(trial, "preferences"), patch.object(trial, "build") as build, \
+                patch.object(trial, "updater", side_effect=ValueError("Unrecognized beta updater.")), \
+                patch("shutil.disk_usage") as disk, patch("subprocess.run") as command, \
+                patch.object(trial, "run", side_effect=[b"0 valid identities", b"blood 0.0.18\n", FileNotFoundError("clang")]), \
+                contextlib.redirect_stdout(io.StringIO()) as log:
+            command.return_value.stdout = b""
+            disk.return_value.free = 0
+            with self.assertRaises(ValueError) as error:
+                t.switch()
+            build.assert_not_called()
+            for reason in ("Unrecognized", "free space", "signing identity", "0.0.19", "clang"):
+                self.assertIn(reason, str(error.exception))
+            self.assertIn("0.0.18", log.getvalue())
+
+    def test_import_collision_stops_switch_before_build(self):
+        home = self.folder.parent
+        t = trial.Trial(home, home, "-")
+        t.support.mkdir(parents=True)
+        self.folder.rename(t.support / "Inkling")
+        beta = t.support / "Inkling Blood"
+        (beta / "documents").mkdir(parents=True)
+        (beta / "documents/story.md").write_text("Different story")
+        t.app.mkdir()
+        before = trial.inventory(home)
+        with patch.object(trial, "stopped"), patch.object(trial, "inspect", return_value=({}, "test")), \
+                patch.object(trial, "preferences"), patch.object(trial, "build") as build, \
+                patch.object(trial, "updater"), patch("shutil.which", return_value="tool"), \
+                patch.object(trial, "run", side_effect=[b"blood 0.0.19\n", b"clang"]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "collision"):
+                t.switch(bring_beta=True)
+            build.assert_not_called()
+        self.assertEqual(before, trial.inventory(home))
 
 
 @unittest.skipUnless(sys.platform == "darwin" and os.getenv("INKLING_TRIAL_TEST"), "run with ship/rehearse.sh")
@@ -159,6 +219,62 @@ class MacTrial(unittest.TestCase):
         trial.verify_mcp(self.swift / "inkling-mcp", self.library, self.books, {"documents/demo.md": ""})
         self.intact(changed)
         self.assertEqual(trial.preferences(self.t.domain)["appearance"], "dark")
+
+    def seed_beta(self):
+        key = "a" * 64
+        row = {"id": key, "title": "A beta article", "format": "Article", "added": 321, "chapters": 1,
+               "position": {"chapter": 0, "fraction": 0.5}, "position_at": 123456}
+        (self.beta / "library/books").mkdir(parents=True)
+        (self.beta / "library/library.json").write_text(json.dumps({"books": [row]}))
+        body = dict(row, chapters=[{"text": "A beta chapter"}])
+        (self.beta / f"library/books/{key}.json").write_text(json.dumps(body))
+        (self.beta / "settings.json").write_text('{"provider":"Gemini"}')
+        (self.beta / "sync.json").write_text('{"device":"beta","documents":{}}')
+        self.beta_before = trial.inventory(self.beta)
+        return {key: row, **self.books}
+
+    def test_bring_beta_check_switch_and_back(self):
+        combined = self.seed_beta()
+        before = trial.inventory(self.home)
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            self.t.preflight()
+        self.assertEqual(before, trial.inventory(self.home))
+        for title in ("A beta article", "A different draft", "--bring-beta"):
+            self.assertIn(title, log.getvalue())
+        self.t.switch(bring_beta=True)
+        self.assertEqual(self.before, trial.stores(self.t.active / "before"))
+        self.assertEqual((self.library / "documents/draft.md").read_bytes(), (self.beta / "draft.md").read_bytes())
+        self.assertFalse((self.library / "sync.json").exists())
+        self.assertEqual((self.library / "settings.json").read_text(), '{"provider":"Claude"}')
+        trial.verify_mcp(self.t.active / "inkling-mcp", self.library, combined, {"documents/draft.md": ""})
+        after = trial.stores(self.t.support)
+        self.t.back(False)
+        trial.verify_mcp(self.swift / "inkling-mcp", self.library, combined, {"documents/draft.md": ""})
+        self.intact(after)
+
+    def test_interrupted_beta_copy_and_restore_after_library_exchange(self):
+        combined = self.seed_beta()
+
+        def interrupt(src, dst):
+            dst.write(src.read(1))
+            raise KeyboardInterrupt
+
+        with patch("shutil.copyfileobj", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.t.switch(bring_beta=True)
+        self.intact(self.before)
+        self.assertFalse(self.t.active.exists())
+        swap = trial.swap
+
+        def cut(a, b):
+            swap(a, b)
+            raise KeyboardInterrupt
+
+        with patch.object(trial, "swap", cut), self.assertRaises(KeyboardInterrupt):
+            self.t.switch(bring_beta=True)
+        self.assertEqual(self.original, trial.inventory(self.t.app))
+        trial.verify_mcp(self.swift / "inkling-mcp", self.library, combined, {"documents/draft.md": ""})
+        self.t.back(True)
+        self.intact(self.before)
 
     def test_restore_checks_backup_and_saves_trial_edits(self):
         self.t.switch()
