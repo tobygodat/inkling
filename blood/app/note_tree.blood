@@ -1,0 +1,332 @@
+namespace app
+
+pub extern service TreeEvents {
+    @c_symbol("ink_tree_count") fn count() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> u64>;
+    @c_symbol("ink_tree_child") fn child() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,u64,native.Obj) -> native.Obj>;
+    @c_symbol("ink_tree_folder") fn folder() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> bool>;
+    @c_symbol("ink_tree_cell") fn cell() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj,native.Obj) -> native.Obj>;
+    @c_symbol("ink_tree_event") fn event() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
+}
+
+pub fn tree_class() -> bool needs { native.Apple, TreeEvents } {
+    if native.Apple.cls(c"InkNoteOutline") != native.nil() { return true }
+    let cls = native.subclass(c"NSOutlineView",c"InkNoteOutline")
+    if cls == native.nil() { return false }
+    let keys = native.send(native.Apple.cls(c"NSOutlineView"),c"instanceMethodForSelector:",native.Apple.sel(c"keyDown:"))
+    if !native.Apple.method(cls,native.Apple.sel(c"inkOutlineKey:"),keys.bits(),c"v@:@") ||
+        !native.method(cls,c"outlineView:numberOfChildrenOfItem:",TreeEvents.count(),c"q@:@@") ||
+        !native.method(cls,c"outlineView:child:ofItem:",TreeEvents.child(),c"@@:@q@") ||
+        !native.method(cls,c"outlineView:isItemExpandable:",TreeEvents.folder(),c"B@:@@") ||
+        !native.method(cls,c"outlineView:viewForTableColumn:item:",TreeEvents.cell(),c"@@:@@@") {
+        native.Apple.discard(cls)
+        return false
+    }
+    for name in [c"keyDown:",c"outlineViewItemDidExpand:",c"outlineViewItemDidCollapse:",c"outlineViewSelectionDidChange:",c"treeSearch:",c"treeAction:"] {
+        if !native.method(cls,name,TreeEvents.event(),c"v@:@") { native.Apple.discard(cls); return false }
+    }
+    native.Apple.register(cls)
+    true
+}
+
+priv fn tree_root(outline: native.Obj) -> native.Obj needs { native.Apple } {
+    native.num(native.state(outline))
+}
+
+priv fn tree_selection(outline: native.Obj) -> native.Obj needs { native.Apple } {
+    let row = native.get(outline,c"selectedRow")
+    if row.bits() >= native.get(outline,c"numberOfRows").bits() { return native.nil() }
+    native.send(outline,c"itemAtRow:",row)
+}
+
+priv fn tree_select(outline: native.Obj,row: native.Obj) needs { native.Apple } {
+    let selection = native.send(native.Apple.cls(c"NSIndexSet"),c"indexSetWithIndex:",row)
+    let _ = native.msg_two(outline,native.Apple.sel(c"selectRowIndexes:byExtendingSelection:"),selection,native.nil())
+}
+
+priv fn tree_item(db: native.Obj,list: native.Obj,id: str,path: str,folder: bool,parent: str,key: str) -> native.Obj needs { native.Apple } {
+    let item = native.make(c"NSMutableDictionary")
+    native.put(item,"id",native.string(id))
+    native.put(item,"path",native.string(path))
+    native.put(item,"parent",native.string(parent))
+    native.put(item,"key",native.string(key))
+    if folder {
+        save(item,"folder",1.0)
+        if native.yes_to(node(db,"tree.expanded"),c"containsObject:",node(item,"key")) {
+            native.set(node(db,"tree.restore"),c"addObject:",item)
+        }
+    }
+    native.put(node(db,"tree.items"),key,item)
+    native.set(list,c"addObject:",item)
+    item
+}
+
+priv fn tree_children(db: native.Obj,item: native.Obj) -> native.Obj needs { native.Apple } {
+    let cache = node(db,"tree.children")
+    if cache == native.nil() { return native.nil() }
+    let key = if item == native.nil() { "top" } else { native.text(node(item,"key")) }
+    let cached = node(cache,key)
+    if cached != native.nil() { return cached }
+    let list = native.make(c"NSMutableArray")
+    native.put(cache,key,list)
+    let path = native.text(node(db,"notes.db"))
+    if path.is_empty() { return list }
+    let query = native.text(node(db,"tree.query"))
+    if item == native.nil() && query.is_empty() {
+        let recent = note_recents(path)
+        if !recent.is_empty() {
+            let _ = tree_item(db,list,"recent","",true,"","recent")
+            let files = native.make(c"NSMutableArray")
+            native.put(cache,"recent",files)
+            for row in recent {
+                let _ = tree_item(db,files,row.id,row.file.path,false,"recent","recent/${row.id}")
+            }
+        }
+        let _ = tree_item(db,list,"","",true,"","")
+    } else {
+        let parent = if item == native.nil() { "search" } else { native.text(node(item,"id")) }
+        let rows = note_rows(path,native.text(node(item,"path")),if item == native.nil() { query } else { "" })
+        for row in rows {
+            let child = if query.is_empty() { row.id.clone() } else { "$key/${row.id}" }
+            let _ = tree_item(db,list,row.id,row.file.path,row.file.folder,parent,child)
+        }
+    }
+    list
+}
+
+@c_fn("ink_tree_count")
+pub fn tree_count(move receiver: native.Obj,move cmd: native.Obj,move outline: native.Obj,move item: native.Obj) -> u64 {
+    provide { native.Apple } { native.get(tree_children(store(tree_root(outline)),item),c"count").bits() }
+}
+
+@c_fn("ink_tree_child")
+pub fn tree_child(move receiver: native.Obj,move cmd: native.Obj,move outline: native.Obj,index: u64,move item: native.Obj) -> native.Obj {
+    provide { native.Apple } { native.send(tree_children(store(tree_root(outline)),item),c"objectAtIndex:",native.num(index)) }
+}
+
+@c_fn("ink_tree_folder")
+pub fn tree_folder(move receiver: native.Obj,move cmd: native.Obj,move outline: native.Obj,move item: native.Obj) -> bool {
+    provide { native.Apple } { node(item,"folder") != native.nil() }
+}
+
+@c_fn("ink_tree_cell")
+pub fn tree_cell(move receiver: native.Obj,move cmd: native.Obj,move outline: native.Obj,move column: native.Obj,move item: native.Obj) -> native.Obj {
+    provide { native.Apple } {
+        let db = store(tree_root(outline))
+        let id = native.text(node(item,"id"))
+        let path = native.text(node(item,"path"))
+        let parent = native.text(node(item,"parent"))
+        let title = if id == "recent" { "Recents" } else if id.is_empty() { native.text(node(db,"notes.name")) }
+            else if parent == "recent" || parent == "search" { path.clone() } else { std.path.file_name(path) ?? path }
+        let folder = node(item,"folder") != native.nil()
+        let identifier = native.string(if folder { "folder" } else { "note" })
+        let cell = native.msg_two(outline,native.Apple.sel(c"makeViewWithIdentifier:owner:"),identifier,outline)
+        if cell == native.nil() {
+            cell = native.Apple.auto(native.Apple.rect(native.get(native.Apple.cls(c"NSTableCellView"),c"alloc"),native.Apple.sel(c"initWithFrame:"),native.frame(0.0,0.0,200.0,26.0)))
+            native.set(cell,c"setIdentifier:",identifier)
+            let field = native.send(native.Apple.cls(c"NSTextField"),c"labelWithString:",native.string(""))
+            native.set(field,c"setFont:",native.font(if folder { "Inter-SemiBold" } else { "Inter-Regular" },13.0))
+            native.set(field,c"setLineBreakMode:",native.num(5))
+            native.set(field,c"setUsesSingleLineMode:",native.num(1))
+            native.set(field,c"setAutoresizingMask:",native.num(2))
+            native.add(cell,field)
+            place(field,0.0,5.0,200.0,18.0)
+            native.set(cell,c"setTextField:",field)
+        }
+        text(native.get(cell,c"textField"),native.string(title))
+        native.set(cell,c"setToolTip:",native.string(if path.is_empty() { title } else { path }))
+        cell
+    }
+}
+
+priv fn tree_enable(db: native.Obj,key: str,on: bool) needs { native.Apple } {
+    native.set(node(db,key),c"setEnabled:",native.num(if on { 1 } else { 0 }))
+}
+
+priv fn tree_selected(db: native.Obj) needs { native.Apple } {
+    let outline = node(db,"tree.outline")
+    let item = tree_selection(outline)
+    let title = if item != native.nil() && native.yes_to(outline,c"isItemExpanded:",item) { "Fold" } else { "Open" }
+    native.set(node(db,"tree.open"),c"setTitle:",native.string(title))
+    native.identify(node(db,"tree.open"),"tree.open",title)
+    tree_enable(db,"tree.open",item != native.nil())
+}
+
+priv fn tree_open(root: native.Obj,outline: native.Obj) needs { native.Apple, Library, Events, std.sys.Fs } {
+    let item = tree_selection(outline)
+    if item == native.nil() { return }
+    if node(item,"folder") != native.nil() {
+        native.set(outline,if native.yes_to(outline,c"isItemExpanded:",item) { c"collapseItem:" } else { c"expandItem:" },item)
+    } else { note_command(root,"open",native.text(node(item,"id")),"") }
+}
+
+@c_fn("ink_tree_event")
+pub fn tree_event(move outline: native.Obj,move cmd: native.Obj,move sender: native.Obj) {
+    provide { Services, native.Apple, Events } {
+        let root = tree_root(outline)
+        let db = store(root)
+        if cmd == native.Apple.sel(c"outlineViewSelectionDidChange:") { tree_selected(db); return }
+        if cmd == native.Apple.sel(c"outlineViewItemDidExpand:") || cmd == native.Apple.sel(c"outlineViewItemDidCollapse:") {
+            let key = node(node(native.get(sender,c"userInfo"),"NSObject"),"key")
+            let expanded = node(db,"tree.expanded")
+            if cmd == native.Apple.sel(c"outlineViewItemDidExpand:") { native.set(expanded,c"addObject:",key) }
+            else { native.set(expanded,c"removeObject:",key) }
+            tree_selected(db)
+            return
+        }
+        if cmd == native.Apple.sel(c"treeSearch:") {
+            if !native.yes(native.get(node(db,"tree.search"),c"currentEditor"),c"hasMarkedText") { note_tree_reload(root) }
+            return
+        }
+        if cmd == native.Apple.sel(c"keyDown:") {
+            let code = native.get(sender,c"keyCode").bits()
+            let mods = native.get(sender,c"modifierFlags").bits() & 1966080
+            if mods == 0 && (code == 36 || code == 76) { tree_open(root,outline); return }
+            native.set(outline,c"inkOutlineKey:",sender)
+            return
+        }
+        if sender == node(db,"tree.search") {
+            if tree_selection(outline) == native.nil() && native.get(outline,c"numberOfRows").bits() > 0 { tree_select(outline,native.nil()) }
+            native.set(native.get(outline,c"window"),c"makeFirstResponder:",outline)
+        } else if sender == node(db,"tree.drafts") { note_command(root,"drafts","","") }
+        else if sender == node(db,"tree.choose") { note_command(root,"choose","","") }
+        else if sender == outline || sender == node(db,"tree.open") { tree_open(root,outline) }
+    }
+}
+
+priv fn tree_button(db: native.Obj,parent: native.Obj,key: str,name: str) needs { native.Apple } {
+    let b = native.button(parent,native.frame(0.0,0.0,60.0,26.0),name,native.LIGHT.ground,native.LIGHT.ink,"Inter-Medium",12.0)
+    native.identify(b,key,name)
+    native.action(b,node(db,"tree.outline"),c"treeAction:")
+    native.put(db,key,b)
+}
+
+priv fn tree_mount(root: native.Obj,parent: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let outline = native.make(c"InkNoteOutline")
+    native.set_state(outline,root.bits())
+    native.put(db,"tree.outline",outline)
+    let column = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSTableColumn"),c"alloc"),c"initWithIdentifier:",native.string("name")))
+    native.put(db,"tree.column",column)
+    native.set(outline,c"setHeaderView:",native.nil())
+    native.set(outline,c"setStyle:",native.num(1))
+    native.set(outline,c"addTableColumn:",column)
+    native.set(outline,c"setOutlineTableColumn:",column)
+    let _ = native.Apple.scalar(outline,native.Apple.sel(c"setRowHeight:"),26.0)
+    let _ = native.Apple.scalar(outline,native.Apple.sel(c"setIndentationPerLevel:"),14.0)
+    native.set(outline,c"setTarget:",outline)
+    native.set(outline,c"setDoubleAction:",native.Apple.sel(c"treeAction:"))
+    native.identify(outline,"tree.outline","Markdown files")
+    let scroll = native.make(c"NSScrollView")
+    native.put(db,"tree.scroll",scroll)
+    native.set(scroll,c"setHasVerticalScroller:",native.num(1))
+    native.set(scroll,c"setAutohidesScrollers:",native.num(1))
+    native.set(scroll,c"setDrawsBackground:",native.nil())
+    native.set(scroll,c"setDocumentView:",outline)
+    native.add(parent,scroll)
+    let search = native.make(c"NSSearchField")
+    native.set(search,c"setPlaceholderString:",native.string("Search files and text"))
+    native.set(search,c"setSendsWholeSearchString:",native.num(1))
+    native.identify(search,"tree.search","Search files and text")
+    native.observe(outline,c"treeSearch:","NSControlTextDidChangeNotification",search)
+    native.action(search,outline,c"treeAction:")
+    native.add(parent,search)
+    native.put(db,"tree.search",search)
+    tree_button(db,parent,"tree.drafts","Drafts")
+    tree_button(db,parent,"tree.choose","Choose folder…")
+    tree_button(db,parent,"tree.open","Open")
+    let status = label(db,parent,"tree.status","")
+    native.set(status,c"setLineBreakMode:",native.num(4))
+    let _ = label(db,parent,"tree.local","This folder doesn’t sync.")
+    native.set(outline,c"setDelegate:",outline)
+    native.set(outline,c"setDataSource:",outline)
+}
+
+pub fn note_tree(root: native.Obj,parent: native.Obj,p: native.Palette) needs { native.Apple } {
+    let db = store(root)
+    let mount = node(db,"tree.outline") == native.nil()
+    if mount { tree_mount(root,parent) }
+    let r = bounds(parent)
+    let width = std.f64.max(0.0,r.w-28.0)
+    native.fill(parent,p.ground,0.0)
+    native.set(node(db,"tree.outline"),c"setBackgroundColor:",native.color(p.ground))
+    for key in ["tree.drafts","tree.open","tree.choose"] { tint(node(db,key),p,false) }
+    place(node(db,"tree.drafts"),8.0,0.0,56.0,26.0)
+    place(node(db,"tree.choose"),r.w-124.0,0.0,116.0,26.0)
+    place(node(db,"tree.search"),14.0,32.0,width,24.0)
+    place(node(db,"tree.scroll"),8.0,64.0,r.w-16.0,r.h-120.0)
+    let _ = native.Apple.scalar(node(db,"tree.column"),native.Apple.sel(c"setWidth:"),std.f64.max(1.0,bounds(native.get(node(db,"tree.scroll"),c"contentView")).w-3.0))
+    place(node(db,"tree.open"),r.w-62.0,r.h-33.0,52.0,26.0)
+    style(node(db,"tree.local"),"Inter-Regular",11.5,p.muted)
+    place(node(db,"tree.local"),14.0,r.h-28.0,width-54.0,18.0)
+    style(node(db,"tree.status"),"Inter-Regular",12.0,p.ink)
+    place(node(db,"tree.status"),14.0,r.h-53.0,width,18.0)
+    if mount { note_tree_reload(root) }
+}
+
+pub fn note_tree_reload(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let outline = node(db,"tree.outline")
+    if outline == native.nil() { return }
+    let clip = native.get(node(db,"tree.scroll"),c"contentView")
+    let offset = bounds(clip).y
+    let selection = tree_selection(outline)
+    let key = native.text(node(selection,"key"))
+    let selected = selection != native.nil()
+    let query = native.text(native.get(node(db,"tree.search"),c"stringValue")).trim()
+    let previous = native.text(node(db,"tree.query"))
+    let path = native.text(node(db,"notes.db"))
+    if node(db,"tree.expanded") == native.nil() || path != native.text(node(db,"tree.db")) {
+        let expanded = native.make(c"NSMutableSet")
+        native.set(expanded,c"addObject:",native.string(""))
+        native.put(db,"tree.expanded",expanded)
+        native.put(db,"tree.db",native.string(path))
+        if node(db,"tree.query") != native.nil() {
+            query = ""
+            text(node(db,"tree.search"),native.string(""))
+        }
+        selected = false
+        offset = 0.0
+        forget(db,"tree.browse")
+        save(db,"tree.offset",0.0)
+    }
+    if query != previous {
+        if previous.is_empty() {
+            save(db,"tree.offset",offset)
+            if selected { native.put(db,"tree.browse",native.string(key)) } else { forget(db,"tree.browse") }
+        }
+        selected = query.is_empty() && node(db,"tree.browse") != native.nil()
+        key = native.text(node(db,"tree.browse"))
+        offset = if query.is_empty() { value(db,"tree.offset") } else { 0.0 }
+    }
+    native.put(db,"tree.query",native.string(query))
+    native.put(db,"tree.children",native.make(c"NSMutableDictionary"))
+    native.put(db,"tree.items",native.make(c"NSMutableDictionary"))
+    let restore = native.make(c"NSMutableArray")
+    native.put(db,"tree.restore",restore)
+    native.set(outline,c"deselectAll:",native.nil())
+    let _ = native.get(outline,c"reloadData")
+    let i = 0u64
+    while i < native.get(restore,c"count").bits() {
+        native.set(outline,c"expandItem:",native.send(restore,c"objectAtIndex:",native.num(i)))
+        i += 1
+    }
+    forget(db,"tree.restore")
+    let item = node(node(db,"tree.items"),key)
+    if selected && item != native.nil() {
+        let row = native.send(outline,c"rowForItem:",item)
+        if row.bits() < native.get(outline,c"numberOfRows").bits() { tree_select(outline,row) }
+    }
+    let last = std.f64.max(0.0,bounds(outline).h-bounds(clip).h)
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w:0.0,h:std.f64.min(offset,last) })
+    native.set(node(db,"tree.scroll"),c"reflectScrolledClipView:",clip)
+    let status = native.text(node(db,"notes.status"))
+    if status.is_empty() {
+        if path.is_empty() { status = "Choose a local Markdown folder." }
+        else if !query.is_empty() && native.get(outline,c"numberOfRows").bits() == 0 { status = "No matches." }
+        else if query.is_empty() && native.get(node(node(db,"tree.children"),""),c"count").bits() == 0 && node(node(db,"tree.children"),"") != native.nil() { status = "No Markdown files or folders." }
+    }
+    text(node(db,"tree.status"),native.string(status))
+    native.set(node(db,"tree.status"),c"setToolTip:",native.string(status))
+    tree_enable(db,"tree.search",!path.is_empty())
+    tree_selected(db)
+}
