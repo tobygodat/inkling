@@ -1,0 +1,78 @@
+namespace app
+
+priv extern service NoteFixture {
+    fn chmod(path: std.ffi.CStr, mode: u16) -> i32 = "chmod";
+    fn fifo(path: std.ffi.CStr, mode: u16) -> i32 = "mkfifo";
+    fn tag(path: std.ffi.CStr, key: std.ffi.CStr, data: [u8], position: u32, flags: i32) -> i32 = "setxattr";
+    fn get_tag(path: std.ffi.CStr, key: std.ffi.CStr, mut data: [u8], position: u32, flags: i32) -> i64 = "getxattr";
+}
+
+test "note disk refuses missing, unreadable, linked and replaced roots" {
+    provide { std.sys.Host, native.Apple, std.mem.Arena, NoteFixture } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-note-disk")?
+        defer { let _ = try temp.close() }
+        let path = temp.join("Writing")?
+        assert note_root(path) is .None
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        let root = NoteRoot { path: path.clone(), identity: note_root(path) ?? "" }
+        assert !root.identity.is_empty()
+        assert note_walk(root) is .Some(walk) && walk.files.is_empty()
+        std.sys.Fs.symlink(path, temp.join("Alias")?)?
+        assert note_root(temp.join("Alias")?) is .None
+        let name = std.ffi.CStr.from_str(path)?
+        assert NoteFixture.chmod(name, 0) == 0
+        assert note_root(path) is .None
+        assert note_walk(root) is .None
+        assert NoteFixture.chmod(name, 0o700) == 0
+        std.sys.Fs.rename(path, temp.join("Moved")?)?
+        assert note_walk(root) is .None
+        assert note_root(temp.join("Moved")?) == .Some(root.identity.clone())
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        assert note_walk(root) is .None
+    }
+}
+
+test "note disk walks only local markdown and folders; metadata never needs decodable bodies" {
+    provide { std.sys.Host, std.os.Libc, native.Apple, std.mem.Arena, NoteFixture } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-note-disk")?
+        defer { let _ = try temp.close() }
+        let path = temp.join("Writing")?
+        std.sys.Fs.make_dir_all("$path/one")?
+        let root = NoteRoot { path: path.clone(), identity: note_root(path) ?? "" }
+        let odd = "one/An «odd»\nname\t♥.MD"
+        let body = "\u{feff}---\r\na: b\r\n---\r\n# Café\0."
+        std.sys.write_text("$path/$odd", body)?
+        std.sys.Fs.write("$path/bad.md", [0xffu8])?
+        std.sys.write_text("$path/empty.md", "")?
+        std.sys.Fs.write("$path/large.md", Vec.zeroed_u8(8388609))?
+        std.sys.write_text("$path/file.jpg", "not text")?
+        std.sys.write_text("$path/.hidden.md", body)?
+        for folder in [".hidden", "Example.app", "Library.pages", "CloudStorage", "Mobile Documents"] {
+            std.sys.Fs.make_dir_all("$path/$folder")?
+            std.sys.write_text("$path/$folder/bypass.md", body)?
+            assert note_read(root, "$folder/bypass.md") is .None
+            assert note_root("$path/$folder") is .None || folder == ".hidden"
+        }
+        let outside = temp.join("outside.md")?
+        std.sys.write_text(outside, "private")?
+        std.sys.Fs.symlink(outside, "$path/link.md")?
+        std.sys.Fs.symlink(temp.path(), "$path/up")?
+        std.os.link(outside, "$path/hard.md")?
+        assert NoteFixture.fifo(std.ffi.CStr.from_str("$path/pipe.md")?, 0o600) == 0
+        for file in ["", "/outside.md", "../outside.md", "one/../../outside.md", "one//a.md", "one/./a.md",
+            "hard.md", "link.md", "up/outside.md", "file.jpg", "pipe.md", ".hidden.md", "empty.md\0x"] {
+            assert note_read(root, file) is .None
+            assert note_stat(root, file) is .None
+        }
+        assert note_read(root, odd) == .Some(body.clone())
+        assert note_read(root, "empty.md") == .Some("")
+        assert note_read(root, "large.md") is .None
+        assert note_read(root, "bad.md") is .None
+        let walk = note_walk(root) ?? NoteWalk { files: [], skipped: 0 }
+        assert walk.files.len() == 5 && walk.skipped == 11
+        for file in walk.files {
+            assert note_stat(root, file.path) == .Some(file.clone())
+            assert file.folder == (file.path == "one")
+        }
+    }
+}

@@ -1,0 +1,105 @@
+namespace app
+
+priv fn index_file(path: str, identity: str, stamp: str) -> NoteFile {
+    NoteFile { path: path.clone(), identity: identity.clone(), stamp: stamp.clone(), folder: false }
+}
+
+test "note index gives identities priority over paths across swaps and moves" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-index")?
+        defer { let _ = try temp.close() }
+        let db = temp.join("index.sqlite")?
+        let a = index_file("a.md","a","1")
+        let b = index_file("b.md","b","1")
+        assert note_index(db,[a.clone(),b.clone()])
+        let first = note_at(db,"a.md").unwrap_or(NoteRow { id: "", file: a.clone() })
+        let second = note_at(db,"b.md").unwrap_or(NoteRow { id: "", file: b.clone() })
+        assert first.id.len() == 36 && first.id != second.id
+        assert note_visit(db,first.id) && note_visit(db,second.id)
+        assert note_pending(db,1).len() == 1
+        a.path = "b.md"
+        b.path = "a.md"
+        assert note_index(db,[a.clone(),b.clone()])
+        assert note_lookup(db,first.id) is .Some(row) && row.file.path == "b.md"
+        assert note_recents(db)[0].file.path == "a.md"
+        b.path = "c.md"
+        let replacement = index_file("a.md","c","2")
+        assert note_index(db,[replacement.clone(),a.clone(),b.clone()])
+        assert note_at(db,"a.md") is .Some(row) && row.id != second.id && row.id != first.id
+        assert note_at(db,"c.md") is .Some(row) && row.id == second.id
+        assert !note_index(db,[a.clone(),a.clone()])
+        assert note_rows(db,"","").len() == 3
+        assert note_index(db,[a.clone()])
+        assert note_lookup(db,second.id).is_none()
+        assert note_recents(db).len() == 1
+        assert note_index(db,[a,b])
+        assert note_at(db,"c.md") is .Some(row) && row.id == second.id
+    }
+}
+
+test "note index batches bodies atomically and hides stale results" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-index")?
+        defer { let _ = try temp.close() }
+        let db = temp.join("index.sqlite")?
+        let a = index_file("Zéro's %.md","one","1")
+        let b = index_file("Pages/B.md","two","1")
+        let folder = NoteFile { path: "Pages", folder: true, stamp: "", identity: "three" }
+        assert note_index(db,[a.clone(),b.clone(),folder.clone()])
+        let root = note_rows(db,"","")
+        assert root.len() == 2 && root[0].file.folder
+        let child = note_rows(db,"Pages","").get(0)?
+        let row = root.get(1)?
+        assert note_rows(db,"Pages","ÉRO'S %").get(0)?.id == row.id
+        let text = "---\r\ntags: []\r\n---\r\n# Swimming\r\nBlue moon\r\nAnemones 🌊"
+        assert note_pending(db,10).len() == 2
+        assert note_batch(db,[row.clone(),child.clone()],["",text.clone()])
+        assert note_index(db,[a.clone(),b.clone(),folder.clone()])
+        assert note_pending(db,10).is_empty()
+        for q in ["wimm","lue","anem","moon Anemones"] {
+            assert note_rows(db,"",q).get(0)?.id == child.id
+        }
+        assert note_rows(db,"","\" OR *").is_empty()
+        assert note_version(db,row.id,note_versions(db,row.id).get(0)?.seq) == .Some("")
+        assert note_record(db,child,text) && note_versions(db,child.id).len() == 1
+        b.stamp = "2"
+        assert note_index(db,[a.clone(),b.clone(),folder.clone()])
+        assert note_rows(db,"","anemones").is_empty()
+        assert !note_skip(db,child)
+        assert !note_batch(db,[row.clone(),child.clone()],["wrong","old"])
+        assert note_versions(db,row.id).len() == 1 && note_rows(db,"","wrong").is_empty()
+        let fresh = note_pending(db,10).get(0)?
+        assert note_skip(db,fresh) && note_pending(db,10).is_empty()
+        assert note_rows(db,"","wimm").is_empty() && note_rows(db,"","anemones").is_empty()
+        b.identity = "replaced"
+        assert note_index(db,[a,b,folder])
+        assert note_pending(db,10).get(0)?.id == child.id
+        assert !note_record(db,fresh,text)
+        let version = note_versions(db,child.id).get(0)?
+        assert !version.date.is_empty() && note_version(db,child.id,version.seq) == .Some(text.clone())
+        assert note_version(db,row.id,version.seq).is_none()
+    }
+}
+
+test "note index drains pending batches without dropping children at the search limit" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-index")?
+        defer { let _ = try temp.close() }
+        let db = temp.join("index.sqlite")?
+        let files: Vec<NoteFile> = []
+        for n in 0u64..125u64 { files.push(index_file("$n.md","inode $n","stable")) }
+        assert note_index(db,files)
+        for _ in 0u64..5u64 {
+            let rows = note_pending(db,25)
+            assert rows.len() == 25
+            let bodies: Vec<str> = []
+            for row in rows { bodies.push("Heading\n\nExcerpt\n\nsearchable ${row.file.identity}") }
+            assert note_batch(db,rows,bodies)
+        }
+        assert note_index(db,files)
+        assert note_pending(db,25).is_empty()
+        assert note_rows(db,"","").len() == 125
+        assert note_rows(db,"","searchable").len() == 100
+        assert note_rows(db,"","inode 124").get(0)?.file.path == "124.md"
+    }
+}
