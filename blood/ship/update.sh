@@ -58,34 +58,33 @@ if newer mac && ! running; then
   fi
 fi
 
-if newer phone; then
+mode=${1:-plain}
+if newer phone || [[ $mode != "$(cat "$state/phone-mode" 2>/dev/null || echo plain)" ]]; then
+  checker="$(dirname "$0")/phone.py"
+  case $mode in
+    plain) artifact=blood-phone-app; profiles=() ;;
+    share) artifact=blood-phone-share; profiles=(--profiles "$state/profiles") ;;
+    *) exit 2 ;;
+  esac
   mkdir "$work/Payload"
   app=$work/Payload/Inkling.app
-  take blood-phone-app CFBundleIdentifier "$work/blood-phone-app/Inkling.app/Info.plist"
-  mv "$work/blood-phone-app/Inkling.app" "$app"
-  # The team's wildcard development profile. Its Keychain groups are left out, so this app can never
-  # see the current app's sign-in.
-  python3 - "$team" "$id" "$app/embedded.mobileprovision" "$work/entitlements.plist" <<'P'
-import datetime, pathlib, plistlib, sys
-team, bundle, profile, entitlements = sys.argv[1:]
-best = None
-for path in (pathlib.Path.home() / "Library/Developer/Xcode/UserData/Provisioning Profiles").glob("*.mobileprovision"):
-    raw = path.read_bytes()
-    found = plistlib.loads(raw[raw.index(b"<?xml"):raw.rindex(b"</plist>") + 8])
-    if found["Name"] == "iOS Team Provisioning Profile: *" and found["ExpirationDate"] > datetime.datetime.now():
-        if best is None or found["ExpirationDate"] > best[0]: best = (found["ExpirationDate"], raw)
-if best is None: sys.exit("No current wildcard development profile on this Mac.")
-pathlib.Path(profile).write_bytes(best[1])
-with open(entitlements, "wb") as f:
-    plistlib.dump({"application-identifier": f"{team}.{bundle}", "com.apple.developer.team-identifier": team, "get-task-allow": True}, f)
-P
-  codesign --force --sign "Apple Development" --timestamp=none --generate-entitlement-der \
-    --entitlements "$work/entitlements.plist" "$app"
-  codesign --verify --strict "$app"
+  take "$artifact" CFBundleIdentifier "$work/$artifact/Inkling.app/Info.plist"
+  python3 "$checker" zip "$mode" "$work/$artifact.zip/$artifact.zip"
+  mv "$work/$artifact/Inkling.app" "$app"
+  identity=$(python3 "$checker" prepare "$mode" "$work" ${profiles[@]+"${profiles[@]}"})
+  sign() {
+    codesign --force --sign "$identity" --timestamp=none --generate-entitlement-der \
+      --entitlements "$work/$1.plist" "$2"
+  }
+  if [[ $mode == share ]]; then sign "$id.share" "$app/PlugIns/InklingShare.appex"; fi
+  sign "$id" "$app"
+  codesign --verify --strict --deep "$app"
   build=$(plutil -extract CFBundleVersion raw "$app/Info.plist")
   version=$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")
   origin="https://$(tailscale status --json | plutil -extract Self.DNSName raw - | sed 's/\.$//'):${INKLING_SHIP_PORT:-10443}"
-  (cd "$work" && zip -qry "$site/$build.ipa" Payload)
+  (cd "$work" && zip -qry "$work/$build.ipa" Payload)
+  python3 "$checker" ipa "$mode" "$work/$build.ipa"
+  mv "$work/$build.ipa" "$site/$build.ipa"
   # Named .xml so the page server sends a type iOS takes.
   cat > "$site/$build.xml" <<X
 <?xml version="1.0" encoding="UTF-8"?>
@@ -103,6 +102,7 @@ X
 X
   mv "$site/index.new" "$site/index.html"
   find "$site" -type f ! -name index.html ! -name "$build.*" -delete
+  echo "$mode" > "$state/phone-mode"
   echo "$run" > "$state/phone"
   echo "$(date '+%F %T') iPhone: ${commit:0:7}, build $build, at $origin"
 fi
