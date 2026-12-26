@@ -1,6 +1,7 @@
 """Try Blood in place of the Developer ID Mac app. See TRIAL.md."""
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import fcntl
 import hashlib
@@ -15,14 +16,21 @@ import subprocess
 import sys
 import tempfile
 import time
+from xml.parsers.expat import ExpatError
 
 
 BLOOD = Path(__file__).resolve().parents[1]
 BUNDLE = "com.tobygodat.inkling.native"
 SIGNER = "Developer ID Application: Toby Godat (Q6NAWA42Y2)"
 UPDATER = "com.tobygodat.inkling-blood-update"
+REVIEWED_UPDATERS = {
+    "ac4c80ba004e81013a6d835c4cead090b4e36e8a63d1fd5ed2a7d6cc514da4aa": "d131c1cf",
+    "6eb2321d7cd2718eb491030b7d25519de735e06b3f8bbbfcbb0e1cb9edfb5687": "a5367c7d",
+    "948f425615651bd3c6fc2cf209ba06fb739035b63f287fd3c7f554c099663571": "fff13614",
+}
 STORES = ("Inkling", "InklingVoices", "InklingBookAudio")
 MIB = 1024 * 1024
+ERRORS = (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError, plistlib.InvalidFileException, ExpatError)
 
 
 def require(ok, message):
@@ -127,14 +135,31 @@ def stopped():
 def updater(home):
     loaded = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{UPDATER}"], capture_output=True)
     agent = home / f"Library/LaunchAgents/{UPDATER}.plist"
-    if loaded.returncode and not agent.exists():
+    if loaded.returncode and not os.path.lexists(agent):
         print("Beta updater: not installed or loaded.")
         return
     script = home / ".local/share/inkling-blood/update.sh"
-    require(script.is_file() and script.read_bytes() == (BLOOD / "ship/update.sh").read_bytes()
-            and agent.is_file() and plistlib.loads(agent.read_bytes())["ProgramArguments"][0] == str(script)
-            and (loaded.returncode or os.fsencode(script) in loaded.stdout),
-            "Unrecognized beta updater. Inspect it or stop it before switching.")
+    unknown = "Unrecognized beta updater. Inspect it or stop it before switching."
+    require(script.is_file(), f"{unknown} Missing updater file: {script}")
+    sha = digest(script)
+    print(f"Beta updater: {script}, SHA-256 {sha}, {script.stat().st_size} bytes")
+    require(sha in REVIEWED_UPDATERS and not script.is_symlink(), unknown)
+    checkout = BLOOD / "ship/update.sh"
+    local = digest(checkout) if checkout.is_file() else None
+    versions = list(REVIEWED_UPDATERS)
+    age = "cannot compare age: missing or unrecognized checkout updater"
+    if local in versions:
+        age = "same as checkout" if local == sha else (
+            "older than checkout" if versions.index(sha) < versions.index(local) else "newer than checkout")
+    print(f"Matches blood-main commit {REVIEWED_UPDATERS[sha]} ({age}).")
+    require(agent.is_file(), unknown)
+    plist = plistlib.loads(agent.read_bytes())
+    program = b"program = " + os.fsencode(script)
+    require(isinstance(plist, dict) and plist.get("Program", str(script)) == str(script)
+            and plist.get("ProgramArguments") in ([str(script)], [str(script), "plain"], [str(script), "share"])
+            and not plist.get("EnvironmentVariables")
+            and (loaded.returncode or any(line.strip() == program for line in loaded.stdout.splitlines())),
+            unknown)
     print("Beta updater: " + ("installed" if loaded.returncode else "loaded") + ", Inkling Blood.app only; no conflict.")
 
 
@@ -232,26 +257,65 @@ class Trial:
         self.domain = domain
 
     def preflight(self):
-        stopped()
-        info, requirement = inspect(self.app, self.signer)
-        current = stores(self.support)
-        require("Inkling" in current, "No shipping library. Check which installation you use.")
-        books, drafts = items(self.support / "Inkling", current["Inkling"])
-        differences(self.support / "Inkling Blood", current["Inkling"], books, drafts)
-        updater(self.home)
+        blockers = []
+
+        @contextmanager
+        def check(label):
+            try:
+                yield
+            except ERRORS as error:
+                blockers.append(f"{label}: {error}")
+                print(f"{label}: blocked")
+            else:
+                print(f"{label}: OK")
+
+        if self.signer != "-":
+            for key in ("INKLING_DATA_DIR", "INKLING_FAKE_AI", "INKLING_MEMORY_KEYS", "INKLING_SNAPSHOTS"):
+                with check(key):
+                    result = subprocess.run(["launchctl", "getenv", key], capture_output=True)
+                    require(key not in os.environ and not result.stdout.strip(), f"Unset {key} in the shell and launchd.")
+        with check("Apps stopped"):
+            stopped()
+        with check("Shipping app"):
+            info, requirement = inspect(self.app, self.signer)
+            require("InklingDataFolder" not in info, "Not the original shipping app.")
+        current = None
+        with check("Library"):
+            current = stores(self.support)
+            require("Inkling" in current, "No shipping library. Check which installation you use.")
+            books, drafts = items(self.support / "Inkling", current["Inkling"])
+            differences(self.support / "Inkling Blood", current["Inkling"], books, drafts)
+        with check("Beta updater"):
+            updater(self.home)
+        with check("Trial folder"):
+            require(not os.path.lexists(self.active), "Trial or interrupted install present. Run back first.")
+        with check("Volume"):
+            require(self.support.stat().st_dev == self.app.stat().st_dev, "Need one volume for the atomic swap.")
+        with check("Permissions"):
+            require(os.access(self.app.parent, os.W_OK) and os.access(self.support, os.W_OK), "No installation permission.")
+        with check("Preferences"):
+            preferences(self.domain)
+        with check("Free space"):
+            if current is None:
+                raise ValueError(f"{shutil.disk_usage(self.support).free // MIB} MiB free; cannot size the backup.")
+            space(self.support, sum(map(size, current.values())) + 1024 * MIB)
+        if self.signer != "-":
+            with check(f"Signing identity {self.signer}"):
+                require(self.signer.encode() in run("security", "find-identity", "-v", "-p", "codesigning"),
+                        "No valid Developer ID signing identity.")
+        with check("Blood version"):
+            version = run("blood", "--version", cwd=BLOOD).decode().strip()
+            print(version)
+            require(version.split()[:2] == ["blood", "0.0.19"], "Need Blood 0.0.19.")
+        with check("Xcode tools"):
+            print(run("xcrun", "--find", "clang").decode().strip())
+        with check("Build tools"):
+            missing = [tool for tool in ("codesign", "ditto", "plutil", "curl", "python3") if not shutil.which(tool)]
+            require(not missing, "Missing: " + ", ".join(missing))
+        if blockers:
+            raise ValueError("Blockers:\n- " + "\n- ".join(blockers))
         print(f"Plan: sign Blood as {self.signer} ({BUNDLE}), keep the entire app, defaults and {', '.join(current)} "
               f"in {self.active}, then swap apps. No beta import. No launch.")
-        require(not os.path.lexists(self.active), "Trial or interrupted install present. Run back first.")
-        require("InklingDataFolder" not in info, "Not the original shipping app.")
-        require(self.support.stat().st_dev == self.app.stat().st_dev, "Need one volume for the atomic swap.")
-        require(os.access(self.app.parent, os.W_OK) and os.access(self.support, os.W_OK), "No installation permission.")
-        preferences(self.domain)
-        space(self.support, sum(map(size, current.values())) + 1024 * MIB)
-        if self.signer != "-":
-            require(SIGNER.encode() in run("security", "find-identity", "-v", "-p", "codesigning"),
-                    "No valid Developer ID signing identity.")
-        require(run("blood", "--version").startswith(b"blood 0.0.19 "), "Need Blood 0.0.19.")
-        run("xcrun", "--find", "clang")
         return requirement, current, books, drafts
 
     def switch(self):
@@ -356,9 +420,6 @@ def main():
     if args.action == "back":
         trial.back(args.restore)
         return
-    for key in ("INKLING_DATA_DIR", "INKLING_FAKE_AI", "INKLING_MEMORY_KEYS", "INKLING_SNAPSHOTS"):
-        result = subprocess.run(["launchctl", "getenv", key], capture_output=True)
-        require(key not in os.environ and not result.stdout.strip(), f"Unset {key} in the shell and launchd.")
     if args.action == "check":
         trial.preflight()
         print("Check only. Nothing changed.")
@@ -369,5 +430,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError, plistlib.InvalidFileException) as e:
+    except ERRORS as e:
         sys.exit(f"Stopped: {e}. Keep backups and check the trial state before opening either app.")
