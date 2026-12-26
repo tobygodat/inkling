@@ -31,8 +31,20 @@ pub struct WriterGate {
 
 pub enum BackgroundOutcome {
     Stale
-    Failed
+    Failed { reason: str }
     Saved { key: str, forked: bool }
+}
+
+priv fn save_reason(error: std.sys.IoError) -> str {
+    match error.kind {
+        .Other { code: 28 } => "disk full",
+        .Other { code: 30 } => "read-only storage",
+        _ => sync.io_err_msg(std.sys.IoError { kind: error.kind, path: "" }),
+    }
+}
+
+pub fn save_failure(reason: str) -> str {
+    if reason.is_empty() { "Couldn’t save (draft unavailable)" } else { "Couldn’t save ($reason)" }
 }
 
 /// Background autosave step under the index lock. If a synchronous flush or
@@ -48,7 +60,10 @@ pub fn background_checkpoint(
     let active = if gate.committed_rev > 0 {
         DraftChange { id: gate.committed_id.clone(), base: gate.committed_disk.clone(), body: change.body.clone() }
     } else { change }
-    let .Ok(key) = try checkpoint(dir,active) else { return .Failed }
+    let key = match (try checkpoint(dir,active)) {
+        .Ok(key) => key,
+        .Err(error) => return .Failed { reason: save_reason(error) },
+    }
     let forked = key != active.id
     gate.committed_rev = job_rev
     gate.committed_id = key.clone()
@@ -139,11 +154,11 @@ pub fn apply_save_reply(
             }
             .Settled
         },
-        .Failed => {
+        .Failed { reason } => {
             if st.rev == job_rev {
                 st.failed = true
                 st.words = job_words
-                st.status = "Couldn’t save"
+                st.status = save_failure(reason)
                 return .Settled
             }
             if st.saving_again {
@@ -156,7 +171,7 @@ pub fn apply_save_reply(
 }
 
 pub fn apply_count_reply(mut st: WriterReplyState, job_gen: u64, job_words: u64) -> bool {
-    if job_gen != st.count_gen || !st.dirty { return false }
+    if job_gen != st.count_gen || !st.dirty || st.failed { return false }
     st.words = job_words
     st.status = "Editing"
     true
@@ -275,10 +290,36 @@ test "background save ordering with concurrent typing, forks, sync flush, failur
         let r5 = provide { FaultFs(ctrl) } {
             background_checkpoint("data",mut gate,st.epoch,6,DraftChange { id: forked_id.clone(), base: disk.clone(), body: "v6" })
         }
-        assert r5 is .Failed
+        assert r5 is .Failed { .. }
         assert apply_save_reply(mut st,st.epoch,6,1,r5) == .Settled
-        assert st.dirty && st.failed && st.status == "Couldn’t save"
+        assert st.dirty && st.failed && st.status.contains("disk full")
+        assert !apply_count_reply(mut st,st.count_gen,99)
+        assert st.status.contains("disk full") && st.words == 1
         assert docs.read(forked_id)? == "v5-quit"
+        let retry = background_checkpoint("data",mut gate,st.epoch,6,DraftChange { id: forked_id.clone(), base: disk.clone(), body: "v6" })
+        assert apply_save_reply(mut st,st.epoch,6,1,retry) == .Settled
+        assert !st.failed && !st.dirty && st.status == "Saved" && docs.read(forked_id)? == "v6"
+    }
+}
+
+test "a denied flush reports the cause without the path and keeps the draft for retry" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let db = native.make(c"NSMutableDictionary")
+        native.put(db,"directory",native.string("demo"))
+        native.put(db,"writer.id",native.string("draft"))
+        native.put(db,"writer.disk",native.string("before"))
+        native.put(db,"writer.pending",native.string("after"))
+        let docs = core.documents.Documents.new("demo")
+        docs.write("draft","before")?
+        let ctrl = std.sync.Shared.new_mutex(FaultState { watch_prefix: "demo", kind: .PermDenied, target_op: 1 })
+        defer std.sync.Shared.release_mutex(move ctrl)
+        provide { FaultFs(ctrl) } { assert !writer_store(db,.Save) }
+        let reason = native.text(node(db,"writer.failure"))
+        assert reason.contains("permission") && !reason.contains("demo")
+        assert docs.read("draft")? == "before"
+        assert writer_store(db,.Save) && docs.read("draft")? == "after"
     }
 }
 
@@ -480,7 +521,7 @@ pub fn writer_bg_save(job: native.Obj) needs { std.sys.Fs, std.sys.Clock, native
     let g = read_gate(gate,true)
     match background_checkpoint(dir,mut g,job_epoch,job_rev,DraftChange { id, base, body }) {
         .Stale => save(job,"writer.stale",1.0),
-        .Failed => save(job,"writer.ok",0.0),
+        .Failed { reason } => native.put(job,"writer.failure",native.string(reason)),
         .Saved { key, forked } => {
             write_gate(gate,g,snap)
             save(job,"writer.ok",1.0)
@@ -545,7 +586,13 @@ pub fn writer_store(db: native.Obj, op: WriterIO) -> bool needs { std.sys.Fs,std
             let edited = node(db,"writer.pending")
             if edited == native.nil() { return false }
             let body = nsstring_utf8(edited) ?? return false
-            let key = checkpoint(dir,DraftChange { id: id.clone(),base,body }) ?? return false
+            let key = match (try checkpoint(dir,DraftChange { id: id.clone(),base,body })) {
+                .Ok(key) => key,
+                .Err(error) => {
+                    native.put(db,"writer.failure",native.string(save_reason(error)))
+                    return false
+                },
+            }
             native.put(db,"writer.disk",edited)
             if key == id {
                 let item = node(db,"writer.item")

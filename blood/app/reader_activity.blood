@@ -175,6 +175,48 @@ priv fn activity_redraw(root:native.Obj) needs { native.Apple,Library } {
     if value(store(root),"pin")>0.0 { refresh(root,false) } else { redraw(root) }
 }
 
+priv fn activity_changed(db:native.Obj,now:sources.Date,tz:sources.TimeZone) -> bool needs { native.Apple } {
+    let previous=value(db,"reader.today")
+    let today=tz.day_key(now).to_f64()
+    save(db,"reader.today",today)
+    previous!=0.0 && previous!=today
+}
+
+pub fn activity_tick(root:native.Obj,now:f64,launch:bool) needs { native.Apple,Library } {
+    let db=store(root)
+    let minute=(now.to_i64()/60).to_f64()
+    if value(db,"reader.minute")==minute || value(db,"reader.sliding")==1.0 { return }
+    save(db,"reader.minute",minute)
+    let zone=native.get(native.Apple.cls(c"NSTimeZone"),c"localTimeZone")
+    let tz=sources.TimeZone.fixed(reader_tz_offset(native.get(zone,c"secondsFromGMT").bits()))
+    if !activity_changed(db,sources.Date.from_unix(now.to_i64()+sources.APPLE_REF_OFFSET_SECS,0),tz) || launch { return }
+    let page=route(root)
+    if page=="activity" || page=="profile" { redraw(root) }
+    else if native.text(node(db,"pin${value(db,"pin").to_u64()}"))=="activity" { refresh(root,false) }
+}
+
+test "an open activity chart advances once at local midnight without moving the selection" {
+    provide { native.Apple } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        let db=native.make(c"NSMutableDictionary")
+        let tz=sources.TimeZone.fixed(-12600)
+        let before=sources.Date.from_unix(1_767_238_199,0)
+        let after=before.add_whole_seconds(1)
+        let history=sources.ReadingHistory.new()
+        history.finish("demo",before,tz)
+        save(db,"reader.day",6.0)
+        reader_week(db,history,before,tz)
+        assert native.get(node(db,"reader.entries"),c"count").bits()==1
+        assert !activity_changed(db,before,tz)
+        assert activity_changed(db,after,tz)
+        reader_week(db,history,after,tz)
+        assert value(db,"reader.day")==6.0 && native.get(node(db,"reader.entries"),c"count").bits()==0
+        assert value(db,"reader.finishedCount")==1.0
+        assert !activity_changed(db,after.add_whole_seconds(60),tz)
+    }
+}
+
 priv fn activity_goal_menu(root:native.Obj,current:u64) -> native.Obj needs { native.Apple } {
     let names:Vec<str> = []
     for n in [0u64,5,10,15,20,30,45,60,90,120] { names.push(if n==0 { "Off" } else { "$n min" }) }
