@@ -25,6 +25,7 @@ export INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodproof
 (cd blood; ./build.sh sim)
 cp blood/compare/app/{project.yml,FoundationJourney.swift} "$temp/"
 cp -R apple/Snapshots/{Phone,ShareSource} "$temp/"
+(cd "$temp/Phone" && git apply -) < blood/compare/app/phone-menus.patch
 cp blood/compare/app/WriterFiles.swift "$temp/Phone/"
 mkdir "$temp/InklingCore"
 cp -R apple/InklingCore/{Sources,Tests,Package.swift,InklingFFI.xcframework} "$temp/InklingCore/"

@@ -44,8 +44,9 @@ list keeps a prefix of measured row bottoms through the visible range.
 The width, font size, base height or visible index changing invalidates
 those measurements. Archive uses the same title wrapping and vertical
 spacing. The two filter font weights share a measured width, including
-during scrubbing. The live tab bar and its preview use the same rule,
-radial wash and label fitting.
+during scrubbing. The live tab bar and its preview share an icon pill and
+optional captions. Hold the active tab for Ask, or choose Ask from selected
+text or a reading list row. Reading progress is independent of tab selection.
 
 | File | Owner |
 | --- | --- |

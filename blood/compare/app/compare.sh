@@ -12,7 +12,6 @@ sed -n '/case "\/guide":/,/<\/article><\/body><\/html>/p' ../apple/Snapshots/Pho
 cat ../apple/Inkling/Views/PageStage.swift > "$dir/stage"
 {
 cat ../apple/Inkling/Design/Motion.swift
-sed '/^\/\/\/ Decide the axis/,$d' ../apple/Inkling/Model/TabScrub.swift
 sed '/^#if os(iOS)/,$d' ../apple/Inkling/Model/ScrollIntent.swift
 cat <<'SWIFT'
 @_silgen_name("ink_seed") func seedFiles() -> UInt8
@@ -58,9 +57,9 @@ var intent = ScrollIntent()
 for i in 0..<10000 {
     let width = 320 + sampleUnit() * 500
     let count = 3 + i % 4, index = (i / 4) % count
-    let row = TabRow(width: min(width, 480) - 24, count: count)
-    let actual = center(width, UInt64(count+1), UInt64(index < 3 ? index : index+1))
-    if abs(actual - (row.middle(index) + (width-row.width)/2)) > 1e-9 { centers += 1 }
+    let span = min(456, max(44 * Double(count), width * 0.8))
+    let actual = center(width, UInt64(count), UInt64(index))
+    if abs(actual - (width/2 + ((Double(index)+0.5)/Double(count)-0.5)*span)) > 1e-9 { centers += 1 }
     let delta = (sampleUnit()-0.5)*80
     let hidden = fold(&distance, delta, folded ? 1 : 0) != 0
     folded = intent.hidden(after: delta, currently: folded)

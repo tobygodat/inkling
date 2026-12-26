@@ -64,7 +64,6 @@ extension PhoneSnapshots {
         let tabInbox = spot(tabs.buttons["Inbox"])
         let tabLibrary = spot(tabs.buttons["Library"])
         let tabWriting = spot(tabs.buttons["Writing"])
-        let askBtn = spot(app.buttons["ask"])
 
         var seq = 0
         func send(_ verb: String, _ name: String) throws {
@@ -801,7 +800,7 @@ extension PhoneSnapshots {
         // 12. Ask rise, type, answer and close.
         if wanted.contains("ask-flow") {
             try film("ask-flow") {
-                askBtn.tap()
+                openAsk(app)
                 let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
                 XCTAssertTrue(field.waitForExistence(timeout: 5))
                 usleep(450_000)
@@ -825,14 +824,14 @@ extension PhoneSnapshots {
 
         // Only when named: Ask closed, asked for again before it has gone, and closed.
         if wanted.contains("ask-caught") {
-            askBtn.tap()
+            openAsk(app)
             let close = app.buttons["ask-close"]
             XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
             usleep(600_000)
             let closeAt = CGPoint(x: close.frame.midX, y: close.frame.midY)
-            let askAt = CGPoint(x: app.frame.midX, y: app.frame.height - 62)
             try film("ask-caught") {
-                Finger.taps([closeAt, askAt], apart: 0.07, in: self)
+                Finger.taps([closeAt], apart: 0, in: self)
+                openAsk(app)
                 usleep(900_000)
                 spot(close).tap()
                 usleep(500_000)
@@ -842,7 +841,7 @@ extension PhoneSnapshots {
 
         // Only when named, with INKLING_FAKE_ANSWER: an answer that scrolls, followed, then read back while it comes.
         if wanted.contains("ask-long") {
-            askBtn.tap()
+            openAsk(app)
             let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
             XCTAssertTrue(field.waitForExistence(timeout: 5))
             usleep(700_000)
@@ -867,7 +866,7 @@ extension PhoneSnapshots {
         }
         // Only when named: back into the question as soon as it is sent.
         if wanted.contains("ask-back") {
-            askBtn.tap()
+            openAsk(app)
             let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
             XCTAssertTrue(field.waitForExistence(timeout: 5))
             usleep(700_000)
@@ -886,7 +885,7 @@ extension PhoneSnapshots {
 
         // Only when named, with INKLING_FAKE_DELAY_MS=600: Ask closed on an answer that is still coming.
         if wanted.contains("ask-away") {
-            askBtn.tap()
+            openAsk(app)
             let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
             XCTAssertTrue(field.waitForExistence(timeout: 5))
             usleep(700_000)
@@ -898,7 +897,7 @@ extension PhoneSnapshots {
                 usleep(1_500_000)
                 spot(app.buttons["ask-close"]).tap()
                 usleep(2_500_000)
-                askBtn.tap()
+                openAsk(app)
                 XCTAssertTrue(app.otherElements["ask-turn"].waitForExistence(timeout: 40))
                 usleep(500_000)
                 spot(app.buttons["ask-close"]).tap()
@@ -907,7 +906,7 @@ extension PhoneSnapshots {
         }
         // Only when named, with a slow INKLING_FAKE_ANSWER: words chosen while the answer comes stay chosen, and copy.
         if wanted.contains("ask-select") {
-            askBtn.tap()
+            openAsk(app)
             let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
             XCTAssertTrue(field.waitForExistence(timeout: 5))
             usleep(700_000)
@@ -934,7 +933,7 @@ extension PhoneSnapshots {
 
         // Only when named, with a slow answer: letting go of a selection while it is still coming.
         if wanted.contains("ask-resume") {
-            askBtn.tap()
+            openAsk(app)
             let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
             XCTAssertTrue(field.waitForExistence(timeout: 5))
             usleep(700_000)
@@ -981,7 +980,7 @@ extension PhoneSnapshots {
                 usleep(500_000)
             }
             try film("book-exits") {
-                askBtn.tap()
+                openAsk(app)
                 let close = app.buttons["ask-close"]
                 XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
                 usleep(500_000)
@@ -1014,7 +1013,7 @@ extension PhoneSnapshots {
 
         // Only when named, with INKLING_FAKE_DELAY_MS=600: Stop returns a typed question, never a suggestion's prompt.
         if wanted.contains("ask-stop") {
-            askBtn.tap()
+            openAsk(app)
             let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
             XCTAssertTrue(field.waitForExistence(timeout: 5))
             usleep(700_000)
@@ -1180,14 +1179,14 @@ extension PhoneSnapshots {
         // Only when named: Ask over a list with the keyboard, turned round halfway each way.
         if wanted.contains("ask-list") {
             try film("ask-list") {
-                askBtn.tap()
+                openAsk(app)
                 usleep(900_000)
                 spot(app.buttons["ask-close"]).tap()
                 usleep(700_000)
             }
         }
         if wanted.contains("ask-reverse") {
-            askBtn.tap()
+            openAsk(app)
             let close = app.buttons["ask-close"]
             XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
             usleep(700_000)
@@ -1196,13 +1195,13 @@ extension PhoneSnapshots {
             usleep(700_000)
             let above = norm(0.5, 0.2)
             try film("ask-reverse") {
-                askBtn.tap()
+                openAsk(app)
                 above.tap()
                 usleep(900_000)
-                askBtn.tap()
+                openAsk(app)
                 usleep(900_000)
                 closePt.tap()
-                askBtn.tap()
+                openAsk(app)
                 usleep(900_000)
                 above.tap()
                 usleep(500_000)
@@ -1210,7 +1209,7 @@ extension PhoneSnapshots {
         }
         // Only when named: the + sheet over Ask, its library, and back.
         if wanted.contains("ask-add") {
-            askBtn.tap()
+            openAsk(app)
             let add = app.buttons["ask-composer-add"]
             XCTAssertTrue(add.wait(for: \.isHittable, toEqual: true, timeout: 5))
             usleep(700_000)
@@ -1240,7 +1239,7 @@ extension PhoneSnapshots {
 
         // Only when named: Ask reopened over an earlier answer.
         if wanted.contains("ask-again") {
-            askBtn.tap()
+            openAsk(app)
             let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
             XCTAssertTrue(field.waitForExistence(timeout: 5))
             usleep(700_000)
@@ -1254,7 +1253,7 @@ extension PhoneSnapshots {
             closePt.tap()
             usleep(700_000)
             try film("ask-again") {
-                askBtn.tap()
+                openAsk(app)
                 usleep(1_000_000)
                 spot(app.buttons["ask-close"]).tap()
                 usleep(700_000)
@@ -1262,7 +1261,7 @@ extension PhoneSnapshots {
         }
         // Only when named: Ask's provider, and back.
         if wanted.contains("ask-provider") {
-            askBtn.tap()
+            openAsk(app)
             let provider = app.buttons["ask-provider"]
             XCTAssertTrue(provider.wait(for: \.isHittable, toEqual: true, timeout: 5))
             usleep(700_000)
@@ -1390,7 +1389,7 @@ extension PhoneSnapshots {
             doc.tap()
             XCTAssertTrue(app.textViews["editor"].waitForExistence(timeout: 10))
             usleep(500_000)
-            askBtn.tap()
+            openAsk(app)
             let fix = app.buttons["suggest-fixGrammar"]
             XCTAssertTrue(fix.wait(for: \.isHittable, toEqual: true, timeout: 5))
             usleep(500_000)
@@ -1414,7 +1413,7 @@ extension PhoneSnapshots {
             XCTAssertTrue(doc.wait(for: \.isHittable, toEqual: true, timeout: 5))
             doc.tap()
             usleep(700_000)
-            askBtn.tap()
+            openAsk(app)
             let fix = app.buttons["suggest-fixGrammar"]
             XCTAssertTrue(fix.wait(for: \.isHittable, toEqual: true, timeout: 5))
             usleep(500_000)
@@ -1447,7 +1446,7 @@ extension PhoneSnapshots {
                 usleep(300_000)
                 spot(done).tap()
                 usleep(450_000)
-                askBtn.tap()
+                openAsk(app)
                 let fix = app.buttons["suggest-fixGrammar"]
                 XCTAssertTrue(fix.wait(for: \.isHittable, toEqual: true, timeout: 5))
                 usleep(300_000)

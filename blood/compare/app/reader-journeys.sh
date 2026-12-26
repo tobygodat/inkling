@@ -1,6 +1,5 @@
 #!/bin/bash
-# Fast subset with no InklingCore dependencies. Include the actual Swift
-# methods and helpers verbatim. The paired harness builds the full suite.
+# Fast subset with no InklingCore dependencies. The paired harness builds the full suite.
 set -euo pipefail
 export PATH="$HOME/.blood/bin:$PATH"
 dir=$(mktemp -d)
@@ -15,11 +14,14 @@ if [[ ${1:-} == long ]]; then
     timeout 360 books/fetch-fixtures.sh
     shift
 fi
+cp -R apple/Snapshots/Phone "$dir/"
+(cd "$dir/Phone" && git apply -) < blood/compare/app/phone-menus.patch
 python3 - "$READER_SUITE" <<'PY'
 import re, sys
 from pathlib import Path
 
-source = Path("apple/Snapshots/Phone/PhoneSnapshots.swift").read_text()
+phone = Path(sys.argv[1]).parent / "Phone"
+source = (phone / "PhoneSnapshots.swift").read_text()
 start = source.index("import XCTest")
 end = source.index("    @MainActor func testEveryScreenInLightAndDark")
 methods = ["testAutoPaperFollowsTheAppearanceChosenWhileReading", "testChaptersAndFootnotes",
@@ -32,7 +34,7 @@ for name in methods:
 start = source.index("    @MainActor func testReaderKeepsItsPlace")
 end = source.index("    @MainActor func testFindHighlights")
 suite += source[start:end]
-Path(sys.argv[1]).write_text(suite + "}\n" + Path("apple/Snapshots/Phone/MotionMetrics.swift").read_text()
+Path(sys.argv[1]).write_text(suite + "}\n" + (phone / "MotionMetrics.swift").read_text()
                              + "\n" + Path("blood/compare/app/ReaderControls.swift").read_text())
 PY
 sed -e 's@cp compare/app/{project.yml,FoundationJourney.swift} "$temp/"@cp compare/app/project.yml "$temp/"; cp "$READER_SUITE" "$temp/FoundationJourney.swift"@' \

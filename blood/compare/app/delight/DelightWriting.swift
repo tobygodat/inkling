@@ -237,7 +237,7 @@ extension PhoneSnapshots {
 
         func review() -> (use: CGPoint, keep: CGPoint, next: CGPoint, last: CGPoint, rest: CGPoint, back: CGPoint) {
             open("On Keeping a Quiet Desk")
-            tap(at(app.buttons["ask"]))
+            openAsk(app)
             let fix = app.buttons["suggest-fixGrammar"]
             shown(fix)
             pause(0.5)

@@ -69,9 +69,9 @@ test "grab opening, reverse, cancel, fling" {
     assert finish(0.9, 900.0, 390.0, true) == 0.0
 }
 
-/// How much of the tab's mark, or of the page's progress, shows while a finger holds the page.
-priv fn mark_seen(db: native.Obj,t: f64) -> f64 needs { native.Apple } {
-    if value(db,"tab") != 2.0 && value(db,"progressEnabled") == 0.0 { 1.0 } else if t > PAGE_GONE { page_shown(db,t) } else { clamp(1.0-t/PAGE_GONE) }
+pub fn reading_line(db:native.Obj,width:f64,y:f64) needs { native.Apple } {
+    let length = std.f64.max(6.0,width*clamp(value(db,"read")))
+    place(node(db,"line"),if dock_rtl(node(db,"tab-bar")) { width-length } else { 0.0 },y,length,3.0)
 }
 
 pub fn travel(root: native.Obj) needs { Library, native.Apple } {
@@ -114,15 +114,6 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
     if compact && value(db,"reduced") == 1.0 { cover_held(root,t) }
     if compact {
         let line = node(db, "line")
-        let mark = 34.0f64
-        let progress = value(db, "read")
-        let slot = dock_slot(db).to_u64()
-        let (x,cell) = dock_cell(w,if native.phone() { value(db,"slotCount").to_u64() } else { 4 },slot)
-        let center = if native.phone() { x+cell/2.0 } else { (tab.to_f64()+0.5)*w/4.0 }
-        // Under Reduce Motion the mark never travels. It fades with the page it belongs to.
-        let still = value(db,"reduced") == 1.0
-        let blend = if tab != 2 && value(db,"progressEnabled") == 0.0 { 0.0 } else if still { if t > PAGE_GONE { 1.0 } else { 0.0 } } else { t }
-        let reading = if tab == 2 { 0.0 } else { std.f64.max(6.0,w*progress) }
         let p = if value(db, "paperDark") == 1.0 { native.DARK } else { native.LIGHT }
         let asking = value(db, "asking") == 1.0
         let immersed = writing_immersed(db) && t > 0.0
@@ -147,32 +138,19 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
             save(db,"motion.covered",if covered { 1.0 } else { 0.0 })
             save(db,"motion.asked",if asking { 1.0 } else { 0.0 })
         }
-        hidden(line,value(db,"profile.searching")>0.0 || (if asking { !native.phone() } else { immersed }))
+        let reading = tab!=2 && t>0.0 && value(db,"progressEnabled")!=0.0
+        hidden(line,value(db,"profile.searching")>0.0 || (!reading && !asking))
         let rail = if asking && native.phone() { frame_of(node(db,"ask-panel")).y-1.0 } else if value(db, "folded") == 1.0 { value(db,"foot")+(bounds(root).h-21.0-value(db,"foot"))*(if slide { t } else { 1.0 }) } else { value(db, "foot") }
-        if native.phone() {
-            let edge = node(db,"lineEdge")
-            hidden(edge, asking || native.get(line,c"isHidden").bits() != 0 || (value(db, "folded") == 1.0 && value(db,"progressEnabled") == 0.0))
-            place(edge,0.0,rail,w,0.5)
-            // The line passes behind Ask's circle. A page's progress runs unbroken.
-            let gap = node(db,"lineGap")
-            hidden(gap,native.get(edge,c"isHidden").bits() != 0 || (value(db,"folded") == 1.0 && !slide))
-            alpha(gap,1.0-(if tab != 2 && value(db,"progressEnabled") == 0.0 { 0.0 } else { t }))
-            place(gap,w/2.0-28.0,rail-1.0,56.0,3.0)
-        }
-        let ink = if asking { p.muted } else if tab == 2 { native.navigation(p) } else { blend_ink(native.navigation(p),native.progress(p),blend) }
+        let ink = if asking { p.muted } else { native.progress(p) }
         if value(db,"lineInk") != ink.to_f64() {
             native.fill(line,ink,1.5)
             save(db,"lineInk",ink.to_f64())
         }
-        if native.phone() {
-            let wash = node(db,"settings.tabWash")
-            place(wash,center*(1.0-blend)+reading*blend/2.0-31.0,0.0,62.0,31.0)
-            let seen = if still && !asking { mark_seen(db,t) } else { 1.0 }
-            alpha(line,seen)
-            alpha(wash,if asking { 0.0 } else { (1.0-blend)*seen })
-        }
-        place(line, if asking { 0.0 } else { (center - mark / 2.0) * (1.0 - blend) + (if tab == 2 { center*blend } else { 0.0 }) }, rail - (if native.phone() { 1.0 } else { 0.0 }), if asking { w } else { mark * (1.0 - blend) + reading * blend }, 3.0)
+        alpha(line,if asking { 1.0 } else { page_shown(db,t) })
+        if asking { place(line,0.0,rail-1.0,w,3.0) }
+        else if reading { reading_line(db,w,rail-1.0) }
     }
+    if native.phone() { return }
     let about = t > 0.66 && node(db,"loaded") != native.nil()
     let context = if about { node(db,"loaded") } else { node(db,"list") }
     if context != node(db,"askContext") {
@@ -186,6 +164,7 @@ pub fn stop(db: native.Obj) needs { native.Apple } {
 }
 pub fn go(root: native.Obj, target: f64) needs { Library, native.Apple } {
     let db = store(root)
+    if target==0.0 { forget(db,"ask.openItem") }
     if target==0.0 && !native.phone() { remember(db) }
     if target == 0.0 && value(db,"tab") == 2.0 {
         if !writer_leave(db) { save(db,"page",1.0); travel(root); return }
@@ -255,8 +234,7 @@ pub fn tick(root: native.Obj, link: native.Obj) needs { Library, native.Apple } 
             if goal==1.0 { cover_leaves(root) }
             let seen = if goal==1.0 { page_shown(db,t) } else { clamp(1.0-t/PAGE_GONE) }
             native.settle(native.get(node(db,if goal==1.0 { "detail" } else { "list" }),c"layer"),"opacity",seen-1.0,native.INKLINGMOTION_REDUCEDDURATION)
-            let mark = if (t > PAGE_GONE) == (goal == 1.0) { mark_seen(db,t) } else { 0.0 }
-            for key in ["line","settings.tabWash"] { appear_from(node(db,key),mark) }
+            if goal==1.0 { appear_from(node(db,"line"),seen) }
         }
         next=goal
     }
@@ -270,6 +248,7 @@ pub fn tick(root: native.Obj, link: native.Obj) needs { Library, native.Apple } 
     travel(root)
     if next == 0.0 && goal == 0.0 { return_to_profile(root) }
     if next==goal {
+        if goal==1.0 && node(db,"ask.openItem")!=native.nil() { refresh(root,false) }
         // VoiceOver moves to the page that has arrived.
         if native.phone() && goal!=value(db,"motion.stood") { native.Apple.screen_changed() }
         save(db,"motion.stood",goal)
