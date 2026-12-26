@@ -11,6 +11,7 @@ esac
 actool() { xcrun actool "$@"; }
 [[ $(uname) != Linux ]] || . ./linux.sh
 out="$PWD/out/$1"
+if [[ $1 = mac ]]; then out=${INKLING_MAC_OUT:-$out}; fi
 app="$out/Inkling.app"
 base="$app"
 bin="$base"

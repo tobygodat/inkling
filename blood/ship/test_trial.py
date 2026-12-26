@@ -1,0 +1,208 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import uuid
+
+import trial
+
+
+class Inventory(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name) / "Inkling"
+        (self.folder / "documents").mkdir(parents=True)
+        (self.folder / "documents/story.md").write_text("# A story\nprivate draft")
+        (self.folder / "library").mkdir()
+        self.index = self.folder / "library/library.json"
+        self.index.write_text(json.dumps({"books": [
+            {"title": "A book", "id": "abc", "format": "Epub", "added": 123}
+        ]}))
+
+    def test_beta_same_id_edits_and_new_items_print_only_titles(self):
+        beta = self.folder.with_name("Inkling Blood")
+        shutil.copytree(self.folder, beta)
+        (beta / "documents/story.md").write_text("# A story\nprivate edit")
+        (beta / "draft.md").write_text("Beta only draft\nprivate text")
+        (beta / "library/highlights").mkdir()
+        (beta / "library/highlights/abc.json").write_text("private marks")
+        (beta / "sources.json").write_text("private catalog")
+        original = trial.inventory(self.folder.parent)
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            main = trial.inventory(self.folder)
+            trial.differences(beta, main, *trial.items(self.folder, main))
+        self.assertEqual(original, trial.inventory(self.folder.parent))
+        for s in ("Beta only: 1", "Beta different: 2", "A book", "A story", "Beta only draft"):
+            self.assertIn(s, log.getvalue())
+        for s in ("private", "abc", "sources.json", "story.md"):
+            self.assertNotIn(s, log.getvalue())
+
+    def test_damage_is_not_an_empty_library(self):
+        self.index.write_bytes(b'{"books": [')
+        with self.assertRaises(ValueError):
+            trial.items(self.folder, trial.inventory(self.folder))
+        (self.folder / "link").symlink_to(self.folder)
+        with self.assertRaises(ValueError):
+            trial.inventory(self.folder)
+
+
+@unittest.skipUnless(sys.platform == "darwin" and os.getenv("INKLING_TRIAL_TEST") == "1", "hosted Mac rehearsal")
+class MacTrial(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.cache = Path(tmp.name)
+        trial.build(cls.cache, "-")
+        cls.driver = cls.cache / "edit"
+        subprocess.run(["blood", "build", "migratedata.main", "-o", cls.driver], check=True, cwd=trial.BLOOD)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        domain = "org.example.trial-" + uuid.uuid4().hex
+        self.t = trial.Trial(self.home, self.home / "Applications", "-", domain)
+        self.addCleanup(subprocess.run, ["defaults", "delete", domain], capture_output=True)
+        trial.run("defaults", "write", domain, "appearance", "light")
+        mac = self.t.app / "Contents/MacOS"
+        mac.mkdir(parents=True)
+        (mac.parent / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": trial.BUNDLE, "CFBundleExecutable": "Inkling", "CFBundleName": "Inkling",
+            "CFBundleVersion": "1", "CFBundlePackageType": "APPL",
+        }))
+        trial.run("xcrun", "clang", "-x", "c", "-", "-o", mac / "Inkling",
+                  input=b'#include <unistd.h>\nint main(void) {sleep(30);}\n')
+        trial.run("codesign", "-f", "-s", "-", self.t.app)
+        self.original = trial.inventory(self.t.app)
+        self.library = self.t.support / "Inkling"
+        (self.library / "documents").mkdir(parents=True)
+        self.draft = self.library / "documents/demo.md"
+        self.draft.write_text("# A demo\noriginal\n")
+        (self.library / ".hidden").write_bytes(b"preserve")
+        (self.library / "settings.json").write_text('{"provider":"Claude"}')
+        (self.library / "library").mkdir()
+        (self.library / "library/library.json").write_text('{"books":[]}')
+        self.beta = self.t.support / "Inkling Blood"
+        self.beta.mkdir()
+        (self.beta / "draft.md").write_text("A different draft")
+        for name in trial.STORES[1:]:
+            (self.t.support / name).mkdir()
+            (self.t.support / name / "demo").write_bytes(b"sound")
+        self.before = trial.stores(self.t.support)
+        self.beta_before = trial.inventory(self.beta)
+        build = patch.object(trial, "build", self.cached_build)
+        build.start()
+        self.addCleanup(build.stop)
+
+    def cached_build(self, stage, signer):
+        for item in ("Inkling.app", "inkling-mcp"):
+            trial.run("ditto", self.cache / item, stage / item)
+
+    def edit(self):
+        commands = self.home / "ops"
+        commands.write_text(json.dumps({"op": "write", "id": "demo", "text": "# A demo\nBlood edit\n"}))
+        self.assertEqual(trial.run(self.driver, "run", self.library, commands), b"")
+        self.assertEqual(self.draft.read_text(), "# A demo\nBlood edit\n")
+        trial.run("defaults", "write", self.t.domain, "appearance", "dark")
+        trial.run("defaults", "write", self.t.domain, "trialOnly", "yes")
+        (self.t.support / "InklingBookAudio/demo").write_bytes(b"new sound")
+        return trial.stores(self.t.support)
+
+    def intact(self, stores):
+        self.assertEqual(self.original, trial.inventory(self.t.app))
+        self.assertEqual(self.beta_before, trial.inventory(self.beta))
+        self.assertEqual(stores, trial.stores(self.t.support))
+        trial.run("codesign", "--verify", "--strict", self.t.app)
+
+    def test_check_switch_edit_back(self):
+        initial = trial.inventory(self.home)
+        self.t.preflight()
+        self.assertEqual(initial, trial.inventory(self.home))
+        self.t.switch()
+        self.assertEqual(self.original, trial.inventory(self.t.slot))
+        self.assertEqual(self.before, trial.stores(self.t.active / "before"))
+        self.assertEqual(trial.inspect(self.t.app, "-")[0]["InklingDataFolder"], "Inkling")
+        changed = self.edit()
+        entry = json.loads((self.t.active / "mcp.json").read_text())
+        self.assertEqual(entry["env"]["INKLING_DATA_DIR"], str(self.library))
+        trial.verify_mcp(entry["command"], self.library, {}, {"documents/demo.md": ""})
+        self.t.back(False)
+        self.intact(changed)
+        self.assertEqual(trial.preferences(self.t.domain)["appearance"], "dark")
+
+    def test_restore_checks_backup_and_saves_trial_edits(self):
+        self.t.switch()
+        changed = self.edit()
+        backup = self.t.active / "before/Inkling/documents/demo.md"
+        original = backup.read_bytes()
+        backup.write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.t.back(True)
+        self.assertEqual(changed, trial.stores(self.t.support))
+        backup.write_bytes(original)
+        self.t.back(True)
+        self.intact(self.before)
+        self.assertEqual(trial.preferences(self.t.domain), {"appearance": "light"})
+        saved = next(self.t.support.glob("Inkling Trial Archive */recovery-*/after"))
+        self.assertEqual(changed, trial.stores(saved))
+        self.assertEqual(plistlib.loads((saved / "Preferences.plist").read_bytes())["appearance"], "dark")
+
+    def test_interrupted_immediately_after_swap(self):
+        swap = trial.swap
+
+        def cut(a, b):
+            swap(a, b)
+            raise KeyboardInterrupt
+
+        with patch.object(trial, "swap", cut), self.assertRaises(KeyboardInterrupt):
+            self.t.switch()
+        self.assertEqual(self.before, trial.stores(self.t.active / "before"))
+        changed = self.edit()
+        self.t.back(False)
+        self.intact(changed)
+
+    def test_install_denied_at_swap(self):
+        swap = trial.swap
+
+        def deny(a, b):
+            b.parent.chmod(0o500)
+            try:
+                swap(a, b)
+            finally:
+                b.parent.chmod(0o700)
+
+        with patch.object(trial, "swap", deny), self.assertRaises(OSError):
+            self.t.switch()
+        self.intact(self.before)
+        self.t.back(False)
+        self.intact(self.before)
+
+    def test_low_space(self):
+        with patch("shutil.disk_usage") as disk, self.assertRaisesRegex(ValueError, "free space"):
+            disk.return_value.free = 1024
+            self.t.switch()
+        self.intact(self.before)
+        self.assertFalse(self.t.active.exists())
+
+    def test_running_app(self):
+        with subprocess.Popen([self.t.app / "Contents/MacOS/Inkling"]) as process:
+            try:
+                with self.assertRaisesRegex(ValueError, "Quit both"):
+                    self.t.switch()
+            finally:
+                process.terminate()
+        self.intact(self.before)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
