@@ -61,6 +61,7 @@ iphone)
     else
       cp -R ../apple/Snapshots/Phone "$temp/"
     fi
+    (cd "$temp/Phone" && git apply -) < compare/app/phone-menus.patch
     cp compare/app/EmptyJourneys.swift "$temp/Phone/"
     mkdir "$temp/InklingCore"
     cp -R ../apple/InklingCore/{Sources,Package.swift,Tests} "$temp/InklingCore/"

@@ -128,6 +128,15 @@ static void report(NSString *name, int from, double since, double seen) {
     fflush(out);
 }
 static void tap(NSString *name, CGPoint p, double settle, BOOL page) {
+    BOOL ask = !swift() && [name hasPrefix:@"ask-"];
+    if (ask) {
+        CGPoint inbox = CGPointMake(80,809);
+        on_main(^{ touch(inbox,UITouchPhaseBegan); });
+        rest(850);
+        on_main(^{ touch(inbox,UITouchPhaseEnded); });
+        rest(450);
+        p = CGPointMake(90,706);
+    }
     __block id press = nil;
     on_main(^{ if (swift()) press = element(window(),p,0); else touch(p,UITouchPhaseBegan); });
     if (swift() && !press) fprintf(out,"# nothing to press for %s\n",name.UTF8String);
@@ -136,6 +145,11 @@ static void tap(NSString *name, CGPoint p, double settle, BOOL page) {
     on_main(^{ from = count; since = now(); shown = 0; waiting = page; if (swift()) [press accessibilityActivate]; else touch(p,UITouchPhaseEnded); });
     rest(settle);
     on_main(^{ waiting = NO; });
+    if (ask) {
+        __block BOOL open = NO;
+        on_main(^{ every(window(), ^(UIView *v) { if ([v.accessibilityIdentifier isEqual:@"ask-field"]) open = YES; }); });
+        if (!open) { fprintf(out,"# did not open Ask for %s\n",name.UTF8String); return; }
+    }
     if (name) report(name,from,since,shown);
 }
 

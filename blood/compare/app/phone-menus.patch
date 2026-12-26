@@ -1,0 +1,259 @@
+--- a/ListJourneys.swift
++++ b/ListJourneys.swift
+@@ -55,14 +55,11 @@
+
+-        // A tap on Ask that rolls to the side is about the page it was on, not a slide to another tab.
+         walking.tap()
+-        let ask = app.buttons["ask"], panel = app.otherElements["ask-panel"]
+-        XCTAssertTrue(ask.wait(for: \.label, toEqual: "Ask about Walking", timeout: 5))
++        let inbox = app.buttons["tab-inbox"]
++        XCTAssertTrue(app.textViews["reader"].waitForExistence(timeout: 5))
+         sleep(1)
+-        let middle = ask.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
++        let middle = inbox.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+         for roll in [14.0, -14] {
+             middle.press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: roll, dy: 0)), withVelocity: .slow, thenHoldForDuration: 0.1)
+-            XCTAssertTrue(panel.waitForExistence(timeout: 3), "a rolling tap opens Ask")
+-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap()
+-            XCTAssertTrue(panel.waitForNonExistence(timeout: 3))
+-            XCTAssertEqual(ask.label, "Ask about Walking", "and leaves the page open")
++            XCTAssertTrue(inbox.isSelected)
++            app.checkAsk("Ask about Walking")
+         }
+--- a/MotionMetrics.swift
++++ b/MotionMetrics.swift
+@@ -140,3 +140,2 @@
+         let details = spot(app, place)
+-        let ask = spot(app, app.buttons["ask"])
+         details.tap()
+@@ -148,3 +147,3 @@
+         settle()
+-        ask.tap()
++        app.askFromTab()
+         let closeAsk = app.buttons["ask-close"]
+@@ -160,3 +159,3 @@
+             settle()
+-            ask.tap()
++            app.askFromTab()
+             settle()
+@@ -233,3 +232,3 @@
+         XCTAssertEqual(place.label, placeBefore, "the open reader stayed at its exact place without remounting")
+-        XCTAssertTrue(app.buttons["ask"].label.hasPrefix("Ask about Pride"), "Ask kept the open book's context: \(app.buttons["ask"].label)")
++        app.checkAsk("Ask about Pride", prefix: true)
+         assertOpened("Pride")
+--- a/PageJourneys.swift
++++ b/PageJourneys.swift
+@@ -20,3 +20,3 @@
+         XCTAssertTrue(app.buttons["appearance"].isHittable, "\(message): the page is there")
+-        XCTAssertEqual(app.buttons["ask"].label, "Ask about Walking", "\(message): Ask is the page's")
++        app.checkAsk("Ask about Walking")
+         let now = inkRows(), line = reopened ? 100 : 0
+@@ -28,3 +28,3 @@
+     @MainActor private func assertList(_ app: XCUIApplication, _ title: String, _ message: String) {
+-        XCTAssertTrue(app.buttons["ask"].wait(for: \.label, toEqual: "Ask", timeout: 5), "\(message): Ask is the list's again")
++        app.checkAsk("Ask")
+         XCTAssertTrue(row(app, title).wait(for: \.isHittable, toEqual: true, timeout: 5), "\(message): the row is back")
+@@ -114,3 +114,3 @@
+         sleep(1)
+-        let ask = app.buttons["ask"], foot = ask.frame.minY
++        let ask = app.buttons["tab-writing"], foot = ask.frame.minY
+         point(0.35, 0.4).tap()
+@@ -123,3 +123,3 @@
+         XCTAssertTrue(ask.wait(for: \.frame.minY, toEqual: foot, timeout: 5), "the page takes the keyboard's room back")
+-        ask.tap()
++        app.askFromTab()
+         let find = app.buttons["suggest-findWord"]
+--- a/PhoneSnapshots.swift
++++ b/PhoneSnapshots.swift
+@@ -2,2 +2,22 @@
+ import XCTest
++
++extension XCUIApplication {
++    @MainActor func askFromTab() {
++        let active = otherElements["tab-bar"].buttons.matching(NSPredicate(format: "selected == YES")).firstMatch
++        XCTAssertTrue(active.wait(for: \.isHittable, toEqual: true, timeout: 5))
++        active.press(forDuration: 0.8)
++        let action = buttons["Ask"]
++        XCTAssertTrue(action.waitForExistence(timeout: 5))
++        action.tap()
++    }
++
++    @MainActor func checkAsk(_ prompt: String, prefix: Bool = false) {
++        askFromTab()
++        let field = descendants(matching: .any).matching(identifier: "ask-field").firstMatch
++        XCTAssertTrue(field.waitForExistence(timeout: 5))
++        if prefix { XCTAssertTrue(field.label.hasPrefix(prompt)) } else { XCTAssertEqual(field.label, prompt) }
++        buttons["ask-close"].tap()
++        XCTAssertTrue(field.waitForNonExistence(timeout: 5))
++    }
++}
+
+@@ -39,9 +59,9 @@
+             XCTAssertTrue(tabs.waitForExistence(timeout: 5), "the custom tab bar exists")
+-            XCTAssertEqual(slots(tabs), 5, "four tabs and Ask")
++            XCTAssertEqual(slots(tabs), 4)
+             for tab in ["Inbox", "Library", "Writing", "Appearance"] {
+                 XCTAssertTrue(tabs.buttons[tab].exists, "\(tab) is a tab")
++                XCTAssertGreaterThanOrEqual(tabs.buttons[tab].frame.width, touchTarget)
+             }
+-            let ask = app.buttons["ask"]
+-            XCTAssertEqual(ask.frame.midX, app.frame.midX, accuracy: 1, "Ask is in the middle of the tabs")
+-            XCTAssertGreaterThanOrEqual(ask.frame.width, touchTarget)
++            XCTAssertFalse(app.buttons["ask"].exists)
++            XCTAssertEqual(tabs.buttons["Library"].frame.maxX, app.frame.midX, accuracy: 1)
+             toTop(app)
+@@ -83,3 +103,3 @@
+             XCTAssertTrue(row(app, "An Apology for Idlers").waitForExistence(timeout: 5))
+-            XCTAssertEqual(ask.label, "Ask")
++            app.checkAsk("Ask")
+
+@@ -91,3 +111,3 @@
+             XCTAssertEqual(tabs.buttons["Inbox"].frame.midY, tabFrame.midY, accuracy: 1)
+-            XCTAssertEqual(ask.label, "Ask about An Apology for Idlers")
++            app.checkAsk("Ask about An Apology for Idlers")
+             shoot("\(name)-reader")
+@@ -246,7 +266,6 @@
+             sleep(1)
+-            let ask = app.buttons["ask"]
+-            XCTAssertEqual(ask.label, "Ask about Walden", "Ask knows what is on screen")
+-            ask.tap()
++            app.askFromTab()
+             let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+             XCTAssertTrue(field.waitForExistence(timeout: 5), "Ask opens the composer directly")
++            XCTAssertEqual(field.label, "Ask about Walden")
+             XCTAssertTrue(app.buttons["suggest-summarize"].exists)
+@@ -262,3 +281,3 @@
+             sleep(1)
+-            if !field.exists { ask.tap() }
++            if !field.exists { app.askFromTab() }
+             field.tap()
+@@ -271,3 +290,3 @@
+             XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+-            ask.tap()
++            app.askFromTab()
+             XCTAssertTrue(field.waitForExistence(timeout: 5))
+@@ -289,4 +308,4 @@
+             sleep(1)
+-            XCTAssertEqual(ask.label, "Ask", "in the Inbox it asks about nothing in particular")
+-            ask.tap()
++            app.askFromTab()
++            XCTAssertTrue(field.wait(for: \.label, toEqual: "Ask", timeout: 5))
+             XCTAssertTrue(app.buttons["citation-1"].waitForExistence(timeout: 5), "the conversation survives a tab switch")
+@@ -340,3 +359,3 @@
+         sleep(1)
+-        XCTAssertFalse(app.buttons["ask"].isHittable, "Tap only still lets a tap hide the bars")
++        XCTAssertFalse(app.buttons["tab-inbox"].isHittable, "Tap only still lets a tap hide the bars")
+         tap.tap()
+@@ -396,3 +415,3 @@
+                                                     ("summarize", "Summarize this chapter.", "Economy")] {
+-                    app.buttons["ask"].tap()
++                    app.askFromTab()
+                     let shortcut = app.buttons["suggest-\(action)"]
+@@ -483,3 +502,3 @@
+         let library = app.otherElements["tab-bar"].buttons["Library"]
+-        let tools = app.buttons["ask"]
++        let tools = app.buttons["tab-library"]
+         for book in ["Walden", "Pride"] {
+@@ -491,3 +510,3 @@
+             sleep(1)
+-            XCTAssertTrue(tools.label.hasPrefix("Ask about \(book)"))
++            app.checkAsk("Ask about \(book)", prefix: true)
+         }
+@@ -495,3 +514,3 @@
+         XCTAssertTrue(row(app, "Walden").waitForExistence(timeout: 5))
+-        XCTAssertTrue(tools.wait(for: \.label, toEqual: "Ask", timeout: 5), "back in Library, Ask is about nothing in particular")
++        app.checkAsk("Ask")
+         app.terminate()
+@@ -656,3 +675,3 @@
+             XCTAssertFalse(app.buttons["fix-grammar"].exists || app.buttons["ask-send"].exists, "the page has no chips or field of its own")
+-            app.buttons["ask"].tap()
++            app.askFromTab()
+             let fix = app.buttons["suggest-fixGrammar"]
+@@ -1352,3 +1371,3 @@
+             XCTAssertTrue(again.textViews["reader"].waitForExistence(timeout: 10))
+-            XCTAssertEqual(again.buttons["ask"].label, "Ask about \(title)")
++            again.checkAsk("Ask about \(title)")
+             again.terminate()
+@@ -1388,3 +1407,3 @@
+         shoot("light-large-reader")
+-        for id in ["place", "appearance", "ask"] {
++        for id in ["place", "appearance", "tab-inbox"] {
+             let button = app.buttons[id]
+@@ -1394,3 +1413,3 @@
+         }
+-        app.buttons["ask"].tap()
++        app.askFromTab()
+         XCTAssertTrue(app.buttons["suggest-summarize"].waitForExistence(timeout: 5))
+@@ -1539,3 +1558,3 @@
+         for (action, question) in [("recap", "Recap what I’ve read so far."), ("summarize", "Summarize this article.")] {
+-            app.buttons["ask"].tap()
++            app.askFromTab()
+             let button = app.buttons["suggest-\(action)"]
+@@ -1581,3 +1600,3 @@
+         XCTAssertTrue(app.buttons["doc-On Keeping a Quiet Desk"].waitForExistence(timeout: 5))
+-        XCTAssertEqual(app.buttons["ask"].label, "Ask", "what Ask is about stays with its page")
++        app.checkAsk("Ask")
+         tapTab(app, "Inbox")
+@@ -1601,3 +1620,3 @@
+         }
+-        XCTAssertEqual(app.buttons["ask"].label, "Ask about An Apology for Idlers", "Ask restores the open article's context on tab return")
++        app.checkAsk("Ask about An Apology for Idlers")
+         tapTab(app, "Inbox")
+@@ -1614,3 +1633,3 @@
+             tapTab(app, tab)
+-            XCTAssertTrue(app.buttons["ask"].wait(for: \.isHittable, toEqual: true, timeout: 3), "\(tab) keeps Ask")
++            app.checkAsk("Ask")
+             XCTAssertTrue(tabs.buttons[tab].isHittable, "a search open in one tab leaves the others their bar")
+@@ -1695,3 +1714,3 @@
+         XCTAssertTrue(pinnedTab.waitForExistence(timeout: 5), "pinned Highlights icon appears in the tab bar")
+-        XCTAssertEqual(slots(app.otherElements["tab-bar"]), 6, "four tabs, a pinned one and Ask")
++        XCTAssertEqual(slots(app.otherElements["tab-bar"]), 5)
+         pinnedTab.tap()
+@@ -1754,3 +1773,3 @@
+         sleep(1)
+-        shoot("dark-icons-only")
++        shoot("dark-tab-labels")
+         app.terminate()
+@@ -1760,3 +1779,3 @@
+         XCTAssertTrue(tabs.waitForExistence(timeout: 5))
+-        XCTAssertEqual(slots(tabs), 7)
++        XCTAssertEqual(slots(tabs), 6)
+         for title in ["Inbox", "Library", "Writing", "Appearance", "Highlights", "Archive"] {
+--- a/TabLineSnapshots.swift
++++ b/TabLineSnapshots.swift
+@@ -5,3 +5,3 @@
+ extension PhoneSnapshots {
+-    private enum Ink { case blue, amber, gray }
++    private enum Ink { case blue, amber, gray, pill }
+
+@@ -24,5 +24,6 @@
+         sleep(1)
+-        let mark = try XCTUnwrap(line(.blue, in: onBar), "a blue mark sits on the bar")
++        XCTAssertNil(line(.blue, in: onBar))
++        let mark = try XCTUnwrap(line(.pill, in: bar + 16...bar + 42))
+         XCTAssertEqual(mark.midX, tabs.buttons["Library"].frame.midX, accuracy: 1.5)
+-        XCTAssertEqual(mark.width, 34, accuracy: 2)
++        XCTAssertEqual(mark.width, 68, accuracy: 2)
+
+@@ -49,3 +50,3 @@
+
+-        app.buttons["ask"].tap()
++        app.askFromTab()
+         let panel = app.otherElements["ask-panel"]
+@@ -63,8 +64,9 @@
+         app.navigationBars.buttons.element(boundBy: 0).tap()
+-        let prompt = app.buttons["ask"]
++        let prompt = app.buttons["tab-inbox"]
+         XCTAssertTrue(prompt.waitForExistence(timeout: 5))
+         sleep(1)
+-        let returned = try XCTUnwrap(line(.blue, in: onBar))
++        XCTAssertNil(line(.blue, in: onBar))
++        let returned = try XCTUnwrap(line(.pill, in: bar + 16...bar + 42))
+         XCTAssertEqual(returned.midX, tabs.buttons["Inbox"].frame.midX, accuracy: 1.5)
+-        prompt.tap()
++        app.askFromTab()
+         XCTAssertTrue(panel.waitForExistence(timeout: 3))
+@@ -103,2 +105,3 @@
+                 case .gray: max(r, g, b) < 150 && max(r, g, b) - min(r, g, b) < 30
++                case .pill: abs(r - 238) < 4 && abs(g - 239) < 4 && abs(b - 235) < 4
+                 }

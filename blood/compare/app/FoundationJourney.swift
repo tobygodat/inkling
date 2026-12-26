@@ -88,7 +88,10 @@ final class FoundationJourney: XCTestCase {
                 XCTAssertEqual(button.frame.midX, buttons[0].frame.midX + CGFloat(i) * pitch, accuracy: 1)
             }
             capture("\(tone)-tabs")
-            buttons[0].press(forDuration: 0.12, thenDragTo: buttons[2], withVelocity: 170, thenHoldForDuration: 0.45)
+            let center = CGVector(dx: 0.5, dy: 0.5)
+            buttons[0].coordinate(withNormalizedOffset: center).press(
+                forDuration: 0.05, thenDragTo: buttons[2].coordinate(withNormalizedOffset: center),
+                withVelocity: 220, thenHoldForDuration: 0.3)
             XCTAssertTrue(buttons[2].wait(for: \.isSelected, toEqual: true, timeout: 5))
             buttons[1].tap()
             buttons[0].tap()
@@ -105,7 +108,7 @@ final class FoundationJourney: XCTestCase {
             let labels = app.switches["tab-labels"]
             XCTAssertEqual(labels.value as? String, "0")
             if tone == "light" { continue }
-            labels.tap()
+            labels.coordinate(withNormalizedOffset: .init(dx: 0.92, dy: 0.5)).tap()
             XCTAssertEqual(labels.value as? String, "1")
             app.buttons["edit-archive"].tap()
             XCTAssertTrue(preview.buttons["Archive"].waitForExistence(timeout: 3))
@@ -124,7 +127,7 @@ final class FoundationJourney: XCTestCase {
             app.navigationBars.buttons["open-profile"].tap()
             app.buttons["hub-edit-tabs"].tap()
             XCTAssertEqual(labels.value as? String, "1")
-            labels.tap()
+            labels.coordinate(withNormalizedOffset: .init(dx: 0.92, dy: 0.5)).tap()
             app.buttons["edit-archive"].tap()
             XCTAssertTrue(preview.buttons["Archive"].waitForNonExistence(timeout: 3))
         }
@@ -136,11 +139,13 @@ final class FoundationJourney: XCTestCase {
         app.buttons["item-Walking"].tap()
         let reader = app.textViews["reader"]
         XCTAssertTrue(reader.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        let loaded = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value BEGINSWITH 'Walking'"), object: reader)
+        wait(for: [loaded], timeout: 20)
         sleep(1)
-        app.coordinate(withNormalizedOffset: .init(dx: 0.38, dy: 0.326)).press(forDuration: 1.2)
+        app.coordinate(withNormalizedOffset: .init(dx: 0.46, dy: 0.326)).press(forDuration: 1.2)
         let ask = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Ask'")).firstMatch
-        capture("reader-selection")
         XCTAssertTrue(ask.waitForExistence(timeout: 5))
+        capture("reader-selection")
         ask.tap()
         XCTAssertTrue(app.buttons["ask-selection"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["suggest-explain"].isHittable)
@@ -162,8 +167,8 @@ final class FoundationJourney: XCTestCase {
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
         word.doubleTap()
         let ask = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Ask'")).firstMatch
-        capture("draft-selection")
         XCTAssertTrue(ask.waitForExistence(timeout: 5))
+        capture("draft-selection")
         ask.tap()
         XCTAssertTrue(app.buttons["ask-selection"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["suggest-fixGrammar"].isHittable)
