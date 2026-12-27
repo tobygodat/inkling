@@ -6,6 +6,11 @@ import XCTest
 /// anything it can't reach and writes that down, so one lost button doesn't hide the other screens.
 /// `tour-lists`, `tour-reader`, `tour-writing`, `tour-profile` and `tour-account` each walk one part.
 extension PhoneSnapshots {
+    @MainActor private func openExtraFilters(_ app: XCUIApplication) {
+        let more = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'More Filters'")).firstMatch
+        if more.exists { more.tap() }
+    }
+
     /// An account to sign in to, highlights, and sources with their imports, all made up.
     func seedTour(at dir: String) throws {
         let folder = URL(filePath: dir)
@@ -87,6 +92,7 @@ extension PhoneSnapshots {
         func sheet(_ id: String, _ part: XCUIElement) {
             for _ in 0..<2 {
                 if id == "ask" { openAsk(app) } else { app.buttons[id].firstMatch.tap() }
+                if id == "filter" { openExtraFilters(app) }
                 guard part.waitForExistence(timeout: 5) else { notes += "\(id): did not open\n"; return }
                 usleep(700_000)
                 escape(id, shuts: part)
@@ -208,7 +214,12 @@ extension PhoneSnapshots {
         at(0.5, 0.3).press(forDuration: 0.01, thenDragTo: at(0.5, 0.9), withVelocity: .fast, thenHoldForDuration: 0)
         usleep(900_000)
         if press("list-search") { still("inbox-search"); _ = press("close-search") }
-        if press("filter") { still("inbox-narrow"); at(0.5, 0.2).tap(); usleep(700_000) }
+        if press("filter") {
+            openExtraFilters(app)
+            still("inbox-narrow")
+            at(0.5, 0.2).tap()
+            usleep(700_000)
+        }
         if press("add") {
             still("save-link")
             _ = press("cancel")

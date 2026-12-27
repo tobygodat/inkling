@@ -144,8 +144,19 @@ extension PhoneSnapshots {
         }
         ensureInboxTop()
 
-        // 3. Filter jump and drag.
-        if wanted.contains("filter-jump-drag") {
+        let filterMenu = !app.buttons["inbox-filter-all"].exists
+        func pick(_ name: String) {
+            app.buttons["filter"].tap()
+            app.buttons[name].firstMatch.tap()
+        }
+        if wanted.contains("filter-jump-drag") && filterMenu {
+            try film("filter-jump-drag") {
+                pick("Newsletters")
+                pick("Saved")
+                app.buttons["clear-list-filter"].tap()
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        } else if wanted.contains("filter-jump-drag") {
             let fAll = spot(app.buttons["inbox-filter-all"])
             let fSaved = spot(app.buttons["inbox-filter-saved"])
             let fNews = spot(app.buttons["inbox-filter-newsletters"])
@@ -219,7 +230,13 @@ extension PhoneSnapshots {
             }
             ensureInboxTop()
         }
-        if wanted.contains("filter-double-tap") {
+        if wanted.contains("filter-double-tap") && filterMenu {
+            try film("filter-double-tap") {
+                pick("In progress")
+                app.buttons["clear-list-filter"].doubleTap()
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        } else if wanted.contains("filter-double-tap") {
             let all = spot(app.buttons["inbox-filter-all"])
             let progress = spot(app.buttons["inbox-filter-progress"])
             let saved = spot(app.buttons["inbox-filter-saved"])
@@ -235,7 +252,11 @@ extension PhoneSnapshots {
             XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
         }
         // Taps and swipes sent faster than XCTest waits, each while the last is still moving.
-        if wanted.contains("filter-rapid") {
+        if wanted.contains("filter-rapid") && filterMenu {
+            try film("filter-rapid") {
+                for name in ["In progress", "Saved", "Feeds", "All"] { pick(name) }
+            }
+        } else if wanted.contains("filter-rapid") {
             func at(_ name: String) -> CGPoint { let f = app.buttons["inbox-filter-\(name)"].frame; return CGPoint(x: f.midX, y: f.midY) }
             let all = at("all"), progress = at("progress"), saved = at("saved"), feeds = at("feeds")
             try film("filter-rapid") {
@@ -250,8 +271,9 @@ extension PhoneSnapshots {
         if wanted.contains("library-filter") {
             tabLibrary.tap()
             usleep(600_000)
-            let words = ["reading", "finished", "archived", "all"].map { spot(app.buttons["library-filter-\($0)"]) }
+            let words = filterMenu ? [] : ["reading", "finished", "archived", "all"].map { spot(app.buttons["library-filter-\($0)"]) }
             try film("library-filter") {
+                if filterMenu { for name in ["Reading", "Finished", "Archived", "All"] { pick(name) } }
                 for word in words { word.tap(); usleep(350_000) }
             }
             tabInbox.tap()
@@ -352,6 +374,7 @@ extension PhoneSnapshots {
                 spot(app.buttons["close-search"]).tap()
                 usleep(800_000)
                 narrow.tap()
+                if filterMenu { app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'More Filters'")).firstMatch.tap() }
                 usleep(600_000)
                 norm(0.5, 0.3).tap()
                 usleep(600_000)
@@ -664,6 +687,13 @@ extension PhoneSnapshots {
             tabLibrary.tap()
             usleep(700_000)
             try film("hold-filter") {
+                if filterMenu {
+                    app.buttons["filter"].press(forDuration: 0.8)
+                    XCTAssertTrue(app.buttons["Reading"].firstMatch.waitForExistence(timeout: 5))
+                    tabInbox.tap()
+                    if app.navigationBars["Library"].exists { tabInbox.tap() }
+                    return
+                }
                 let y = app.buttons["Reading"].firstMatch.frame.midY
                 Finger.send([.drag([(at(80, y), 0), (at(80, y), 0.05), (at(125, y), 0.35), (at(125, y), 0.9), (at(150, y), 1.2), (at(150, y), 1.4)]),
                              .tap(tabInbox.screenPoint, at: 0.7)], in: self)

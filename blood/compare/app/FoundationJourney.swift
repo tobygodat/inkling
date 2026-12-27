@@ -280,6 +280,13 @@ final class ShellPictures: XCTestCase {
             shot.name = "\(label)-shell"
             shot.lifetime = .keepAlways
             add(shot)
+            app.otherElements["tab-bar"].buttons["Library"].tap()
+            XCTAssertTrue(app.buttons["item-Walden"].waitForExistence(timeout: 8))
+            sleep(1)
+            let library = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            library.name = "\(label)-library-shell"
+            library.lifetime = .keepAlways
+            add(library)
             app.terminate()
         }
     }
@@ -320,11 +327,7 @@ final class SettingsPictures: XCTestCase {
             let openProfile = app.navigationBars.buttons["open-profile"]
             let back = app.navigationBars.buttons.element(boundBy: 0)
             tap(dock.buttons["Library"])
-            if large {
-                XCTAssertTrue(app.buttons["item-Walden"].waitForExistence(timeout: 8))
-            } else {
-                XCTAssertTrue(app.buttons["library-filter-all"].waitForExistence(timeout: 5))
-            }
+            XCTAssertTrue(app.buttons["item-Walden"].waitForExistence(timeout: 8))
             shoot("library")
             tap(openProfile)
             shoot("profile")
