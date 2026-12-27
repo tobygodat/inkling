@@ -25,9 +25,13 @@ nonisolated final class WriterFiles: XCTestCase {
             editor.typeText("z")
             app.buttons["done-typing"].tap()
             app.terminate()
-            let files = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".md") }
-            XCTAssertEqual(files, ["draft.md"], name)
-            var bytes = try Data(contentsOf: path)
+            let left = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".md") }
+            XCTAssertEqual(left, [], name)
+            XCTAssertEqual(try Data(contentsOf: base.appendingPathComponent("drafts-moved/draft.md")), Data(text.utf8), "\(name): the draft it was is kept")
+            let writing = base.appendingPathComponent("Writing")
+            let files = try FileManager.default.contentsOfDirectory(atPath: writing.path).filter { $0.hasSuffix(".md") }
+            XCTAssertEqual(files.count, 1, name)
+            var bytes = try Data(contentsOf: writing.appendingPathComponent(XCTUnwrap(files.first)))
             let i = try XCTUnwrap(bytes.firstIndex(where: { $0 == 122 || $0 == 90 }), name)
             bytes.remove(at: i)
             XCTAssertEqual(Array(bytes), Array(text.utf8), name)
@@ -59,7 +63,7 @@ nonisolated final class WriterFiles: XCTestCase {
         let log = try String(contentsOf: report, encoding: .utf8)
         print(log)
         XCTAssertEqual(log.components(separatedBy: "pending true kept true").count, 7, log)
-        XCTAssertEqual(try String(contentsOf: path, encoding: .utf8), "Deskinkinkinkにほんにほんにほん")
+        XCTAssertEqual(try String(contentsOf: base.appendingPathComponent("Writing/Desk.md"), encoding: .utf8), "Deskinkinkinkにほんにほんにほん")
         app.terminate()
     }
 
@@ -82,13 +86,17 @@ nonisolated final class WriterFiles: XCTestCase {
         let editor = app.textViews["editor"]
         XCTAssertTrue(editor.waitForExistence(timeout: 6))
         editor.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.45)).tap()
-        let text = String(repeating: "northbound ", count: 16)
+        let text = String(repeating: "northbound ", count: 32)
         editor.typeText(text)
-        let saved = try String(contentsOf: path, encoding: .utf8)
+        let note = base.appendingPathComponent("Writing/Desk.md")
+        let saved = try String(contentsOf: note, encoding: .utf8)
+        let kept = try FileManager.default.contentsOfDirectory(atPath: base.appendingPathComponent("Folders").path).filter { $0.hasPrefix("Inkling-swap-") }
+        print("replaced files kept while typing:", kept.count)
+        XCTAssertLessThanOrEqual(kept.count, 7, "Typing must not pile up copies of the note")
         XCTAssertTrue(saved.hasPrefix(original + "northbound "), "Continuous typing must reach disk before Done or an idle pause")
         XCTAssertTrue((original + text).hasPrefix(saved))
         app.buttons["done-typing"].tap()
-        XCTAssertEqual(try String(contentsOf: path, encoding: .utf8), original + text)
+        XCTAssertEqual(try String(contentsOf: note, encoding: .utf8), original + text)
     }
 
     @MainActor func testClearDraftSearch() throws {
