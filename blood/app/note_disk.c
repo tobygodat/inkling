@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/attr.h>
 #include <sys/mount.h>
+#include <sys/param.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
@@ -18,6 +19,16 @@ struct note_info {
     int64_t born, born_ns, modified, modified_ns, changed, changed_ns;
     uint64_t folder;
 };
+
+// Where a folder really is. An iPhone gives an app its folders under /var, which is a link.
+bool ink_note_real(const char *path, char *out, size_t size) {
+    char real[MAXPATHLEN];
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool ok = fcntl(fd, F_GETPATH, real) != -1 && strlcpy(out, real, size) < size;
+    close(fd);
+    return ok;
+}
 
 bool ink_note_vacant(int dir, const char *name) {
     struct stat st;

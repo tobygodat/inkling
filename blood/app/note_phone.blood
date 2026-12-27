@@ -9,8 +9,9 @@ pub fn note_phone(db: native.Obj) -> bool needs { native.Apple } { native.phone(
 
 pub fn note_phone_boot(root: native.Obj) needs { native.Apple,Events,std.sys.Fs } {
     let db = store(root)
-    let data = directory(db)
-    if data.is_empty() { return }
+    if directory(db).is_empty() { return }
+    std.sys.Fs.make_dir_all(directory(db)) ?? return
+    let data = note_real(directory(db))
     let path = "$data/Writing"
     if !isolated() {
         let fm = native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager")
@@ -18,7 +19,8 @@ pub fn note_phone_boot(root: native.Obj) needs { native.Apple,Events,std.sys.Fs 
     }
     std.sys.Fs.make_dir_all(path) ?? return
     std.sys.Fs.make_dir_all("$data/Folders/Trash") ?? return
-    let identity = note_root(path) ?? return
+    path = note_real(path)
+    let identity = note_root(path) ?? ""
     native.put(db,"notes.path",native.string(path))
     native.put(db,"notes.identity",native.string(identity))
     native.put(db,"notes.db",native.string("$data/Folders/writing.sqlite"))
@@ -28,9 +30,19 @@ pub fn note_phone_boot(root: native.Obj) needs { native.Apple,Events,std.sys.Fs 
     save(db,"notes.writable",1.0)
     save(db,"notes.byDate",if native.get(native.lookup(native.preferences(),"inkling.notes.byName"),c"boolValue").bits() & 1 == 1 { 0.0 } else { 1.0 })
     // Signed out, nothing syncs drafts, so they can move at once.
-    if !signed_in(db) && proof_server().is_empty() { let _ = note_phone_adopt(root) }
+    if note_phone_opens(db) && !signed_in(db) && proof_server().is_empty() { let _ = note_phone_adopt(root) }
+    // The drafts that stay out of the folder, now that the others have moved.
+    draft_items(db,directory(db))
     note_schedule(root,true)
 }
+
+/// Whether the folder and its index can be read. Without them the list has nothing to show, which is not
+/// the same as nothing written.
+priv fn note_phone_opens(db: native.Obj) -> bool needs { native.Apple } {
+    let folder = note_local(db)
+    !folder.identity.is_empty() && note_root(folder.path) == .Some(folder.identity.clone()) && note_readable(note_database(db))
+}
+pub fn note_phone_lost(db: native.Obj) -> bool needs { native.Apple } { note_phone(db) && value(db,"notes.lost") == 1.0 }
 
 /// Moves the drafts into the folder. The open one stays open. Nothing may be syncing.
 pub fn note_phone_adopt(root: native.Obj) -> bool needs { native.Apple,std.sys.Fs } {
@@ -96,6 +108,9 @@ pub fn note_phone_rows(db: native.Obj,query: str) -> bool needs { native.Apple }
     let items = native.make(c"NSMutableArray")
     native.put(db,"items2",items)
     let bin = note_bin_open(db)
+    let lost = !note_phone_opens(db)
+    if lost && value(db,"notes.lost") == 0.0 && native.get(drafts,c"count").bits() > 0 { issue(db,"Couldn’t open your writing folder. Nothing in it was deleted.") }
+    save(db,"notes.lost",if lost { 1.0 } else { 0.0 })
     let rows = if bin { note_deleted(index) } else { note_entries(index,here,words,if value(db,"notes.byDate") == 1.0 { .Edited } else { .Name }) }
     let folders = 0u64
     let paths: Map<str,str> = Map.new()
@@ -335,7 +350,7 @@ priv fn note_ask(root: native.Obj,title: str,start: str,action: str,tag: u64) ->
 }
 
 /// Every action of the folder list, tags 141 to 179.
-pub fn note_phone_action(root: native.Obj,tag: u64) needs { native.Apple,Library,Events } {
+pub fn note_phone_action(root: native.Obj,tag: u64) needs { native.Apple,Library,Events,std.sys.Fs } {
     let db = store(root)
     if !note_phone(db) { return }
     let index = note_database(db)
@@ -344,6 +359,11 @@ pub fn note_phone_action(root: native.Obj,tag: u64) needs { native.Apple,Library
     let to = native.text(node(db,"profile.pin"))
     let name = native.text(native.get(node(db,"notes.field"),c"text")).trim().clone()
     for key in ["profile.item","profile.pin","notes.field"] { forget(db,key) }
+    if tag == 156 {
+        note_phone_boot(root)
+        note_after(root)
+        return
+    }
     if tag == 141 { let _ = note_ask(root,"New folder","","Create",160); return }
     if tag == 142 || tag == 143 {
         save(db,"notes.byDate",if tag == 142 { 1.0 } else { 0.0 })
