@@ -315,6 +315,28 @@ pub fn Following.dropped(f:Following) -> u64 {
     n
 }
 
+/// How many of the old words are nowhere in the new text. A footnote's words have only moved.
+fn Following.missing(f:Following) -> u64 {
+    let hit:Vec<bool>=[]
+    for _ in f.to { hit.push(false) }
+    for at in f.map { if at!=NOWHERE { hit[at]=true } }
+    let fresh:Map<u64,u64>=Map.new()
+    for j in 0..f.to.len() {
+        if hit[j] { continue }
+        let word=f.to[j].key
+        let n=fresh.lookup(word) ?? 0u64
+        fresh.insert(word,n+1)
+    }
+    let gone=0u64
+    for i in 0..f.map.len() {
+        if f.map[i]!=NOWHERE { continue }
+        let word=f.from[i].key
+        let n=fresh.lookup(word) ?? 0u64
+        if n==0 { gone+=1 } else { fresh.insert(word,n-1) }
+    }
+    gone
+}
+
 pub struct Rebuilt {
     pub book: books.book.Book
     pub images: Vec<books.epub.ImageData>
@@ -398,54 +420,73 @@ priv fn within(text:str,w:Word,maths:[str]) -> bool {
 }
 
 /// What the site changed in `page` since `book` was saved, or nothing. A page that reads differently
-/// only because this importer finds more in it is told by reading it as the older one did.
+/// only because this importer finds more in it is told by reading it as the older ones did.
 pub fn Rebuilt.site_edited(r:Rebuilt,book:books.book.Book,page:str,names:[str]) -> Option<str> needs { host.Hash,std.sys.Random } {
     let why=r.edited() ?? return .None
-    match rebuild_as(book,page,names,true) { .Ok(before) => if before.edited() is .None { .None } else { .Some(why) }, .Err(_) => .Some(why) }
+    let n=books.library.IMPORTER
+    while n>1 {
+        n-=1
+        if rebuild_as(book,page,names,n) is .Ok(before) { if before.edited() is .None { return .None } }
+    }
+    .Some(why)
 }
 
 /// Reads `book` again from `page`, the HTML kept with it, without asking any site for anything.
 /// `names` are the files its pictures are in. When it can't all be followed, the reason why not.
-pub fn rebuild_article(book:books.book.Book,page:str,names:[str]) -> Result<Rebuilt,str> needs { host.Hash,std.sys.Random } { rebuild_as(book,page,names,false) }
-priv fn rebuild_as(book:books.book.Book,page:str,names:[str],older:bool) -> Result<Rebuilt,str> needs { host.Hash,std.sys.Random } {
+pub fn rebuild_article(book:books.book.Book,page:str,names:[str]) -> Result<Rebuilt,str> needs { host.Hash,std.sys.Random } { rebuild_as(book,page,names,0) }
+priv fn rebuild_as(book:books.book.Book,page:str,names:[str],importer:u64) -> Result<Rebuilt,str> needs { host.Hash,std.sys.Random } {
     let source=book.source.clone() ?? return .Err("it has no source")
     if book.chapters.len()!=1 { return .Err("it is not one chapter") }
     let folder="${books.import.image_dir(book.id)}/"
     let first=1u64
     for name in names { first=std.num.max(first,(std.num.parse_u64(name.split(".")[0]) ?? 0)+1) }
-    let urls:Vec<str>=[]
-    // Once to learn where each picture goes, then again with those that are stored.
     let maths:Vec<str>=[]
     let embedded:Vec<str>=[]
-    let draft=reread(source.url,page,first,older,mut maths,mut embedded,|url:str| -> Option<str> {
-        if url.starts_with("data:") { return .None }
-        urls.push(url.clone())
-        .Some("${folder}u${urls.len()-1}.x")
-    }) ?? return .Err("its page can’t be read")
-    if draft.book.chapters.len()!=1 { return .Err("its page is not one chapter") }
-    let trial=Following.of(book,draft.book)
+    // Once to learn where each picture goes, then again with those that are stored.
     let stored:Map<str,str>=Map.new()
-    match pictures(trial,folder,urls.view_of(),draft.images.view_of(),embedded.view_of()) {
-        .Ok(found) => { for (url,path) in found { stored.insert(url.clone(),path.clone()) } }
-        .Err(why) => return .Err(why)
+    let refused=""
+    let n=importer
+    loop {
+        let urls:Vec<str>=[]
+        let draft=reread(source.url,page,first,n,mut maths,mut embedded,|url:str| -> Option<str> {
+            if url.starts_with("data:") { return .None }
+            urls.push(url.clone())
+            .Some("${folder}u${urls.len()-1}.x")
+        }) ?? return .Err("its page can’t be read")
+        if draft.book.chapters.len()!=1 { return .Err("its page is not one chapter") }
+        match pictures(Following.of(book,draft.book),folder,urls.view_of(),draft.images.view_of(),embedded.view_of()) {
+            .Ok(found) => { for (url,path) in found { stored.insert(url.clone(),path.clone()) }; break }
+            .Err(why) => if refused.is_empty() { refused=why }
+        }
+        // Beside pictures only this importer finds, the ones he has can't be told apart. An older reading has them alone.
+        n=if n==0 { books.library.IMPORTER-1 } else { n-1 }
+        if n==0 { return .Err(refused) }
     }
-    let parsed=reread(source.url,page,first,older,mut maths,mut embedded,|url:str| -> Option<str> { stored.lookup(url) }) ?? return .Err("its page can’t be read")
+    let parsed=reread(source.url,page,first,importer,mut maths,mut embedded,|url:str| -> Option<str> { stored.lookup(url) }) ?? return .Err("its page can’t be read")
     let after=book.clone()
     after.chapters=parsed.book.chapters.clone()
     after.chapters[0].title=book.chapters[0].title.clone()
     if after.chapters[0].text==book.chapters[0].text { return .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.None}) }
     let text=Following.of(book,after)
     if notes(after.chapters[0].text)<notes(book.chapters[0].text) { return .Err("it would lose a note") }
-    let dropped=text.dropped()
+    let dropped=text.missing()
+    dropped-=std.num.min(dropped,permalinks(book.chapters[0].text))
     if dropped*100>text.from.len() { return .Err("$dropped of ${text.from.len()} words would go") }
     .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.Some(text)})
 }
 
-priv fn reread(url:str,page:str,first:u64,older:bool,mut maths:Vec<str>,mut embedded:Vec<str>,kept:|str| -> Option<str>) -> Option<books.import.Parsed> needs { host.Hash,std.sys.Random } {
+priv fn reread(url:str,page:str,first:u64,importer:u64,mut maths:Vec<str>,mut embedded:Vec<str>,kept:|str| -> Option<str>) -> Option<books.import.Parsed> needs { host.Hash,std.sys.Random } {
     provide { books.import.NoImages } {
         let rejected=DiagramFallbacks {}
-        if (try parse_stored(url,page,true,first,kept,mut rejected,older)) is .Ok(parsed) { maths=rejected.maths.clone(); embedded=rejected.embedded.clone(); .Some(parsed) } else { .None }
+        if (try parse_stored(url,page,true,first,kept,mut rejected,importer)) is .Ok(parsed) { maths=rejected.maths.clone(); embedded=rejected.embedded.clone(); .Some(parsed) } else { .None }
     }
+}
+
+/// How many words of an older text are only a heading's link to itself, which headings no longer have.
+priv fn permalinks(text:str) -> u64 {
+    let n=0u64
+    for line in text.lines() { if line.starts_with("#") && line.contains("Link to this heading") { n+=4 } }
+    n
 }
 
 priv fn notes(text:str) -> u64 {
@@ -534,7 +575,7 @@ priv fn shore(body:str) -> str {
 priv fn tide_mark(r:u64) -> str { "<svg width=200 height=100 viewBox='0 0 200 100'><rect width=180 height=80 fill='red'/><circle cx=50 cy=50 r='$r'/></svg>" }
 priv fn still_matches(before:str,after:str) -> Option<bool> needs { host.Hash,std.sys.Random } {
     let rejected=DiagramFallbacks {}
-    let old=provide { books.import.NoImages } { parse_stored(SHORE,shore(before),false,1u64,|_u:str| -> Option<str> { .None },mut rejected,true) ?? return .None }
+    let old=provide { books.import.NoImages } { parse_stored(SHORE,shore(before),false,1u64,|_u:str| -> Option<str> { .None },mut rejected,1) ?? return .None }
     let done=match rebuild_article(old.book,shore(after),[]) { .Ok(r) => r, .Err(_) => return .None }
     .Some(done.site_edited(old.book,shore(after),[]) is .None)
 }
@@ -543,7 +584,7 @@ test "what only this importer finds in a page is not taken for the site's edit" 
         let note=""
         for i in 0u64..12 { note.push("<p>Note $i tells the reader how the keeper of the harbor wall counted every boat that came in that night.</p>") }
         let kept="<p>The tide rose by 10 meters before the boats came back to the harbor.</p><aside class='callout'>$note</aside><table class='ltx_guessed_headers'><tr><th>Parameter</th><th>Value</th></tr><tr><td>depth</td><td>4096</td></tr><tr><td>width</td><td>32</td></tr></table>"
-        let old=provide { books.import.NoImages } { parse_stored(SHORE,shore(kept),false,1u64,|_u:str| -> Option<str> { .None },mut DiagramFallbacks {},true)? }
+        let old=provide { books.import.NoImages } { parse_stored(SHORE,shore(kept),false,1u64,|_u:str| -> Option<str> { .None },mut DiagramFallbacks {},1)? }
         assert !old.book.chapters[0].text.contains("Note 3 tells")
         let .Ok(done)=rebuild_article(old.book,shore(kept),[]) else { assert false; return }
         assert done.book.chapters[0].text.contains("Note 3 tells") && done.book.chapters[0].text.contains("Parameter")
@@ -599,5 +640,76 @@ test "a page its site edited since is told from one that only reads better now" 
         let long=""
         for i in 0u64..12 { long.push("<p>Number $i is a new paragraph the site wrote after he had saved the page, with news he never read.</p>") }
         assert still_matches(kept,"$kept$long")==.Some(false)
+    }
+}
+
+test "headings and lists made of links are found again in a saved page" {
+    provide { std.sys.Random.Fixed,host.PureHash } {
+        let page=shore("<h2 id='flood'><a href='#flood'>The flood</a></h2><p>The water came in over the flats at noon.</p><h2 id='ebb'>The ebb<a href='#ebb'>¶</a></h2><p>By evening the wall stood dry again.</p><ul><li><a href='https://shore.example/heights'>Every height we wrote down</a></li></ul><p><a href='https://shore.example/share'>Share</a></p><ul><li><a href='#flood'>The way back up to the flood</a></li></ul>")
+        let old=provide { books.import.NoImages } { parse_stored(SHORE,page,false,1u64,|_u:str| -> Option<str> { .None },mut DiagramFallbacks {},2)? }
+        let was=old.book.chapters[0].text.clone()
+        assert !was.contains("The flood") && was.contains("The ebb") && was.contains("¶") && !was.contains("Every height")
+        let .Ok(done)=rebuild_article(old.book,page,[]) else { assert false; return }
+        let now=done.book.chapters[0].text
+        assert now.contains("## The flood
+") && now.contains("## The ebb
+") && now.contains("- [Every height we wrote down](https://shore.example/heights)")
+        assert !now.contains("Share") && !now.contains("The way back")
+        assert done.site_edited(old.book,page,[]) is .None
+    }
+}
+test "pictures he has keep their files when this importer finds more beside them" {
+    provide { std.sys.Random.Fixed,host.PureHash } {
+        let page=shore("<p>The keeper drew the wall.</p>").replace("</article>","<p><img src='https://shore.example/a.png'></p></article><d-appendix><h3>Notes</h3><p><img src='https://shore.example/b.png'></p><p>The second drawing was made a year later, from the other side of the harbor.</p></d-appendix>")
+        let old=provide { books.import.NoImages } { parse_stored(SHORE,page,false,1u64,|_u:str| -> Option<str> { .None },mut DiagramFallbacks {},2)? }
+        let folder=books.import.image_dir(old.book.id)
+        old.book.chapters[0].text.push("
+
+![]($folder/1.png)")
+        let .Ok(done)=rebuild_article(old.book,page,["1.png"]) else { assert false; return }
+        let now=done.book.chapters[0].text
+        assert now.contains("$folder/1.png") && now.contains("The second drawing") && !now.contains("b.png")
+    }
+}
+
+test "a figure's table and code stand apart from its caption" {
+    provide { std.sys.Random.Fixed,host.PureHash } {
+        let page=shore("<figure><table><tr><th>Quay</th><th>Depth</th></tr><tr><td>North</td><td>4 m</td></tr></table><figcaption><span>Table 1: </span>Depths at low water.</figcaption></figure><figure><figcaption>Listing 1.</figcaption><pre><code>measure --quay north</code></pre></figure>")
+        let old=provide { books.import.NoImages } { parse_stored(SHORE,page,false,1u64,|_u:str| -> Option<str> { .None },mut DiagramFallbacks {},3)? }
+        let .Ok(done)=rebuild_article(old.book,page,[]) else { assert false; return }
+        let now=done.book.chapters[0].text
+        assert now.contains("4 m\n\n*Table 1: Depths at low water.*\n") && now.contains("Listing 1.\n\n```\nmeasure --quay north\n```")
+        assert done.site_edited(old.book,page,[]) is .None
+    }
+}
+
+test "a paper with many footnotes is read again, and they move out of its sentences" {
+    provide { std.sys.Random.Fixed,host.PureHash } {
+        let body=""
+        for i in 1u64..3 { body.push("<p>The keeper of wall $i kept a log<span class='ltx_note ltx_role_footnote'><sup class=ltx_note_mark>$i</sup><span class=ltx_note_content><sup class=ltx_note_mark>$i</sup> <span class='ltx_tag ltx_tag_note'>$i</span> It was found in an attic beside the harbor, with a letter that asked whoever found it to go on writing down the height of the water.</span></span>, and it is still read.</p>") }
+        let old=provide { books.import.NoImages } { parse_stored(SHORE,shore(body),false,1u64,|_u:str| -> Option<str> { .None },mut DiagramFallbacks {},3)? }
+        assert old.book.chapters[0].text.contains("log11 1 It was found")
+        let .Ok(done)=rebuild_article(old.book,shore(body),[]) else { assert false; return }
+        let now=done.book.chapters[0].text
+        assert now.contains("kept a log[^1], and it is still read.") && now.contains("[^2]: It was found in an attic")
+        assert done.site_edited(old.book,shore(body),[]) is .None
+    }
+}
+
+test "a callout reads as the writer's words, and a quotation as someone else's" {
+    provide { std.sys.Random.Fixed,host.PureHash } {
+        let page=shore("<aside class=tip><p>Mind the step at low water, it is slippery.</p></aside><blockquote><p>The sea is never the same twice.</p></blockquote>")
+        let old=provide { books.import.NoImages } { parse_stored(SHORE,page,false,1u64,|_u:str| -> Option<str> { .None },mut DiagramFallbacks {},4)? }
+        let .Ok(done)=rebuild_article(old.book,page,[]) else { assert false; return }
+        assert done.book.chapters[0].text.contains("> <!-- callout -->\n> \n> Mind the step") || done.book.chapters[0].text.contains("> <!-- callout -->\n>\n> Mind the step")
+        let .Some(f)=done.text else { assert false; return }
+        assert f.old.text==f.new.text
+        let seen: u64=0
+        for r in f.new.styles {
+            let words=f.new.text[r.range.start..r.range.end]
+            if words.contains("Mind the step") { seen+=1; assert !r.italic && r.color==.Ink && r.indent_depth==1 }
+            if words.contains("never the same") { seen+=1; assert r.italic && r.color==.Muted }
+        }
+        assert seen==2
     }
 }
