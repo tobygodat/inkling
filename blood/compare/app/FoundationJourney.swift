@@ -207,6 +207,31 @@ final class FoundationJourney: XCTestCase {
         XCTAssertEqual((editor.value as? String ?? "").count, plain + 4)
     }
 
+    @MainActor func testPassageOpensAndReturns() {
+        let app = demo()
+        defer { app.terminate() }
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'item-'")).allElementsBoundByIndex
+        let first = rows.min { $0.frame.minY < $1.frame.minY }!
+        XCTAssertNotEqual(first.identifier, "item-Walking")
+        let passage = app.buttons[first.identifier]
+        let place = passage.frame
+        XCTAssertGreaterThan(place.height, 120)
+        capture("passage-inbox")
+        for turn in 1...2 {
+            passage.tap()
+            let back = app.buttons["BackButton"]
+            XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            sleep(1)
+            capture("passage-page-\(turn)")
+            back.tap()
+            XCTAssertTrue(back.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(passage.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            sleep(1)
+            XCTAssertEqual(passage.frame.minY, place.minY, accuracy: 1)
+            capture("passage-back-\(turn)")
+        }
+    }
+
     @MainActor func testAskFromMenus() {
         let app = demo()
         defer { app.terminate() }
