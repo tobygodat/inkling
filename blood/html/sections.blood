@@ -4,7 +4,7 @@ namespace html
 
 priv const KEPT: str = "data-inkling-kept"
 fn kept(n: Node) -> bool { has(n,KEPT) }
-priv fn keep(mut d: Dom, i: u64) { set(mut d.nodes[i],KEPT,"true") }
+fn keep(mut d: Dom, i: u64) { set(mut d.nodes[i],KEPT,"true") }
 
 priv fn names(n: Node) -> str { lower("${attr(n,"class")} ${attr(n,"id")}") }
 priv fn folded(n: Node) -> bool {
@@ -32,7 +32,7 @@ priv fn next_element(d: Dom, i: u64) -> u64 {
     while j != 0 && d.nodes[j].tag.starts_with("#") { j = d.nodes[j].next }
     j
 }
-priv fn furniture(d: Dom, i: u64) -> bool { ancestor(d,i,"nav,footer,aside,form,dialog,[role=dialog],[role=menu],[role=navigation]",MAX_CLIMB) }
+fn furniture(d: Dom, i: u64) -> bool { ancestor(d,i,"nav,footer,aside,form,dialog,[role=dialog],[role=menu],[role=navigation]",MAX_CLIMB) }
 
 /// The ids an opener names: `aria-controls`, or a quoted `#id` in what a click runs.
 priv fn opens(n: Node) -> Vec<str> {
@@ -50,7 +50,7 @@ fn keep_sections(mut d: Dom, body: u64) needs { std.sys.Random } fails { std.sys
     for a in select(d,"d-article,dt-article") {
         if last != 0 && above(d,last,a) { continue }
         last = a
-        for i in descendants(d,a) { if names(d.nodes[i]).contains("comment") { keep(mut d,i) } }
+        for i in descendants(d,a) { if names(d.nodes[i]).contains("comment") || (since(d,6) && d.nodes[i].tag == "div" && kept(d.nodes[d.nodes[i].parent])) { keep(mut d,i) } }
     }
     let left = d.nodes.len()*4
     let known = ids(d)?
@@ -109,6 +109,50 @@ fn keep_sections(mut d: Dom, body: u64) needs { std.sys.Random } fails { std.sys
     }
 }
 
+/// Marks each figure's caption, down from the figure, as Readability drops names like "media__meta"
+/// and "header-row". What the page hides stays hidden.
+fn keep_captions(mut d: Dom, body: u64) {
+    let left = d.nodes.len()*4
+    for c in descendants(d,body) {
+        if d.nodes[c].tag != "figcaption" || left < 64 || blank(d,c) { continue }
+        let path: Vec<u64> = [c]
+        let p = d.nodes[c].parent
+        while p != 0 && d.nodes[p].tag != "figure" && path.len() < 32 { path.push(p); p = d.nodes[p].parent }
+        left -= path.len()
+        if d.nodes[p].tag != "figure" { continue }
+        let hidden = for i in path { if folded(d.nodes[i]) { break true } } else { false }
+        if hidden { continue }
+        for i in path { keep(mut d,i) }
+        let past: u64 = 0
+        for i in descendants(d,c) {
+            if left == 0 { break }
+            left -= 1
+            if past != 0 && above(d,past,i) { continue }
+            past = 0
+            if folded(d.nodes[i]) || contains_any(names(d.nodes[i]),"share social comment related promo") { past = i; if length_to(d,i,80) < 80 && contains_any(names(d.nodes[i]),"share social") { detach(mut d,i) } }
+            else if !d.nodes[i].tag.starts_with("#") { keep(mut d,i) }
+        }
+    }
+}
+/// Turns Wikipedia's lines under a heading, such as "Main article", into paragraphs. Those at the
+/// top of a page tell it from others of the same name.
+fn keep_pointers(mut d: Dom) fails { Limit } {
+    let seen: u64 = 0
+    for i in select(d,"div.hatnote") {
+        seen += 1
+        if seen > 1024 { break }
+        if furniture(d,i) || folded(d.nodes[i]) || !any_inside(d,i,"a") || length_to(d,i,1000) >= 1000 { continue }
+        let over = d.nodes[i].prev
+        for _ in 0..16 { if over != 0 && (d.nodes[over].tag.starts_with("#") || one("hatnote",attr(d.nodes[over],"class")) || blank(d,over)) { over = d.nodes[over].prev } }
+        if over == 0 || (!one(d.nodes[over].tag,"h2 h3 h4 h5 h6") && !(d.nodes[over].tag == "div" && any_inside(d,over,"h2 h3 h4 h5 h6") && length_to(d,over,300) < 300)) { continue }
+        let line = add(mut d,d.nodes[i].parent,Node { tag: "p" },i)?
+        let words = add(mut d,line,Node { tag: "em" },0)?
+        transfer(mut d,i,words,0)?
+        detach(mut d,i)
+        keep(mut d,line)
+    }
+}
+
 /// A list its writer leads into, as in "You can download the data here:", is part of the text.
 fn introduced(d: Dom, i: u64) -> bool {
     let j = d.nodes[i].prev
@@ -118,7 +162,7 @@ fn introduced(d: Dom, i: u64) -> bool {
 }
 
 /// Where the page puts each node, and the lines it has under its title.
-struct Around { place: Vec<u64> = [], lead: Vec<u64> = [] }
+struct Around { place: Vec<u64> = [], lead: Vec<u64> = [], art: u64 = 0 }
 
 fn around(d: Dom, body: u64, title: str) -> Around {
     let out = Around {}
@@ -129,12 +173,22 @@ fn around(d: Dom, body: u64, title: str) -> Around {
     for i in order { if d.nodes[i].tag == "h1" { tops.push(i) } }
     let from = for i in tops { if similar(title,text(d,i)) { break out.place[i] } } else { if tops.len() == 1 { out.place[tops[0]] } else { 0 } }
     if from == 0 { return move out }
+    if since(d,6) { out.art = hero(d,order,from) }
     let past: u64 = 0
     let size: u64 = 0
     for k in from..std.num.min(order.len(),from+2000) {
         let i = order[k]
         if past != 0 && above(d,past,i) { continue }
         past = 0
+        if is_video(d.nodes[i]) { past = i; if out.lead.len() < 6 { out.lead.push(i) }; continue }
+        if since(d,6) && one(d.nodes[i].tag,"figure figcaption") {
+            // A drawing that a script would make isn't here, but what is said of it is.
+            past = i
+            let near = if d.nodes[i].tag == "figure" { i } else { d.nodes[i].parent }
+            let said = if d.nodes[i].tag == "figcaption" { i } else { for j in descendants(d,i) { if d.nodes[j].tag == "figcaption" { break j } } else { 0 } }
+            if said != 0 && !folded(d.nodes[i]) && !any_inside(d,near,"img picture video svg table pre") && length_to(d,said,25) >= 25 && density(d,said,length(d,said)) < 0.3 && out.lead.len() < 6 { out.lead.push(said) }
+            continue
+        }
         let n = names(d.nodes[i])
         let style = lower(attr(d.nodes[i],"style")).replace(" ","")
         if one(d.nodes[i].tag,"nav aside footer form button details dialog figure ul ol table h2 h3") || has(d.nodes[i],"hidden") || style.contains("display:none") ||
@@ -162,8 +216,59 @@ fn openings(d: Dom, a: Around, chosen: Vec<u64>) -> Vec<u64> {
             if d.nodes[i].tag == "#text" && i < a.place.len() && a.place[i] != 0 && !blank(d,i) { first = std.num.min(first,a.place[i]); break }
         }
     }
-    for i in a.lead { if a.place[i] < first && !whole.contains(normalized(text(d,i))) { out.push(i) } }
+    for i in a.lead { if a.place[i] < first && (is_video(d.nodes[i]) || !whole.contains(normalized(text(d,i)))) { out.push(i) } }
     move out
+}
+
+/// The large picture a page opens with, beside its title.
+priv fn hero(d: Dom, order: Vec<u64>, title: u64) -> u64 {
+    for k in std.num.max(title,200)-200..std.num.min(order.len(),title+600) {
+        let i = order[k]
+        if d.nodes[i].tag == "p" && k > title && length_to(d,i,200) >= 200 { return 0 }
+        if d.nodes[i].tag != "img" || !usable_image(d.nodes[i]) || attr(d.nodes[i],"src").starts_with("data:") { continue }
+        let width = std.num.parse_u64(attr(d.nodes[i],"width")) ?? 0
+        let around = names(d.nodes[i])
+        let whole = i
+        let p = d.nodes[i].parent
+        let other = false
+        for step in 0..6 {
+            if p == 0 || one(d.nodes[p].tag,"article main body") { break }
+            if one(d.nodes[p].tag,"a button nav aside footer form li table video") { other = true }
+            if step < 4 && (d.nodes[p].tag == "picture" || (d.nodes[p].tag == "figure" && pictures(d,p) == 1)) { whole = p }
+            around.push(" ")
+            around.push(names(d.nodes[p]))
+            p = d.nodes[p].parent
+        }
+        if other || contains_any(around,"author avatar logo icon profile byline video player related share promo sponsor advert badge") { continue }
+        let named = contains_any(around,"hero cover lede banner featured")
+        if (width >= 480 && k > title) || (named && (width == 0 || width >= 480)) { return whole }
+    }
+    0
+}
+priv fn pictures(d: Dom, root: u64) -> u64 {
+    let n: u64 = 0
+    for i in descendants(d,root) { if d.nodes[i].tag == "img" { n += 1 } }
+    n
+}
+/// The file an address ends in, whichever server or size it comes from.
+priv fn file_of(n: Node) -> str {
+    let s = attr(n,"src").split("?")[0].clone()
+    let parts = s.split("/")
+    parts[parts.len()-1].clone()
+}
+/// The page's opening picture, unless `chosen` has it or something before it.
+fn cover(d: Dom, a: Around, chosen: Vec<u64>) -> u64 {
+    if a.art == 0 { return 0 }
+    let file = if d.nodes[a.art].tag == "img" { file_of(d.nodes[a.art]) } else { for i in descendants(d,a.art) { if d.nodes[i].tag == "img" { break file_of(d.nodes[i]) } } else { "" } }
+    for c in chosen {
+        if c == a.art || above(d,c,a.art) { return 0 }
+        for i in descendants(d,c) {
+            if d.nodes[i].tag != "img" { continue }
+            let other = file_of(d.nodes[i])
+            if !other.is_empty() && (file.ends_with(other) || other.ends_with(file)) { return 0 }
+        }
+    }
+    a.art
 }
 
 /// The appendix, notes and thanks after `best`, which score too little beside a long article.
