@@ -57,24 +57,32 @@ pub fn reader_margin(db: native.Obj) -> f64 needs { native.Apple } { std.f64.max
 
 priv fn passage_view(db: native.Obj) -> native.Obj needs { native.Apple } {
     let v = node(db,"passage")
-    if v != native.nil() { return v }
-    v = native.send(native.Apple.cls(c"UITextView"),c"textViewUsingTextLayoutManager:",native.num(1))
+    if v == native.nil() { v = page_still(); native.set(v,c"setAccessibilityElementsHidden:",native.num(1)); native.put(db,"passage",v) }
+    v
+}
+/// Words set as a page sets them, which stand still and can fade at their end.
+pub fn page_still() -> native.Obj needs { native.Apple } {
+    let v = native.send(native.Apple.cls(c"UITextView"),c"textViewUsingTextLayoutManager:",native.num(1))
     for setter in [c"setScrollEnabled:",c"setEditable:",c"setSelectable:",c"setUserInteractionEnabled:"] { native.set(v,setter,native.nil()) }
-    native.set(v,c"setAccessibilityElementsHidden:",native.num(1))
     native.set(v,c"setContentInsetAdjustmentBehavior:",native.num(2))
     native.set(v,c"setLinkTextAttributes:",native.make(c"NSDictionary"))
     native.set(v,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
     let _ = native.Apple.scalar(native.get(v,c"textContainer"),native.Apple.sel(c"setLineFragmentPadding:"),0.0)
     native.set(native.get(v,c"layer"),c"setMask:",native.make(c"CAGradientLayer"))
-    native.put(db,"passage",v)
     v
 }
 
-priv fn passage_words(words: str,attributes: native.Obj) -> native.Obj needs { native.Apple } {
+pub fn passage_words(words: str,attributes: native.Obj) -> native.Obj needs { native.Apple } {
     native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSMutableAttributedString"),c"alloc"),native.Apple.sel(c"initWithString:attributes:"),native.string(words),attributes))
 }
 /// The title and byline a page opens with, in the page's own styles.
 priv fn passage_head(db: native.Obj,item: native.Obj,type: native.Typography,column: f64,p: native.Palette) -> native.Obj needs { native.Apple } {
+    let author = native.text(node(item,"author"))
+    let who = if author.is_empty() { native.text(node(item,"source")) } else { author }
+    let time = time_left(item).replace(" ","\u{A0}")
+    page_head(db,item,type,column,p,if who.is_empty() { time } else { "$who  ·  $time" })
+}
+pub fn page_head(db: native.Obj,item: native.Obj,type: native.Typography,column: f64,p: native.Palette,byline: str) -> native.Obj needs { native.Apple } {
     let face = native.text(node(db,"reader.face"))
     let detail = reading_detail(db)
     let title = "${native.text(node(item,"title"))}\n"
@@ -83,15 +91,12 @@ priv fn passage_head(db: native.Obj,item: native.Obj,type: native.Typography,col
     let span = markup.ReaderStyleSpan { range: markup.ByteRange { start: 0,end: 0 },paragraph: .Title { has_byline: true },face: .Reading,color: .Ink,
         size_scale: headline(native.get(node(item,"title"),c"length").bits(),type,column-room),bold: true,italic: false,strike: false,code: false,link_styled: false,superscript: false,indent_depth: 0u8,link: .None }
     let head = passage_words(title,reader_style(span,type,true,face,p,detail))
-    let author = native.text(node(item,"author"))
-    let who = if author.is_empty() { native.text(node(item,"source")) } else { author }
-    let time = time_left(item).replace(" ","\u{A0}")
     span.paragraph = .Byline
     span.face = .Interface
     span.color = .Muted
     span.size_scale = 0.68
     span.bold = false
-    native.set(head,c"appendAttributedString:",passage_words(if who.is_empty() { "$time\n" } else { "$who  ·  $time\n" },reader_style(span,type,true,face,p,detail)))
+    native.set(head,c"appendAttributedString:",passage_words("$byline\n",reader_style(span,type,true,face,p,detail)))
     if book {
         let whole = native.get(head,c"length").bits()
         let first = native.string(title)
@@ -112,15 +117,20 @@ priv fn passage_source(root: native.Obj,item: native.Obj,tab: u64,w: f64,column:
     let metrics = reader_metrics(db,column)
     let model = node(db,"reader.model")
     if node(db,"reader.item") == item && model != native.nil() && node(model,"reader.text") != native.nil() && native.text(node(model,"reader.metrics")) == metrics { return model }
+    page_ahead(root,item,"passage.job$tab",column)
+}
+/// The page of this item set ahead of time and kept under `slot`, once it is there.
+pub fn page_ahead(root: native.Obj,item: native.Obj,slot: str,column: f64) -> native.Obj needs { native.Apple,Library } {
+    let db = store(root)
     let p = surfaces(root).paper
-    let key = reader_key(metrics,p)
-    let job = node(db,"passage.job$tab")
+    let key = reader_key(reader_metrics(db,column),p)
+    let job = node(db,slot)
     if job == native.nil() || node(job,"reader.entry") != item || native.text(node(job,"reader.key")) != key {
         job = reader_job(db,reader_look_for(db,column,p),item)
         native.put(job,"reader.entry",item)
         native.put(job,"reader.root",root)
         save(job,"reader.passage",1.0)
-        native.put(db,"passage.job$tab",job)
+        native.put(db,slot,job)
         Library.typeset(job,false)
     }
     if value(job,"reader.ready") == 1.0 && node(job,"reader.text") != native.nil() { job } else { native.nil() }
@@ -345,6 +355,7 @@ pub fn passage_back(root: native.Obj) needs { native.Apple,Library } {
     let db = store(root)
     save(db,"reveal",0.0)
     let item = node(db,"reader.item")
+    if browse_returns(db,item) { save(db,"reveal",1.0); return }
     if !native.phone() || value(db,"tab") > 1.0 || value(db,"pin") != 0.0 || browsing(db) || value(db,"page") != 1.0 || item == native.nil() || item != node(db,"loaded") || profile_cover(db) != native.nil() { return }
     let v = node(db,"reader")
     let before = bounds(v).y
@@ -374,4 +385,5 @@ pub fn passage_stale(db: native.Obj,id: str) needs { native.Apple } {
         let job = node(db,"passage.job$tab")
         if job != native.nil() && native.text(node(job,"reader.id")) == id { forget(db,"passage.job$tab"); passage_again(db) }
     }
+    if native.text(node(node(db,"browse.job"),"reader.id")) == id { forget(db,"browse.job") }
 }
