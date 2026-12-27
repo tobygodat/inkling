@@ -21,43 +21,52 @@ pub fn reread_article(dir:str,id:books.book.BookId) -> bool needs { IndexGuard,s
     let done=match importing.rebuild_article(old,page,names.view_of()) { .Ok(r) => r, .Err(why) => return refuse(dir,id,why) || settled }
     IndexGuard.acquire()
     defer IndexGuard.release()
-    let lib=open_library(dir) ?? return settled
-    let entry=lib.entry(id) ?? return settled
-    if (books.library.load(dir,id) ?? return settled)!=old { return settled }
-    let path="$dir/highlights/${id.value}.json"
-    let marks=books.highlights.Marks {}
-    if std.sys.Fs.exists(path) ?? return settled {
-        let bytes=std.sys.Fs.read(path) ?? return settled
-        marks=books.highlights.decode_file_bytes(bytes.view_of()) ?? return refuse(dir,id,"its highlights can’t be read") || settled
-    }
-    let position=entry.position
-    let places=books.library.load_places(dir,id)
-    places.kept=""
-    places.importer=books.library.IMPORTER
-    let unsent:Option<Vec<books.highlights.Highlight>>=.None
-    if done.text is .Some(text) {
-        let whole:Option<importing.Following>=match first { .Some(was) if was!=old => .Some(importing.Following.of(was,done.book)), _ => .None }
-        let (found,_)=match whole { .Some(w) => w.places(marks.highlights.view_of()), .None => text.places(marks.highlights.view_of()) }
-        // One that had no place in the text he has now can't lose it.
-        let traced=Tracer.of(dir,id)
-        let lost=0u64
-        for h in marks.highlights {
-            let had=for p in found { if p.from==h { break true } } else { false }
-            if had { continue }
-            if traced.find(h) is .Some(_) { lost+=1 } else { found.push(books.highlights.Placed {from:h.clone(),to:.None}) }
+    // He may read on in the old text until the new one takes its place.
+    for _ in 0u64..5 {
+        let lib=open_library(dir) ?? return settled
+        let entry=lib.entry(id) ?? return settled
+        if (books.library.load(dir,id) ?? return settled)!=old { return settled }
+        let path="$dir/highlights/${id.value}.json"
+        let marks=books.highlights.Marks {}
+        if std.sys.Fs.exists(path) ?? return settled {
+            let bytes=std.sys.Fs.read(path) ?? return settled
+            marks=books.highlights.decode_file_bytes(bytes.view_of()) ?? return refuse(dir,id,"its highlights can’t be read") || settled
         }
-        let own:Vec<books.highlights.Highlight>=[]
-        for h in books.library.load_unsent(dir,id) ?? return refuse(dir,id,"its highlights can’t be read") || settled {
-            match text.highlight(h) { .Same => own.push(h.clone()), .Moved(to) => own.push(to), .Lost => lost+=1 }
+        let position=entry.position
+        let places=books.library.load_places(dir,id)
+        places.kept=""
+        places.importer=books.library.IMPORTER
+        let unsent:Option<Vec<books.highlights.Highlight>>=.None
+        if done.text is .Some(text) {
+            let whole:Option<importing.Following>=match first { .Some(was) if was!=old => .Some(importing.Following.of(was,done.book)), _ => .None }
+            let (found,_)=match whole { .Some(w) => w.places(marks.highlights.view_of()), .None => text.places(marks.highlights.view_of()) }
+            // One that had no place in the text he has now can't lose it.
+            let traced=Tracer.of(dir,id)
+            let lost=0u64
+            for h in marks.highlights {
+                let had=for p in found { if p.from==h { break true } } else { false }
+                if had { continue }
+                if traced.find(h) is .Some(_) { lost+=1 } else { found.push(books.highlights.Placed {from:h.clone(),to:.None}) }
+            }
+            let own:Vec<books.highlights.Highlight>=[]
+            for h in books.library.load_unsent(dir,id) ?? return refuse(dir,id,"its highlights can’t be read") || settled {
+                match text.highlight(h) { .Same => own.push(h.clone()), .Moved(to) => own.push(to), .Lost => lost+=1 }
+            }
+            if lost>0 { return refuse(dir,id,"$lost of its highlights have no certain place") || settled }
+            unsent=.Some(own)
+            places.places=found
+            places.steps=match whole { .Some(w) => w.steps(), .None => text.steps() }
+            position=books.library.step(text.steps().view_of(),position,false)
         }
-        if lost>0 { return refuse(dir,id,"$lost of its highlights have no certain place") || settled }
-        unsent=.Some(own)
-        places.places=found
-        places.steps=match whole { .Some(w) => w.steps(), .None => text.steps() }
-        position=books.library.step(text.steps().view_of(),position,false)
+        IndexGuard.hold_places(id.value)
+        let tried=try lib.reread(done.book,done.images.view_of(),position,places,unsent)
+        IndexGuard.hold_places("")
+        match tried {
+            .Ok(_) => return settled || old!=done.book || !done.images.is_empty()
+            .Err(e) => if e.kind!=.WouldBlock { return settled }
+        }
     }
-    lib.reread(done.book,done.images.view_of(),position,places,unsent) ?? return settled
-    settled || old!=done.book || !done.images.is_empty()
+    settled
 }
 
 /// Cut short last time, the new text took the old one's place but not where things are in it. He may
@@ -215,6 +224,7 @@ priv fn reread_post(root:native.Obj,id:str,fetch:bool) needs { native.Apple,Even
     native.put(job,"root",root)
     native.put(job,"directory",node(db,"directory"))
     native.put(job,"id",native.string(id))
+    native.put(db,"reread.id",native.string(id))
     save(job,"fetch",if fetch { 1.0 } else { 0.0 })
     native.Apple.post(native.Apple.background(17,0),native.Apple.retain(job),Events.reread())
 }
@@ -261,7 +271,7 @@ pub fn reread_work(move job:native.Obj) {
             native.put(result,"changed",native.string(id))
             if (try open_library(dir)) is .Ok(lib) && lib.entry(books.book.BookId.new(id)) is .Some(e) {
                 save(result,"fraction",e.position.fraction.to_f64())
-                native.put(result,"file",native.string(text_stamp(dir,e.id)))
+                native.put(result,"file",native.string(books.library.text_stamp(dir,e.id)))
             }
         }
         if !id.is_empty() && value(job,"fetch")==0.0 { native.put(result,"read",native.string(id)) }
@@ -291,6 +301,8 @@ pub fn reread_done(move result:native.Obj) {
             if native.phone() && value(db,"page")==1.0 && value(db,"target")==1.0 && item!=native.nil() && native.text(node(item,"id"))==native.text(changed)
                 && node(db,"reader.model")!=native.nil() && node(result,"file")!=native.nil() && value(db,"reader.speech")==0.0 {
                 native.put(item,"reader.file",node(result,"file"))
+                // He read on while the text changed, and where that is in it isn't saved yet.
+                save(item,"reader.rereadMoved",value(db,"movedReader"))
                 save(db,"movedReader",0.0)
                 reload(db)
                 save(db,"reader.synced",0.0)
@@ -301,9 +313,16 @@ pub fn reread_done(move result:native.Obj) {
                 reread_next(root)
                 return
             }
+            if value(db,"movedReader")!=0.0 && native.text(node(item,"id"))==native.text(changed) {
+                // He read on and left before the new text came, so his last place is still the old one's.
+                save(db,"movedReader",0.0)
+                provide { IndexLock } { carry_place(db) }
+            }
             reload(db)
             if reread_open(db,native.text(changed)) { refresh(root,false) }
         }
+        // One that was held while the text was changing.
+        remember(db)
         reread_next(root)
     }
 }
