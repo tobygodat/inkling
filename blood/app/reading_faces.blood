@@ -1,0 +1,115 @@
+namespace app
+
+priv fn phone_faces() -> Vec<str> {
+    ["Source Serif 4","Literata","New York","Charter","Georgia","Iowan Old Style","Palatino",
+        "San Francisco","Avenir Next","Helvetica Neue","Gill Sans","Atkinson Hyperlegible"]
+}
+
+priv fn face_key(writing:bool) -> str {
+    if writing { "inkling.writingFace" } else { "inkling.readingFace" }
+}
+
+pub fn chosen_face(saved:str,writing:bool) -> str needs { native.Apple } {
+    if native.phone() {
+        let extra=native.text(node(native.preferences(),face_key(writing)))
+        if !extra.is_empty() && phone_faces().contains(extra) { return extra }
+    }
+    saved.clone()
+}
+
+priv fn save_face(db:native.Obj,writing:bool,face:str) -> bool needs { native.Apple,std.sys.Fs } {
+    let dir=directory(db)
+    if dir.is_empty() { return false }
+    let exists=std.sys.Fs.exists("$dir/settings.json") ?? return false
+    let old=if exists { core.files.read("$dir/settings.json") ?? return false } else { r#"{"provider":"Claude"}"# }
+    let synced=core.store.Settings.decode(old).reading.synced
+    let shared=core.appearance.faces().contains(face)
+    if shared {
+        let .Some(next)=change_setting(old,writing,"face",std.json.encode(face)) else { return false }
+        core.files.ordered(core.files.Destination { dir:dir.clone(),leaf:"settings.json",temp:"settings.tmp" },next) ?? return false
+    }
+    for draft in [true,false] {
+        if !synced && writing!=draft { continue }
+        let key=face_key(draft)
+        if shared { native.set(native.preferences(),c"removeObjectForKey:",native.string(key)) }
+        else { native.put(native.preferences(),key,native.string(face)) }
+    }
+    load_settings(db,dir)
+    true
+}
+
+pub fn appearance_action(root:native.Obj,sender:native.Obj) needs { native.Apple,Library,std.sys.Fs } {
+    let db=store(root)
+    let key=route(root)
+    let writing=key=="writing" || (key.is_empty() && !reader_pinned(db) && value(db,"tab")==2.0)
+    let face=native.text(native.Apple.associated(sender,native.Apple.sel(c"inkFace")))
+    let id=native.text(native.get(sender,c"accessibilityIdentifier"))
+    if !face.is_empty() {
+        if !save_face(db,writing,face) { issue(db,"Couldn’t save this face."); return }
+        tick_feel()
+    }
+    save(db,"appearance.page",if id=="face" || id=="reader-face" { 1.0 } else { 0.0 })
+    let scroll=if !key.is_empty() { native.Apple.associated(native.get(top(root),c"view"),native.Apple.sel(c"inkScroll")) }
+        else if reader_pinned(db) { native.get(native.get(node(db,"reader.overlay"),c"subviews"),c"firstObject") }
+        else { node(db,"reader.sheetScroll") }
+    if scroll!=native.nil() { native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:0.0 }) }
+    refresh(root,false)
+    if !key.is_empty() { redraw(root) }
+}
+
+priv fn appearance_button(f:Form,id:str,title:str) -> native.Obj needs { native.Apple } {
+    let b=native.view(.Button,native.frame(0.0,0.0,1.0,1.0))
+    native.action(b,f.root,c"act:")
+    native.set(b,c"setTag:",native.num(995))
+    native.identify(b,id,title)
+    press_events(f.root,b)
+    native.add(f.doc,b)
+    b
+}
+
+priv fn appearance_back(f:Form,y:f64,title:str) -> f64 needs { native.Apple } {
+    let pt=native.scaled_size(15.0)
+    let h=std.f64.max(44.0,pt*1.5)
+    let b=appearance_button(f,"appearance-back","Back to Appearance")
+    place(b,20.0,y,f.w-40.0,h)
+    let c=native.navigation(f.p)
+    let icon=reader_symbol("chevron.backward","Inter-Medium",pt)
+    let dx=reader_symbol_view(b,icon,0.0,0.0,h,c)+6.0
+    let _=reader_text_label(b,native.frame(dx,0.0,f.w-40.0-dx,h),title,"Inter-Medium",pt,c,1,0)
+    y+h
+}
+
+pub fn face_picker(f:Form,face:str,y0:f64) -> f64 needs { native.Apple } {
+    let faces=phone_faces()
+    let y=appearance_back(f,y0,"Fonts")
+    let width=f.w-40.0
+    let size=native.scaled_size(19.0)
+    let small=native.scaled_size(13.0)
+    for i in 0u64..faces.len() {
+        if i==0 || faces[i]=="San Francisco" {
+            if i>0 { y+=12.0 }
+            let h=std.f64.ceil(small*1.5)+6.0
+            let heading=reader_text_label(f.doc,native.frame(20.0,y,width,h),if i==0 { "Serif" } else { "Sans serif" },"Inter-SemiBold",small,f.p.muted,1,0)
+            heading_trait(heading)
+            y+=h
+        }
+        let name=faces[i].clone()
+        let selected=name==face
+        let b=appearance_button(f,"face-$i",name)
+        native.Apple.associate(b,native.Apple.sel(c"inkFace"),native.string(name),1)
+        let font=reader_face_font(name,false,false,size)
+        let label=reader_text_label(b,native.frame(0.0,0.0,width-40.0,44.0),name,"Inter-Regular",size,f.p.ink,0,0)
+        native.set(label,c"setFont:",font)
+        quiet(label)
+        let h=std.f64.max(44.0,words_height(label,width-40.0)+12.0)
+        place(label,0.0,0.0,width-40.0,h)
+        place(b,20.0,y,width,h)
+        if selected {
+            native.set(b,c"setSelected:",native.num(1))
+            let icon=reader_symbol("checkmark","Inter-SemiBold",reader_scaled_pt(15.0,22.0))
+            let _=reader_symbol_view(b,icon,width-28.0,0.0,h,native.navigation(f.p))
+        }
+        y+=h
+    }
+    y+16.0
+}
