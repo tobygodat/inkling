@@ -26,14 +26,16 @@ pub fn reread_article(dir:str,id:books.book.BookId) -> bool needs { IndexGuard,s
         marks=books.highlights.decode_file_bytes(bytes.view_of()) ?? return refuse(dir,id,"its highlights can’t be read")
     }
     let position=entry.position
-    let places:Vec<books.highlights.Placed>=[]
+    let places=books.library.Places {}
     if done.text is .Some(text) {
         let (found,lost)=text.places(marks.highlights.view_of())
         if lost>0 { return refuse(dir,id,"$lost of its highlights have no certain place") }
-        places=found
-        position=text.position(position)
+        places.places=found
+        places.steps=text.steps()
+        // Cut short later still, his place is already the new text's.
+        if current!=done.book || entry.words!=books.library.Prepared.of(done.book).words { position=books.library.step(places.steps.view_of(),position,false) }
     }
-    lib.reread(done.book,done.images.view_of(),position,books.library.Places {places}) ?? return false
+    lib.reread(done.book,done.images.view_of(),position,places) ?? return false
     current!=done.book
 }
 priv fn refuse(dir:str,id:books.book.BookId,why:str) -> bool needs { std.sys.Fs } {
@@ -45,30 +47,38 @@ priv fn refuse(dir:str,id:books.book.BookId,why:str) -> bool needs { std.sys.Fs 
 pub struct Tracer {
     dir:str
     id:books.book.BookId
-    pub places:Vec<books.highlights.Placed>
+    places:books.library.Places
+    unsent:Vec<books.highlights.Highlight>
     before:Option<books.book.Book>=.None
     text:Option<importing.Following>=.None
     looked:bool=false
 }
 pub fn Tracer.of(dir:str,id:books.book.BookId) -> Tracer needs { std.sys.Fs } {
-    Tracer {dir:dir.clone(),id:id.clone(),places:books.library.load_places(dir,id)}
+    Tracer {dir:dir.clone(),id:id.clone(),places:books.library.load_places(dir,id),unsent:books.library.load_unsent(dir,id) ?? []}
+}
+/// Where one of his highlights is in the text now, or nothing when it has no certain place there.
+pub fn Tracer.find(mut t:Tracer,h:books.highlights.Highlight) -> Option<books.highlights.Highlight> needs { std.sys.Fs } {
+    for u in t.unsent { if u==h { return .Some(h.clone()) } }
+    if t.old() is .None { return .Some(h.clone()) }
+    t.follow(h)
 }
 /// The text the article had before, when its page was read again.
 pub fn Tracer.old(mut t:Tracer) -> Option<books.book.Book> needs { std.sys.Fs } {
     if !t.looked { t.looked=true; t.before=books.library.load_before(t.dir,t.id) }
     t.before.clone()
 }
-/// For a passage the text now doesn't show, such as a highlight another device just sent. The
+/// Where a passage of the older text is now, such as a highlight another device just sent. The
 /// answer is kept for next time.
-pub fn Tracer.follow(mut t:Tracer,h:books.highlights.Highlight,book:books.book.Book) -> Option<books.highlights.Highlight> needs { std.sys.Fs } {
-    for p in t.places { if p.from==h { return .Some(p.to.clone()) } }
+pub fn Tracer.follow(mut t:Tracer,h:books.highlights.Highlight) -> Option<books.highlights.Highlight> needs { std.sys.Fs } {
+    for p in t.places.places { if p.from==h { return p.to.clone() } }
     let old=t.old() ?? return .None
-    if t.text is .None { t.text=.Some(importing.Following.of(old,book)) }
+    if t.text is .None { t.text=.Some(importing.Following.of(old,books.library.load(t.dir,t.id) ?? return .None)) }
     let text=t.text ?? return .None
-    let to=match text.highlight(h) { .Moved(to) => to, _ => h.clone() }
-    t.places.push(books.highlights.Placed {from:h.clone(),to:to.clone()})
-    books.library.save_places(t.dir,t.id,books.library.Places {places:t.places.clone()}) ?? {}
-    .Some(to)
+    let to:Option<books.highlights.Highlight>=match text.highlight(h) { .Moved(to) => .Some(to), .Same => .Some(h.clone()), .Lost => .None }
+    t.places.places.push(books.highlights.Placed {from:h.clone(),to:to.clone()})
+    // Until the article is read again in full, there is nothing to add to.
+    if !t.places.steps.is_empty() { books.library.save_places(t.dir,t.id,t.places) ?? {} }
+    to
 }
 
 /// Asks for a pass over the articles that are left, once the app has settled.
@@ -208,13 +218,19 @@ test "an older article gets its code back once, and his highlights and place go 
         let doc=reader_render_plain(book)
         let idx=markup.Utf16Index.build(doc.text)
         let places=books.library.load_places("shelf",old.id)
+        let traced=Tracer.of("shelf",old.id)
         for h in open_library("shelf")?.highlights(old.id) {
-            let .Some(r)=reader_mark(doc,idx,books.highlights.placed(places.view_of(),h),.None) else { assert false; return }
+            let .Some(now)=traced.find(h) else { assert false; return }
+            let .Some(r)=reader_mark(doc,idx,now,.None) else { assert false; return }
             let shown=doc.text[idx.to_utf8(doc.text,r.location)..idx.to_utf8(doc.text,r.location+r.length)].clone()
             assert if h==across { shown.starts_with("keep the result.") && shown.ends_with("return hour") } else { shown==h.words }
         }
         let .Some(after)=open_library("shelf")?.entry(old.id) else { assert false; return }
         assert after.position_at==before.position_at && std.f32.abs(after.position.fraction-0.75f32)<0.01f32
+        // Other devices are sent the same line of the text they have.
+        let .Some(sent)=books.library.place_between("shelf",old.id,after.position,true) else { assert false; return }
+        assert std.f32.abs(sent.fraction-0.75f32)<0.0005f32
+        assert books.library.sent_path("shelf",old.id)=="shelf/before/${old.id.value}.json"
         assert open_library("shelf")?.to_reread().is_empty()
         // Cut short before its places were written, it is read from the old text again.
         std.sys.Fs.remove("shelf/places/${old.id.value}.json")?
@@ -255,11 +271,81 @@ test "a highlight another device made in the older text is found when it arrives
     provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter } {
         let old=old_tide("shelf")?
         assert reread_article("shelf",old.id)
-        let book=books.library.load("shelf",old.id)?
         let late=mark_of(old,"def tide(hour): return hour \u{2A} 2\nAfter the code")
         let traced=Tracer.of("shelf",old.id)
-        let .Some(to)=traced.follow(late,book) else { assert false; return }
+        let .Some(to)=traced.follow(late) else { assert false; return }
         assert to!=late && to.words.contains("After the code") && to.words.contains("def tide")
-        assert books.library.load_places("shelf",old.id)==[books.highlights.Placed {from:late,to}]
+        assert books.library.load_places("shelf",old.id).places==[books.highlights.Placed {from:late,to:.Some(to)}]
+        assert !books.library.load_places("shelf",old.id).steps.is_empty()
+    }
+}
+
+priv fn place_of(doc:markup.RenderedDoc,idx:markup.Utf16Index,words:str) -> markup.Utf16Range {
+    let at=doc.text.find(words) ?? return markup.Utf16Range.new(0,0)
+    idx.range_to_utf16(doc.text,markup.ByteRange {start:at,end:at+words.len()})
+}
+
+test "what he highlights in a better text is sent as the older one has it, or stays here" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter } {
+        let old=old_tide("shelf")?
+        assert reread_article("shelf",old.id)
+        let id=old.id.clone()
+        let book=books.library.load("shelf",id)?
+        let doc=reader_render("shelf",book,0,true)?
+        let idx=markup.Utf16Index.build(doc.text)
+        let sent=mark_of(old,"the birds came back")
+        let birds=place_of(doc,idx,"the birds came back")
+        let lines=place_of(doc,idx,"def tide(hour):\n    return hour * 2")
+        let .Some((_,_,_,one))=reader_edit_book_mark("shelf",id,doc.text,0,true,birds,.None,7) else { assert false; return }
+        assert one==[sent.clone()] && open_library("shelf")?.highlights(id)==[sent.clone()]
+        // The line breaks are new, but the same characters stand together in both.
+        let .Some((_,_,_,two))=reader_edit_book_mark("shelf",id,doc.text,0,true,lines,.None,7) else { assert false; return }
+        assert two.len()==2 && books.library.load_unsent("shelf",id)==.Some([])
+        let code=two[0].clone()
+        assert old.chapters[0].text[code.start..code.end].contains("def tide(hour): return hour")
+        let traced=Tracer.of("shelf",id)
+        assert traced.find(code) is .Some(now) && reader_mark(doc,idx,now,.None)==.Some(lines)
+        let .Some((_,_,_,back))=reader_edit_book_mark("shelf",id,doc.text,0,true,lines,.Some(code),7) else { assert false; return }
+        assert back==[sent.clone()]
+        assert open_library("shelf")?.highlights(id)==[sent.clone()]
+    }
+}
+
+test "a highlight of words only the better text has never leaves the device" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter } {
+        let old=old_tide("shelf")?
+        // The older importer lost the code's second line.
+        let short=old.chapters[0].text.replace("def tide(hour): return hour \\* 2","def tide(hour):")
+        assert short!=old.chapters[0].text
+        old.chapters[0].text=short
+        std.sys.write_text(books.library.book_path("shelf",old.id),old.to_json_str())?
+        let id=old.id.clone()
+        open_library("shelf")?.edit_highlights(id,[mark_of(old,"the birds came back")],[])?
+        assert reread_article("shelf",id)
+        let path="shelf/highlights/${id.value}.json"
+        let was=std.sys.Fs.read_text(path)?
+        let book=books.library.load("shelf",id)?
+        let doc=reader_render("shelf",book,0,true)?
+        let idx=markup.Utf16Index.build(doc.text)
+        let at=doc.text.find("return hour * 2")?
+        let r=idx.range_to_utf16(doc.text,markup.ByteRange {start:at,end:at+15})
+        let .Some((_,_,_,all))=reader_edit_book_mark("shelf",id,doc.text,0,true,r,.None,9) else { assert false; return }
+        assert all.len()==2 && all[0].words=="return hour * 2"
+        assert std.sys.Fs.read_text(path)?==was
+        let traced=Tracer.of("shelf",id)
+        assert traced.find(all[0]) is .Some(now) && reader_mark(doc,idx,now,.None)==.Some(r)
+        // Another over it takes its place, and still nothing is sent.
+        let .Some((_,_,_,next))=reader_edit_book_mark("shelf",id,doc.text,0,true,markup.Utf16Range.new(r.location,11),.None,10) else { assert false; return }
+        assert next.len()==2 && next[0].words=="return hour" && std.sys.Fs.read_text(path)?==was
+        let lib=open_library("shelf")?
+        let gone=lib.remove(id)?
+        lib.restore(gone)?
+        assert open_library("shelf")?.shown_highlights(id)==next
+        let .Some((_,_,_,left))=reader_edit_book_mark("shelf",id,doc.text,0,true,markup.Utf16Range.new(r.location,11),.Some(next[0].clone()),11) else { assert false; return }
+        assert left.len()==1 && std.sys.Fs.read_text(path)?==was
+        // A file that can't be read is never written over.
+        std.sys.write_text("shelf/unsent/${id.value}.json","{not json")?
+        assert reader_edit_book_mark("shelf",id,doc.text,0,true,r,.None,12) is .None
+        assert std.sys.Fs.read_text("shelf/unsent/${id.value}.json")?=="{not json"
     }
 }
