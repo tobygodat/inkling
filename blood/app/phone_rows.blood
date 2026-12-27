@@ -1,0 +1,127 @@
+namespace app
+
+/// One row of any list on the iPhone: Inbox, Library, Writing, Archive and a source's items.
+/// `parts` holds its views, so a list can keep many of them under different slots.
+pub fn row_mount(parts: native.Obj,cell: native.Obj,slot: str) needs { native.Apple } {
+    for key in ["name","settings.excerpt","meta","fraction"] { quiet(label(parts,cell,"$key$slot","")) }
+    let _ = box(parts,cell,"settings.plate$slot")
+    let _ = image(parts,cell,"thumb$slot","book",true)
+    let _ = image(parts,cell,"row.icon$slot","book",true)
+    native.set(node(parts,"thumb$slot"),c"setImage:",native.nil())
+    native.set(node(parts,"row.icon$slot"),c"setImage:",native.nil())
+}
+
+pub fn row_hide(parts: native.Obj,slot: str) needs { native.Apple } {
+    for key in ["name","settings.excerpt","meta","fraction","settings.plate","thumb","row.icon"] { hidden(node(parts,"$key$slot"),true) }
+}
+
+/// A picture is read once for each item a row shows.
+priv fn row_picture(parts: native.Obj,view: native.Obj,key: str,path: native.Obj,side: f64) -> bool needs { native.Apple } {
+    if path == native.nil() {
+        native.set(view,c"setImage:",native.nil())
+        forget(parts,key)
+    } else if node(parts,key) != path {
+        let size = side
+        native.set(view,c"setImage:",native.thumbnail(native.text(path),side,mut size))
+        native.put(parts,key,path)
+    }
+    native.get(view,c"image") != native.nil()
+}
+
+/// Draws the row and gives back what it says, for VoiceOver.
+pub fn row_draw(parts: native.Obj,slot: str,item: native.Obj,r: RowPlan,size: f64,p: native.Palette,roomy: bool,draft: bool,busy: bool) -> str needs { native.Apple } {
+    let large = size > 25.0
+    let title = node(parts,"name$slot")
+    let excerpt = node(parts,"settings.excerpt$slot")
+    let meta = node(parts,"meta$slot")
+    let day = node(parts,"fraction$slot")
+    let name = native.text(node(item,"title"))
+    let small = native.scaled_size(13.0)
+    let y = r.top()
+    hidden(title,false)
+    text(title,node(item,"title"))
+    style(title,"SourceSerif4-Semibold",native.scaled_size(19.0),if name == "Untitled" { p.muted } else { p.ink })
+    native.set(title,c"setNumberOfLines:",native.num(if large { 0 } else if draft { 1 } else if roomy { 3 } else { 2 }))
+    let words = r.w
+    hidden(day,!draft)
+    if draft {
+        text(day,node(item,"writer.day"))
+        style(day,"Inter-Regular",small,p.muted)
+        let _ = native.get(day,c"sizeToFit")
+        let w = std.f64.ceil(bounds(day).w)
+        if large { place(day,ROW_SIDE,y+r.words()-r.small,r.w,r.small) }
+        else { words -= w+12.0; place(day,ROW_SIDE+r.w-w,y,w,r.title) }
+    }
+    place(title,ROW_SIDE,y,words,r.title)
+    y += r.title+TITLE_GAP
+    hidden(excerpt,r.excerpt == 0.0)
+    if r.excerpt > 0.0 {
+        text(excerpt,node(item,"excerpt"))
+        style(excerpt,EXCERPT_FACE,native.scaled_size(EXCERPT_SIZE),p.muted)
+        native.set(excerpt,c"setNumberOfLines:",native.num(if roomy { 2 } else { 1 }))
+        place(excerpt,ROW_SIDE,y,r.w,r.excerpt)
+        y += r.excerpt+TITLE_GAP
+    }
+    hidden(meta,draft)
+    let icon = node(parts,"row.icon$slot")
+    let marked = !draft && !large && value(item,"settings.article") == 1.0 && row_picture(parts,icon,"row.iconAsset$slot",node(item,"picture"),14.0)
+    hidden(icon,!marked)
+    if !draft {
+        let x = if marked { ICON_ROOM } else { 0.0 }
+        if marked {
+            native.set(icon,c"setContentMode:",native.num(2))
+            let _ = native.Apple.scalar(native.get(icon,c"layer"),native.Apple.sel(c"setCornerRadius:"),3.5)
+            place(icon,ROW_SIDE,y+(r.small-14.0)/2.0,14.0,14.0)
+        }
+        style(meta,"Inter-Regular",small,p.muted)
+        native.set(meta,c"setAttributedText:",row_meta(item,large,small,p))
+        native.set(meta,c"setNumberOfLines:",native.num(if large { 0 } else { 1 }))
+        native.set(meta,c"setLineBreakMode:",native.num(if large { 0 } else { 4 }))
+        place(meta,ROW_SIDE+x,y,r.w-x,r.small)
+    }
+    let plate = node(parts,"settings.plate$slot")
+    let thumb = node(parts,"thumb$slot")
+    let shown = r.art_w > 0.0 && row_picture(parts,thumb,"asset$slot",row_art(item),ART_W)
+    hidden(plate,r.art_w == 0.0)
+    hidden(thumb,!shown || busy)
+    if r.art_w > 0.0 {
+        let corner = if value(item,"settings.article") == 1.0 { native.CORNER_PICTURE } else { native.CORNER_COVER }
+        let left = ROW_SIDE+r.w+16.0
+        for v in [plate,thumb] { place(v,left,(r.h-r.art_h)/2.0,r.art_w,r.art_h) }
+        native.fill(plate,p.segment,corner)
+        outline(thumb,p.hairline,0.5)
+        native.set(thumb,c"setContentMode:",native.num(2))
+        let _ = native.Apple.scalar(native.get(thumb,c"layer"),native.Apple.sel(c"setCornerRadius:"),corner)
+    }
+    picture_busy(plate,busy && r.art_w > 0.0,p)
+    let spoken: Vec<str> = [if name.is_empty() { "Untitled" } else { name }]
+    if draft { spoken.push(native.text(node(item,"writer.day"))) }
+    if r.excerpt > 0.0 { spoken.push(native.text(node(item,"excerpt"))) }
+    if !draft {
+        let progress = value(item,"progress")
+        let (source,_) = row_said(item)
+        spoken.push(source)
+        spoken.push(time_left(item))
+        if busy { spoken.push("Restoring images and notes") }
+        if progress >= 0.98 { spoken.push("Finished") } else if progress > 0.005 { spoken.push("${(progress*100.0+0.5).to_u64()} percent read") }
+    }
+    spoken_words(spoken)
+}
+
+/// Muted, with the part that is yours in the accent.
+priv fn row_meta(item: native.Obj,large: bool,size: f64,p: native.Palette) -> native.Obj needs { native.Apple } {
+    let (source,time) = row_said(item)
+    let words = row_words(item,large)
+    let result = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSMutableAttributedString"),c"alloc"),c"initWithString:",words))
+    let all = native.get(words,c"length").bits()
+    reader_attribute(result,"NSFont",measured_font("Inter-Regular",size),markup.Utf16Range { location: 0,length: all })
+    reader_attribute(result,"NSColor",native.color(p.muted),markup.Utf16Range { location: 0,length: all })
+    let progress = value(item,"progress")
+    let mine = if progress >= 0.98 { 8u64 } else if progress > 0.005 { native.get(native.string(time),c"length").bits() } else { 0 }
+    if mine > 0 {
+        let span = markup.Utf16Range { location: all-mine,length: mine }
+        reader_attribute(result,"NSColor",native.color(native.progress(p)),span)
+        reader_attribute(result,"NSFont",measured_font("Inter-Medium",size),span)
+    }
+    result
+}
