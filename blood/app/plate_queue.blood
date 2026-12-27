@@ -1,0 +1,263 @@
+namespace app
+
+@derive(std.Json)
+pub struct PlateHints {
+    inline:Vec<u64>=[]
+    linked:Vec<str>=[]
+    images:Vec<str>=[]
+}
+
+pub layer PlateArticle(hints:std.sync.Shared<std.sync.Mutex<PlateHints>>): books.import.ArticleParser needs { host.Hash,std.sys.Random,books.import.ImageFetcher } {
+    fn parse(url:str,page:str,images:bool) -> books.import.Parsed fails { books.import.ImportError } {
+        let rejected=importing.DiagramFallbacks {}
+        let parsed=importing.parse_article_with_fallbacks(url,page,images,mut rejected)?
+        std.sync.Shared.with_mutex(hints) { mut selection =>
+            selection.inline=rejected.inline.clone()
+            for i in 0u64..rejected.linked.len() {
+                if rejected.bytes[i].is_empty() || rejected.linked[i].len()>4096 { continue }
+                selection.linked.push(rejected.linked[i].clone())
+                selection.images.push(std.enc.base64_str(rejected.bytes[i],.Standard))
+            }
+        }
+        parsed
+    }
+    fn head_images(page:str,url:str) -> books.import.HeadImages { importing.head_images(page,url) }
+}
+
+pub fn queue_plates(dir:str,url:str,hints:PlateHints,plots:bool) needs { std.sys.Fs,host.Hash } {
+    let diagrams=!hints.inline.is_empty() || !hints.linked.is_empty()
+    if !plots && !diagrams { return }
+    let id=books.import.article_id(url)
+    let folder="$dir/plates/${id.value}"
+    std.sys.Fs.make_dir_all(folder) ?? return
+    if diagrams { books.library.write_atomic("$folder/diagrams",std.bytes.of_str(std.json.encode(hints)).view_of()) ?? return }
+    books.library.write_atomic("$folder/pending",std.bytes.of_str(url).view_of()) ?? return
+}
+
+pub extern service PlateEvents {
+    @c_symbol("ink_plate_scan") fn scan() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_plate_begin") fn begin() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_plate_rules") fn rules() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_plate_step") fn step() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_plate_loaded") fn loaded() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_plate_died") fn died() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_plate_found") fn found() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_plate_snapshot") fn snapshot() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_plate_write") fn write() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_plate_written") fn written() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_plate_pdf") fn pdf() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
+}
+
+pub fn plate_register() needs { native.Apple,PlateKit,PlateEvents } {
+        let cls=native.subclass(c"NSObject",c"InkPlateRun")
+        if cls!=native.nil() {
+            if !native.Apple.conform(cls,native.Apple.proto(c"WKNavigationDelegate"))
+                || !native.Apple.conform(cls,native.Apple.proto(c"WKURLSchemeHandler"))
+                || !native.method(cls,c"webView:decidePolicyForNavigationAction:decisionHandler:",PlateKit.navigation(),c"v@:@@@?")
+                || !native.method(cls,c"webView:startURLSchemeTask:",PlateKit.resource(),c"v@:@@")
+                || !native.method(cls,c"webView:stopURLSchemeTask:",PlateKit.resource(),c"v@:@@")
+                || !native.method(cls,c"webView:didFinishNavigation:",PlateEvents.loaded(),c"v@:@@")
+                || !native.method(cls,c"webViewWebContentProcessDidTerminate:",PlateEvents.died(),c"v@:@")
+                || !native.method(cls,c"step:",PlateEvents.step(),c"v@:@") { return }
+            native.Apple.register(cls)
+        }
+}
+
+pub fn plate_active(root:native.Obj,active:bool) needs { native.Apple,PlateEvents,std.sys.Fs,std.sys.Clock } {
+    let db=store(root)
+    let run=node(db,"plate.run")
+    if !active {
+        if run!=native.nil() { plate_close(run,.Left) }
+        return
+    }
+    if value(db,"reader.paused")!=0.0 || directory(db).is_empty() || native.Apple.cls(c"InkPlateRun")==native.nil() { return }
+    if run!=native.nil() { save(db,"plate.again",1.0); return }
+    let next=native.make(c"InkPlateRun")
+    let job=native.make(c"NSMutableDictionary")
+    native.Apple.associate(next,native.Apple.sel(c"inkStore"),job,1)
+    native.put(job,"root",root)
+    native.Apple.associate(next,native.Apple.sel(c"plateDirectory"),node(db,"directory"),1)
+    native.put(db,"plate.run",next)
+    native.Apple.post(native.Apple.background(17,0),native.Apple.retain(next),PlateEvents.scan())
+}
+
+priv fn plate_prepare(dir:str,job:native.Obj) needs { std.sys.Fs,std.sys.Clock,std.sys.Random,host.Hash,native.Apple } {
+    let folders=std.sys.Fs.list("$dir/plates") ?? return
+    let manager=native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager")
+    for f in folders {
+        if f.kind!=.Dir || f.name.len()!=64 || !reader_valid_id(f.name) { continue }
+        let path="$dir/plates/${f.name}"
+        let url=std.sys.Fs.read_text("$path/pending") ?? continue
+        let id=books.import.article_id(url)
+        let origin=plate_host(url) ?? continue
+        if id.value!=f.name || !(std.sys.Fs.exists(books.library.book_path(dir,id)) ?? false) { continue }
+        let stills=0u64
+        let held=std.sys.Fs.list(path) ?? continue
+        for file in held { if file.name.ends_with(".json") { stills+=1 } }
+        match plate_start(path,stills,plate_now()) {
+            .Go => {}
+            .Later => continue
+            .Never => { plate_forget(path); continue }
+        }
+        let original=books.library.original_path(dir,id,.Article)
+        let attributes=native.msg_two(manager,native.Apple.sel(c"attributesOfItemAtPath:error:"),native.string(original),native.nil())
+        if value(attributes,"NSFileSize")>4194304.0 { continue }
+        let page=std.sys.Fs.read_text(original) ?? continue
+        let plots=importing.needs_plots(page)
+        let hints=std.sys.Fs.read_text("$path/diagrams") ?? ""
+        let posters=importing.missing_posters(page,url)
+        if !plots && hints.is_empty() {
+            if posters.is_empty() {
+                plate_forget(path)
+                continue
+            }
+            page="<meta name=viewport content='width=device-width'>"
+            for (src,anchor) in posters {
+                let text=anchor.replace("&","&amp;").replace("<","&lt;")
+                let poster=src.replace("&","&amp;").replace("\"","&quot;")
+                page.push("<p>$text</p><img data-ink-plot src=\"$poster\">")
+            }
+        }
+        let script=std.sys.Fs.read_text("${native.text(native.get(native.bundle(),c"resourcePath"))}/plates.js") ?? return
+        let address="plate://${url[8..]}"
+        let local=page.replace("https://$origin/","plate://$origin/").replace("https://ourworldindata.org/grapher/","plate://ourworldindata.org/grapher/")
+        save(job,"posters",if !plots && hints.is_empty() { 1.0 } else { 0.0 })
+        if !plots && !hints.is_empty() { save(job,"static",1.0) }
+        if !hints.is_empty() {
+            let parsed=std.json.decode<PlateHints>(hints) ?? continue
+            script="globalThis.inkDiagrams=${std.json.encode(parsed)};\n$script"
+        }
+        native.put(job,"id",native.string(f.name))
+        native.put(job,"path",native.string(path))
+        let kept=native.make(c"NSMutableSet")
+        let files=std.sys.Fs.list(path) ?? continue
+        let saved=0u64
+        let redo=plate_tries(path).redo
+        save(job,"redo",if redo { 1.0 } else { 0.0 })
+        for file in files {
+            if redo { break }
+            if !file.name.ends_with(".jpg") { continue }
+            let index=file.name[..file.name.len()-4].clone()
+            if !(std.sys.Fs.exists("$path/$index.json") ?? false) { continue }
+            let attributes=native.msg_two(native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager"),native.Apple.sel(c"attributesOfItemAtPath:error:"),native.string("$path/${file.name}"),native.nil())
+            saved+=value(attributes,"NSFileSize").to_u64()
+            native.set(kept,c"addObject:",native.string(index))
+        }
+        native.put(job,"kept",kept)
+        save(job,"saved",saved.to_f64())
+        lock_index()
+        defer unlock_index()
+        if !(std.sys.Fs.exists("$path/pending") ?? false) { continue }
+        std.sys.Fs.make_dir_all("$path/resources") ?? continue
+        native.put(job,"address",native.string(address))
+        native.put(job,"origin",native.string(origin))
+        native.put(job,"html",native.data(std.bytes.of_str(local).view_of()))
+        native.put(job,"script",native.string(script))
+        return
+    }
+}
+
+@c_fn("ink_plate_scan")
+pub fn plate_scan(move run:native.Obj) {
+    provide { Services,native.Apple } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(run)
+        let job=native.make(c"NSMutableDictionary")
+        native.put(job,"run",run)
+        let dir=native.text(native.Apple.associated(run,native.Apple.sel(c"plateDirectory")))
+        plate_prepare("$dir/library",job)
+        if native.snapshots() && node(job,"id")!=native.nil() {
+            let id=native.text(node(job,"id"))
+            let fixtures=native.send(native.Apple.cls(c"NSDictionary"),c"dictionaryWithContentsOfFile:",native.string("$dir/plate-fixtures/$id.plist"))
+            if fixtures!=native.nil() { native.put(job,"fixtures",fixtures) }
+        }
+        native.post(job,PlateEvents.begin())
+    }
+}
+
+@c_fn("ink_plate_begin")
+pub fn plate_begin(move job:native.Obj) {
+    provide { native.Apple,PlateEvents,std.sys.Host } {
+        defer native.Apple.release(job)
+        let run=node(job,"run")
+        let db=store(run)
+        if value(db,"closed")!=0.0 {
+            // Closed before it began, so the start counted for it is given back.
+            if node(job,"path")!=native.nil() {
+                let _=plate_end(native.text(node(job,"path")),.Left,false,false,plate_now())
+            }
+            return
+        }
+        if node(job,"html")==native.nil() { plate_close(run,.Left); return }
+        reader_drop(job,"run")
+        native.set(db,c"addEntriesFromDictionary:",job)
+        save(db,"until",native.Apple.media_time()+30.0)
+        save(db,"remaining",25165824.0)
+        save(db,"offline",if isolated() { 1.0 } else { 0.0 })
+        native.put(db,"tasks",native.make(c"NSMutableSet"))
+        native.put(db,"assets",native.make(c"NSMutableDictionary"))
+        native.put(db,"pending",native.make(c"NSMutableDictionary"))
+        native.put(db,"waiting",native.make(c"NSMutableArray"))
+        let rules=r#"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}},{"trigger":{"url-filter":"^plate:"},"action":{"type":"ignore-previous-rules"}},{"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}}]"#
+        let list=native.get(native.Apple.cls(c"WKContentRuleListStore"),c"defaultStore")
+        let block=native.Apple.auto(native.Apple.pair_block(native.Apple.retain(run),PlateEvents.rules()))
+        let _=native.msg_three(list,native.Apple.sel(c"compileContentRuleListForIdentifier:encodedContentRuleList:completionHandler:"),native.string("InkPlates"),native.string(rules),block)
+        plate_later(run,"timeout",30.0)
+    }
+}
+
+pub fn plate_later(run:native.Obj,step:str,delay:f64) needs { native.Apple } {
+    native.Apple.later(run,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"step:"),native.string(step),delay)
+}
+
+pub fn plate_now() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns/1_000_000_000,0).to_u64() }
+
+priv fn plate_forget(path:str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree("$path/resources") ?? {}
+    for file in ["pending","diagrams","attempts"] { std.sys.Fs.remove("$path/$file") ?? continue }
+}
+
+pub fn plate_close(run:native.Obj,end:PlateEnd) needs { native.Apple,PlateEvents,std.sys.Fs,std.sys.Clock } {
+    let _=native.Apple.retain(run)
+    defer native.Apple.release(run)
+    let db=store(run)
+    if value(db,"closed")!=0.0 { return }
+    save(db,"closed",1.0)
+    native.set(native.Apple.cls(c"NSObject"),c"cancelPreviousPerformRequestsWithTarget:",run)
+    let web=node(db,"web")
+    native.set(web,c"setNavigationDelegate:",native.nil())
+    let _=native.get(web,c"stopLoading")
+    let _=native.get(web,c"removeFromSuperview")
+    reader_drop(db,"web")
+    reader_drop(db,"tasks")
+    reader_drop(db,"pending")
+    reader_drop(db,"waiting")
+    reader_drop(db,"assets")
+    let root=node(db,"root")
+    defer reader_drop(db,"root")
+    let state=store(root)
+    reader_drop(state,"plate.run")
+    let path=native.text(node(db,"path"))
+    if path.is_empty() {
+        if value(state,"plate.again")!=0.0 {
+            reader_drop(state,"plate.again")
+            plate_active(root,true)
+        }
+        return
+    }
+    let manager=native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager")
+    let finished=plate_end(path,end,value(db,"missed")!=0.0,value(db,"answered")!=0.0,plate_now())
+    if finished {
+        for file in ["pending","resources","diagrams","attempts"] {
+            let _=native.msg_two(manager,native.Apple.sel(c"removeItemAtPath:error:"),native.string("$path/$file"),native.nil())
+        }
+    }
+    if end==.Left { return }
+    if end!=.More && value(db,"saved")!=0.0 {
+        native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerPlates:"),node(db,"id"),0.0)
+    }
+    if finished && native.send(manager,c"fileExistsAtPath:",native.string("$path/pending")).bits()!=0 { return }
+    reader_drop(state,"plate.again")
+    plate_active(root,true)
+}

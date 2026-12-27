@@ -1,0 +1,68 @@
+namespace app
+
+priv layer PlateWriter: IndexGuard {
+    fn acquire() {}
+    fn release() {}
+    fn keeps_plates() -> bool { true }
+}
+
+priv layer ChartPage: Pages {
+    fn load(link:sources.SharedArticle,preview:bool) -> ArticlePage fails { PageError } {
+        ArticlePage { link:link.clone(),html:"<article><h1>A tide chart</h1><p>Between the last two headlands lies a long, quiet stretch of beach. We spent the morning following the tide and watching the small boats on the horizon as the sea mist cleared.</p><canvas></canvas><p>The water rose steadily until sunset.</p></article>" }
+    }
+}
+
+priv layer LinkedDiagram: books.import.ImageFetcher {
+    fn fetch(url:str) -> Option<Vec<u8>> {
+        if url!="https://coast.example/map.svg" { return .None }
+        .Some(std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg' width='480' height='220'><foreignObject width='240' height='160'>Harbor</foreignObject></svg>"))
+    }
+}
+
+test "only rejected diagrams carry image hints into the phone queue" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,PlateWriter,LinkedDiagram,importing.Article } {
+        let lead="<article><h1>The sea</h1><p>Between the headlands lies a long and quiet stretch of beach. Here is a map of the shore and the sea at high tide, which we drew after many hours of observation.</p>"
+        let valid="<svg width='450' height='200'><rect width='200' height='200' fill='blue'/></svg>"
+        let good=sources.SharedArticle { url:"https://coast.example/good" }
+        let .Some(one)=store_page("library",good,"$lead$valid</article>") else { assert false; return }
+        assert !std.sys.Fs.exists("library/plates/${one.id}/pending")?
+        let bad=sources.SharedArticle { url:"https://coast.example/bad" }
+        let inline="<svg width='450' height='200'><foreignObject width='100' height='100'>A label</foreignObject></svg>"
+        let .Some(two)=store_page("library",bad,"$lead$valid$inline<img src='/map.svg'/></article>") else { assert false; return }
+        let dir="library/plates/${two.id}"
+        let hints=std.json.decode<PlateHints>(std.sys.Fs.read_text("$dir/diagrams")?)?
+        assert hints.inline==[1u64] && hints.linked==["https://coast.example/map.svg"]
+        assert hints.images.len()==1 && hints.images[0].starts_with("PHN2Zy")
+        assert std.sys.Fs.read_text("$dir/pending")?==bad.url
+    }
+}
+
+test "Share indexes prose before capture; repeat saves, deletion and undo respect local plates" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,PlateWriter,ChartPage,books.import.NoImages,importing.Article,sources.NeverCancelled } {
+        let downloads=std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move downloads)
+        provide { QueueEvents(downloads) } {
+            let queue=sources.SharedArticleQueue.new("group/PendingArticles")
+            let link=sources.SharedArticle { url:"https://coast.example/tides" }
+            queue.enqueue(link)?
+            assert receive_pending("data",queue)?.received && queue.pending()?.is_empty()
+            let dir="data/library"
+            let id=books.import.article_id(link.url)
+            let path="$dir/plates/${id.value}"
+            let lib=open_library(dir)?
+            let text=lib.load(id)?.chapters[0].text
+            assert text.contains("headlands") && std.sys.Fs.read_text("$path/pending")?==link.url
+            std.sys.write_text("$path/1.jpg","image")?
+            std.sys.Fs.remove("$path/pending")?
+            queue.enqueue(link)?
+            assert receive_pending("data",queue)?.received && !std.sys.Fs.exists("$path/pending")?
+            let removed=lib.remove(id)?
+            assert !std.sys.Fs.exists(path)?
+            lib.restore(removed)?
+            assert lib.load(id)?.chapters[0].text==text && std.sys.Fs.read_text("$path/1.jpg")?=="image"
+            let gone=lib.remove(id)?
+            lib.forget(gone)
+            assert !std.sys.Fs.exists(path)?
+        }
+    }
+}
