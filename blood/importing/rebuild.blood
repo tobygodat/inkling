@@ -315,6 +315,28 @@ pub fn Following.dropped(f:Following) -> u64 {
     n
 }
 
+/// How many of the old words are nowhere in the new text. A footnote's words have only moved.
+fn Following.missing(f:Following) -> u64 {
+    let hit:Vec<bool>=[]
+    for _ in f.to { hit.push(false) }
+    for at in f.map { if at!=NOWHERE { hit[at]=true } }
+    let fresh:Map<u64,u64>=Map.new()
+    for j in 0..f.to.len() {
+        if hit[j] { continue }
+        let word=f.to[j].key
+        let n=fresh.lookup(word) ?? 0u64
+        fresh.insert(word,n+1)
+    }
+    let gone=0u64
+    for i in 0..f.map.len() {
+        if f.map[i]!=NOWHERE { continue }
+        let word=f.from[i].key
+        let n=fresh.lookup(word) ?? 0u64
+        if n==0 { gone+=1 } else { fresh.insert(word,n-1) }
+    }
+    gone
+}
+
 pub struct Rebuilt {
     pub book: books.book.Book
     pub images: Vec<books.epub.ImageData>
@@ -447,7 +469,7 @@ priv fn rebuild_as(book:books.book.Book,page:str,names:[str],importer:u64) -> Re
     if after.chapters[0].text==book.chapters[0].text { return .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.None}) }
     let text=Following.of(book,after)
     if notes(after.chapters[0].text)<notes(book.chapters[0].text) { return .Err("it would lose a note") }
-    let dropped=text.dropped()
+    let dropped=text.missing()
     dropped-=std.num.min(dropped,permalinks(book.chapters[0].text))
     if dropped*100>text.from.len() { return .Err("$dropped of ${text.from.len()} words would go") }
     .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.Some(text)})
@@ -647,5 +669,29 @@ test "pictures he has keep their files when this importer finds more beside them
         let .Ok(done)=rebuild_article(old.book,page,["1.png"]) else { assert false; return }
         let now=done.book.chapters[0].text
         assert now.contains("$folder/1.png") && now.contains("The second drawing") && !now.contains("b.png")
+    }
+}
+
+test "a figure's table and code stand apart from its caption" {
+    provide { std.sys.Random.Fixed,host.PureHash } {
+        let page=shore("<figure><table><tr><th>Quay</th><th>Depth</th></tr><tr><td>North</td><td>4 m</td></tr></table><figcaption><span>Table 1: </span>Depths at low water.</figcaption></figure><figure><figcaption>Listing 1.</figcaption><pre><code>measure --quay north</code></pre></figure>")
+        let old=provide { books.import.NoImages } { parse_stored(SHORE,page,false,1u64,|_u:str| -> Option<str> { .None },mut DiagramFallbacks {},3)? }
+        let .Ok(done)=rebuild_article(old.book,page,[]) else { assert false; return }
+        let now=done.book.chapters[0].text
+        assert now.contains("4 m\n\n*Table 1: Depths at low water.*\n") && now.contains("Listing 1.\n\n```\nmeasure --quay north\n```")
+        assert done.site_edited(old.book,page,[]) is .None
+    }
+}
+
+test "a paper with many footnotes is read again, and they move out of its sentences" {
+    provide { std.sys.Random.Fixed,host.PureHash } {
+        let body=""
+        for i in 1u64..3 { body.push("<p>The keeper of wall $i kept a log<span class='ltx_note ltx_role_footnote'><sup class=ltx_note_mark>$i</sup><span class=ltx_note_content><sup class=ltx_note_mark>$i</sup> <span class='ltx_tag ltx_tag_note'>$i</span> It was found in an attic beside the harbor, with a letter that asked whoever found it to go on writing down the height of the water.</span></span>, and it is still read.</p>") }
+        let old=provide { books.import.NoImages } { parse_stored(SHORE,shore(body),false,1u64,|_u:str| -> Option<str> { .None },mut DiagramFallbacks {},3)? }
+        assert old.book.chapters[0].text.contains("log11 1 It was found")
+        let .Ok(done)=rebuild_article(old.book,shore(body),[]) else { assert false; return }
+        let now=done.book.chapters[0].text
+        assert now.contains("kept a log[^1], and it is still read.") && now.contains("[^2]: It was found in an attic")
+        assert done.site_edited(old.book,shore(body),[]) is .None
     }
 }

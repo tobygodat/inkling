@@ -1513,6 +1513,8 @@ priv struct OpenElem {
     heading: bool
     style: books.markdown.Style
     kind: ElemKind
+    /// A table or code inside a figure, which goes on after it.
+    parts: bool = false
 }
 
 priv struct ChapterBuild {
@@ -1541,6 +1543,8 @@ priv fn Notes.empty() -> Notes needs { std.sys.Random } fails { EpubError } {
 priv struct FigureState {
     images: Vec<(str, str)>
     caption: std.text.Builder
+    /// These words follow the figure's table or code, so they are its caption.
+    after: bool = false
 }
 
 priv struct Walker {
@@ -1548,6 +1552,8 @@ priv struct Walker {
     web: bool
     /// Keeps a web page's lines that are mostly links, unless they lead around the page itself.
     whole: bool
+    /// Keeps a figure's table or code apart from its caption.
+    apart: bool
     notes: Notes
     file: str
     base: str
@@ -1596,6 +1602,7 @@ priv fn Walker.new(collect: bool, move notes: Notes) -> Walker needs { std.sys.R
         collect,
         web: false,
         whole: false,
+        apart: false,
         notes,
         file: "",
         base: "",
@@ -1792,6 +1799,8 @@ priv fn handle_open(mut w: Walker, refs: References, tag: str, attrs: [Attr]) {
     if block {
         flush(mut w)
     }
+    let parts = w.apart && !skip && (tag == "table" || tag == "pre") && (w.figure is .Some(_))
+    if parts { write_figure(mut w) }
     if !skip && (tag == "td" || tag == "th") {
         push_text(mut w, " ")
     }
@@ -1802,6 +1811,7 @@ priv fn handle_open(mut w: Walker, refs: References, tag: str, attrs: [Attr]) {
         heading: heading is .Some(_),
         style: style_of(tag, attrs),
         kind: ElemKind.Plain,
+        parts,
     }
     if !skip {
         if tag == "blockquote" {
@@ -1945,6 +1955,7 @@ priv fn close_last(mut w: Walker) {
     if open.style.strong { w.strong -= 1 }
     if open.heading { w.headings.truncate(w.headings.len() - 1) }
     if open.skip { w.skipping -= 1 }
+    if open.parts { w.figure = .Some(FigureState { images: [], caption: std.text.Builder.new(), after: true }) }
     match open.kind {
         .Link => {
             w.in_link = false
@@ -1995,14 +2006,19 @@ priv fn close_link(mut w: Walker) {
 
 priv fn close_figure(mut w: Walker) {
     flush(mut w)
+    write_figure(mut w)
+}
+
+/// Writes what a figure has so far, and leaves it.
+priv fn write_figure(mut w: Walker) {
     let fig_opt = std.mem.replace(mut w.figure, Option<FigureState>.None)
     let .Some(fig) = move fig_opt else { return }
     if w.collect { return }
-    let FigureState { images, caption: cap_b } = move fig
+    let FigureState { images, caption: cap_b, after } = move fig
     let caption = collapse(cap_b.finish())
     if images.is_empty() {
         if !caption.is_empty() {
-            write_paragraph(mut w, [books.markdown.Inline.text(caption)])
+            write_paragraph(mut w, [books.markdown.Inline.Text { text: caption, style: books.markdown.Style { em: after, strong: false } }])
         }
         return
     }
@@ -2653,13 +2669,12 @@ priv fn parse_core(
 /// list, so usually one chapter. Each picture is fetched once, through `fetch`, by its absolute
 /// address, and kept by its file name under the article's image folder.
 pub fn page(src: str, image_dir: str, fetch: |str| -> Option<(str,Vec<u8>)>) -> Parsed needs { std.sys.Random } fails { EpubError } {
-    page_with(src, image_dir, 1u64, true, |_u: str| -> Option<str> { .None }, fetch)?
+    page_with(src, image_dir, 1u64, 0u64, |_u: str| -> Option<str> { .None }, fetch)?
 }
 
 /// `page`, for a page whose pictures are partly stored already: `kept` gives the path of one that
-/// is, and the others are named from `first` on. Without `whole`, lines that are mostly links go, as
-/// they do in a book, where they are its own contents list.
-pub fn page_with(src: str, image_dir: str, first: u64, whole: bool, kept: |str| -> Option<str>, fetch: |str| -> Option<(str,Vec<u8>)>) -> Parsed needs { std.sys.Random } fails { EpubError } {
+/// is, and the others are named from `first` on. It reads as the `IMPORTER` of that number did, or as the newest for 0.
+pub fn page_with(src: str, image_dir: str, first: u64, importer: u64, kept: |str| -> Option<str>, fetch: |str| -> Option<(str,Vec<u8>)>) -> Parsed needs { std.sys.Random } fails { EpubError } {
     let doc_name = "page.html"
     let ref_scanner = RefScanner.new()?
     ref_scanner.scan_doc(doc_name, src)?
@@ -2678,7 +2693,8 @@ pub fn page_with(src: str, image_dir: str, first: u64, whole: bool, kept: |str| 
     let named = new_smap<Option<str>>()?
     let walker = Walker.new(false, move notes)?
     walker.web = true
-    walker.whole = whole
+    walker.whole = importer == 0 || importer > 2
+    walker.apart = importer == 0 || importer > 3
     start_chapter(mut walker, .None)
     walk_doc_str(mut walker, refs, doc_name, src, empty_targets, false, |url: str| -> Option<str> {
         if named.get_cloned_str(url) is .Some(cached) {
