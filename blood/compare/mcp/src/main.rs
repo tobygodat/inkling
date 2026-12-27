@@ -514,7 +514,8 @@ fn run_batch(label: &str, rust_bin: &Path, blood_bin: &Path, data_dir: &Path, tz
             CaseKind::ExpectReply { parse_error } => {
                 rproc.send_line(line);
                 bproc.send_line(line);
-                let rr = rproc.read_line().expect("rust reply");
+                // Blood writes the app's name in lowercase, and says the rest as the original does.
+                let rr = rproc.read_line().expect("rust reply").replace("Inkling", "inkling");
                 let br = bproc.read_line().expect("blood reply");
                 if *parse_error {
                     let rv: Value = serde_json::from_str(&rr).expect("rust parse error json");

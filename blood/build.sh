@@ -37,10 +37,21 @@ folder=${INKLING_DATA_FOLDER:-Inkling Blood}
 build=${INKLING_BUILD:-1}
 plist="$base/Info.plist"
 sed "s/\$(INKLING_BUNDLE_ID)/$id/g" ../apple/Info.plist > "$plist"
+name=${INKLING_DISPLAY_NAME:-Inkling}
 key() { plutil -insert "$1" "-$2" "$3" "$plist"; }
 key CFBundleIdentifier string "$id"
+# People see the name in lowercase. Info.plist keeps the plain one, because Finder and the Dock show a
+# localized name only while the plain one matches the file's, and ship/phone.py checks it.
+localize() {
+  mkdir -p "$1/en.lproj"
+  local shown; shown=$(tr '[:upper:]' '[:lower:]' <<< "$name")
+  printf 'CFBundleName = "%s";\nCFBundleDisplayName = "%s";\n' "$shown" "$shown" > "$1/en.lproj/InfoPlist.strings"
+}
+localize "$res"
+key CFBundleDevelopmentRegion string en
+key LSHasLocalizedDisplayName bool YES
 key CFBundleName string Inkling
-key CFBundleDisplayName string "${INKLING_DISPLAY_NAME:-Inkling}"
+key CFBundleDisplayName string "$name"
 key CFBundleExecutable string Inkling
 key CFBundlePackageType string APPL
 key CFBundleVersion string "$build"
@@ -104,7 +115,9 @@ X
     ../apple/ShareExtension/Info.plist > "$plist"
   key CFBundleIdentifier string "$id.share"
   key CFBundleName string InklingShare
-  key CFBundleDisplayName string "${INKLING_DISPLAY_NAME:-Inkling}"
+  key CFBundleDisplayName string "$name"
+  key CFBundleDevelopmentRegion string en
+  localize "$extension"
   key CFBundleExecutable string InklingShare
   key CFBundlePackageType string 'XPC!'
   key CFBundleVersion string "$build"
