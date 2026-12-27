@@ -1,19 +1,26 @@
 namespace html
 
+/// The most a drawing's file may come to. Only the pictures inside it can use much of it, since its
+/// shapes, words and numbers have limits of their own.
+pub const MAX_DIAGRAM: u64 = 4194304
+
 pub struct Diagram { xml: str, width: f64, height: f64 }
 
 priv fn pixels(s: str) -> f64 {
     std.num.parse_f64(if s.ends_with("px") { s[..s.len()-2] } else { s }) ?? 0.0
 }
 
-priv fn dimensions(n: Node) -> Option<(f64,f64)> {
+fn dimensions(n: Node) -> Option<(f64,f64)> {
     let w = pixels(attr(n,"width"))
     let h = pixels(attr(n,"height"))
+    let (wide,tall) = (w,h)
     if w == 0.0 || h == 0.0 {
         let box = std.text.split_whitespace(attr(n,"viewBox").replace(","," "))
         if box.len() != 4 { return .None }
         w = pixels(box[2])
         h = pixels(box[3])
+        // One side given sets the size of both.
+        if wide > 0.0 && w > 0.0 { h *= wide/w; w = wide } else if tall > 0.0 && h > 0.0 { w *= tall/h; h = tall }
     }
     if w>=1.0 && h>=1.0 && w<=32768.0 && h<=32768.0 && w<=64.0*h && h<=64.0*w { .Some((w,h)) } else { .None }
 }
@@ -22,13 +29,26 @@ fn presentation(key: str) -> bool {
     one(key,"color fill stroke stroke-width stroke-linecap stroke-linejoin stroke-miterlimit fill-rule fill-opacity stroke-opacity opacity stop-color stop-opacity font-size font-weight font-style text-anchor letter-spacing display visibility stroke-dasharray stroke-dashoffset dominant-baseline clip-rule clip-path marker-start marker-mid marker-end marker filter mask transform vector-effect")
 }
 
+/// Whether a drawing asks for a typeface with serifs, whose words are narrower than Inter's.
+priv fn serif(family: str) -> bool {
+    let name=lower(family.split(",")[0])
+    if name.contains("sans") { return false }
+    for word in ["serif","times","georgia","garamond","old style","palatino","charter","baskerville","caslon","cambria"] { if name.contains(word) { return true } }
+    false
+}
+
 priv fn shape(d: Dom, i: u64, styles: Paints, mut vars: Node) -> Option<Node> {
     let n = d.nodes[i]
     let clean = Node { tag:n.tag.clone(), ns:"svg" }
     for a in n.attrs {
-        if one(a.key,"x y width height rx ry x1 x2 y1 y2 cx cy r fx fy dx dy d points viewBox preserveAspectRatio gradientUnits gradientTransform spreadMethod offset id markerWidth markerHeight markerUnits refX refY orient clipPathUnits xml:space") || presentation(a.key) {
+        if one(a.key,"x y width height rx ry x1 x2 y1 y2 cx cy r fx fy dx dy d points viewBox preserveAspectRatio gradientUnits gradientTransform spreadMethod offset id markerWidth markerHeight markerUnits refX refY orient clipPathUnits maskUnits maskContentUnits filterUnits primitiveUnits color-interpolation-filters flood-color flood-opacity in in2 result type values mode operator k1 k2 k3 k4 stdDeviation xml:space") || presentation(a.key) {
             if a.value.len()>131072 { return .None }
             set(mut clean,a.key,a.value)
+        } else if a.key=="font-family" {
+            if serif(a.value) { set(mut clean,"font-family","serif") }
+        } else if n.tag=="image" && one(a.key,"href xlink:href") {
+            if has(clean,"href") { continue }
+            set(mut clean,"href",embedded_raster(a.value) ?? return .None)
         } else if one(a.key,"href xlink:href") {
             if has(clean,"href") && attr(clean,"href")!=a.value { return .None }
             set(mut clean,"href",a.value)
@@ -36,6 +56,53 @@ priv fn shape(d: Dom, i: u64, styles: Paints, mut vars: Node) -> Option<Node> {
     }
     if !paint_shape(mut clean,d,i,styles,mut vars) { return .None }
     .Some(move clean)
+}
+
+/// A picture carried inside a drawing, as its data alone. Never an address, or a drawing in a drawing.
+priv fn embedded_raster(url: str) -> Option<str> {
+    if url.len()>MAX_DIAGRAM { return .None }
+    let comma=url.find(",") ?? return .None
+    if comma>64 || !one(lower(url[..comma]),"data:image/png;base64 data:image/jpeg;base64 data:image/jpg;base64") { return .None }
+    let data=std.bytes.Bytes.with_capacity(url.len()-comma)
+    for i in comma+1..url.len() { if !space(url.byte(i)) { data.push_byte(url.byte(i)) } }
+    let text=std.bytes.to_str(data.view_of()) ?? return .None
+    let bytes=std.enc.base64_decode_vec(data.view_of(),.Standard) ?? return .None
+    let (kind,_)=raster_size(bytes.view_of()) ?? return .None
+    .Some("data:image/$kind;base64,$text")
+}
+
+/// What kind of picture `bytes` start as, and how many pixels it opens to.
+priv fn raster_size(b: [u8]) -> Option<(str,u64)> {
+    if b.len()>=24 && b[0]==0x89u8 && b[1]=='P' && b[2]=='N' && b[3]=='G' {
+        let w=std.bytes.load_u32_be(b,16).to_u64()
+        let h=std.bytes.load_u32_be(b,20).to_u64()
+        return if w>0 && h>0 && w<=8192 && h<=8192 { .Some(("png",w*h)) } else { .None }
+    }
+    if b.len()<4 || b[0]!=0xFFu8 || b[1]!=0xD8u8 { return .None }
+    let i=2u64
+    while i+9<b.len() && b[i]==0xFFu8 {
+        let kind=b[i+1]
+        if kind>=0xC0u8 && kind<=0xCFu8 && kind!=0xC4u8 && kind!=0xC8u8 && kind!=0xCCu8 {
+            let h=std.bytes.load_u16_be(b,i+5).to_u64()
+            let w=std.bytes.load_u16_be(b,i+7).to_u64()
+            return if w>0 && h>0 && w<=8192 && h<=8192 { .Some(("jpeg",w*h)) } else { .None }
+        }
+        if kind==0xDAu8 { return .None }
+        i+=if kind==0xFFu8 { 1 } else { 2+std.bytes.load_u16_be(b,i+2).to_u64() }
+    }
+    .None
+}
+
+/// The pixels the pictures a drawing carries open to.
+fn raster_pixels(url: str) -> Option<u64> {
+    let comma=url.find(",") ?? return .None
+    // Enough for the size, which a JPEG gives after its color profile.
+    let end=std.num.min(url.len(),comma+1+349524)
+    let part=std.bytes.of_str(url)
+    let cut=comma+1+(end-comma-1)/4*4
+    let bytes=std.enc.base64_decode_vec(part.view_of()[comma+1..cut],.Standard) ?? return .None
+    let (_,n)=raster_size(bytes.view_of()) ?? return .None
+    .Some(n)
 }
 
 priv fn diagram(d: Dom, root: u64, styles: Paints) -> Option<Diagram> {
@@ -68,7 +135,7 @@ priv fn diagram(d: Dom, root: u64, styles: Paints) -> Option<Diagram> {
             chars += n.data.len()
             if chars>16384 { return .None }
             let _ = add(mut out,parent,Node {tag:"#text",data:n.data.clone()},0) ?? return .None
-        } else if n.ns=="svg" && one(n.tag,"g path rect circle ellipse line polygon polyline text tspan defs linearGradient radialGradient stop use symbol marker clipPath") {
+        } else if n.ns=="svg" && one(n.tag,"g path rect circle ellipse line polygon polyline text tspan defs linearGradient radialGradient stop use symbol marker clipPath mask image filter feFlood feColorMatrix feOffset feGaussianBlur feComposite feBlend feMerge feMergeNode feDropShadow") {
             shapes += 1
             if n.tag=="stop" { stops+=1 }
             if shapes>4096 || depth>32 || n.attrs.len()>64 || stops>128 { return .None }
@@ -94,7 +161,7 @@ priv fn diagram(d: Dom, root: u64, styles: Paints) -> Option<Diagram> {
     }
     if !bounded_diagram(out) { return .None }
     let xml = inner(out,0).replace("&nbsp;","&#160;")
-    if xml.len()>1048576 { return .None }
+    if xml.len()>MAX_DIAGRAM { return .None }
     for i in 0..xml.len() {
         let b=xml.byte(i)
         if b<32 && b!='\t' && b!='\n' && b!='\r' { return .None }
@@ -104,7 +171,7 @@ priv fn diagram(d: Dom, root: u64, styles: Paints) -> Option<Diagram> {
 
 pub fn static_diagram(bytes: [u8]) -> Option<Diagram> {
     let end=std.num.min(1024u64,bytes.len())
-    if bytes.len()>1048576 || std.bytes.find(bytes,0,end,"<svg")==end { return .None }
+    if bytes.len()>MAX_DIAGRAM || std.bytes.find(bytes,0,end,"<svg")==end { return .None }
     let tags=0u64
     for b in bytes {
         if b=='<' { tags+=1 }
@@ -116,6 +183,40 @@ pub fn static_diagram(bytes: [u8]) -> Option<Diagram> {
     let root=select(d,"svg").get(0) ?? return .None
     if d.nodes[d.nodes[root].parent].tag!="body" { return .None }
     diagram(d,root,diagram_styles(d))
+}
+
+/// Papers set a prompt or a remark in a box drawn around ordinary paragraphs, which a drawing can't
+/// hold. The words become a quote and the box goes. A chart's labels are short, or beside real text.
+fn boxed_words(mut d: Dom) fails { Limit } {
+    for i in select(d,"svg") {
+        if ancestor(d,i,"svg",MAX_CLIMB) { continue }
+        let holders:Vec<u64>=[]
+        let drawn=false
+        for j in descendants(d,i) {
+            if d.nodes[j].tag=="foreignObject" { holders.push(j) }
+            if d.nodes[j].ns=="svg" && one(d.nodes[j].tag,"text image use") { drawn=true }
+        }
+        if drawn || holders.is_empty() || holders.len()>2 { continue }
+        let last=holders[holders.len()-1]
+        if length(d,last)<120 { continue }
+        let at=i
+        while one(d.nodes[d.nodes[at].parent].tag,"span p") { at=d.nodes[at].parent }
+        let home=d.nodes[at].parent
+        if home==0 { continue }
+        let quote=add(mut d,home,Node {tag:"blockquote"},at)?
+        for h in holders {
+            let paras:Vec<u64>=[]
+            for j in descendants(d,h) {
+                if (d.nodes[j].tag=="p" || one("ltx_p",attr(d.nodes[j],"class"))) && !ancestor(d,j,"p,.ltx_p",MAX_CLIMB) && !blank(d,j) { paras.push(j) }
+            }
+            if paras.is_empty() { paras.push(h) }
+            for j in paras {
+                let p=add(mut d,quote,Node {tag:if any_inside(d,j,"blockquote dl div ol p pre table ul") { "div" } else { "p" }},0)?
+                transfer(mut d,j,p,0)?
+            }
+        }
+        detach(mut d,i)
+    }
 }
 
 fn diagram_order(d:Dom) -> std.Map<u64,u64> {
@@ -188,7 +289,9 @@ test "plots preserve glyph references and markers, and fall back as a whole" {
     let copies=std.text.repeat("<use href='#bar'/>",100)
     for unsupported in [
         "<foreignObject><div>Important label</div></foreignObject>",
-        "<image href='file:///private'/>","<g filter='url(#effect)'/>","<rect mask='url(#mask)'/>",
+        "<image href='file:///private'/>","<g filter='url(#missing)'/>","<rect mask='url(#missing)'/>","<rect filter='url(#m)'/><mask id='m'/>",
+        "<image href='data:image/svg+xml;base64,PHN2Zy8+'/>","<filter id='f'><feImage href='#f'/></filter>","<filter id='f'><feTurbulence/></filter>",
+        "<filter id='f'><feGaussianBlur stdDeviation='900'/></filter><g filter='url(#f)'><path d='M0 0H9'/></g>",
         "<use href='other.svg#shape'/>","<use href='#not-here'/>","<path fill='var(--missing)'/>",
         "<path stroke='invalid'/>","<path d='M0 0L500000 0' stroke-dasharray='.1 .1'/>",
         "<path d='M0 0L1e39 0'/>","<style>.x{mask:url(#bad)}</style><g class='x'/>",
@@ -197,4 +300,40 @@ test "plots preserve glyph references and markers, and fall back as a whole" {
     ] {
         assert static_diagram("<svg width='400' height='200'><rect width='20' height='20'/>$unsupported</svg>") is .None
     }
+}
+
+test "shadows, blurs, masks and carried pictures are drawn, within limits" {
+    let shadow="<filter id='s' x='0' y='0' width='90' height='90' filterUnits='userSpaceOnUse' color-interpolation-filters='sRGB'><feFlood flood-opacity='0' result='back'/><feColorMatrix in='SourceAlpha' values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0' result='hard'/><feOffset dy='1.2'/><feGaussianBlur stdDeviation='1.2'/><feComposite in2='hard' operator='out'/><feBlend in2='back' result='shape'/></filter>"
+    let .Some(card)=static_diagram("<svg width='400' height='200'>$shadow<g filter='url(#s)'><rect width='20' height='20'/></g></svg>") else { assert false; return }
+    for kept in ["<feColorMatrix","filterUnits","stdDeviation","in2=","color-interpolation-filters","url(#s)"] { assert card.xml.contains(kept) }
+    let .Some(cut)=static_diagram("<svg width='400' height='200'><mask id='m' maskUnits='userSpaceOnUse' fill='#fff'><path d='M0 0H9V9Z'/></mask><path mask='url(#m)' d='M0 0H9V9Z'/></svg>") else { assert false; return }
+    assert cut.xml.contains("<mask") && cut.xml.contains("maskUnits")
+    let dot="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    let .Some(photo)=static_diagram("<svg width='400' height='200'><image width='40' height='40' xlink:href='${dot[..40]}\n${dot[40..]}'/></svg>") else { assert false; return }
+    assert photo.xml.contains(dot)
+    let .Some(again)=static_diagram(photo.xml) else { assert false; return }
+    assert again.xml==photo.xml
+    // One pixel says it is ninety thousand across, and a shadow is asked for too many times.
+    let huge=dot.replace("AAAAEAAAAB","AAX5AAAAAB")
+    assert static_diagram("<svg width='400' height='200'><image width='40' height='40' href='$huge'/></svg>") is .None
+    let many=std.text.repeat("<g filter='url(#s)'><path d='M0 0H9'/></g>",70)
+    assert static_diagram("<svg width='400' height='200'>$shadow$many</svg>") is .None
+}
+
+test "an icon's one given side sets its size" {
+    let n=Node {tag:"svg",attrs:[Attr {key:"width",value:"18"},Attr {key:"viewBox",value:"0 0 156 78"}]}
+    assert dimensions(n)==.Some((18.0,9.0))
+}
+
+test "a label keeps to serifs or none, and to no other typeface" {
+    for (family,kept) in [("Iowan Old Style BT, serif",true),("Source Sans, serif",false),("SF Mono",false)] {
+        let .Some(d)=static_diagram("<svg width='400' height='200'><text font-family='$family' x='9' y='9'>Tide</text></svg>") else { assert false; return }
+        assert d.xml.contains("Tide") && d.xml.contains("font-family=\"serif\"")==kept && d.xml.contains("font-family")==kept
+    }
+}
+
+test "a name given twice only matters when something points to it" {
+    let twice="<path id='a' d='M0 0H9'/><path id='a' d='M0 9H9'/><path id='b c' d='M0 5H9'/>"
+    assert static_diagram("<svg width='400' height='200'>$twice</svg>") is .Some(_)
+    assert static_diagram("<svg width='400' height='200'>$twice<use href='#a'/></svg>") is .None
 }

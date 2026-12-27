@@ -11,7 +11,7 @@ esac
 version=0.51.0
 hash=ea1217acbbc07a5260ebf824503cb75d4080493485235cbe67f97e7921b076ba
 dest="$PWD/out/resvg/$1"
-if [[ -f "$dest/libresvg.a" && -f "$dest/$hash-2" ]]; then exit 0; fi
+if [[ -f "$dest/libresvg.a" && -f "$dest/$hash-3" ]]; then exit 0; fi
 mkdir -p "$dest"
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
@@ -21,7 +21,7 @@ echo "$hash  source.tar.gz" | shasum -a 256 -c -
 tar xzf source.tar.gz --strip-components=1
 if [[ ${GITHUB_ACTIONS:-} == true && $1 != mac ]]; then rustup target add "$target"; fi
 cargo rustc --locked --manifest-path crates/c-api/Cargo.toml --release --no-default-features \
-  --features system-fonts --crate-type staticlib --target "$target" --target-dir "$temp/target"
+  --features system-fonts,raster-images --crate-type staticlib --target "$target" --target-dir "$temp/target"
 cp LICENSE-MIT "$dest/resvg-license.txt"
 # An Apple binary can name three exception handlers. Blood, Objective-C and C++ need theirs to catch
 # anything. A Rust panic ends the app at the C boundary either way, so Rust gives its up.
@@ -30,4 +30,4 @@ export DYLD_LIBRARY_PATH="$rust/lib" LD_LIBRARY_PATH="$rust/lib"
 "$rust/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-objcopy" --remove-section __LD,__compact_unwind \
   --remove-section __TEXT,__eh_frame "target/$target/release/libresvg.a"
 mv "target/$target/release/libresvg.a" "$dest/"
-touch "$dest/$hash-2"
+touch "$dest/$hash-3"
