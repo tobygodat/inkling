@@ -167,7 +167,6 @@ def live(folder, device, bundle, udp, key):
                 run("xcrun", "simctl", "terminate", device, bundle)
                 open_ = False
                 thread.join(3)
-            print(host, got, seen)
             assert got["shown"] and got["page"]["ran"] == "executed 29 paths"
             assert got["page"]["cookie"] == "" and got["page"]["stored"] is None and not got["page"]["bridge"] and got["page"]["file"] == "refused"
             assert got["redirects"] == [False, False, False] and got["certificate"] == -1202
@@ -223,6 +222,9 @@ def recover(folder, device, bundle):
             "SIMCTL_CHILD_INKLING_MEMORY_KEYS": "1"}).stdout
         return int(out.split(":")[1])
 
+    def drawings(plates):
+        return [p for p in plates.glob("*.jpg") if not json.loads(p.with_suffix(".json").read_text())["blank"]]
+
     def tries(plates):
         try:
             return json.loads((plates / "attempts").read_text())
@@ -239,12 +241,12 @@ def recover(folder, device, bundle):
         until(lambda: tries(plates).get("started") == n)
         os.kill(pid, 9)
         time.sleep(0.5)
-        assert (plates / "pending").exists() and not list(plates.glob("*.jpg"))
+        assert (plates / "pending").exists() and not drawings(plates)
     pid = launch(home)
     until(lambda: not (plates / "pending").exists())
     time.sleep(2)
     os.kill(pid, 0)
-    assert not list(plates.glob("*.jpg")) and not web(), "A third launch started the capture again"
+    assert not drawings(plates) and not web(), "A third launch started the capture again"
     sim("terminate", bundle)
 
     home, plates = fresh("web", drawn)
@@ -275,7 +277,7 @@ def recover(folder, device, bundle):
             raise AssertionError("Finished before it could be left; nothing was tested")
     launch(home)
     until(lambda: not (plates / "pending").exists())
-    assert (plates / "1.jpg").exists()
+    assert drawings(plates)
     sim("terminate", bundle)
 
     digest = base64.b64encode(hashlib.sha384(DRAW).digest()).decode()
@@ -284,7 +286,7 @@ def recover(folder, device, bundle):
     home, plates = fresh("library", {LIBRARY: DRAW})
     launch(home)
     until(lambda: not (plates / "pending").exists())
-    assert (plates / "1.jpg").exists(), "A chart library did not load"
+    assert drawings(plates), "A chart library did not load"
     sim("terminate", bundle)
 
     (folder / "chart.html").write_text(CHART)
@@ -295,8 +297,9 @@ def recover(folder, device, bundle):
             **{b: bytes(size) for b in BULK[:count]}})
         launch(home)
         until(lambda: not (plates / "pending").exists())
-        # Past its allowance a page keeps the chart's place, marked blank, and never a picture of a half-loaded chart.
-        assert json.loads((plates / "1.json").read_text())["blank"] != saved, "A page past its allowance was drawn"
+        assert bool(drawings(plates)) == saved, "A page past its allowance was drawn"
+        # The chart keeps its place either way.
+        assert (plates / "1.json").exists()
         sim("terminate", bundle)
 
     (folder / "chart.html").write_text(CHART.replace("<canvas width=600 height=400></canvas>", '<div id="chart"></div>')
@@ -304,14 +307,14 @@ def recover(folder, device, bundle):
     home, plates = fresh("drawing", {"https://d3js.org/d3.v7.min.js": SVG})
     launch(home)
     until(lambda: not (plates / "pending").exists())
-    assert (plates / "1.jpg").exists(), "A chart drawn as SVG was missed"
+    assert drawings(plates), "A chart drawn as SVG was missed"
     sim("terminate", bundle)
     (folder / "chart.html").write_text(CHART)
 
     home, plates = fresh("away", {"away": True})
     launch(home)
     until(lambda: tries(plates).get("waits") == 1)
-    assert (plates / "pending").exists() and not list(plates.glob("*.jpg"))
+    assert (plates / "pending").exists() and not drawings(plates)
     sim("terminate", bundle)
     load(home, drawn)
     launch(home)
@@ -321,7 +324,7 @@ def recover(folder, device, bundle):
     due(plates)
     launch(home)
     until(lambda: not (plates / "pending").exists())
-    assert (plates / "1.jpg").exists()
+    assert drawings(plates)
     sim("terminate", bundle)
 
 

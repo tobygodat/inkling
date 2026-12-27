@@ -66,7 +66,12 @@ pub fn plate_end(path:str,end:PlateEnd,missed:bool,answered:bool,now:u64) -> boo
 pub fn plate_replace(path:str) needs { std.sys.Fs } {
     let files=std.sys.Fs.list(path) ?? return
     for file in files {
-        if file.name.ends_with(".jpg") || file.name.ends_with(".json") { std.sys.Fs.remove("$path/${file.name}") ?? continue }
+        if !file.name.ends_with(".json") { continue }
+        let index=file.name[..file.name.len()-5].clone()
+        // A place kept for a chart that didn't draw is still its place.
+        if (try std.json.decode<PlateRect>(std.sys.Fs.read_text("$path/${file.name}") ?? "")) is .Ok(info) { if info.blank { continue } }
+        std.sys.Fs.remove("$path/$index.jpg") ?? {}
+        std.sys.Fs.remove("$path/${file.name}") ?? continue
     }
     let t=plate_tries(path)
     t.redo=false
@@ -144,12 +149,18 @@ test "stills from a half-loaded page stay until a later pass draws one, across i
         assert plate_start("p",0,1000)==.Go
         assert !plate_end("p",.More,true,true,1000)
         for name in ["1.jpg","1.json","2.jpg","2.json","pending"] { std.sys.write_text("p/$name","x")? }
+        let empty=PlateRect { before:"a",after:"b",caption:"",x:0.0,y:0.0,w:9.0,h:9.0,viewport:430.0,blank:true }
+        std.sys.write_text("p/3.json",std.json.encode(empty))?
+        std.sys.write_text("p/3.jpg","x")?
         assert plate_start("p",2,1000)==.Go
         assert !plate_end("p",.Done,false,true,1000)
         assert plate_tries("p").redo && std.sys.Fs.exists("p/2.jpg")?
         assert plate_start("p",2,9000)==.Go
         plate_replace("p")
         assert !std.sys.Fs.exists("p/2.jpg")? && !std.sys.Fs.exists("p/1.json")? && std.sys.Fs.exists("p/pending")?
+        assert std.sys.Fs.exists("p/3.jpg")? && std.sys.Fs.exists("p/3.json")?
+        // A still saved before places could be empty is a drawing.
+        assert !std.json.decode<PlateRect>(r#"{"before":"a","after":"b","caption":"","x":0,"y":0,"w":9,"h":9,"viewport":430}"#)?.blank
         assert !plate_tries("p").redo && plate_end("p",.Done,false,true,9000)
     }
 }
