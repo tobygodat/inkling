@@ -37,7 +37,7 @@ pub enum BackgroundOutcome {
 
 priv fn save_reason(error: std.sys.IoError) -> str {
     match error.kind {
-        .Other { code: 28 } => "disk full",
+        .Other { code: 28 } | .Other { code: 69 } => "storage full",
         .Other { code: 30 } => "read-only storage",
         _ => sync.io_err_msg(std.sys.IoError { kind: error.kind, path: "" }),
     }
@@ -292,9 +292,9 @@ test "background save ordering with concurrent typing, forks, sync flush, failur
         }
         assert r5 is .Failed { .. }
         assert apply_save_reply(mut st,st.epoch,6,1,r5) == .Settled
-        assert st.dirty && st.failed && st.status.contains("disk full")
+        assert st.dirty && st.failed && st.status.contains("storage full")
         assert !apply_count_reply(mut st,st.count_gen,99)
-        assert st.status.contains("disk full") && st.words == 1
+        assert st.status.contains("storage full") && st.words == 1
         assert docs.read(forked_id)? == "v5-quit"
         let retry = background_checkpoint("data",mut gate,st.epoch,6,DraftChange { id: forked_id.clone(), base: disk.clone(), body: "v6" })
         assert apply_save_reply(mut st,st.epoch,6,1,retry) == .Settled
@@ -566,7 +566,7 @@ pub fn writer_store(db: native.Obj, op: WriterIO) -> bool needs { std.sys.Fs,std
             cursor.skip_value() ?? return false
             if !cursor.at_end() { return false }
             if patch(std.json.Cursor.new(raw),"document",std.json.encode(id)) is .Some(next) {
-                core.files.atomic(core.files.Destination { dir: dir.clone(),leaf: "settings.json",temp: "settings.tmp" },next) ?? { issue(db,"Couldn’t remember the open draft."); return false }
+                core.files.atomic(core.files.Destination { dir: dir.clone(),leaf: "settings.json",temp: "settings.tmp" },next) ?? { unsaved(db,"Couldn’t remember which draft was open. Your drafts haven’t changed."); return false }
                 native.put(db,"writer.remembered",native.string(id))
             }
         },
@@ -602,7 +602,7 @@ pub fn writer_store(db: native.Obj, op: WriterIO) -> bool needs { std.sys.Fs,std
             let body = nsstring_utf8(edited) ?? return false
             if note_selected(db) {
                 if note_commit(db,DraftChange { id,base,body }) == .Saved { native.put(db,"writer.disk",edited); return true }
-                native.put(db,"writer.failure",native.string("check folder access and free space"))
+                native.put(db,"writer.failure",native.string(note_unsaved(db)))
                 return false
             }
             let key = match (try checkpoint(dir,DraftChange { id: id.clone(),base,body })) {

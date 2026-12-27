@@ -4,7 +4,7 @@ pub struct ArticlePage { link: sources.SharedArticle,html: str }
 pub enum PageError { Offline, Failed { message: str } }
 pub fn page_problem(error: PageError) -> str {
     match error {
-        .Offline => "The Internet connection appears to be offline.",
+        .Offline => "You’re offline. Connect to the internet, then try again.",
         .Failed { message } => message.clone(),
     }
 }
@@ -12,12 +12,22 @@ pub service Pages {
     fn load(link: sources.SharedArticle,preview: bool) -> ArticlePage fails { PageError };
 }
 
-priv const UNREACHABLE: str = "This page couldn’t be reached."
-priv const TOO_LARGE: str = "This page is too large to load here."
+priv const UNREACHABLE: str = "Couldn’t reach this page. Check the address and your connection, then try again."
+priv const TOO_LARGE: str = "This page is too big for Inkling to save. You can still read it in a browser."
+
+/// Why a site wouldn't hand over a page, and what to do about it.
+pub fn site_refusal(status: u16) -> str {
+    match status {
+        401 | 402 | 403 | 451 => "This site won’t let Inkling read the page. Open it in a browser instead.",
+        404 | 410 => "The site says this page isn’t there. Check the address.",
+        408 | 425 | 429 => "The site is too busy to answer. Try again in a few minutes.",
+        _ => if status >= 500 { "The site is having trouble. Try again later." } else { "The site refused this page (error $status). Open it in a browser instead." },
+    }
+}
 
 pub fn page_headers(response: host.Response,limit: u64) -> str fails { PageError } {
     if response.status < 200 || response.status >= 300 {
-        fail PageError.Failed { message: "The site returned an error (${response.status})." }
+        fail PageError.Failed { message: site_refusal(response.status) }
     }
     let charset = "utf-8"
     if sources.header_value(response.headers,"Content-Type") is .Some(raw) {
@@ -25,7 +35,7 @@ pub fn page_headers(response: host.Response,limit: u64) -> str fails { PageError
         let fields = raw.split(";")
         let mime = std.text.lower(std.text.trim(fields[0]))
         if !mime.is_empty() && mime != "text/html" && mime != "application/xhtml+xml" && mime != "text/plain" {
-            fail PageError.Failed { message: "This link doesn’t lead to a web page." }
+            fail PageError.Failed { message: "This link is a file, not a web page. Add EPUBs and PDFs from the Library." }
         }
         for i in 1u64..fields.len() {
             let pair = fields[i].split("=")
@@ -58,9 +68,9 @@ pub layer NetworkPages(local: bool): Pages needs { native.Apple,host.Http } {
             if local && !fixture_url(req.url) { fail PageError.Failed { message: UNREACHABLE } }
             let response = try { host.Http.send(req)? } catch {
                 host.HttpError.Offline => fail PageError.Offline,
-                host.HttpError.TimedOut => fail PageError.Failed { message: "The request timed out." },
+                host.HttpError.TimedOut => fail PageError.Failed { message: "The site took too long to answer. Try again in a moment." },
                 host.HttpError.Cancelled => fail PageError.Failed { message: UNREACHABLE },
-                host.HttpError.Failed { message } => fail PageError.Failed { message: if message == "Response is too large" { TOO_LARGE } else { message.clone() } },
+                host.HttpError.Failed { message } => fail PageError.Failed { message: if message == "Response is too large" { TOO_LARGE } else { UNREACHABLE } },
             }
             let .Some(final) = sources.SharedArticle.parse(response.url) else { fail PageError.Failed { message: UNREACHABLE } }
             if local && !fixture_url(final.url) { fail PageError.Failed { message: UNREACHABLE } }
@@ -72,7 +82,7 @@ pub layer NetworkPages(local: bool): Pages needs { native.Apple,host.Http } {
                 continue
             }
             let encoding = page_headers(response,limit)?
-            let .Some(html) = native.page_text(response.body,encoding) else { fail PageError.Failed { message: "The page couldn’t be read as text." } }
+            let .Some(html) = native.page_text(response.body,encoding) else { fail PageError.Failed { message: "There are no words here that Inkling can read. You can still open the page in a browser." } }
             return ArticlePage { link: final,html }
         }
         fail PageError.Failed { message: UNREACHABLE }
@@ -155,11 +165,11 @@ test "page rejection distinguishes status, media type and declared or streamed s
     let response = host.Response { status: 503,headers: [],body: [] }
     let status = try page_headers(response,7)
     let .Err(a) = status else { assert false; return }
-    assert page_problem(a) == "The site returned an error (503)."
+    assert page_problem(a) == site_refusal(503)
     response.status = 200
     response.headers = [host.Header { name: "content-type",value: "application/pdf" }]
     let .Err(b) = try page_headers(response,7) else { assert false; return }
-    assert page_problem(b) == "This link doesn’t lead to a web page."
+    assert page_problem(b) == "This link is a file, not a web page. Add EPUBs and PDFs from the Library."
     response.headers = [host.Header { name: "Content-Type",value: "Text/HTML; CHARSET=\"shift_jis\"" }]
     response.body = Vec.zeroed_u8(7)
     assert page_headers(response,7)? == "shift_jis"
@@ -175,8 +185,8 @@ test "page rejection distinguishes status, media type and declared or streamed s
 /// Restore an existing item in place. Saving as a new link would adopt a
 /// redirect's address and bring an archived article back into the Inbox.
 pub fn restore_article(dir: str,id: books.book.BookId) -> str needs { IndexGuard,Pages,std.sys.Clock,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
-    let missing = "This article has no web source."
-    let failed = "Couldn’t restore this article."
+    let missing = "It has no web page to come back from."
+    let failed = "Try again."
     let book = books.library.load(dir,id) ?? return failed
     let .Some(source) = book.source else { return missing }
     let .Some(link) = sources.SharedArticle.parse(source.url) else { return missing }
@@ -207,6 +217,6 @@ pub fn restored_article(root: native.Obj,job: native.Obj) needs { native.Apple,L
         sync_soon(db)
     }
     if route(root) == "archive" { redraw(root) }
-    if !reason.is_empty() { issue(db,reason) }
+    if !reason.is_empty() { issue(db,"Couldn’t bring this article up to date. The copy you have hasn’t changed. $reason") }
     refresh(root,false)
 }

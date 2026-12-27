@@ -69,7 +69,7 @@ pub fn writer_mount(root: native.Obj) needs { native.Apple } {
         native.add(editor,placeholder)
     }
     let _ = label(db,page,"writer.error","Couldn’t open this draft")
-    let _ = label(db,page,"writer.detail","Inkling couldn’t read the file. Your draft hasn’t been changed.")
+    let _ = label(db,page,"writer.detail","Inkling couldn’t read the file just now. Nothing in it was changed or deleted. Try again, or open it once more from the list.")
     let retry = button(root,page,"writer.retry","Retry",402)
     native.identify(retry,"retry-draft","Retry")
     let slip = box(db,page,"writer.message")
@@ -392,7 +392,9 @@ pub fn writer_leave(db: native.Obj) -> bool needs { Library,native.Apple } {
         save(db,"writer.dirty",1.0)
         let _ = native.get(editor,c"unmarkText")
     }
-    writer_flush(db)
+    let kept = writer_flush(db)
+    if !kept && native.phone() { unsaved(db,"This isn’t saved yet, so it stays open. Your words are still on the page.") }
+    kept
 }
 
 /// An explicit exit also snapshots marked text, even before the editor's
@@ -709,6 +711,20 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     native.set(desc,if native.phone() { c"setNumberOfLines:" } else { c"setMaximumNumberOfLines:" },native.num(3))
     place(desc,26.0,center+38.0,w-52.0,44.0)
     style(desc,"Inter-Regular",15.0,p.muted)
+    if native.phone() && failed {
+        // The same place and type as an empty page.
+        for key in ["writer.error","writer.detail"] { native.set(node(db,key),c"setTextAlignment:",native.num(4)) }
+        native.set(node(db,"writer.error"),c"setNumberOfLines:",native.nil())
+        native.set(desc,c"setNumberOfLines:",native.nil())
+        style(node(db,"writer.error"),"SourceSerif4-Semibold",native.scaled_size(28.0),p.ink)
+        style(desc,"Inter-Regular",native.scaled_size(17.0),p.muted)
+        let room = w-2.0*ROW_SIDE
+        let high = words_height(node(db,"writer.error"),room)
+        place(node(db,"writer.error"),ROW_SIDE,PAGE_TOP,room,high)
+        center = PAGE_TOP+high+10.0
+        place(desc,ROW_SIDE,center,room,words_height(desc,room))
+        center += words_height(desc,room)+24.0
+    }
     let retry = node(db,"writer.retry")
     if node(db,"writer.pending") != native.nil() { hidden(retry,false) }
     // Keep the retry action above the dock and the haze over it, including when
@@ -716,8 +732,9 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     let bottom = if native.phone() { l.foot-l.top-(if value(db,"writer.focus") == 1.0 { 56.0 } else { 92.0 }) } else { h-174.0 }
     let feedback = std.f64.max(0.0,std.f64.min(h-48.0,bottom))
     place(retry,(w-80.0)/2.0,if failed { center+96.0 } else { feedback },80.0,44.0)
-    native.fill(retry,p.ink,22.0)
+    native.fill(retry,if native.phone() { native.act(p) } else { p.ink },22.0)
     caption(retry,"Retry",p.surface)
+    if native.phone() && failed { let _ = browse_main(retry,"retry-draft","Try Again",p,center) }
     let message = node(db,"writer.message")
     hidden(message,node(db,"writer.notice") == native.nil())
     if node(db,"writer.notice") != native.nil() {
@@ -766,7 +783,7 @@ pub fn writer_action(root: native.Obj, tag: u64) needs { Library,Settings,native
             if current.is_empty() { review_drop(db) } else { select_draft(db,current) }
             if native.phone() || native.get(node(db,"items2"),c"count").bits() == 0 { go(root,0.0) }
         }
-        else { issue(db,"Couldn’t delete this draft.") }
+        else { unsaved(db,"Couldn’t delete this draft. It’s still here.") }
     } else if Library.writer(db,if tag == 405 { .Restore } else { .Create }) {
         text(node(db,"search"),native.string(""))
         save(db,"searching",0.0)
@@ -774,7 +791,7 @@ pub fn writer_action(root: native.Obj, tag: u64) needs { Library,Settings,native
         go(root,1.0)
         // On the iPhone the keyboard would cover half the page before a word is written.
         if !native.phone() { native.set(native.get(root,c"window"),c"makeFirstResponder:",node(db,"writer.editor")) }
-    } else { issue(db,"Couldn’t save this draft.") }
+    } else { unsaved(db,if tag == 405 { "Couldn’t put this draft back. It’s still kept." } else { "Couldn’t start a new draft. Your other drafts haven’t changed." }) }
 }
 
 pub fn writer_menu(bar: native.Obj) needs { native.Apple } {

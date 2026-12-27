@@ -185,7 +185,7 @@ pub layer Questions: Asking needs { native.Apple, std.sys.Fs, std.sys.Env, std.s
         } else {
             let settings = core.store.Settings.load(dir)
             core.store.backend_for(settings,{ => q.fake_answer() }) ?? {
-                core.ai.Events.emit(.Failed("Add a provider key in Settings."))
+                core.ai.Events.emit(.Failed("Add an API key in Settings, then ask again."))
                 return
             }
         }
@@ -207,6 +207,38 @@ pub fn issue(db: native.Obj, message: str) needs { native.Apple } {
     native.put(db,if native.phone() { "failure" } else { "issue" },native.string(message))
     mac_issue_soon(db,0.0)
 }
+/// Whether the disk under `path` has too little room left to save to. The system keeps the last few megabytes for itself.
+pub fn disk_full(path: str) -> bool needs { native.Apple } {
+    let about = native.msg_two(native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager"),native.Apple.sel(c"attributesOfFileSystemForPath:error:"),native.string(path),native.nil())
+    let free = node(about,"NSFileSystemFreeSize")
+    free != native.nil() && native.Apple.d(free,native.Apple.sel(c"doubleValue")) < 20000000.0
+}
+/// What he can do about something that couldn't be saved under `path`.
+pub fn save_step(path: str) -> str needs { native.Apple } {
+    if !disk_full(path) { return "Try again." }
+    "${if native.phone() { "This iPhone" } else { "This Mac" }} is out of space. Free some up, then try again."
+}
+/// Something couldn't be saved. `message` says what, and what is still safe.
+pub fn unsaved(db: native.Obj,message: str) needs { native.Apple } { issue(db,"$message ${save_step(directory(db))}") }
+
+/// The first sentence says what happened, and is the title. The rest says what is safe and what to do.
+pub fn failure_parts(message: str) -> (str,str) {
+    let from: u64 = 0
+    while true {
+        let at = message.find_from(".",from) ?? break
+        from = at+1
+        let before = message[..at].clone()
+        // A stop inside a quoted name isn't the end of the sentence.
+        if before.split("“").len() == before.split("”").len() && (from == message.len() || message[from..].starts_with(" ")) { return (before,core.words.trim(message[from..])) }
+    }
+    (message.clone(),"")
+}
+test "a failure's first sentence is its title" {
+    assert failure_parts("Couldn’t save this. Nothing was lost. Try again.") == ("Couldn’t save this","Nothing was lost. Try again.")
+    assert failure_parts("“Notes 1. Draft” isn’t an EPUB or a PDF. It wasn’t added.") == ("“Notes 1. Draft” isn’t an EPUB or a PDF","It wasn’t added.")
+    assert failure_parts("Speech stopped.") == ("Speech stopped","")
+    assert failure_parts("No dot") == ("No dot","")
+}
 /// On the iPhone a failure is said once, over whatever page is showing.
 pub fn show_failure(root: native.Obj) needs { native.Apple } {
     let db = store(root)
@@ -215,7 +247,8 @@ pub fn show_failure(root: native.Obj) needs { native.Apple } {
     let page = top(root)
     // One is up already, or a picker is still going.
     if page == native.nil() || native.get(page,c"presentedViewController") != native.nil() { return }
-    let alert = native.msg_three(native.Apple.cls(c"UIAlertController"),native.Apple.sel(c"alertControllerWithTitle:message:preferredStyle:"),native.string("Something went wrong"),reason,native.num(1))
+    let (title,rest) = failure_parts(native.text(reason))
+    let alert = native.msg_three(native.Apple.cls(c"UIAlertController"),native.Apple.sel(c"alertControllerWithTitle:message:preferredStyle:"),native.string(title),native.string(rest),native.num(1))
     native.appearance(alert,value(db,"night") > 0.0)
     let ok = native.msg_three(native.Apple.cls(c"UIAlertAction"),native.Apple.sel(c"actionWithTitle:style:handler:"),native.string("OK"),native.num(1),native.nil())
     native.set(alert,c"addAction:",ok)
@@ -223,7 +256,7 @@ pub fn show_failure(root: native.Obj) needs { native.Apple } {
     forget(db,"failure")
 }
 pub fn remember(db: native.Obj) needs { Library, native.Apple } {
-    Library.remember(db) ?? issue(db,"Couldn’t save your place.")
+    Library.remember(db) ?? unsaved(db,"Couldn’t save your place. It stays where it was last saved.")
 }
 
 @derive(Copy) priv enum PlaceNote { Noted(u64), Held, Refused }
@@ -263,7 +296,7 @@ pub fn carry_place(db: native.Obj) needs { IndexGuard, native.Apple, std.sys.Fs,
     defer IndexGuard.release()
     let same = books.library.text_stamp("$dir/library",id) == native.text(node(item,"reader.file"))
     let to = if same { was } else { books.library.place_from("$dir/library",id,was,native.text(node(item,"reader.file"))) ?? return }
-    if (try remember_position(dir,id,value(node(db,"reader.model"),"reader.count").to_u64(),to)) is .Err(_) { issue(db,"Couldn’t save your place.") }
+    if (try remember_position(dir,id,value(node(db,"reader.model"),"reader.count").to_u64(),to)) is .Err(_) { unsaved(db,"Couldn’t save your place. It stays where it was last saved.") }
 }
 
 /// Takes the places noted since into the index, which older builds and the Swift app read.
@@ -352,7 +385,7 @@ pub fn reload(db: native.Obj) needs { Library, native.Apple } {
     let turned = value(db,"dirty") == 1.0
     Library.reload(db) ?? {
         // The iPhone says this in place of the list, for as long as it lasts.
-        if native.phone() { native.put(db,"issue",native.string("Couldn’t open the library.")) } else { issue(db,"Couldn’t open the library.") }
+        if native.phone() { native.put(db,"issue",native.string("Couldn’t open your library")) } else { issue(db,"Couldn’t open your library. Nothing was deleted: your articles and books are still on this Mac.") }
         return
     }
     if native.phone() { forget(db,"issue") }

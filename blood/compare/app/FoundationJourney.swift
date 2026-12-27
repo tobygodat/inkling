@@ -430,6 +430,44 @@ final class FoundationJourney: XCTestCase {
         XCTAssertEqual((editor.value as? String ?? "").count, plain + 4)
     }
 
+    @MainActor func testEmptyAndFailingLists() throws {
+        let app = XCUIApplication()
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let index = data.appendingPathComponent("library/library.json")
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": "light", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+
+        // Every empty page begins at one height, on the lists' margin, with its button there too.
+        let inbox = app.staticTexts["Nothing to read yet"]
+        XCTAssertTrue(inbox.waitForExistence(timeout: 15))
+        let top = inbox.frame
+        XCTAssertEqual(top.minX, 24, accuracy: 0.5)
+        XCTAssertEqual(app.buttons["Save a Link"].frame.minX, 24, accuracy: 0.5)
+        app.buttons["tab-library"].tap()
+        XCTAssertTrue(app.staticTexts["Your library is empty"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["Your library is empty"].frame.minY, top.minY, accuracy: 1)
+        app.buttons["tab-writing"].tap()
+        XCTAssertTrue(app.staticTexts["Nothing written yet"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["Nothing written yet"].frame.minY, top.minY, accuracy: 1)
+        capture("empty-writing")
+        app.terminate()
+
+        // A library that can't be read never looks like an empty one, and comes back without a restart.
+        try Data("{".utf8).write(to: index)
+        app.launch()
+        let again = app.buttons["open-library"]
+        XCTAssertTrue(again.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Couldn’t open your library"].exists && !inbox.exists)
+        capture("library-lost")
+        again.tap()
+        XCTAssertTrue(app.staticTexts["Couldn’t open your library"].waitForExistence(timeout: 5))
+        XCTAssertEqual(try Data(contentsOf: index), Data("{".utf8), "the file is left as it was")
+        try Data(#"{"books":[]}"#.utf8).write(to: index)
+        again.tap()
+        XCTAssertTrue(inbox.waitForExistence(timeout: 5))
+    }
+
     @MainActor func testSearchInTheThreeLists() {
         let app = XCUIApplication()
         let fixtures = ProcessInfo.processInfo.environment["INKLING_FIXTURES"] ?? ""

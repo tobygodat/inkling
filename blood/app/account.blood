@@ -33,11 +33,11 @@ priv fn proof_sign_in(db: native.Obj) needs { native.Apple } {
 priv struct Delivery { client: sync.SyncClient, pending: sync.PendingSync }
 priv fn problem(e: sync.ClientError) -> str {
     match e {
-        .SignedOut => "The sign-in has ended. Sign in again."
+        .SignedOut => "You’ve been signed out. Everything here is still on this device. Sign in again to keep syncing."
         .Cancelled => ""
         .Keychain { message } => message.clone()
         .Io { message } => message.clone()
-        .Sync { message } => message.clone()
+        .Sync { message } => if message == sync.Error.Offline.display() { "Couldn’t reach Inkling’s server. Check your connection, then try again." } else { message.clone() }
     }
 }
 
@@ -199,7 +199,7 @@ priv fn apply_delivery(db: native.Obj, mut d: Delivery) needs { native.Apple, ho
     let changed = native.make(c"NSMutableArray")
     for id in touched { native.set(changed,c"addObject:",native.string(id)) }
     native.put(db,"account.touched",changed)
-    let lib = open_library("${directory(db)}/library") ?? fail sync.ClientError.Io { message: "Couldn’t open the library." }
+    let lib = open_library("${directory(db)}/library") ?? fail sync.ClientError.Io { message: "Couldn’t open your library. Nothing was deleted." }
     let report = d.client.apply_library(mut d.pending,mut lib)?
     // Only a successful apply has durably indexed the incoming articles. Carry
     // refusals and new receipts over to the next fetch, never the interim list.
@@ -255,7 +255,9 @@ pub fn landed(move job: native.Obj) {
         if deciding { save(db,"account.senderBusy",0.0) }
         if expired || op == "sync" || op == "in" || op == "out" {
             save(db,"account.stopped",if expired || (error != native.nil() && (op == "sync" || signed_in(db))) { 1.0 } else { 0.0 })
+            native.put(db,"account.stoppedWhy",native.string(if value(db,"account.stopped") > 0.0 { native.text(error) } else { "" }))
         }
+        if op == "feeds" { save(db,"account.feedsLost",if error == native.nil() { 0.0 } else { 1.0 }) }
         if !signed_in(db) {
             forget(db,"account.access")
             if !isolated() { let _ = native.get(node(db,"sources.repairTask"),c"cancel") }

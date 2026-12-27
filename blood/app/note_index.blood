@@ -102,6 +102,11 @@ priv fn note_schema(conn: u64) needs { native.Apple } fails { NoteError } {
 }
 
 priv fn note_open(db: str) -> u64 needs { native.Apple } fails { NoteError } {
+    // On a full disk SQLite can't make the file its connections share, and then won't even read.
+    // A connection that has the database to itself needs no such file, so the notes still open.
+    if (try note_connect(db,false)) is .Ok(conn) { conn } else { note_connect(db,true)? }
+}
+priv fn note_connect(db: str,alone: bool) -> u64 needs { native.Apple } fails { NoteError } {
     if !db.starts_with("/") { fail NoteError {} }
     let conn = 0u64
     errdefer { let _ = native.Apple.sql_close(conn) }
@@ -109,7 +114,8 @@ priv fn note_open(db: str) -> u64 needs { native.Apple } fails { NoteError } {
         let path = std.ffi.CStr.from_str(db) ?? fail NoteError {}
         if native.Apple.sql_open(path,mut conn,0x01000006,0) != 0 { fail NoteError {} }
     }
-    if native.Apple.sql_timeout(conn,1500) != 0 { fail NoteError {} }
+    if native.Apple.sql_timeout(conn,if alone { 100 } else { 1500 }) != 0 { fail NoteError {} }
+    if alone { note_exec(conn,"PRAGMA locking_mode=EXCLUSIVE")? }
     note_exec(conn,"PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY")?
     note_schema(conn)?
     conn

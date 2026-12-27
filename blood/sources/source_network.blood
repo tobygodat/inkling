@@ -225,7 +225,7 @@ pub fn source_network_send(req_in: host.Request) -> Vec<u8> needs { host.Http, s
                 .None => 60i64,
             }
             if attempt >= 2u64 || wait_secs > 120i64 {
-                fail SourceFailure { message: "This source is busy. Try again in a few minutes." }
+                fail SourceFailure { message: "This source is too busy to answer. Refresh in a few minutes." }
             }
             let sleep_secs = if wait_secs < 1i64 { 1i64 } else { wait_secs }
             std.time.sleep(std.time.seconds(sleep_secs))
@@ -236,18 +236,18 @@ pub fn source_network_send(req_in: host.Request) -> Vec<u8> needs { host.Http, s
         if opened.status < 200u16 || opened.status >= 300u16 {
             host.Http.close(opened.id)
             if authenticated && (opened.status == 401u16 || opened.status == 403u16) {
-                fail SourceFailure { message: "Check your access token and the permissions for this source." }
+                fail SourceFailure { message: "This source didn’t accept your access token. Check the token and what it may read." }
             }
             let req_host = match UrlParts.parse(current.url) {
                 .Some(p) => p.host ?? "",
                 .None => "",
             }
             if req_host == "api.notion.com" && opened.status == 404u16 {
-                fail SourceFailure { message: "Check the Notion database link and give your integration access to it." }
+                fail SourceFailure { message: "Couldn’t open this Notion database. Check the link, and give your connection access to it." }
             }
             let code_str = ""
             std.text.push_u64(mut code_str, opened.status.to_u64())
-            fail SourceFailure { message: "The site returned an error (${code_str})." }
+            fail SourceFailure { message: if opened.status >= 500u16 { "The site is having trouble. Refresh later." } else if opened.status == 404u16 || opened.status == 410u16 { "The site says this address isn’t there. Check it." } else { "The site refused this (error ${code_str}). Check the address." } }
         }
 
         let limit: u64 = if authenticated { AUTH_SIZE_LIMIT } else { PUBLIC_SIZE_LIMIT }
@@ -260,7 +260,7 @@ pub fn source_network_send(req_in: host.Request) -> Vec<u8> needs { host.Http, s
             if cl_opt is .Some(cl) {
                 if cl > limit {
                     host.Http.close(opened.id)
-                    fail SourceFailure { message: "The download is too large for this import." }
+                    fail SourceFailure { message: "This file is too big to import." }
                 }
             }
         }
@@ -276,7 +276,7 @@ pub fn source_network_send(req_in: host.Request) -> Vec<u8> needs { host.Http, s
                 }
                 if chunk.is_empty() { break }
                 if data.len() + chunk.len() > limit {
-                    fail SourceFailure { message: "The download is too large for this import." }
+                    fail SourceFailure { message: "This file is too big to import." }
                 }
                 let ci: u64 = 0u64
                 while ci < chunk.len() {
@@ -292,15 +292,15 @@ pub fn source_network_send(req_in: host.Request) -> Vec<u8> needs { host.Http, s
             .Err(e) => fail e,
         }
     }
-    fail SourceFailure { message: "Try again in a few minutes." }
+    fail SourceFailure { message: "This source is too busy to answer. Refresh in a few minutes." }
 }
 
 fn network_failure(e: host.HttpError) -> SourceFailure {
     let message = match e {
         .Cancelled => "Cancelled.",
         // `native` names this one failure, when the body passes the request's own limit.
-        .Failed { message } if message == "Response is too large" => "The download is too large for this import.",
-        _ => "Couldn’t reach this source. Check your connection and try again.",
+        .Failed { message } if message == "Response is too large" => "This file is too big to import.",
+        _ => "Couldn’t reach this source. Check your connection, then refresh.",
     }
     SourceFailure { message }
 }

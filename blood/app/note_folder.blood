@@ -154,7 +154,7 @@ pub fn note_sync_switch(root: native.Obj) needs { native.Apple } {
     native.put(config,"identity",node(db,"notes.identity"))
     save(config,"sync",if on { 1.0 } else { 0.0 })
     if native.msg_two(config,native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/Folders/selected.plist"),native.num(1)).bits() & 1 == 0 {
-        issue(db,"Couldn’t change this. Check free space.")
+        unsaved(db,"Couldn’t change this. It’s as it was.")
         return
     }
     save(db,"notes.sync",if on { 1.0 } else { 0.0 })
@@ -192,7 +192,7 @@ pub fn note_command(root: native.Obj, action: str, id: str, arg: str) needs { na
 pub fn note_show(root: native.Obj,id: str) needs { native.Apple,Library } {
     let db = store(root)
     if !writer_leave(db) { return }
-    let .Some(row) = note_lookup(note_database(db),id) else { issue(db,"That note is no longer available."); return }
+    let .Some(row) = note_lookup(note_database(db),id) else { issue(db,"This note isn’t here any more. It may have been moved or deleted."); return }
     if row.file.folder { return }
     note_open_item(root,id,row.file.path)
 }
@@ -242,9 +242,9 @@ pub fn note_load(db: native.Obj) -> bool needs { native.Apple } {
     let row = note_lookup(index,id) ?? return false
     let file = note_stat(folder,row.file.path) ?? return false
     let body = note_read(folder,row.file.path) ?? return false
-    if file == row.file {
-        if !note_record(index,row,body) { return false }
-    } else if !note_update(index,NoteRow { id: row.id,file },body) { return false }
+    let kept = if file == row.file { note_record(index,row,body) } else { note_update(index,NoteRow { id: row.id,file },body) }
+    // With no space left it can still be read. Nothing is lost by that: a save keeps these words before it replaces them.
+    if !kept && !disk_full(index) { return false }
     native.put(db,"writer.disk",native.string(body))
     true
 }
