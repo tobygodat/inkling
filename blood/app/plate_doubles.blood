@@ -1,0 +1,189 @@
+namespace app
+
+// A page's demonstration is captured whole, with its buttons and labels. When the article has the drawings
+// in it as well, they are what is shown: they are sharp, whole and as wide as the page. The still keeps
+// its place for the live chart, and stays on the disk.
+
+/// The caption every still of a whole demonstration has.
+pub const PLATE_DEMO:str="Saved still · Tap to zoom"
+
+/// The text between the paragraphs on either side of a still.
+fn plate_gap(text:str,before:str,after:str) -> Option<(u64,u64)> {
+    let at=plate_match(text,before) ?? return .None
+    let from=text.find_from("\n",at) ?? return .None
+    let to=plate_match(text,after) ?? return .None
+    if to<=from { .None } else { .Some((from,to)) }
+}
+
+/// Which of the `drawings` in one gap belong to each still there, by how many it holds. A still that holds
+/// none is separate from them. Nothing when they don't add up, and then everything is shown.
+fn plate_share(own:[Option<u64>],drawings:u64) -> Option<Vec<(u64,u64)>> {
+    let out:Vec<(u64,u64)>=[]
+    let at=0u64
+    for n in own {
+        let count=n ?? return .None
+        if count>drawings-at { return .None }
+        out.push((at,count))
+        at+=count
+    }
+    if at==drawings { .Some(out) } else { .None }
+}
+
+/// Finds which stills on the device repeat what the article has come to show itself, once for each importer.
+/// Returns whether any did.
+pub fn plates_match(dir:str,id:books.book.BookId) -> bool needs { IndexGuard,native.Apple,std.sys.Fs,std.sys.Random,host.Hash } {
+    let path="$dir/plates/${id.value}"
+    let version="${books.library.IMPORTER}"
+    if (std.sys.Fs.read_text("$path/matched") ?? "")==version || !books.library.settled(dir,id) { return false }
+    if !(std.sys.Fs.exists("$path/done") ?? false) || (std.sys.Fs.exists("$path/pending") ?? true) { return false }
+    let stills=plate_stills(path)
+    let changed:Vec<u64>=[]
+    if !stills.is_empty() {
+        let book=books.library.load(dir,id) ?? return false
+        let .Some(source)=book.source else { return false }
+        let page=std.sys.Fs.read_text(books.library.original_path(dir,id,.Article)) ?? return false
+        let rejected=importing.DiagramFallbacks {}
+        provide { books.import.NoImages } { let _=importing.parse_article_with_fallbacks(source.url,page,false,mut rejected) ?? return false }
+        plate_count(mut stills,html.demo_drawings(page,rejected.inline.view_of()).view_of(),mut changed)
+        let doc=reader_render(dir,book,0,true) ?? return false
+        let plain=rejected.inline.is_empty() && !importing.needs_plots(page)
+        for k in 0u64..stills.len() {
+            let info=stills[k].info.clone()
+            if info.over || info.blank || (info.own ?? 0)>0 { continue }
+            let (from,to)=plate_gap(doc.text,info.before,info.after) ?? continue
+            let pool=native.pool()
+            defer native.Apple.pop(pool)
+            let empty=true
+            for pic in doc.pictures {
+                if pic.location<from || pic.location>=to { continue }
+                empty=false
+                if !pic.source.ends_with(".svg") { continue }
+                let (svg,w,h)=read_diagram(native.file("$dir/${pic.source}")) ?? continue
+                if std.f64.abs(w/h*info.h/info.w-1.0)>0.03 { continue }
+                if plate_alike(native.file("$path/${stills[k].index}.jpg"),svg,native.Size { w:300.0,h:300.0*h/w }) { info.over=true; break }
+            }
+            // On a page without scripts, a still is of a drawing the importer refused. One that holds only a
+            // box of words is quoted now.
+            if empty && plain { for s in doc.styles { if s.paragraph==.Quote && s.range.start>=from && s.range.end<=to { info.over=true; break } } }
+            if info.over { stills[k].info=info; changed.push(k) }
+        }
+    }
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    if !(std.sys.Fs.exists("$path/done") ?? false) || (std.sys.Fs.exists("$path/again") ?? true) { return false }
+    for k in changed { books.library.write_atomic("$path/${stills[k].index}.json",std.bytes.of_str(std.json.encode(stills[k].info)).view_of()) ?? return false }
+    books.library.write_atomic("$path/matched",std.bytes.of_str(version).view_of()) ?? {}
+    !changed.is_empty()
+}
+
+/// Gives stills from before drawings were counted the counts of the page's demonstrations, in order.
+priv fn plate_count(mut stills:Vec<PlateStill>,demos:[u64],mut changed:Vec<u64>) {
+    let old:Vec<u64>=[]
+    for k in 0u64..stills.len() {
+        if stills[k].info.caption!=PLATE_DEMO { continue }
+        if stills[k].info.own is .Some(_) { return }
+        old.push(k)
+    }
+    if old.len()!=demos.len { return }
+    for i in 0u64..demos.len { stills[old[i]].info.own=.Some(demos[i]); changed.push(old[i]) }
+}
+
+/// Whether a still and a drawing are the same picture, whatever typeface each has.
+fn plate_alike(still:native.Obj,svg:native.Obj,size:native.Size) -> bool needs { native.Apple } {
+    let a=plate_pixels(plate_bitmap(native.reader_thumbnail(still,600.0,size))) ?? return false
+    let b=plate_pixels(plate_bitmap(diagram_thumbnail(svg,size))) ?? return false
+    let (sa,sb)=(0.0f64,0.0f64)
+    for i in 0u64..4096 { sa+=plate_light(a.view_of(),i); sb+=plate_light(b.view_of(),i) }
+    let (aa,bb,ab)=(0.0f64,0.0f64,0.0f64)
+    for i in 0u64..4096 {
+        let x=plate_light(a.view_of(),i)-sa/4096.0
+        let y=plate_light(b.view_of(),i)-sb/4096.0
+        aa+=x*x
+        bb+=y*y
+        ab+=x*y
+    }
+    aa>0.0 && bb>0.0 && ab/std.f64.sqrt(aa*bb)>0.8
+}
+
+priv fn plate_bitmap(image:native.Obj) -> native.Obj needs { native.Apple } {
+    if native.phone() { native.get(image,c"CGImage") } else { native.Apple.associated(image,native.Apple.sel(c"inkPixels")) }
+}
+
+priv fn plate_light(p:[u8],i:u64) -> f64 { p[4*i].to_f64()+p[4*i+1].to_f64()+p[4*i+2].to_f64() }
+
+/// A picture at 64 by 64, four bytes to a pixel.
+pub fn plate_pixels(image:native.Obj) -> Option<Vec<u8>> needs { native.Apple } {
+    if image==native.nil() { return .None }
+    let space=native.Apple.device_rgb()
+    defer native.Apple.dispose(space)
+    let context=native.Apple.mask(native.nil(),64,64,8,256,space,8198)
+    if context==native.nil() { return .None }
+    defer native.Apple.dispose(context)
+    native.Apple.paint(context,native.frame(0.0,0.0,64.0,64.0),image)
+    let pixels=[0u8;16384]
+    let _=native.Apple.sql_copy(mut pixels,native.Apple.pixels(context),16384)
+    let out:Vec<u8>=Vec.with_capacity<u8>(16384)
+    for b in pixels { out.push(b) }
+    .Some(out)
+}
+
+test "stills give way to drawings only when the numbers agree" {
+    assert plate_share([.Some(2)],2)==.Some([(0u64,2u64)])
+    assert plate_share([.Some(1),.Some(0),.Some(2)],3)==.Some([(0u64,1u64),(1u64,0u64),(1u64,2u64)])
+    assert plate_share([.Some(2)],3) is .None && plate_share([.Some(2)],1) is .None && plate_share([.Some(1),.None],1) is .None
+}
+
+test "a still and the drawing it was made of are alike, and two different charts are not" {
+    provide { native.Apple,std.sys.Host } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        let temp=std.r#test.TempDir.with_prefix("inkling-alike")?
+        defer { let _=try temp.close() }
+        let size=native.Size { w:300.0,h:150.0 }
+        let frame="<svg width='400' height='200' xmlns='http://www.w3.org/2000/svg'><rect width='400' height='200' fill='white'/><path d='M20 10V180H390' stroke='black' fill='none'/>"
+        let rise=native.data("$frame<path d='M20 180L380 20' stroke='blue' stroke-width='5'/></svg>")
+        let fall=native.data("$frame<path d='M20 20L380 180' stroke='blue' stroke-width='5'/></svg>")
+        let file=native.file("${temp.path()}/1.jpg")
+        std.sys.Fs.write("${temp.path()}/1.jpg",native.bytes(native.encode_jpeg(plate_bitmap(diagram_thumbnail(rise,size)))))?
+        assert plate_alike(file,rise,size) && !plate_alike(file,fall,size)
+    }
+}
+
+priv fn plate_demo(held:str) -> str { "<figure><div role='group' aria-label='A tide'><button>Play</button>$held</div></figure>" }
+priv layer OneWriter: IndexGuard {
+    fn acquire() {}
+    fn release() {}
+}
+
+test "stills already on the device are matched to what the article shows, once, and none is deleted" {
+    provide { native.Apple,std.sys.Host,host.PureHash,OneWriter,books.import.NoImages,importing.Article } {
+        let temp=std.r#test.TempDir.with_prefix("inkling-doubles")?
+        defer { let _=try temp.close() }
+        let dir="${temp.path()}/library"
+        let bars="<svg width='400' height='200'><rect width='90' height='180'/><rect x='200' width='90' height='90'/></svg>"
+        let refused="<svg width='400' height='200'><rect width='90' height='90'/><foreignObject width='90' height='90'>High</foreignObject></svg>"
+        let walk="Between the headlands lies a long and quiet stretch of beach, and we walked along it until the light had gone."
+        let page="<article><h1>The sea</h1><p>First. $walk</p>${plate_demo("$bars$bars")}<p>Second. $walk</p>${plate_demo("<p>Numbers only</p>")}<p>Third. $walk</p>${plate_demo("$bars$refused")}<p>Fourth. $walk</p></article>"
+        let .Some(saved)=store_page(dir,sources.SharedArticle { url:"https://coast.example/demos" },page) else { assert false; return }
+        let id=books.book.BookId.new(saved.id)
+        let path="$dir/plates/${id.value}"
+        std.sys.Fs.make_dir_all(path)?
+        let names=["First.","Second.","Third.","Fourth."]
+        for i in 1u64..4 {
+            let info=PlateRect { before:"${names[i-1]} $walk",after:"${names[i]} $walk",caption:PLATE_DEMO,x:0.0,y:0.0,w:300.0,h:500.0,viewport:430.0 }
+            std.sys.write_text("$path/$i.json",std.json.encode(info))?
+            std.sys.write_text("$path/$i.jpg","still $i")?
+        }
+        std.sys.write_text("$path/done","1")?
+        // Not before this importer has read the page.
+        assert !plates_match(dir,id)
+        books.library.save_places(dir,id,books.library.Places { importer:books.library.IMPORTER })?
+        assert plates_match(dir,id)
+        for (i,own) in [(1u64,2u64),(2,0),(3,0)] {
+            let info=std.json.decode<PlateRect>(std.sys.Fs.read_text("$path/$i.json")?)?
+            assert info.own==.Some(own) && !info.over
+            assert std.sys.Fs.read_text("$path/$i.jpg")?=="still $i"
+        }
+        assert !plates_match(dir,id)
+    }
+}

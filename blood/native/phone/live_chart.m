@@ -444,7 +444,11 @@ static NSString *const Rules = @"[{\"trigger\":{\"url-filter\":\".*\",\"resource
     self.expand = expand;
     [self addSubview:expand];
     [self setNeedsLayout];
-    [UIView animateWithDuration:0.22 animations:^{ self.veil.alpha = 1; expand.alpha = disc.alpha = 1; }];
+    [UIView animateWithDuration:0.22 animations:^{
+        self.veil.alpha = 1;
+        expand.alpha = disc.alpha = 1;
+        if (self.over) self.backgroundColor = self.info[@"ground"];
+    }];
     if (!CGRectEqualToRect(self.whole, self.box)) {
         self.wide = YES;
         if (UIAccessibilityIsReduceMotionEnabled()) [self fit];
@@ -463,6 +467,9 @@ static NSString *const Rules = @"[{\"trigger\":{\"url-filter\":\".*\",\"resource
     self.web.layer.position = [self originAt:k];
 }
 
+// In place of the page's own drawings and their caption, rather than of a still.
+- (BOOL)over { return self.info[@"item"][@"last"] != nil; }
+
 // At first exactly over the still, then drawn back just enough to bring in the chart's own controls.
 - (CGRect)part { return self.wide ? self.whole : self.box; }
 - (CGFloat)scale {
@@ -471,7 +478,7 @@ static NSString *const Rules = @"[{\"trigger\":{\"url-filter\":\".*\",\"resource
 }
 - (CGPoint)originAt:(CGFloat)k {
     CGRect part = self.part;
-    CGFloat x = (self.bounds.size.width - part.size.width * k) / 2, y = self.wide ? (self.bounds.size.height - part.size.height * k) / 2 : 0;
+    CGFloat x = (self.bounds.size.width - part.size.width * k) / 2, y = self.wide && !self.over ? (self.bounds.size.height - part.size.height * k) / 2 : 0;
     return CGPointMake(x - part.origin.x * k, y - part.origin.y * k);
 }
 
@@ -480,6 +487,18 @@ static NSString *const Rules = @"[{\"trigger\":{\"url-filter\":\".*\",\"resource
     self.wheel.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
     self.expand.frame = CGRectMake(self.bounds.size.width - 44, 0, 44, 44);
     self.disc.center = self.expand.center;
+    if (self.over) {
+        // A caption longer than the one it covers fades out rather than ending through a line.
+        CAGradientLayer *fade = (CAGradientLayer *)self.veil.layer.mask ?: [CAGradientLayer layer];
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        fade.frame = self.bounds;
+        fade.colors = @[(id)UIColor.blackColor.CGColor, (id)UIColor.clearColor.CGColor];
+        fade.startPoint = CGPointMake(0.5, MAX(0, 1 - 20 / MAX(20, self.bounds.size.height)));
+        fade.endPoint = CGPointMake(0.5, 1);
+        self.veil.layer.mask = fade;
+        [CATransaction commit];
+    }
     [self fit];
 }
 

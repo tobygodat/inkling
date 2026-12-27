@@ -10,12 +10,17 @@ priv fn constant_key(ptr: std.ffi.Ptr<u8>) -> Obj needs { Apple } {
 priv fn property(dict: Obj,key: std.ffi.Ptr<u8>,value: Obj) needs { Apple } {
     let _ = msg_two(dict,Apple.sel(c"setObject:forKey:"),value,constant_key(key))
 }
+priv fn kept_key(path: str,side: f64) -> Obj needs { Apple } {
+    let facts = msg_two(get(Apple.cls(c"NSFileManager"),c"defaultManager"),Apple.sel(c"attributesOfItemAtPath:error:"),string(path),nil())
+    let saved = Apple.d(get(facts,c"fileModificationDate"),Apple.sel(c"timeIntervalSince1970"))
+    string("$side $saved $path")
+}
+/// A picture already decoded, or nothing.
+pub fn thumbnail_kept(path: str,side: f64) -> Obj needs { Apple } { send(thumbnails(),c"objectForKey:",kept_key(path,side)) }
 /// Rows change places whenever a list does, so keep what was decoded until its file changes.
 pub fn thumbnail(path: str,side: f64,mut size: f64) -> Obj needs { Apple } {
     let cache = thumbnails()
-    let facts = msg_two(get(Apple.cls(c"NSFileManager"),c"defaultManager"),Apple.sel(c"attributesOfItemAtPath:error:"),string(path),nil())
-    let saved = Apple.d(get(facts,c"fileModificationDate"),Apple.sel(c"timeIntervalSince1970"))
-    let key = string("$side $saved $path")
+    let key = kept_key(path,side)
     let kept = send(cache,c"objectForKey:",key)
     if kept != nil() {
         size = Apple.d(Apple.associated(kept,Apple.sel(c"inkSide")),Apple.sel(c"doubleValue"))
@@ -24,7 +29,8 @@ pub fn thumbnail(path: str,side: f64,mut size: f64) -> Obj needs { Apple } {
     let made = decode(path,side,mut size)
     if made != nil() {
         Apple.associate(made,Apple.sel(c"inkSide"),number(size),1)
-        let _ = msg_two(cache,Apple.sel(c"setObject:forKey:"),made,key)
+        let cost = if phone() { let cg = get(made,c"CGImage"); Apple.pixel_width(cg)*Apple.pixel_height(cg)*4 } else { 0 }
+        let _ = msg_three(cache,Apple.sel(c"setObject:forKey:cost:"),made,key,num(cost))
     }
     made
 }
@@ -35,6 +41,8 @@ pub fn thumbnails() -> Obj needs { Apple } {
     if cache == nil() {
         cache = make(c"NSCache")
         set(cache,c"setCountLimit:",num(80))
+        // The rows on screen and a screen either way. What is drawn costs as much again in its layers.
+        if phone() { set(cache,c"setTotalCostLimit:",num(8388608)) }
         Apple.associate(holder,Apple.sel(c"inkThumbnails"),cache,1)
         if phone() { observe(cache,c"removeAllObjects","UIApplicationDidReceiveMemoryWarningNotification",nil()) }
     }
@@ -53,11 +61,12 @@ priv fn decode(path: str,side: f64,mut size: f64) -> Obj needs { Apple } {
         Apple.dispose(props)
         if w > width { width = w; best = i }
     }
-    let picture = downsample(source,best,300)
+    let scale = if phone() { Apple.d(get(Apple.cls(c"UIScreen"),c"mainScreen"),Apple.sel(c"scale")) } else { 1.0 }
+    // No more than is shown: a picture fills its place, so its long side runs a third past it.
+    let picture = downsample(source,best,if phone() { std.num.min(300u64,(side*scale*4.0/3.0).to_u64()) } else { 300 })
     if picture == nil() { return nil() }
     defer Apple.dispose(picture)
     let painted = fills(picture)
-    let scale = if phone() { Apple.d(get(Apple.cls(c"UIScreen"),c"mainScreen"),Apple.sel(c"scale")) } else { 1.0 }
     size = std.f64.min(if painted { side } else { side*0.7 },std.f64.max(side/2.0,2.0*Apple.pixel_width(picture).to_f64()/std.f64.max(1.0,scale)))
     if phone() { send(Apple.cls(c"UIImage"),c"imageWithCGImage:",picture) }
     else { Apple.auto(Apple.from_cg(get(Apple.cls(c"NSImage"),c"alloc"),Apple.sel(c"initWithCGImage:size:"),picture,Size { w: 0.0,h: 0.0 })) }
