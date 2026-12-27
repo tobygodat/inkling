@@ -220,9 +220,10 @@ pub fn reader_load(move job:native.Obj) {
 }
 
 @c_fn("ink_reader_ready")
-pub fn reader_ready(move job:native.Obj) {
+pub fn reader_ready(move work:native.Obj) {
     provide { Services,native.Apple } {
-        defer native.Apple.release(job)
+        defer native.Apple.release(work)
+        let job=reader_landed(work)
         let root=native.Apple.retain(node(job,"reader.root"))
         defer native.Apple.release(root)
         let db=store(root)
@@ -518,6 +519,17 @@ pub fn reader_note_opened(db:native.Obj) needs { native.Apple,Library } {
 }
 
 pub fn reader_submit(job:native.Obj,sync:bool) needs { native.Apple,std.sys.Fs,std.sys.Random,host.Hash,ReaderEvents } {
-    if sync { let _=reader_prepare(job) }
-    else { native.Apple.post(native.Apple.background(25,0),native.Apple.retain(job),ReaderEvents.load()) }
+    if sync { let _=reader_prepare(job); return }
+    // The main thread goes on using the job meanwhile, so the worker fills a copy of its own.
+    let work=native.Apple.auto(native.get(job,c"mutableCopy"))
+    native.put(work,"reader.job",job)
+    native.Apple.post(native.Apple.background(25,0),native.Apple.retain(work),ReaderEvents.load())
+}
+
+/// The job the main thread kept, once it has taken in what the worker made for it.
+pub fn reader_landed(work:native.Obj) -> native.Obj needs { native.Apple } {
+    let job=native.Apple.auto(native.Apple.retain(node(work,"reader.job")))
+    reader_drop(work,"reader.job")
+    native.set(job,c"addEntriesFromDictionary:",work)
+    job
 }

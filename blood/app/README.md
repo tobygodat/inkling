@@ -172,11 +172,18 @@ Native UI handles stay on the main thread. `submit` copies immutable input,
 retains a job for the dispatch queue, and passes the root as an opaque
 return address. `complete` consumes the retain from `native.post` on the
 main queue. Never inspect the root or window store from a worker.
+A mutable dictionary has one thread at a time. `reader_submit` gives the
+worker its own copy of a page's job, and `reader_landed` puts the results
+in the original on the main thread. Anything pages share, such as a
+picture's record, stays as it was made.
 
 ## Proof
 
 - `blood check && blood test app --release && blood lint app` works on Linux.
   The default Linux development linker can fail on Blood runtime TLS.
+- `compare/app/races.sh APP` opens pages while their jobs are being filled
+  and fails if two threads use one at once. It takes a Mac snapshot build,
+  or a simulator build with `RACES_UDID`.
 - `compare/app/compare.sh` runs Swift/Blood travel, dock and folding
   comparisons, checks the demo against Swift and exercises missing artwork
   offline. The portable driver uses a test hash. The app uses CommonCrypto.
