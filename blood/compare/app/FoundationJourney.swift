@@ -159,6 +159,81 @@ final class FoundationJourney: XCTestCase {
         XCTAssertTrue((editor.value as? String ?? "").contains("harbour freezes"))
     }
 
+    /// Run by compare/notes/phone.mjs, which has the server and the Mac's side.
+    @MainActor func testWritingSync() async throws {
+        let server = try XCTUnwrap(ProcessInfo.processInfo.environment["INKLING_PROOF_SERVER"])
+        func step(_ name: String) async throws {
+            var ask = URLRequest(url: URL(string: "\(server)/proof/\(name)")!)
+            ask.timeoutInterval = 60
+            let (data, answer) = try await URLSession.shared.data(for: ask)
+            XCTAssertEqual((answer as? HTTPURLResponse)?.statusCode, 200, "\(name): \(String(decoding: data, as: UTF8.self))")
+        }
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": "light", "INKLING_DEMO": "bundled",
+            "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString, "INKLING_PROOF_SERVER": server,
+        ]
+        app.launch()
+        app.buttons["tab-writing"].tap()
+        XCTAssertTrue(app.buttons["doc-Field Notes from the Coast"].waitForExistence(timeout: 10))
+        try await step("drafts")
+        app.buttons["folder-menu"].tap()
+        app.buttons["New Folder…"].tap()
+        let field = app.alerts.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 4))
+        field.typeText("Essays")
+        app.alerts.buttons["Create"].tap()
+        let essays = app.buttons["doc-Essays"]
+        XCTAssertTrue(essays.waitForExistence(timeout: 5))
+        capture("sync-before")
+        try await step("update")
+        essays.tap()
+        app.buttons["new-document"].tap()
+        let editor = app.textViews["editor"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        editor.tap()
+        editor.typeText("Winter light\nThe harbour freezes in January.")
+        sleep(1)
+        app.buttons["BackButton"].tap()
+        let note = app.buttons["doc-Winter light"]
+        XCTAssertTrue(note.waitForExistence(timeout: 5))
+        try await step("mac")
+        func again() {
+            XCUIDevice.shared.press(.home)
+            sleep(16)
+            app.activate()
+        }
+        again()
+        let letters = app.buttons["doc-Letters"]
+        XCTAssertTrue(letters.waitForExistence(timeout: 20))
+        capture("sync-from-mac")
+        letters.tap()
+        app.buttons["doc-2026"].tap()
+        XCTAssertTrue(app.buttons["doc-To Ada"].waitForExistence(timeout: 5))
+        capture("sync-nested")
+        app.buttons["folder-back"].tap()
+        app.buttons["folder-back"].tap()
+        // The same line, here and there.
+        try await step("clash")
+        note.tap()
+        sleep(1)
+        editor.tap()
+        for _ in 0..<19 { editor.typeText(XCUIKeyboardKey.delete.rawValue) }
+        editor.typeText("opens in June.")
+        sleep(1)
+        app.buttons["BackButton"].tap()
+        try await step("same")
+        let other = app.buttons["doc-Winter light, edited on Mac"]
+        XCTAssertTrue(other.waitForExistence(timeout: 20))
+        capture("sync-both")
+        app.buttons["folder-back"].tap()
+        XCTAssertTrue(app.buttons["doc-Field Notes from the Coast"].waitForExistence(timeout: 5))
+        capture("sync-after")
+        app.terminate()
+    }
+
     @MainActor func testTabBar() {
         for tone in ["light", "dark"] {
             let app = demo(tone)
