@@ -1,0 +1,79 @@
+namespace html
+
+/// The language a page gives for its code, as its highlighter would be told it, or nothing.
+priv fn code_label(n:Node) -> str {
+    for key in ["data-language","data-lang"] {
+        let v=lower(attr(n,key).trim())
+        if language_name(v) { return v }
+    }
+    let brush=false
+    for raw in tidy(attr(n,"class")).split(" ") {
+        let c=lower(raw)
+        if brush { let v=c.replace(";",""); if language_name(v) { return v } }
+        brush=c=="brush:"
+        for prefix in ["language-","lang-","highlight-source-","highlight-text-","brush:","highlight-"] {
+            if !c.starts_with(prefix) { continue }
+            let v=c.replace(prefix,"").replace(";","")
+            // These name the highlighter's own settings.
+            if language_name(v) && !one(v,"default none auto wrapper container copy toolbar") { return v }
+            break
+        }
+    }
+    ""
+}
+priv fn language_name(s:str) -> bool {
+    if s.is_empty() || s.len()>20 { return false }
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if !letter(c) && !digit(c) && c!='+' && c!='#' && c!='-' { return false }
+    }
+    letter(s.byte(0))
+}
+
+/// Keeps the language on the `pre` itself, before the names that say it are cleaned away.
+fn code_languages(mut d:Dom,root:u64) {
+    for i in descendants(d,root) {
+        if d.nodes[i].tag!="pre" { continue }
+        let found=code_label(d.nodes[i])
+        for child in descendants(d,i) {
+            if !found.is_empty() || d.nodes[child].tag=="#text" && !d.nodes[child].data.trim().is_empty() { break }
+            if d.nodes[child].tag=="code" { found=code_label(d.nodes[child]); break }
+        }
+        let p=d.nodes[i].parent
+        for _ in 0..4 {
+            if !found.is_empty() || p==0 || p==root { break }
+            // A page may say `language-…` on what holds all of its text.
+            if one(d.nodes[p].tag,"div figure span td tr tbody table") && blocks_of_code(d,p)==1 { found=code_label(d.nodes[p]) }
+            p=d.nodes[p].parent
+        }
+        remove_attr(mut d.nodes[i],"data-code")
+        if !found.is_empty() { set(mut d.nodes[i],"data-code",found) }
+    }
+}
+priv fn blocks_of_code(d:Dom,root:u64) -> u64 {
+    let n=0u64
+    for i in descendants(d,root) { if d.nodes[i].tag=="pre" { n+=1; if n>2 { break } } }
+    // Line numbers often stand in a `pre` of their own.
+    if n==2 && one(d.nodes[root].tag,"table tbody tr") { 1 } else { n }
+}
+
+test "code keeps the language its page gives" {
+    let cases=[
+        ("<pre data-language=\"Python\"><code>x</code></pre>","python"),
+        ("<pre><code class=\"hljs language-js\">x</code></pre>","js"),
+        ("<div class=\"highlight-python3 notranslate\"><div class=\"highlight\"><pre><span></span>x</pre></div></div>","python3"),
+        ("<div class=\"highlight highlight-source-shell\"><pre>x</pre></div>","shell"),
+        ("<pre class=\"brush: css notranslate\">x</pre>","css"),
+        ("<pre class=\"brush:cpp;\">x</pre>","cpp"),
+        ("<pre class=\"language-x&quot;`\">x</pre>",""),
+        ("<div class=\"highlight-default\"><pre>x</pre></div>",""),
+        ("<div class=\"lang-en\"><pre>x</pre><pre>y</pre></div>",""),
+        ("<pre>language-js</pre>",""),
+    ]
+    for (page,want) in cases {
+        let d=parse("<body>$page</body>")?
+        let body=select(d,"body")[0]
+        code_languages(mut d,body)
+        assert attr(d.nodes[select(d,"pre")[0]],"data-code")==want
+    }
+}

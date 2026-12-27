@@ -69,8 +69,9 @@ pub enum BlockNode {
         info: str
         info_range: Option<ByteRange>
         code: str
-        /// Where the code stands in the source, when it is there byte for byte.
-        code_range: Option<ByteRange>
+        /// Which bytes of the source each part of the code is: all of it at once, or line by line
+        /// when a list or quote around it puts its own marks before them.
+        parts: Vec<(ByteRange, ByteRange)>
         is_fenced: bool
     }
     ThematicBreak {
@@ -752,6 +753,10 @@ priv fn build_table(
 
 /// Parse `src` according to `dialect` and return a complete AST with exact UTF-8 byte ranges
 /// for every block, inline, and delimiter.
+priv fn same_bytes(src: [u8], at: ByteRange, want: str) -> bool {
+    at.start <= at.end && at.end <= src.len && std.bytes.eq(src[at.start..at.end], want)
+}
+
 pub fn parse(src: str, dialect: Dialect) -> Document {
     let flavor: markup.md.Flavor = match dialect {
         .CommonMark => .CommonMark,
@@ -862,11 +867,23 @@ pub fn parse(src: str, dialect: Dialect) -> Document {
                         .None
                     }
                     let code_str: str = std.text.from_utf8_lossy(text.slice(batch.text))
-                    let from = span_to_range(batch.source_span(text))
-                    let code_range: Option<ByteRange> = if from.end <= src_bytes.len && from.end >= from.start && std.bytes.eq(src_bytes[from.start..from.end], code_str) { .Some(from) } else { .None }
+                    let parts: Vec<(ByteRange, ByteRange)> = []
+                    let whole = span_to_range(batch.source_span(text))
+                    if same_bytes(src_bytes, whole, code_str) {
+                        parts.push((ByteRange { start: 0u64, end: code_str.len() }, whole))
+                    } else if code_str.len() == text.end - text.start {
+                        let at = 0u64
+                        while at < code_str.len() {
+                            let end = std.num.min(code_str.len(), (code_str.find_from("
+", at) ?? code_str.len()) + 1u64)
+                            let from = span_to_range(batch.source_span(markup.md.Span { start: text.start + at, end: text.start + end }))
+                            if same_bytes(src_bytes, from, code_str[at..end]) { parts.push((ByteRange { start: at, end }, from)) }
+                            at = end
+                        }
+                    }
                     push_block(mut root, mut stack, .CodeBlock {
                         range: sp, open_delim, close_delim,
-                        info: info_str, info_range, code: code_str, code_range, is_fenced,
+                        info: info_str, info_range, code: code_str, parts, is_fenced,
                     })
                 }
                 .Raw { text } => {
