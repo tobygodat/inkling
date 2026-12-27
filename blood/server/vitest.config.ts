@@ -29,5 +29,5 @@ export default defineConfig(async () => ({
       },
     }),
   ],
-  test: { fileParallelism:false, include:["../../server/test/*.test.ts","*.test.js","../compare/server/*.test.js"], setupFiles: ["../../server/test/setup.ts"] },
+  test: { fileParallelism:false, /* Folders of notes are only in the deployed Worker, server/. */ include:["../../server/test/!(notes).test.ts","*.test.js","../compare/server/*.test.js"], setupFiles: ["../../server/test/setup.ts"] },
 }));
