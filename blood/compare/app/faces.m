@@ -162,7 +162,7 @@ static void custom(void) {
     confirm(@"theme-copy", @"Quiet", ^{
         require([db[@"theme.dark"][@"name"] isEqual:@"Quiet"], @"low contrast save");
         shot(@"saved");
-        UIColorWell *well = (id)find(root.window, @"theme-Text");
+        UIColorWell *well = (id)find(window, @"theme-Text");
         well.selectedColor = UIColor.whiteColor;
         [well sendActionsForControlEvents:UIControlEventValueChanged];
         tap(@"theme-save");
@@ -173,15 +173,20 @@ static void custom(void) {
                 require(find(window, @"theme-7").selected, @"duplicate");
                 confirm(@"theme-delete", nil, ^{
                     require(!find(window, @"theme-7") && find(window, @"theme-0").selected, @"delete");
-                    tap(@"appearance-back");
-                    confirm(@"appearance-reset", nil, ^{
-                        require(!db[@"theme.dark"] && [db[@"reader.face"] isEqual:@"Source Serif 4"], @"reset");
-                        tap(@"appearance-mode-2");
-                        tap(@"dark-theme");
-                        tap(@"theme-6");
-                        require([db[@"theme.dark"][@"name"] isEqual:@"Nocturne"], @"restore saved theme");
-                        shot(@"custom");
-                        draft();
+                    act(649);
+                    later(0.8, ^{
+                        confirm(@"appearance-reset", nil, ^{
+                            require(!db[@"theme.dark"] && [db[@"reader.face"] isEqual:@"Source Serif 4"], @"reset");
+                            pick(@"appearance-mode", 2);
+                            tap(@"dark-theme");
+                            later(0.8, ^{
+                                tap(@"theme-6");
+                                require([db[@"theme.dark"][@"name"] isEqual:@"Nocturne"], @"restore saved theme");
+                                shot(@"custom");
+                                act(649);
+                                later(0.8, ^{ draft(); });
+                            });
+                        });
                     });
                 });
             });
@@ -219,7 +224,7 @@ static void options(void) {
                     later(0.8, ^{
                         shot(@"appearance");
                         tap(@"dark-theme");
-                        later(0.4, ^{
+                        later(0.8, ^{
                             shot(@"editor");
                             UIColorWell *well = (id)find(window, @"theme-Text");
                             well.selectedColor = [find(window, @"theme-Background") valueForKey:@"selectedColor"];
@@ -261,14 +266,16 @@ static void choose(NSInteger i) {
         act(64);
         later(0.8, ^{
             tap(@"reader-face");
-            tap(@"face-1");
-            tap(@"reader-face");
-            later(0.3, ^{
+            later(0.8, ^{
+                tap(@"face-1");
+                require(find(window, @"face-1").selected, @"the faces stay up");
                 shot(@"picker");
-                tap(@"appearance-back");
-                shot(@"settings");
-                act(1);
-                later(0.8, ^{ paper(0); });
+                act(649);
+                later(0.8, ^{
+                    shot(@"settings");
+                    act(1);
+                    later(0.8, ^{ paper(0); });
+                });
             });
         });
         return;

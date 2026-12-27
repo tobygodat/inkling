@@ -176,16 +176,14 @@ extension PhoneSnapshots {
             tap(at(app.buttons["profile-appearance"]))
             shown(app.buttons["tone-sepia"])
             rest(0.7)
-            let dark = at(app.buttons["appearance-mode-2"]), light = at(app.buttons["appearance-mode-1"])
-            let roomy = at(app.buttons["list-density-1"]), tight = at(app.buttons["list-density-0"])
+            func pick(_ row: String, _ name: String) { tap(at(app.buttons[row])); rest(0.5); tap(at(app.buttons[name])); rest(0.7) }
             let sepia = at(app.buttons["tone-sepia"]), auto = at(app.buttons["tone-auto"]), sage = at(app.buttons["tone-sage"])
             let more = at(app.buttons["step-0-1"]), less = at(app.buttons["step-0-0"])
             try film("appearance-form") {
-                tap(roomy, tight, apart: 0.12); rest(0.6)
+                pick("list-density", "Comfortable"); pick("list-density", "Compact")
                 tap(sepia, sage, auto, apart: 0.12); rest(0.6)
                 tap(more, more, less, less, apart: 0.1); rest(0.6)
-                tap(dark); rest(0.7)
-                tap(light); rest(0.7)
+                pick("appearance-mode", "Dark"); pick("appearance-mode", "Light")
             }
             let line = app.switches["reader-progress"].firstMatch, match = app.switches["match-paper"].firstMatch
             reveal(match)
@@ -203,12 +201,12 @@ extension PhoneSnapshots {
         if wants("form-provider") {
             profile()
             tap(at(app.buttons["profile-provider"]))
-            shown(app.buttons["provider-1"])
+            shown(app.buttons["provider"])
             rest(0.7)
-            let key = CGPoint(x: screen.width * 0.4, y: app.buttons["provider-1"].frame.midY + 102)
-            let gemini = at(app.buttons["provider-1"]), claude = at(app.buttons["provider-0"])
+            let key = CGPoint(x: screen.width * 0.4, y: app.buttons["provider"].frame.midY + 105)
+            func pick(_ name: String) { tap(at(app.buttons["provider"])); rest(0.5); tap(at(app.buttons[name])); rest(0.6) }
             try film("form-provider") {
-                tap(gemini, claude, apart: 0.12); rest(0.6)
+                pick("Gemini"); pick("Claude")
                 tap(key); rest(0.8)
                 app.typeText("abc"); rest(0.5)
                 drag([(on(0.5, 0.45), 0), (on(0.5, 0.45), 0.05), (on(0.5, 0.75), 0.4), (on(0.5, 0.75), 0.6)]); rest(0.8)

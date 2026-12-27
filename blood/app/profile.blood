@@ -17,7 +17,9 @@ pub fn route(root: native.Obj) -> str needs { native.Apple } {
 }
 pub fn push_form(root: native.Obj, key: str, title: str) needs { native.Apple, Events } {
     let db = store(root)
-    if key=="appearance" || key=="writing" { forget(db,"appearance.page") }
+    let page = value(db,"appearance.next")
+    forget(db,"appearance.next")
+    if key=="appearance" || key=="writing" { save(db,"appearance.page",page) }
     if !native.phone() {
         if key == "archive" || key == "highlights" {
             mac_collection(root,key)
@@ -30,6 +32,7 @@ pub fn push_form(root: native.Obj, key: str, title: str) needs { native.Apple, E
     let nav = navigator(root)
     let c = native.make(c"UIViewController")
     native.Apple.associate(c,native.Apple.sel(c"inkRoute"),native.string(key),1)
+    native.Apple.associate(c,native.Apple.sel(c"inkAppearance"),native.number(page),1)
     native.set(c,c"setTitle:",native.string(title))
     let p = home_palette(db)
     native.fill(native.get(c,c"view"),p.ground,0.0)
@@ -159,6 +162,9 @@ pub fn did_show(move root: native.Obj,move cmd: native.Obj,move nav: native.Obj,
         save(db,"profile.searching",0.0)
         let home = native.get(c,c"view") == root && value(db,"profile.next") == 0.0
         save(db,"profile.next",0.0)
+        let page = native.Apple.associated(c,native.Apple.sel(c"inkAppearance"))
+        let shown = if page == native.nil() { 0.0 } else { native.Apple.d(page,native.Apple.sel(c"doubleValue")) }
+        if value(db,"appearance.page") != shown { save(db,"appearance.page",shown); forget(db,"theme.edits") }
         let parent = if home { root } else { native.get(nav,c"view") }
         if parent == root {
             for key in ["dismiss","ask.probe","ask-panel","tab-bar","line"] { native.add(root,node(db,key)) }
@@ -234,6 +240,13 @@ pub fn Form.action(f: Form, title: str, id: str, tag: u64, y: f64) -> native.Obj
     if !native.phone() { mac_caption(v,title,"Inter-Regular",13.0,f.p.ink) }
     v
 }
+/// The button a form is for takes the accent once it can be pressed.
+pub fn main_button(b: native.Obj,p: native.Palette) needs { native.Apple } {
+    if !native.phone() { return }
+    let on = native.get(b,c"isEnabled").bits() & 1 != 0
+    native.fill(b,if on { native.act(p) } else { p.segment },22.0)
+    for state in [0u64,2] { let _ = native.msg_two(b,native.Apple.sel(c"setTitleColor:forState:"),native.color(if on { p.ground } else { p.muted }),native.num(state)) }
+}
 pub fn Form.row(f: Form, name: str, icon: str, detail: str, id: str, tag: u64, y: f64) -> native.Obj needs { native.Apple } {
     f.row_to(name,icon,detail,id,tag,y,f.w-40.0)
 }
@@ -254,7 +267,7 @@ pub fn Form.row_to(f: Form, name: str, icon: str, detail: str, id: str, tag: u64
     native.set(trailing,if native.phone() { c"setTextAlignment:" } else { c"setAlignment:" },native.num(2))
     place(trailing,f.w-(if native.phone() { 170.0 } else { 150.0 }),y,130.0,h)
     if native.phone() {
-        native.set(trailing,c"setFont:",if icon.is_empty() { measured_font("Inter-Medium",native.scaled_size(12.5)) } else { measured_font("Inter-Regular",native.scaled_size(15.0)) })
+        native.set(trailing,c"setFont:",measured_font("Inter-Regular",native.scaled_size(15.0)))
         let extent = native.Apple.dimensions(trailing,native.Apple.sel(c"intrinsicContentSize")).w
         let column = if detail.is_empty() { 0.0 } else { std.f64.min((end-x)*0.58,extent+1.0) }
         place(trailing,end-column,y,column,h)
@@ -352,7 +365,9 @@ pub fn field_return(move root: native.Obj,move cmd: native.Obj,move field: nativ
         true
     }
 }
+/// The Mac parts groups with a line, the iPhone with room.
 pub fn Form.rule(f: Form,y: f64) needs { native.Apple } {
+    if native.phone() { return }
     let rule = box(f.db,f.doc,"profile.rule")
     native.fill(rule,f.p.hairline,0.0)
     place(rule,20.0,y+12.0,f.w-40.0,0.5)
@@ -457,7 +472,8 @@ pub fn render_form(root: native.Obj,parent: native.Obj,key: str) needs { native.
         }
     }
     let doc = native.view(.Box,native.frame(0.0,0.0,w,900.0))
-    let f = Form { root,db,doc,w,p }
+    if native.phone() { form_edge(doc) }
+    let f = Form { root,db,doc,w: if native.phone() { w-2.0*FORM_IN } else { w },p }
     save(db,"form.viewport",h)
     save(db,"form.pinned",if pushed { 0.0 } else { 1.0 })
     let end = match key {
@@ -547,8 +563,7 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
             hold(f.root,row)
             if is_pin(db,key) { f.pin_mark(row,y) }
             y += 66.0
-            f.rule(y)
-            y += 18.0
+            y += 14.0
             continue
         }
         let pinned = is_pin(db,key)
@@ -559,7 +574,7 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
             f.pin_mark(row,y)
         }
         y += 48.0
-        if i == 3 || i == 5 { f.rule(y); y += 24.0 }
+        if i == 3 || i == 5 { y += 24.0 }
     }
     if signed_in(db) {
         let waiting = waiting_sender_count(db)
@@ -604,7 +619,7 @@ pub fn show_matches(rows: native.Obj,query: str) -> f64 needs { native.Apple } {
                 if last_rule != native.nil() { hidden(last_rule,false) }
                 last_rule = native.Apple.associated(v,native.Apple.sel(c"inkArchiveRule"))
             }
-            place(v,0.0,y,bounds(v).w,bounds(v).h)
+            place(v,frame_of(v).x,y,bounds(v).w,bounds(v).h)
             y += bounds(v).h
         }
     }

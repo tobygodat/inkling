@@ -90,7 +90,7 @@ pub fn search_elsewhere(db: native.Obj,query: str) -> (u64,u64) needs { native.A
 }
 pub fn search_finds(item: native.Obj,needle: native.Obj) -> bool needs { native.Apple } {
     for key in ["title","author","source","excerpt"] {
-        if native.send(node(item,key),c"localizedStandardContainsString:",needle).bits() & 1 != 0 { return true }
+        if search_in(item,key,needle) { return true }
     }
     false
 }
@@ -110,24 +110,55 @@ pub fn search_go(root: native.Obj) needs { native.Apple,Library,Settings } {
     refresh(root,false)
 }
 
-/// Remembers the words, and the rows found by an author they don't show.
+/// Remembers the words, and what a row must show for them: an author, or a few words from further in.
 pub fn search_note(db: native.Obj,items: native.Obj,visible: native.Obj,needle: native.Obj) needs { native.Apple } {
     let marked = node(db,"search.by")
-    for i in 0u64..native.get(marked,c"count").bits() { forget(native.send(marked,c"objectAtIndex:",native.num(i)),"search.by") }
+    for i in 0u64..native.get(marked,c"count").bits() {
+        let item = native.send(marked,c"objectAtIndex:",native.num(i))
+        forget(item,"search.by")
+        forget(item,"search.in")
+    }
     forget(db,"search.by")
     forget(db,"search.words")
     if native.get(needle,c"length").bits() == 0 { return }
     native.put(db,"search.words",needle)
     let found = native.make(c"NSMutableArray")
-    let has = c"localizedStandardContainsString:"
     for i in 0u64..native.get(visible,c"count").bits() {
         let index = native.get(native.send(visible,c"objectAtIndex:",native.num(i)),c"unsignedLongLongValue").bits()
         let item = native.send(items,c"objectAtIndex:",native.num(index))
-        if native.send(node(item,"title"),has,needle).bits() & 1 != 0 || native.send(node(item,"source"),has,needle).bits() & 1 != 0 || native.send(node(item,"author"),has,needle).bits() & 1 == 0 { continue }
-        save(item,"search.by",1.0)
+        if search_in(item,"title",needle) || search_in(item,"source",needle) { continue }
+        if search_in(item,"author",needle) { save(item,"search.by",1.0) }
+        else if node(item,"beside") == native.nil() && search_in(item,"excerpt",needle) { native.put(item,"search.in",native.string(near_match(node(item,"excerpt"),needle))) }
+        else { continue }
         native.set(found,c"addObject:",item)
     }
     native.put(db,"search.by",found)
+}
+/// The words from a little before what was found, starting with a whole one.
+fn words_near(before: str,rest: str) -> str {
+    let count = 0u64
+    for _ in before.chars() { count += 1 }
+    if count <= 28 { return "$before$rest" }
+    let (i,near,whole,all) = (0u64,"",false,"")
+    for c in before.chars() {
+        i += 1
+        if i <= count-28 { continue }
+        std.text.push_char(mut all,c)
+        if whole { std.text.push_char(mut near,c) } else if c == 32 || c == 10 { whole = true }
+    }
+    "…${if whole { near } else { all }}$rest"
+}
+test "words found further in start with a whole one, and what was found is always among them" {
+    assert words_near("The soul always ","hears") == "The soul always hears"
+    assert words_near("let it be what it may. The soul always hears an ","admonition in") == "…The soul always hears an admonition in"
+    assert words_near("012345678901234567890123456789","whales swim") == "…2345678901234567890123456789whales swim"
+}
+priv fn near_match(words: native.Obj,needle: native.Obj) -> str needs { native.Apple } {
+    let r = native.Apple.range_of(words,native.Apple.sel(c"localizedStandardRangeOfString:"),needle)
+    words_near(native.text(native.send(words,c"substringToIndex:",native.num(r.location))),native.text(native.send(words,c"substringFromIndex:",native.num(r.location))))
+}
+priv fn search_in(item: native.Obj,key: str,needle: native.Obj) -> bool needs { native.Apple } {
+    native.send(node(item,key),c"localizedStandardContainsString:",needle).bits() & 1 != 0
 }
 
 /// Puts the letters that were searched for in the accent.
