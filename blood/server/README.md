@@ -1,6 +1,6 @@
 # Inkling Worker
 
-Run from this directory with Blood 0.0.19 on the PATH. The local Wrangler
+Run from this directory with Blood on the PATH. The local Wrangler
 configuration contains only test binding IDs. No deployment command is included.
 
 ```sh

@@ -19,7 +19,7 @@ blood pkg fetch
 ./build.sh sim
 ditto out/sim/Inkling.app "$temp/Inkling.app"
 xcrun --sdk iphonesimulator clang -target arm64-apple-ios26.0-simulator -fblocks -fobjc-arc \
-  compare/app/faces.m native/image_info.c app/note_stream.c app/note_disk.c speech/ort.c \
+  compare/app/faces.m native/blocks.c app/note_stream.c app/note_disk.c speech/ort.c \
   out/sim/phone.a speech/.ort/sim/libonnxruntime.a \
   -framework PhotosUI -framework UniformTypeIdentifiers -framework AuthenticationServices \
   -framework Foundation -framework UIKit -framework QuartzCore -framework CoreText -framework CoreGraphics \

@@ -412,6 +412,49 @@ final class FoundationJourney: XCTestCase {
         XCTAssertTrue(editor.wait(for: \.isHittable, toEqual: true, timeout: 5))
     }
 
+    @MainActor func testCommandKLinksASelection() {
+        let app = demo()
+        defer { app.terminate() }
+        app.buttons["tab-writing"].tap()
+        app.buttons["doc-On Keeping a Quiet Desk"].tap()
+        let editor = app.textViews["editor"]
+        XCTAssertTrue(editor.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        let word = app.coordinate(withNormalizedOffset: .init(dx: 0.35, dy: 0.30))
+        word.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        word.doubleTap()
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Ask'")).firstMatch.waitForExistence(timeout: 5))
+        let plain = (editor.value as? String ?? "").count
+        editor.typeKey("k", modifierFlags: .command)
+        capture("draft-link")
+        XCTAssertEqual((editor.value as? String ?? "").count, plain + 4)
+    }
+
+    @MainActor func testPassageOpensAndReturns() {
+        let app = demo()
+        defer { app.terminate() }
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'item-'")).allElementsBoundByIndex
+        let first = rows.min { $0.frame.minY < $1.frame.minY }!
+        XCTAssertNotEqual(first.identifier, "item-Walking")
+        let passage = app.buttons[first.identifier]
+        let place = passage.frame
+        XCTAssertGreaterThan(place.height, 120)
+        capture("passage-inbox")
+        for turn in 1...2 {
+            passage.tap()
+            let back = app.buttons["BackButton"]
+            XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            sleep(1)
+            capture("passage-page-\(turn)")
+            back.tap()
+            XCTAssertTrue(back.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(passage.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            sleep(1)
+            XCTAssertEqual(passage.frame.minY, place.minY, accuracy: 1)
+            capture("passage-back-\(turn)")
+        }
+    }
+
     @MainActor func testAskFromMenus() {
         let app = demo()
         defer { app.terminate() }
