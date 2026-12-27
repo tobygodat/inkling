@@ -385,6 +385,43 @@ class MacTrial(unittest.TestCase):
             (shelf / part / f"{key}.json").write_text(json.dumps(value))
         return shelf, key, old
 
+    def wait(self, *places):
+        """Leaves places in `places.log`, as an app killed before the index took them in does."""
+        log = bytearray(64 * 256)
+        chapters = {e["id"]: e.get("chapters", 0) for e in trial.bring.index(self.library)["books"]}
+        for slot, (key, fraction, at) in enumerate(places):
+            line = f"{key} {chapters[key]} 0 {fraction} {at}".encode()
+            total = 14695981039346656037
+            for byte in line:
+                total = (total ^ byte) * 1099511628211 % 2**64
+            line += f" {total}\n".encode()
+            log[slot * 512:slot * 512 + len(line)] = line
+        (self.library / "library/places.log").write_bytes(log)
+
+    def test_a_place_still_waiting_reaches_the_older_app(self):
+        self.t.switch()
+        rows = lambda: {e["id"]: e for e in trial.bring.index(self.library)["books"]}
+        # No article was read again.
+        self.t.install_update(self.newer())
+        self.wait(("demo", 0.25, 11))
+        self.t.undo()
+        self.assertEqual((rows()["demo"]["position"]["fraction"], rows()["demo"]["position_at"]), (0.25, 11))
+        self.assertFalse(any((self.library / "library/places.log").read_bytes()[::256]))
+        # One was, and he read on in its newer text. The other place is older than the index has.
+        self.t.install_update(self.home / "prepared")
+        shelf, key, old = self.reread()
+        self.wait((key, 0.75, 12), ("demo", 0.5, 10))
+        changed = trial.stores(self.t.support)
+        self.t.undo()
+        self.assertEqual(json.loads((shelf / f"books/{key}.json").read_text()), old)
+        self.assertEqual(rows()[key]["position_at"], 12)
+        self.assertGreater(rows()[key]["position"]["fraction"], 0.98)
+        self.assertEqual((rows()["demo"]["position"]["fraction"], rows()["demo"]["position_at"]), (0.25, 11))
+        self.assertFalse(any((shelf / "places.log").read_bytes()[::256]))
+        self.assertIn(changed, [trial.stores(p) for p in self.t.support.glob("Inkling Update Archive */undo-*/after")])
+        self.t.back(False)
+        trial.verify_mcp(self.swift / "inkling-mcp", self.library, {"demo": 0, key: 0}, {"documents/demo.md": ""})
+
     def put_back(self, shelf, key, old, changed):
         self.assertEqual(json.loads((shelf / f"books/{key}.json").read_text()), old)
         self.assertFalse((shelf / f"before/{key}.json").exists() or (shelf / f"places/{key}.json").exists())

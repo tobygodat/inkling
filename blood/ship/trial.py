@@ -84,6 +84,13 @@ def plain(value):
     return struct.pack("f", value) if isinstance(value, float) and value else value
 
 
+def waiting(shelf):
+    """The books with a place that isn't in the index yet. `noted_path` in `books/library.blood` has the format."""
+    log = shelf / "places.log"
+    data = log.read_bytes() if log.exists() else b""
+    return {data[at:].split(b" ", 1)[0].decode(errors="replace") for at in range(0, len(data), 256) if data[at]}
+
+
 def stores(folder):
     return {name: inventory(folder / name) for name in STORES if os.path.lexists(folder / name)}
 
@@ -486,7 +493,8 @@ class Trial:
         print(f"Updated in {time.monotonic() - began:.0f} s. Backup and the previous app: {self.update}")
 
     def put_back(self):
-        """Gives the articles the update read again their first text, on a copy, then swaps it in."""
+        """Readies the library for an older app, on a copy, then swaps it in: the articles read again get
+        their first text, and the index the places that wait in `places.log`."""
         work = Path(tempfile.mkdtemp(prefix="undo-", dir=self.update))
         live = stores(self.support)
         space(self.support, 2 * sum(map(size, live.values())) + 128 * MIB)
@@ -494,7 +502,8 @@ class Trial:
         print(f"Kept all work since the update in {work / 'after'}", flush=True)
         shelf = self.library / "library"
         reread = {p.stem for p in (shelf / "before").glob("*.json")}
-        if not reread:
+        moved = waiting(shelf)
+        if not reread and not moved:
             print("No article was read again. The library stays as it is.")
             return
         copy = work / "library"
@@ -503,15 +512,22 @@ class Trial:
         was, now = live["Inkling"], inventory(copy)
         require(done["articles"] == len(reread) and not any((copy / "library/before").glob("*.json")),
                 "Some articles couldn't be put back. The library is unchanged.")
+        require(not waiting(copy / "library"), "A reading place couldn't be kept. The library is unchanged.")
         for key in reread:
             require(now.get(f"library/books/{key}.json") == was[f"library/before/{key}.json"], "An article came back different.")
         theirs = {f"library/{part}/{key}{end}" for key in reread for part, end in
                   (("books", ".json"), ("before", ".json"), ("places", ".json"), ("places", ".began"), ("unsent", ".json"))}
-        theirs |= {str(bring.INDEX)}
+        theirs |= {str(bring.INDEX), "library/places.log"}
         require(all(was.get(k) == now.get(k) for k in was.keys() | now.keys() if k not in theirs), "Other files changed. Nothing was swapped.")
-        rows = [[plain({k: v for k, v in e.items() if e["id"] not in reread or k not in ("position", "words")})
-                 for e in bring.index(d)["books"]] for d in (self.library, copy)]
-        require(rows[0] == rows[1], "The library's list changed. Nothing was swapped.")
+        def fixed(row):
+            free = {"position", "words"} if row["id"] in reread else set()
+            free |= {"position", "position_at"} if row["id"] in moved else set()
+            return plain({k: v for k, v in row.items() if k not in free})
+
+        lists = [bring.index(d)["books"] for d in (self.library, copy)]
+        rows = [[fixed(e) for e in books] for books in lists]
+        require(rows[0] == rows[1] and all(a.get("position_at", 0) <= b.get("position_at", 0) for a, b in zip(*lists)),
+                "The library's list changed. Nothing was swapped.")
         stopped()
         require(inventory(self.library) == was, "The library changed meanwhile. Retry.")
         swap(copy, self.library)

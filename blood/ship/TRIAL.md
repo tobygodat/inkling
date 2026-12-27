@@ -61,10 +61,12 @@ To undo, quit both apps and run one of these. Each first saves the present libra
 | `trial.py undo --restore` | the Blood build from before the update | as it was before the update |
 
 **Never put an older app back by hand after an update.** Highlights keep their places in the text an
-article had first. An older app doesn't know that, and draws some of them over other words. So `undo` and
-`back` give each article its first text again, move the reading place to the same line, and check
-the result on a copy before swapping it in. Highlights on words that only the newer text has can't be
-shown there. They stay in `library/unsent/`, and are drawn again after another update.
+article had first. An older app doesn't know that, and draws some of them over other words. Nor does it
+see a reading place still in `library/places.log`, where the app leaves one if it is killed. So `undo`
+and `back` put such places in the index, give each article its first text again and move its reading
+place to the same line. They check the result on a copy before swapping it in. Highlights on words that
+only the newer text has can't be shown there. They stay in `library/unsent/`, and are drawn again after
+another update.
 
 If `undo` or `back` was cut short, run it again. After either, the backup is in `Inkling Update Archive …`.
 After `undo`, the original app is still one `back` away.
