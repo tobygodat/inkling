@@ -121,13 +121,28 @@ priv fn table_blocks(job:native.Obj,path:str) needs { native.Apple,std.sys.Fs } 
     let bold=reader_face_font(face,true,false,size)
     let blocks=native.make(c"NSMutableArray")
     let total=0u64
-    for g in grids.view_of() {
+    let waiting:Vec<u64>=[]
+    let kept:Vec<u64>=[]
+    for i in 0..grids.len() {
+        let g=grids[i]
         let key=table_key(g) ?? continue
         total+=g.cells.len()
         if total>8192 { break }
-        let block=table_layout(g,column,body,bold,p)
+        let formulas=node(job,"reader.mathGroup")!=native.nil() && (for c in g.cells.view_of() { if c.text.contains("\\") || c.text.contains("^") || c.text.contains("_{") { break true } } else { false })
+        if formulas { waiting.push(kept.len()) }
+        kept.push(i)
+        let block=if formulas { native.make(c"NSMutableDictionary") } else { table_layout(g,column,body,bold,p,native.nil()) }
         native.put(block,"key",native.data(key))
         native.set(blocks,c"addObject:",block)
+    }
+    // Only a table with formulas has to wait to learn how wide they are.
+    if !waiting.is_empty() && native.Apple.join(node(job,"reader.mathGroup"),std.u64.MAX)==0 {
+        let items=node(node(job,"reader.formulas"),"items")
+        for at in waiting {
+            let block=table_layout(grids[kept[at]],column,body,bold,p,items)
+            native.put(block,"key",node(native.send(blocks,c"objectAtIndex:",native.num(at)),"key"))
+            let _=native.msg_two(blocks,native.Apple.sel(c"replaceObjectAtIndex:withObject:"),native.num(at),block)
+        }
     }
     native.put(job,"blocks",blocks)
 }
@@ -163,7 +178,26 @@ priv fn extent(axis:[f64],start:u64,n:u64) -> f64 {
     sum
 }
 
-priv fn table_layout(g:importing.Grid,column:f64,body:native.Obj,bold:native.Obj,p:native.Palette) -> native.Obj needs { native.Apple } {
+/// The words of a cell without its formulas, and the room those take once they are drawn.
+priv fn without_formulas(text:str,items:native.Obj) -> (str,f64,f64) needs { native.Apple } {
+    let rest=text.clone()
+    let w=0.0f64
+    let h=0.0f64
+    for i in 0u64..native.get(items,c"count").bits() {
+        let item=native.send(items,c"objectAtIndex:",native.num(i))
+        let picture=node(item,"picture")
+        if picture==native.nil() || native.send(picture,c"isKindOfClass:",native.Apple.cls(c"NSDictionary")).bits()&1!=0 { continue }
+        let words=native.text(node(item,"words"))
+        let at=rest.find(words) ?? continue
+        rest="${rest[..at]}${rest[at+words.len()..]}"
+        let b=native.Apple.bounds(picture,native.Apple.sel(c"bounds"))
+        w+=b.w*0.78
+        h=std.f64.max(h,b.h*0.78)
+    }
+    (rest,w,h)
+}
+
+priv fn table_layout(g:importing.Grid,column:f64,body:native.Obj,bold:native.Obj,p:native.Palette,formulas:native.Obj) -> native.Obj needs { native.Apple } {
     let block=native.make(c"NSMutableDictionary")
     native.put(block,"ink",native.color(p.ink))
     native.put(block,"ground",native.color(p.ground))
@@ -194,7 +228,14 @@ priv fn table_layout(g:importing.Grid,column:f64,body:native.Obj,bold:native.Obj
         from+=count
         native.set(cells,c"addObject:",cell)
         native.put(attrs,"NSFont",font)
-        let bounds=native.Apple.measure_text(text,measure,native.Size {w:limit*c.columns.to_f64()-21.0,h:10000.0},3,attrs,native.nil())
+        let room=limit*c.columns.to_f64()-21.0
+        let (rest,wide,tall)=if formulas==native.nil() { (c.text.clone(),0.0f64,0.0f64) } else { without_formulas(c.text,formulas) }
+        let bounds=native.Apple.measure_text(if wide>0.0 { native.string(rest) } else { text },measure,native.Size {w:room,h:10000.0},3,attrs,native.nil())
+        if wide>0.0 {
+            let line=std.f64.max(bounds.h,tall+4.0)
+            bounds.h=line*std.f64.ceil((bounds.w+wide)/room)
+            bounds.w=std.f64.min(room,bounds.w+wide)
+        }
         let w=std.f64.ceil(bounds.w)+22.0
         let h=std.f64.ceil(bounds.h)+20.0
         save(cell,"tall",std.f64.ceil(bounds.h))
@@ -307,6 +348,7 @@ priv fn dress_table(m:native.Obj,block:native.Obj) needs { native.Apple } {
             spans.push(markup.Utf16Range {location:value(look,"at").to_u64(),length:value(look,"length").to_u64()})
         }
     }
+    let marks=native.get(looks,c"count").bits()-native.get(block_links(m,block),c"count").bits()-native.get(node(block,"formulas"),c"count").bits()
     let places:Vec<u64>=if spans.is_empty() { [] } else { block_words(m,block) }
     for i in 0u64..native.get(cells,c"count").bits() {
         let c=native.send(cells,c"objectAtIndex:",native.num(i))
@@ -322,10 +364,13 @@ priv fn dress_table(m:native.Obj,block:native.Obj) needs { native.Apple } {
             let r=carry(place,here.view_of(),spans[j]) ?? continue
             let words=node(c,"words")
             if words==native.nil() {
-                words=native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSMutableAttributedString"),c"alloc"),c"initWithString:",node(c,"text")))
-                let all=markup.Utf16Range {location:0,length:native.get(words,c"length").bits()}
-                reader_attribute(words,"NSFont",node(c,"font"),all)
-                reader_attribute(words,"NSColor",node(block,"ink"),all)
+                if node(c,"base")!=native.nil() { words=native.Apple.auto(native.get(node(c,"base"),c"mutableCopy")) }
+                else {
+                    words=native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSMutableAttributedString"),c"alloc"),c"initWithString:",node(c,"text")))
+                    let all=markup.Utf16Range {location:0,length:native.get(words,c"length").bits()}
+                    reader_attribute(words,"NSFont",node(c,"font"),all)
+                    reader_attribute(words,"NSColor",node(block,"ink"),all)
+                }
                 native.put(c,"words",words)
             }
             let look=native.send(looks,c"objectAtIndex:",native.num(j))
@@ -334,7 +379,7 @@ priv fn dress_table(m:native.Obj,block:native.Obj) needs { native.Apple } {
             }
             if node(look,"NSAttachment")!=native.nil() {
                 let _=native.msg_three(words,native.Apple.sel(c"replaceCharactersInRange:withString:"),native.num(r.location),native.num(r.length),native.string("\u{fffc}${std.text.repeat("\u{2060}",r.length-1)}"))
-                let marked=native.msg_three(words,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("NSBackgroundColor"),native.num(r.location),native.nil())!=native.nil()
+                let marked=for k in 0..marks { if spans[k].location<spans[j].end() && spans[k].end()>spans[j].location { break true } } else { false }
                 reader_attribute(words,"NSAttachment",if marked { tinted(node(look,"NSAttachment"),node(m,"reader.highlight")) } else { node(look,"NSAttachment") },markup.Utf16Range {location:r.location,length:1})
             }
         }
@@ -343,6 +388,7 @@ priv fn dress_table(m:native.Obj,block:native.Obj) needs { native.Apple } {
 
 priv fn cell_words(view:native.Obj,block:native.Obj,c:native.Obj) needs { native.Apple } {
     let words=node(c,"words")
+    if words==native.nil() { words=node(c,"base") }
     if words==native.nil() {
         native.set(view,c"setTextColor:",node(block,"ink"))
         native.set(view,c"setFont:",node(c,"font"))
@@ -478,7 +524,19 @@ fn table_place(m:native.Obj,at:u64) -> Option<(u64,f64)> needs { native.Apple } 
             save(block,"side",side)
             let scroll=node(block,"view")
             if scroll!=native.nil() { native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size {w:side,h:0.0}) }
-            return .Some((value(block,"at").to_u64(),value(c,"y")/value(block,"height")))
+            let down=value(c,"y")
+            if value(block,"code")==1.0 {
+                let text=native.text(node(c,"text"))
+                let here=written(text)
+                let unit=here[std.num.min(here.len()-1,n-value(c,"from").to_u64())]
+                let seen=0u64
+                for letter in text.chars() {
+                    if seen>=unit { break }
+                    if letter=='\n' { down+=value(block,"step") }
+                    seen+=if letter>0xffff { 2u64 } else { 1u64 }
+                }
+            }
+            return .Some((value(block,"at").to_u64(),down/value(block,"height")))
         }
     }
     .None
@@ -567,6 +625,17 @@ priv fn cell_link(view:native.Obj,point:native.Size) -> Option<(str,str)> needs 
     .None
 }
 
+priv fn select_word(view:native.Obj,point:native.Size) needs { native.Apple } {
+    let _=native.get(view,c"layoutIfNeeded")
+    let at=native.Apple.at(view,native.Apple.sel(c"closestPositionToPoint:"),point)
+    if at==native.nil() { return }
+    for side in [0u64,1] {
+        let range=native.msg_three(native.get(view,c"tokenizer"),native.Apple.sel(c"rangeEnclosingPosition:withGranularity:inDirection:"),at,native.num(1),native.num(side))
+        if range!=native.nil() { native.set(view,c"setSelectedTextRange:",range); return }
+    }
+    native.set(view,c"selectAll:",native.nil())
+}
+
 fn table_tap(root:native.Obj,m:native.Obj,reader:native.Obj,point:native.Size,held:bool) -> bool needs { native.Apple,Library,ReaderEvents } {
     for j in 0u64..value(m,"reader.blocks").to_u64() {
         let block=node(m,"reader.block$j")
@@ -576,6 +645,9 @@ fn table_tap(root:native.Obj,m:native.Obj,reader:native.Obj,point:native.Size,he
         let b=bounds(scroll)
         if p.w<b.x || p.w>b.x+b.w || p.h<0.0 || p.h>b.h { continue }
         let cells=node(block,"cells")
+        // Code and wide formulas are part of the page, so a tap there is a tap on the page.
+        let code=value(block,"code")==1.0
+        if !held && (code || cells==native.nil()) && native.Apple.associated(scroll,native.Apple.sel(c"activeCell"))==native.nil() { return false }
         for i in 0u64..native.get(cells,c"count").bits() {
             let c=native.send(cells,c"objectAtIndex:",native.num(i))
             let x=value(c,"x")
@@ -607,7 +679,7 @@ fn table_tap(root:native.Obj,m:native.Obj,reader:native.Obj,point:native.Size,he
             native.set(view,c"setDelegate:",root)
             native.Apple.associate(scroll,native.Apple.sel(c"activeCell"),view,1)
             let _=native.get(view,c"becomeFirstResponder")
-            native.set(view,c"selectAll:",native.nil())
+            if code { select_word(view,native.Size {w:p.w-x-0.5,h:p.h-y-0.5}) } else { native.set(view,c"selectAll:",native.nil()) }
             break
         }
         return true

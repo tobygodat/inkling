@@ -317,6 +317,16 @@ priv fn entry_ok_json(entry: books.library.Entry) -> str {
 
 // --- Operation handlers ---
 
+priv layer LocalImages(dir:str): books.import.ImageFetcher needs {std.sys.Fs,host.Hash} {
+    fn fetch(url:str) -> Option<Vec<u8>> {
+        let key=host.sha256_hex(url)
+        if url.len() < 8192 {
+            std.sys.Fs.write("$dir/$key.url",std.bytes.of_str(url)) ?? return .None
+        }
+        if !sources.source_address_allowed(url) { return .None }
+        .Some(std.sys.Fs.read("cache/$key") ?? return .None)
+    }
+}
 priv fn handle_article(dir: str, url: str, html_path: str, port: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, LoopbackClient } {
     let raw_bytes = try {
         std.sys.Fs.read(html_path)?
@@ -325,6 +335,32 @@ priv fn handle_article(dir: str, url: str, html_path: str, port: u64) -> str nee
     }
     let html_str = std.text.from_utf8_lossy(raw_bytes.view_of())
 
+    if port == 123 {
+        let article:Option<html.Article> = try html.article(html_str,url)
+        if article is .Some(a) {
+            std.sys.Fs.write("$dir/clean",std.bytes.of_str(html.inner(a.dom,a.root))) ?? return err_json("write")
+        }
+        provide { LocalImages(dir), importing.Article } {
+            let result=run_prepare_article(dir,url,html_str)
+            let book=books.library.load(dir,books.import.article_id(url)) ?? return result
+            let chapters:Vec<markup.ChapterInput> = []
+            for c in book.chapters.view_of() {
+                chapters.push(markup.ChapterInput {title:c.title.clone(),label:c.label(chapters.len()),text:c.text.clone()})
+            }
+            let data=markup.BookInput { id:book.id.value.clone(), title:book.title.clone(), author:book.author.clone(),kind:.Article,excerpt:.None,chapters }
+            let doc=markup.render_book(data,.None,.IOS,|_x:str| -> bool { true })
+            let guesses=""
+            for r in doc.styles.view_of() {
+                if r.paragraph!=.CodeBlock { continue }
+                let code=doc.text[r.range.start..r.range.end]
+                let name=match markup.code_language(code) { .Plain=>"plain",.Markup=>"markup",.Style=>"style",.Python=>"python",.Curly=>"curly",.Shell=>"shell",.Json=>"json",.Query=>"query" }
+                guesses.push("$name\u{1}$code\u{2}")
+            }
+            std.sys.Fs.write("$dir/code",std.bytes.of_str(guesses)) ?? return err_json("code")
+            std.sys.Fs.write("$dir/render",std.bytes.of_str(doc.text)) ?? return err_json("render")
+            return result
+        }
+    }
     if port > 0 {
         provide { host.Http = PortHttp(port), importing.Images, importing.Article } {
             run_prepare_article(dir, url, html_str)
