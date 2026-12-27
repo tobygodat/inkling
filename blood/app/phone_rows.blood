@@ -4,15 +4,64 @@ namespace app
 /// `parts` holds its views, so a list can keep many of them under different slots.
 pub fn row_mount(parts: native.Obj,cell: native.Obj,slot: str) needs { native.Apple } {
     for key in ["name","settings.excerpt","meta","fraction"] { quiet(label(parts,cell,"$key$slot","")) }
-    let _ = box(parts,cell,"settings.plate$slot")
-    let _ = image(parts,cell,"thumb$slot","book",true)
+    cover_mount(parts,cell,slot)
     let _ = image(parts,cell,"row.icon$slot","book",true)
-    native.set(node(parts,"thumb$slot"),c"setImage:",native.nil())
     native.set(node(parts,"row.icon$slot"),c"setImage:",native.nil())
 }
 
 pub fn row_hide(parts: native.Obj,slot: str) needs { native.Apple } {
-    for key in ["name","settings.excerpt","meta","fraction","settings.plate","thumb","row.icon"] { hidden(node(parts,"$key$slot"),true) }
+    for key in ["name","settings.excerpt","meta","fraction","settings.plate","thumb","row.board","row.icon"] { hidden(node(parts,"$key$slot"),true) }
+}
+
+pub fn cover_mount(parts: native.Obj,to: native.Obj,slot: str) needs { native.Apple } {
+    let _ = box(parts,to,"settings.plate$slot")
+    let _ = image(parts,to,"thumb$slot","book",true)
+    native.set(node(parts,"thumb$slot"),c"setImage:",native.nil())
+    quiet(label(parts,to,"row.board$slot",""))
+}
+
+/// Cloth for the books that come without a cover. Each keeps its own.
+const CLOTH: [u64; 6] = [0x44506B,0x4C5B4A,0x7A4F43,0x5D4966,0x6B5B3E,0x3F5A60]
+priv fn cloth(title: str) -> u64 {
+    let n = 7u64
+    for c in title.chars() { n = (n*31+c.to_u64())%100003 }
+    CLOTH[n%6]
+}
+test "a book keeps its cloth" {
+    assert cloth("Walden") == cloth("Walden")
+    assert cloth("") == CLOTH[1]
+}
+
+/// An article's picture, or a book's cover. A book without one gets its title set on cloth.
+pub fn row_cover(parts: native.Obj,slot: str,item: native.Obj,at: native.Rect,p: native.Palette,busy: bool) needs { native.Apple } {
+    let plate = node(parts,"settings.plate$slot")
+    let thumb = node(parts,"thumb$slot")
+    let board = node(parts,"row.board$slot")
+    let article = value(item,"settings.article") == 1.0
+    let shown = row_picture(parts,thumb,"asset$slot",row_art(item),std.f64.max(ART_W,at.h))
+    let bound = !article && !shown
+    let corner = if article { native.CORNER_PICTURE } else { native.CORNER_COVER }
+    hidden(plate,false)
+    hidden(thumb,!shown || busy)
+    hidden(board,!bound || busy)
+    for v in [plate,thumb] { place(v,at.x,at.y,at.w,at.h) }
+    let title = native.text(node(item,"title"))
+    native.fill(plate,if bound { cloth(title) } else { p.segment },corner)
+    outline(thumb,p.hairline,0.5)
+    native.set(thumb,c"setContentMode:",native.num(2))
+    let _ = native.Apple.scalar(native.get(thumb,c"layer"),native.Apple.sel(c"setCornerRadius:"),corner)
+    if bound {
+        let inset = at.w*0.12
+        text(board,node(item,"title"))
+        // The longest word stays whole.
+        let (longest,n) = (1u64,0u64)
+        for c in title.chars() { n = if c == 32 { 0 } else { n+1 }; longest = std.num.max(longest,n) }
+        style(board,"SourceSerif4-Semibold",std.f64.min(at.w*0.175,(at.w-inset*2.0)/(longest.to_f64()*0.56)),0xF3EFE6)
+        native.set(board,c"setNumberOfLines:",native.num(4))
+        let tall = native.Apple.fit(board,native.Apple.sel(c"sizeThatFits:"),native.Size { w: at.w-inset*2.0,h: 400.0 }).h
+        place(board,at.x+inset,at.y+inset*1.2,at.w-inset*2.0,std.f64.min(at.h-inset*2.0,std.f64.ceil(tall)))
+    }
+    picture_busy(plate,busy,p)
 }
 
 /// A picture is read once for each item a row shows.
@@ -79,21 +128,8 @@ pub fn row_draw(parts: native.Obj,slot: str,item: native.Obj,r: RowPlan,size: f6
         native.set(meta,c"setLineBreakMode:",native.num(if large { 0 } else { 4 }))
         place(meta,ROW_SIDE+x,y,r.w-x,r.small)
     }
-    let plate = node(parts,"settings.plate$slot")
-    let thumb = node(parts,"thumb$slot")
-    let shown = r.art_w > 0.0 && row_picture(parts,thumb,"asset$slot",row_art(item),ART_W)
-    hidden(plate,r.art_w == 0.0)
-    hidden(thumb,!shown || busy)
-    if r.art_w > 0.0 {
-        let corner = if value(item,"settings.article") == 1.0 { native.CORNER_PICTURE } else { native.CORNER_COVER }
-        let left = ROW_SIDE+r.w+16.0
-        for v in [plate,thumb] { place(v,left,(r.h-r.art_h)/2.0,r.art_w,r.art_h) }
-        native.fill(plate,p.segment,corner)
-        outline(thumb,p.hairline,0.5)
-        native.set(thumb,c"setContentMode:",native.num(2))
-        let _ = native.Apple.scalar(native.get(thumb,c"layer"),native.Apple.sel(c"setCornerRadius:"),corner)
-    }
-    picture_busy(plate,busy && r.art_w > 0.0,p)
+    if r.art_w > 0.0 { row_cover(parts,slot,item,native.frame(ROW_SIDE+r.w+16.0,(r.h-r.art_h)/2.0,r.art_w,r.art_h),p,busy) }
+    else { for key in ["settings.plate","thumb","row.board"] { hidden(node(parts,"$key$slot"),true) } }
     let spoken: Vec<str> = [if name.is_empty() { "Untitled" } else { name }]
     if draft { spoken.push(native.text(node(item,"writer.day"))) }
     if r.excerpt > 0.0 { spoken.push(native.text(node(item,"excerpt"))) }

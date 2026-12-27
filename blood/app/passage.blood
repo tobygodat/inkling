@@ -7,11 +7,14 @@ namespace app
 /// The page's first line starts this far under the bars, on the list and in the reader.
 pub const PAGE_TOP: f64 = 16.0
 const PASSAGE_LINES: f64 = 4.0
+/// A book's cover stands beside its title.
+const PASSAGE_COVER: f64 = 56.0
 /// Closer to the start than this, the page is shown from its first words.
 const PASSAGE_START: u64 = 160
 
 /// The item to open on: the last one opened of those under way. Only the whole list has one.
 pub fn passage_first(db: native.Obj,tab: u64,visible: native.Obj) needs { native.Apple } {
+    if native.phone() && tab < 2 { passage_turn(db,tab) }
     forget(db,"passage.item")
     if !native.phone() || tab > 1 || value(db,"searching") != 0.0 || narrowed(db) || value(db,if tab == 1 { "bookFilter" } else { "filter" }) != 0.0 { return }
     let best = 0u64
@@ -26,6 +29,19 @@ pub fn passage_first(db: native.Obj,tab: u64,visible: native.Obj) needs { native
     native.put(db,"passage.item",passage_entry(db,tab,visible,best))
     native.set(visible,c"removeObjectAtIndex:",native.num(best))
     let _ = native.msg_two(visible,native.Apple.sel(c"insertObject:atIndex:"),n,native.nil())
+}
+/// Inbox and Library each keep the passage they have set, so going between them sets neither again.
+priv fn passage_turn(db: native.Obj,tab: u64) needs { native.Apple } {
+    let was = value(db,"passage.tab").to_u64()
+    if was == tab { return }
+    save(db,"passage.tab",tab.to_f64())
+    for key in ["passage","passage.stand"] { let _ = native.get(node(db,key),c"removeFromSuperview") }
+    for key in ["passage","passage.stand","passage.key","passage.had","passage.lift","passage.at","passage.seen","passage.line","passage.tall","passage.waited"] {
+        let now = node(db,key)
+        if now == native.nil() { forget(db,"$key.kept$was") } else { native.put(db,"$key.kept$was",now) }
+        let next = node(db,"$key.kept$tab")
+        if next == native.nil() { forget(db,key) } else { native.put(db,key,next) }
+    }
 }
 priv fn passage_entry(db: native.Obj,tab: u64,visible: native.Obj,i: u64) -> native.Obj needs { native.Apple } {
     entry(db,tab,native.get(native.send(visible,c"objectAtIndex:",native.num(i)),c"unsignedLongLongValue").bits())
@@ -61,18 +77,30 @@ priv fn passage_head(db: native.Obj,item: native.Obj,type: native.Typography,col
     let face = native.text(node(db,"reader.face"))
     let detail = reading_detail(db)
     let title = "${native.text(node(item,"title"))}\n"
+    let book = value(item,"settings.article") != 1.0
+    let room = if book { PASSAGE_COVER+20.0 } else { 0.0 }
     let span = markup.ReaderStyleSpan { range: markup.ByteRange { start: 0,end: 0 },paragraph: .Title { has_byline: true },face: .Reading,color: .Ink,
-        size_scale: headline(native.get(node(item,"title"),c"length").bits(),type,column),bold: true,italic: false,strike: false,code: false,link_styled: false,superscript: false,indent_depth: 0u8,link: .None }
+        size_scale: headline(native.get(node(item,"title"),c"length").bits(),type,column-room),bold: true,italic: false,strike: false,code: false,link_styled: false,superscript: false,indent_depth: 0u8,link: .None }
     let head = passage_words(title,reader_style(span,type,true,face,p,detail))
     let author = native.text(node(item,"author"))
     let who = if author.is_empty() { native.text(node(item,"source")) } else { author }
-    let time = time_left(item)
+    let time = time_left(item).replace(" ","\u{A0}")
     span.paragraph = .Byline
     span.face = .Interface
     span.color = .Muted
     span.size_scale = 0.68
     span.bold = false
     native.set(head,c"appendAttributedString:",passage_words(if who.is_empty() { "$time\n" } else { "$who  ·  $time\n" },reader_style(span,type,true,face,p,detail)))
+    if book {
+        let whole = native.get(head,c"length").bits()
+        let first = native.string(title)
+        for r in [native.Range { location: 0,length: native.get(first,c"length").bits() },native.Range { location: native.get(first,c"length").bits(),length: whole-native.get(first,c"length").bits() }] {
+            let part = native.Apple.substring(head,native.Apple.sel(c"attributedSubstringFromRange:"),r)
+            let look = native.Apple.auto(native.get(native.msg_three(part,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("NSParagraphStyle"),native.nil(),native.nil()),c"mutableCopy"))
+            let _ = native.Apple.scalar(look,native.Apple.sel(c"setTailIndent:"),-room)
+            reader_attribute(head,"NSParagraphStyle",look,markup.Utf16Range { location: r.location,length: r.length })
+        }
+    }
     head
 }
 
@@ -146,9 +174,11 @@ pub fn passage_prepare(root: native.Obj,w: f64,start: f64,p: native.Palette) nee
     let type = native.typography(reader_size(db),reader_leading(db),true)
     let line = type.size*type.line_height
     let left = value(db,"passage.leaving") == 1.0 && source != native.nil() && source == node(db,"reader.model")
-    let key = "${reader_metrics(db,column)} $w $start ${p.ground} ${p.ink} ${p.muted} ${native.text(node(item,"id"))} ${value(item,"chapter")} ${value(item,"fraction")} ${source != native.nil()}"
-    if !left && native.text(node(db,"passage.key")) == key { return }
+    let key = "${reader_metrics(db,column)} $w $start ${p.ground} ${p.ink} ${p.muted} ${native.text(node(item,"id"))} ${value(item,"chapter")} ${value(item,"fraction")}"
+    // The text may have gone to the page that is opening. What it set here still stands.
+    if !left && native.text(node(db,"passage.key")) == key && (source == native.nil() || value(db,"passage.had") == 1.0) { save(db,"passage.height",value(db,"passage.tall")); return }
     native.put(db,"passage.key",native.string(key))
+    save(db,"passage.had",if source == native.nil() { 0.0 } else { 1.0 })
     let v = passage_view(db)
     let head = passage_head(db,item,type,column,p)
     let above = native.get(head,c"length").bits()
@@ -200,7 +230,8 @@ pub fn passage_prepare(root: native.Obj,w: f64,start: f64,p: native.Palette) nee
     let seen = lift+line*PASSAGE_LINES
     save(db,"passage.seen",seen)
     save(db,"passage.line",line)
-    save(db,"passage.height",PAGE_TOP-start+seen+22.0)
+    save(db,"passage.tall",PAGE_TOP-start+seen+22.0)
+    save(db,"passage.height",value(db,"passage.tall"))
     if value(db,"passage.waited") == 1.0 && source != native.nil() && value(db,"page") == 0.0 { native.fade(v,native.INKLINGMOTION_REDUCEDDURATION) }
     save(db,"passage.waited",if source == native.nil() { 1.0 } else { 0.0 })
 }
@@ -209,16 +240,17 @@ pub fn passage_prepare(root: native.Obj,w: f64,start: f64,p: native.Palette) nee
 /// passage's first line will stand, so that line need not move.
 priv fn passage_place(db: native.Obj,m: native.Obj,item: native.Obj,lift: f64,leaving: bool) -> u64 needs { native.Apple } {
     let first = if value(m,"reader.article") == 1.0 { value(m,"reader.prose0").to_u64() } else { 0u64 }
-    let place = "${value(item,"chapter")} ${value(item,"fraction")}"
+    // The disk rounds a place, so nearly the same is the same.
+    let place = value(item,"chapter")+value(item,"fraction")
     if leaving {
         let v = node(db,"reader")
         let y = bounds(v).y
         if y > 0.5 { if reader_anchor(native.get(v,c"textLayoutManager"),y+lift+1.0) is .Some((at,_)) {
             save(item,"passage.at",std.num.max(first,at).to_f64())
-            native.put(item,"passage.place",native.string(place))
+            save(item,"passage.place",place)
         } }
     }
-    let at = if node(item,"passage.at") != native.nil() && native.text(node(item,"passage.place")) == place { value(item,"passage.at").to_u64() } else {
+    let at = if node(item,"passage.at") != native.nil() && std.f64.abs(value(item,"passage.place")-place) < 0.00001 { value(item,"passage.at").to_u64() } else {
         let i = std.num.min(value(item,"chapter").to_u64(),std.num.max(1u64,value(m,"reader.count").to_u64())-1)
         reader_character(markup.Utf16Range { location: value(m,"reader.start$i").to_u64(),length: value(m,"reader.span$i").to_u64() },value(item,"fraction"))
     }
@@ -240,6 +272,23 @@ pub fn passage_draw(db: native.Obj,cell: native.Obj,slot: u64,w: f64,h: f64,p: n
     let fade = 1.0-value(db,"passage.line")*1.6/std.f64.max(1.0,seen)
     reader_gradient(mask,native.LIGHT,[0.0,fade,1.0],[1.0,1.0,0.0])
     let _ = native.get(tx,c"commit")
+    let item = node(db,"passage.item")
+    let book = value(item,"settings.article") != 1.0
+    let stand = node(db,"passage.stand")
+    if stand == native.nil() {
+        stand = native.view(.Box,native.frame(0.0,0.0,1.0,1.0))
+        native.set(stand,c"setUserInteractionEnabled:",native.nil())
+        native.put(db,"passage.stand",stand)
+        cover_mount(db,stand,".passage${value(db,"passage.tab").to_u64()}")
+    }
+    if native.get(stand,c"superview") != cell { let _ = native.msg_two(cell,native.Apple.sel(c"insertSubview:aboveSubview:"),stand,v) }
+    hidden(stand,!book)
+    if book {
+        let (side,column) = reader_column(db,w,reader_margin(db))
+        let tall = std.f64.min(PASSAGE_COVER*1.5,value(db,"passage.lift")-8.0)
+        place(stand,side+column-tall/1.5,PAGE_TOP-value(db,"start"),tall/1.5,tall)
+        row_cover(db,".passage${value(db,"passage.tab").to_u64()}",item,native.frame(0.0,0.0,tall/1.5,tall),p,false)
+    }
     let rule = node(db,"rule$slot")
     hidden(rule,false)
     native.fill(rule,p.hairline,0.0)
@@ -298,10 +347,12 @@ pub fn passage_back(root: native.Obj) needs { native.Apple,Library } {
     save(db,"reveal",1.0)
 }
 
+/// Sets the passage again on the list that is up, and on the other when it is.
+pub fn passage_again(db: native.Obj) needs { native.Apple } { for key in ["passage.key","passage.key.kept0","passage.key.kept1"] { forget(db,key) } }
 /// Text set ahead of time that no longer matches the disk is set again.
 pub fn passage_stale(db: native.Obj,id: str) needs { native.Apple } {
     for tab in 0u64..2 {
         let job = node(db,"passage.job$tab")
-        if job != native.nil() && native.text(node(job,"reader.id")) == id { forget(db,"passage.job$tab"); forget(db,"passage.key") }
+        if job != native.nil() && native.text(node(job,"reader.id")) == id { forget(db,"passage.job$tab"); passage_again(db) }
     }
 }

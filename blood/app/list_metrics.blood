@@ -5,8 +5,8 @@ pub const ROW_SIDE: f64 = 24.0
 /// An article's picture is a landscape, a book's cover a portrait. Both stand on the right edge.
 pub const ART_W: f64 = 76.0
 pub const ART_H: f64 = 60.0
-pub const COVER_W: f64 = 44.0
-pub const COVER_H: f64 = 64.0
+pub const COVER_W: f64 = 48.0
+pub const COVER_H: f64 = 72.0
 pub const TITLE_GAP: f64 = 4.0
 pub const ICON_ROOM: f64 = 20.0
 
@@ -39,13 +39,15 @@ priv fn fit_words(label: native.Obj,words: native.Obj,face: str,size: f64,width:
     native.set(label,c"setNumberOfLines:",native.num(lines))
     std.f64.ceil(native.Apple.fit(label,native.Apple.sel(c"sizeThatFits:"),native.Size { w: std.f64.max(1.0,width),h: 4096.0 }).h)
 }
+/// Every book has a cover. An article has a picture only if it brought one.
+pub fn row_pictured(item: native.Obj) -> bool needs { native.Apple } { value(item,"settings.article") != 1.0 || row_art(item) != native.nil() }
 /// The picture a row shows: the article's own, never its site's icon.
 pub fn row_art(item: native.Obj) -> native.Obj needs { native.Apple } { node(item,if value(item,"settings.article") == 1.0 { "art" } else { "picture" }) }
 
 pub fn row_plan(label: native.Obj,item: native.Obj,width: f64,size: f64,roomy: bool,draft: bool) -> RowPlan needs { native.Apple } {
     let large = size > 25.0
     let r = RowPlan { h: 0.0,w: width-2.0*ROW_SIDE,title: 0.0,excerpt: 0.0,small: 0.0,art_w: 0.0,art_h: 0.0 }
-    if !draft && !large && row_art(item) != native.nil() {
+    if !draft && !large && row_pictured(item) {
         let article = value(item,"settings.article") == 1.0
         r.art_w = if article { ART_W } else { COVER_W }
         r.art_h = if article { ART_H } else { COVER_H }
@@ -123,6 +125,14 @@ pub fn rows_height(db: native.Obj,count: u64,pitch: f64) -> f64 needs { native.A
     row_top(bottoms,known,pitch)+(count-known).to_f64()*pitch
 }
 
+/// The plan a row was measured by.
+pub fn row_kept(db: native.Obj,index: u64) -> RowPlan needs { native.Apple } {
+    let plans = node(db,"settings.rowPlans")
+    let n = [0.0f64; 7]
+    for i in 0u64..7 { n[i] = native.Apple.d(native.send(plans,c"objectAtIndex:",native.num(index*7+i)),native.Apple.sel(c"doubleValue")) }
+    RowPlan { h: n[0],w: n[1],title: n[2],excerpt: n[3],small: n[4],art_w: n[5],art_h: n[6] }
+}
+
 /// Each page owns a prefix of measured row bottoms. Extend it as needed
 /// for the viewport, instead of laying out thousands of titles at launch.
 pub fn measured_rows(db: native.Obj,visible: native.Obj,width: f64,until: u64) -> native.Obj needs { native.Apple } {
@@ -134,6 +144,7 @@ pub fn measured_rows(db: native.Obj,visible: native.Obj,width: f64,until: u64) -
     let key = "settings.rowBottoms"
     if node(db,"settings.rowIndex") != visible || value(db,"settings.rowWidth") != width || value(db,"settings.rowPitch") != pitch || value(db,"settings.rowSize") != size || value(db,"settings.rowLead") != lead {
         native.put(db,key,native.make(c"NSMutableArray"))
+        native.put(db,"settings.rowPlans",native.make(c"NSMutableArray"))
         native.put(db,"settings.rowIndex",visible)
         save(db,"settings.rowPitch",pitch)
         save(db,"settings.rowSize",size)
@@ -148,7 +159,9 @@ pub fn measured_rows(db: native.Obj,visible: native.Obj,width: f64,until: u64) -
     let y = row_top(bottoms,known,pitch)
     for index in known..until {
         let i = native.get(native.send(visible,c"objectAtIndex:",native.num(index)),c"unsignedLongLongValue").bits()
-        y += if index == 0 && lead > 0.0 { lead } else { row_plan(label,entry(db,tab,i),width,size,roomy,tab == 2).h }
+        let r = if index == 0 && lead > 0.0 { RowPlan { h: lead,w: 0.0,title: 0.0,excerpt: 0.0,small: 0.0,art_w: 0.0,art_h: 0.0 } } else { row_plan(label,entry(db,tab,i),width,size,roomy,tab == 2) }
+        for n in [r.h,r.w,r.title,r.excerpt,r.small,r.art_w,r.art_h] { native.set(node(db,"settings.rowPlans"),c"addObject:",native.number(n)) }
+        y += r.h
         native.set(bottoms,c"addObject:",native.number(y))
     }
     bottoms
