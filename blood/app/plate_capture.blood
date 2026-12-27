@@ -4,6 +4,8 @@ namespace app
 pub struct PlateRect {
     before:str,after:str,caption:str
     x:f64,y:f64,w:f64,h:f64,viewport:f64
+    /// Nothing worth showing was drawn, so the reader offers the live chart instead.
+    blank:bool=false
 }
 
 priv fn plate_block(run:native.Obj,callback:std.ffi.CFn<fn(move native.Obj,move native.Obj,move native.Obj) -> ()>) -> native.Obj needs { native.Apple } {
@@ -74,7 +76,12 @@ pub fn plate_step(move run:native.Obj,move cmd:native.Obj,move step:native.Obj) 
             return
         }
         // With a file refused for its size, or past its allowance, a page draws without it, and such a chart can be wrong without looking it.
-        if value(db,"short")!=0.0 { plate_close(run,.Done); return }
+        // Its place is kept without the drawing, for the live chart to fill.
+        if value(db,"short")!=0.0 && value(db,"hide")==0.0 {
+            save(db,"hide",1.0)
+            if stage=="snap" { save(db,"next",value(db,"next")-1.0); plate_later(run,"next",0.0); return }
+        }
+        if stage=="original" && value(db,"hide")!=0.0 { plate_close(run,.Done); return }
         if stage=="snap" {
             let cfg=node(db,"snapshot")
             let _=native.msg_two(web,native.Apple.sel(c"takeSnapshotWithConfiguration:completionHandler:"),cfg,plate_block(run,PlateEvents.snapshot()))
@@ -92,7 +99,7 @@ pub fn plate_step(move run:native.Obj,move cmd:native.Obj,move step:native.Obj) 
             let _=native.msg_two(web,native.Apple.sel(c"createPDFWithConfiguration:completionHandler:"),cfg,plate_block(run,PlateEvents.pdf()))
             return
         }
-        let script=if stage=="index" { node(db,"script") } else if i>=value(db,"count").to_u64() { native.string("plateAt(-1)") } else { native.string("plateAt($i)") }
+        let script=if stage=="index" { node(db,"script") } else if i>=value(db,"count").to_u64() { native.string("plateAt(-1)") } else { native.string(if value(db,"hide")!=0.0 { "plateHide($i)" } else { "plateAt($i)" }) }
         let world=native.get(native.Apple.cls(c"WKContentWorld"),c"defaultClientWorld")
         let _=native.msg_four(web,native.Apple.sel(c"evaluateJavaScript:inFrame:inContentWorld:completionHandler:"),script,native.nil(),world,plate_block(run,PlateEvents.found()))
     }
@@ -162,13 +169,18 @@ pub fn plate_write(move job:native.Obj) {
         let path=native.text(node(job,"path"))
         let i=value(job,"next").to_u64()
         let cg=native.get(node(job,"image"),c"CGImage")
-        if !plate_drawn(cg) { return }
         let data=native.encode_jpeg(cg)
         let n=native.get(data,c"length").bits()
         if n==0 || n.to_f64()+value(job,"saved")>16777216.0 { return }
-        if value(job,"redo")!=0.0 { plate_replace(path) }
+        let info=std.json.decode<PlateRect>(native.text(node(job,"info"))) ?? return
+        info.blank=!plate_drawn(cg)
+        if value(job,"redo")!=0.0 {
+            // An empty place never pushes out a still that an earlier pass drew.
+            if info.blank && (std.sys.Fs.exists("$path/$i.json") ?? true) { return }
+            if !info.blank { plate_replace(path) }
+        }
         books.library.write_atomic("$path/$i.jpg",native.bytes(data).view_of()) ?? return
-        books.library.write_atomic("$path/$i.json",std.bytes.of_str(native.text(node(job,"info"))).view_of()) ?? return
+        books.library.write_atomic("$path/$i.json",std.bytes.of_str(std.json.encode(info)).view_of()) ?? return
         save(job,"bytes",n.to_f64())
     }
 }

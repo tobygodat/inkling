@@ -1,0 +1,93 @@
+namespace app
+
+/// Brings a tapped chart to life in its place. One runs at a time, and none before a tap.
+pub fn live_open(root:native.Obj,item:native.Obj) needs { native.Apple,ReaderEvents } {
+    let db=store(root)
+    let old=node(item,"live")
+    if old!=native.nil() && native.get(old,c"superview")!=native.nil() { return }
+    live_stop(db)
+    let picture=native.Apple.associated(node(item,"attachment"),native.Apple.sel(c"readerPicture"))
+    let url=node(picture,"plate.live")
+    if url==native.nil() || native.Apple.cls(c"InkLiveChart")==native.nil() { show_chart(root,item); return }
+    let chart=native.make(c"InkLiveChart")
+    native.add(node(db,"reader"),chart)
+    let _=native.Apple.rect(chart,native.Apple.sel(c"setFrame:"),frame_of(node(item,"image")))
+    native.put(item,"live",chart)
+    let job=native.make(c"NSMutableDictionary")
+    let info=native.make(c"NSMutableDictionary")
+    let paper=surfaces(root).paper
+    for key in ["index","before","after"] { native.put(info,key,node(item,key)) }
+    native.put(info,"root",root)
+    native.put(info,"item",item)
+    native.put(info,"url",url)
+    native.put(info,"ink",native.color(paper.ink))
+    native.put(info,"ground",native.color(paper.ground))
+    native.put(job,"chart",chart)
+    native.put(job,"info",info)
+    native.put(job,"directory",node(db,"directory"))
+    native.Apple.post(native.Apple.background(25,0),native.Apple.retain(job),ReaderEvents.live_read())
+}
+
+priv fn show_chart(root:native.Obj,item:native.Obj) needs { native.Apple } {
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerChart:"),item,0.0)
+}
+
+/// What stands in for a chart that has no still.
+pub fn live_invite(w:f64,h:f64) -> native.Obj needs { native.Apple } {
+    let label=native.make(c"UILabel")
+    native.set(label,c"setText:",native.string("Tap to load this chart"))
+    native.set(label,c"setFont:",native.font("Inter-Medium",15.0))
+    native.set(label,c"setTextAlignment:",native.num(1))
+    native.set(label,c"setTextColor:",native.color(0x2b2b28))
+    native.set(label,c"setBackgroundColor:",native.color(0xf4f4f2))
+    place(label,0.0,0.0,w,h)
+    label
+}
+
+/// Leaving the article ends a live chart, with everything it had loaded or been told.
+pub fn live_stop(db:native.Obj) needs { native.Apple } {
+    let plates=node(node(db,"reader.model"),"reader.plates")
+    for i in 0u64..native.get(plates,c"count").bits() {
+        let item=native.send(plates,c"objectAtIndex:",native.num(i))
+        if node(item,"live")==native.nil() { continue }
+        let _=native.get(node(item,"live"),c"stop")
+        reader_drop(item,"live")
+    }
+}
+
+@c_fn("ink_live_read")
+pub fn live_read(move job:native.Obj) {
+    provide { Services,native.Apple } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        defer native.post(job,ReaderEvents.live_ready())
+        let info=node(job,"info")
+        let url=native.text(node(info,"url"))
+        if plate_host(url) is .None { return }
+        let dir=native.text(node(job,"directory"))
+        let id=books.import.article_id(url)
+        let page=std.sys.Fs.read_text(books.library.original_path("$dir/library",id,.Article)) ?? return
+        if !importing.needs_plots(page) { return }
+        let script=std.sys.Fs.read_text("${native.text(native.get(native.bundle(),c"resourcePath"))}/plates.js") ?? return
+        native.put(info,"script",native.string("globalThis.inkPlots=true;\n$script"))
+        if isolated() {
+            let fixtures=native.send(native.Apple.cls(c"NSDictionary"),c"dictionaryWithContentsOfFile:",native.string("$dir/plate-fixtures/${id.value}.plist"))
+            native.put(info,"fixtures",if fixtures==native.nil() { native.make(c"NSDictionary") } else { fixtures })
+        }
+        native.put(info,"html",native.data(std.bytes.of_str(importing.mark_drawings(page)).view_of()))
+    }
+}
+
+@c_fn("ink_live_ready")
+pub fn live_ready(move job:native.Obj) {
+    provide { native.Apple } {
+        defer native.Apple.release(job)
+        let info=node(job,"info")
+        let chart=node(job,"chart")
+        if node(info,"html")!=native.nil() { native.set(chart,c"start:",info); return }
+        if native.get(chart,c"superview")==native.nil() { return }
+        let _=native.get(chart,c"stop")
+        show_chart(node(info,"root"),node(info,"item"))
+    }
+}

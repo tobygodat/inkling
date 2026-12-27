@@ -139,7 +139,7 @@ pub fn plate_resource(move run:native.Obj,move cmd:native.Obj,move web:native.Ob
             plate_send(task,native.nil(),""); return
         }
         let cached=node(node(db,"assets"),url)
-        if cached!=native.nil() {
+        if cached!=native.nil() && node(node(db,"pending"),url)==native.nil() {
             plate_send(task,if native.get(cached,c"length").bits()>0 { cached } else { native.nil() },plate_kind(url,origin) ?? ""); return
         }
         let pending=node(db,"pending")
@@ -294,21 +294,48 @@ pub fn plate_return(move job:native.Obj) {
         if value(db,"closed")!=0.0 { return }
         for key in ["missed","answered","short"] { if value(job,key)!=0.0 { save(db,key,1.0) } }
         let url=native.text(node(job,"url"))
-        let list=node(node(db,"pending"),url)
-        let tasks=node(db,"tasks")
         let body=node(job,"body")
         save(db,"remaining",value(db,"remaining")+value(job,"bytes"))
         save(db,"active",value(db,"active")-1.0)
         native.put(node(db,"assets"),url,if body==native.nil() { native.make(c"NSData") } else { body })
-        for i in 0u64..native.get(list,c"count").bits() {
-            let task=native.send(list,c"objectAtIndex:",native.num(i))
-            if native.send(tasks,c"containsObject:",task).bits()==0 { continue }
-            native.set(tasks,c"removeObject:",task)
-            plate_send(task,body,plate_kind(url,native.text(node(db,"origin"))) ?? "")
-        }
-        reader_drop(node(db,"pending"),url)
+        plate_deliver(db)
         plate_drain(db)
     }
+}
+
+/// Answers what has arrived. A script waits for the styles still on their way: WebKit runs a deferred one
+/// without them, and a chart that measures itself then finds no width and draws nothing.
+priv fn plate_deliver(db:native.Obj) needs { native.Apple,PlateKit } {
+    let pending=node(db,"pending")
+    let origin=native.text(node(db,"origin"))
+    let urls=native.Apple.auto(native.Apple.retain(native.get(pending,c"allKeys")))
+    let count=native.get(urls,c"count").bits()
+    for script in [false,true] {
+        if script && plate_styling(pending) { return }
+        for i in 0u64..count {
+            let key=native.send(urls,c"objectAtIndex:",native.num(i))
+            let url=native.text(key)
+            let kind=plate_kind(url,origin) ?? ""
+            let body=node(node(db,"assets"),url)
+            if body==native.nil() || (kind=="text/javascript")!=script { continue }
+            let list=native.Apple.auto(native.Apple.retain(node(pending,url)))
+            reader_drop(pending,url)
+            for n in 0u64..native.get(list,c"count").bits() {
+                let task=native.send(list,c"objectAtIndex:",native.num(n))
+                if native.send(node(db,"tasks"),c"containsObject:",task).bits()==0 { continue }
+                native.set(node(db,"tasks"),c"removeObject:",task)
+                plate_send(task,if native.get(body,c"length").bits()>0 { body } else { native.nil() },kind)
+            }
+        }
+    }
+}
+
+priv fn plate_styling(pending:native.Obj) -> bool needs { native.Apple } {
+    let urls=native.get(pending,c"allKeys")
+    for i in 0u64..native.get(urls,c"count").bits() {
+        if plate_type(native.text(native.send(urls,c"objectAtIndex:",native.num(i))))==.Some("text/css") { return true }
+    }
+    false
 }
 
 test "plate assets have one HTTPS origin, never credentials, local names, numbers or other document loads" {
