@@ -34,7 +34,9 @@ pub fn reader_decode(obj:native.Obj) -> native.Obj needs { native.Apple } {
     let cached=native.send(cache,c"objectForKey:",url)
     if cached!=native.nil() { return cached }
     let pixels=value(picture,"reader.pixels")
-    let image=native.reader_thumbnail(url,pixels,native.Size { w:value(picture,"reader.w"),h:value(picture,"reader.h") })
+    let size=native.Size { w:value(picture,"reader.w"),h:value(picture,"reader.h") }
+    let svg=node(picture,"reader.svg")
+    let image=if svg!=native.nil() { diagram_thumbnail(svg,size) } else { native.reader_thumbnail(url,pixels,size) }
     if image!=native.nil() { let _=native.msg_three(cache,native.Apple.sel(c"setObject:forKey:cost:"),image,url,native.num((4.0*pixels*pixels).to_u64())) }
     image
 }
@@ -80,6 +82,7 @@ pub fn reader_pictures(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.O
     let index=0u64
     let warmed=0u64
     let seen=0u64
+    let vector_bytes=0u64
     for pic in doc.pictures.view_of() {
         let pool=native.pool()
         defer native.Apple.pop(pool)
@@ -87,8 +90,18 @@ pub fn reader_pictures(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.O
         let nth="${seen}"
         seen+=1
         let data=node(known,nth)
+        let vector=pic.source.ends_with(".svg")
+        if vector {
+            let same=node(kept,pic.source)
+            if same!=native.nil() { data=same }
+            else if vector_bytes>=8388608 { continue }
+        }
         if data==native.nil() || native.text(node(data,"reader.source"))!=pic.source { data=reader_picture(dir,pic.source,cache,value(job,"reader.column")) }
         if data==native.nil() { continue }
+        if vector && node(kept,pic.source)==native.nil() {
+            vector_bytes+=native.get(node(data,"reader.svg"),c"length").bits()
+            native.put(kept,pic.source,data)
+        }
         native.put(kept,nth,data)
         let attachment=native.make(c"InkReaderAttachment")
         native.Apple.associate(attachment,native.Apple.sel(c"readerPicture"),data,1)
@@ -108,6 +121,13 @@ pub fn reader_pictures(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.O
 /// A picture's place on the page, no wider than the column, from its file's own measurements.
 priv fn reader_picture(dir:str,source:str,cache:native.Obj,column:f64) -> native.Obj needs { native.Apple } {
     let url=native.file("$dir/$source")
+    if source.ends_with(".svg") {
+        let (svg,w,h)=read_diagram(url) ?? return native.nil()
+        let size=markup.picture_fit_metrics(column*4.0,column*4.0*h/w,1,0.0,0.0,column,3.0,if native.phone() { .IOS } else { .MacOS })
+        let data=reader_picture_data(source,url,cache,move size)
+        native.put(data,"reader.svg",svg)
+        return data
+    }
     let src=native.Apple.image_source(url,native.nil())
     if src==native.nil() { return src }
     defer native.Apple.dispose(src)
@@ -118,6 +138,10 @@ priv fn reader_picture(dir:str,source:str,cache:native.Obj,column:f64) -> native
     let h=value(info,"PixelHeight")
     if w<=0.0 || h<=0.0 || w>100000.0 || h>100000.0 { return native.nil() }
     let size=markup.picture_fit_metrics(w,h,std.f64.min(8.0,std.f64.max(0.0,value(info,"Orientation"))).to_u32(),value(info,"DPIWidth"),value(info,"DPIHeight"),column,if native.phone() { 3.0 } else { 2.0 },if native.phone() { .IOS } else { .MacOS })
+    reader_picture_data(source,url,cache,move size)
+}
+
+priv fn reader_picture_data(source:str,url:native.Obj,cache:native.Obj,move size:markup.PictureMetrics) -> native.Obj needs { native.Apple } {
     // Whole pixels, or the picture is scaled again each time it is drawn.
     if native.phone() {
         size.width=std.f64.max(1.0,std.f64.floor(size.width*3.0+0.5))/3.0

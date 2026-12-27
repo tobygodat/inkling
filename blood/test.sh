@@ -26,6 +26,7 @@ if [[ $(uname) = Darwin && -z ${INKLING_TEST_DISK:-} ]] && disk=$(hdiutil attach
 fi
 # The speech tests link ONNX Runtime, which a fresh checkout doesn't have.
 [[ $(uname) != Darwin ]] || ./speech/ort.sh mac || exit 1
+[[ $(uname) != Darwin ]] || bash app/resvg.sh mac || exit 1
 # A test that listens to a book must not be heard.
 export INKLING_SILENT_SPEECH=1
 part() { # name, then blood test's arguments

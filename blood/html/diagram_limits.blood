@@ -1,0 +1,160 @@
+namespace html
+
+priv struct DiagramWork {
+    path: Vec<u64> = []
+    nodes: u64 = 0
+    bytes: u64 = 0
+    text: u64 = 0
+    stops: u64 = 0
+    clips: u64 = 0
+    groups: u64 = 0
+    dashed: f64 = 0.0
+    drawn: bool = false
+}
+
+priv fn pigment(value:str) -> bool {
+    let s=lower(value)
+    if s.starts_with("#") {
+        if s.len()!=4 && s.len()!=5 && s.len()!=7 && s.len()!=9 { return false }
+        for i in 1..s.len() {
+            let c=s.byte(i)
+            if !digit(c) && !(c>='a' && c<='f') { return false }
+        }
+        return true
+    }
+    if (s.starts_with("rgb(") || s.starts_with("rgba(")) && s.ends_with(")") {
+        let parts=s[(s.find("(") ?? return false)+1..s.len()-1].clone().split(",")
+        if parts.len()!=(if s.starts_with("rgba(") { 4 } else { 3 }) { return false }
+        for part in parts {
+            let n=std.num.parse_f64(part.trim()) ?? return false
+            if !(n>=0.0 && n<=255.0) { return false }
+        }
+        return true
+    }
+    one(s,"none currentcolor transparent black silver gray grey white maroon red purple fuchsia green lime olive yellow navy blue teal aqua orange pink cyan magenta gold brown steelblue darkgray lightgray darkgrey lightgrey rebeccapurple")
+}
+
+priv fn local_id(s:str) -> bool {
+    if s.is_empty() || s.len()>128 { return false }
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if !digit(c) && !(c>='a' && c<='z') && !(c>='A' && c<='Z') && c!='_' && c!='-' && c!='.' { return false }
+    }
+    true
+}
+
+priv fn coordinate_sum(s:str) -> Option<f64> {
+    let sum=0.0
+    let i=0u64
+    while i<s.len() {
+        let b=s.byte(i)
+        if !digit(b) && b!='.' { i+=1; continue }
+        let start=i
+        while i<s.len() && digit(s.byte(i)) { i+=1 }
+        if i<s.len() && s.byte(i)=='.' {
+            i+=1
+            while i<s.len() && digit(s.byte(i)) { i+=1 }
+        }
+        if i<s.len() && (s.byte(i)=='e' || s.byte(i)=='E') {
+            i+=1
+            if i<s.len() && (s.byte(i)=='-' || s.byte(i)=='+') { i+=1 }
+            while i<s.len() && digit(s.byte(i)) { i+=1 }
+        }
+        let value=std.num.parse_f64(s[start..i]) ?? return .None
+        if !(value<=1048576.0) { return .None }
+        sum+=value
+    }
+    .Some(sum)
+}
+
+priv fn visit_shape(d:Dom,i:u64,ids:std.Map<str,u64>,visible:bool,inherited_dash:f64,mut work:DiagramWork) -> bool {
+    if work.path.len()>=34 || work.path.contains(i) { return false }
+    work.path.push(i)
+    let n=d.nodes[i]
+    work.nodes+=1
+    work.text+=n.data.len()
+    if n.tag=="stop" { work.stops+=1 }
+    if n.tag=="clipPath" { work.clips+=1 }
+    if one(n.tag,"svg g symbol use") && has(n,"opacity") && attr(n,"opacity")!="1" { work.groups+=1 }
+    if work.nodes>4097 || work.text>16384 || work.stops>128 || work.clips>512 || work.groups>64 { return false }
+    if visible && one(n.tag,"path rect circle ellipse line polygon polyline text") { work.drawn=true }
+    if n.tag=="use" && !has(n,"href") { return false }
+    let dash_cost=inherited_dash
+    if has(n,"stroke-dasharray") {
+        let pattern=attr(n,"stroke-dasharray")
+        dash_cost=0.0
+        if pattern!="none" {
+            let parts=std.text.split_whitespace(pattern.replace(","," "))
+            if parts.is_empty() || parts.len()>32 { return false }
+            let total=0.0
+            for part in parts {
+                let dash=pixels(part)
+                if !(dash>=0.01 && dash<=32768.0) { return false }
+                total+=dash
+            }
+            dash_cost=parts.len().to_f64()/total
+            if dash_cost>10.0 { return false }
+        }
+    }
+    for a in n.attrs {
+        work.bytes+=a.value.len()+a.key.len()
+        if work.bytes>2097152 { return false }
+        let key=a.key
+        let v=a.value
+        if one(key,"d points width height x y x1 x2 y1 y2 r rx ry cx cy dx dy viewBox transform stroke-width gradientTransform markerWidth markerHeight refX refY") {
+            let sum=coordinate_sum(v) ?? return false
+            work.dashed+=sum*dash_cost
+            if work.dashed>65536.0 { return false }
+        }
+        if one(key,"filter mask marker vector-effect") && v!="none" { return false }
+        let target=""
+        let copies=1u64
+        let kind=""
+        if key=="href" {
+            if !v.starts_with("#") { return false }
+            target=v[1..].clone()
+            if n.tag=="use" { kind="symbol g path rect circle ellipse line polygon polyline text use" }
+            else if one(n.tag,"linearGradient radialGradient") { kind="linearGradient radialGradient" }
+            else { return false }
+        } else if v.starts_with("url(#") && v.ends_with(")") {
+            target=v[5..v.len()-1].clone()
+            if one(key,"fill stroke") { kind="linearGradient radialGradient" }
+            else if key=="clip-path" { kind="clipPath" }
+            else if one(key,"marker-start marker-mid marker-end") {
+                if !one(n.tag,"line path polyline polygon") { return false }
+                kind="marker"
+                if key=="marker-mid" { copies+=attr(n,"d").len()+attr(n,"points").len() }
+            } else { return false }
+        } else {
+            if one(key,"marker-start marker-mid marker-end clip-path") && v!="none" { return false }
+            if one(key,"fill stroke color stop-color") && !pigment(v) { return false }
+            if presentation(key) && lower(v).contains("url") { return false }
+            continue
+        }
+        let j=ids.get_cloned_str(target) ?? return false
+        if !one(d.nodes[j].tag,kind) { return false }
+        for _ in 0..copies {
+            if !visit_shape(d,j,ids,visible && key=="href",dash_cost,mut work) { return false }
+        }
+    }
+    let j=n.first
+    while j!=0 {
+        let draw=visible && !one(d.nodes[j].tag,"defs symbol marker clipPath")
+        if !visit_shape(d,j,ids,draw,dash_cost,mut work) { return false }
+        j=d.nodes[j].next
+    }
+    let _=work.path.pop() ?? return false
+    true
+}
+
+fn bounded_diagram(d:Dom) -> bool {
+    let ids:std.Map<str,u64>=std.Map.new()
+    for i in 1..d.nodes.len() {
+        if !has(d.nodes[i],"id") { continue }
+        let id=attr(d.nodes[i],"id")
+        if !local_id(id) || ids.contains_str(id) { return false }
+        ids.insert(move id,i)
+    }
+    let work=DiagramWork {}
+    visit_shape(d,1,ids,true,0.0,mut work) && work.drawn
+}
