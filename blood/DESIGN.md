@@ -21,6 +21,8 @@ What is true of every screen today. Change it when you find something better, an
 
 **Browse and Discover** (`app/browse.blood`, `app/discovery_view.blood`). Browse shows one unread article to a screen, set exactly as its page sets it and fading at the foot, so an article not yet started opens around the words that are up. Discover lists what it found in the usual rows, with a few lines of each and a bookmark that saves it unopened. What a page is for is one accent button at its lower left; its other actions are symbols at the lower right; anything rarer is in the bar's menu, in words. Discover is off until it is turned on, and ranks on the phone.
 
+**Search** (`app/search.blood`). The bar's title turns into the field, in the same place and size, and the photo into Back. The list stands still until something is typed. The letters that matched take the accent, and a row found only by its author shows the author where its site was. When this list has nothing and the other reading list does, a button goes there with the same words.
+
 **The words you are on.** Read aloud or asked about, words take the same mark: a wash and a fine line under each (`mark_lines`). While Ask is open the page lifts only as far as it must to keep them above the answer, and closing puts it back, unless you have read on. The selection's handles are the accent.
 
 **Pages.** The title comes into the bar, over the small line, once it has scrolled under it. This holds for reading and writing alike. A page you read folds its bars away as you go down; the writing page keeps them, for Back, the save state and Done.
