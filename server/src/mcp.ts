@@ -7,6 +7,7 @@ import { z } from "zod";
 import allTools from "../../mcp/tools.json";
 import type { Env, Owner } from "./env";
 import { json, parseBody } from "./http";
+import { READABLE } from "./notes/documents";
 
 /** Kept the same as `VERSIONS` in mcp/src/lib.rs. */
 export const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -14,7 +15,6 @@ export const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 const INSTRUCTIONS =
   "Inkling is the writer's app for writing and reading. These tools read their library of books " +
   "(EPUBs and PDFs) and their draft. They never change anything. Chapters and positions count from 0.";
-
 
 /** The tools this server answers: highlights come with their sync. */
 const tools = allTools.filter((t) => t.name !== "list_highlights");
@@ -252,11 +252,15 @@ async function searchLibrary(env: Env, args: ToolArguments): Promise<ToolResult>
   return text(JSON.stringify(hits, null, 2));
 }
 
+const CLOSED = "The writer hasn’t opened a folder to agents. They can allow reading in Inkling, in the folder’s agent settings.";
+
 /** The document saved last, as `read_draft` on the Mac gives the document open last. */
 async function readDraft(env: Env): Promise<ToolResult> {
-  const draft = await env.DB.prepare("SELECT text FROM documents WHERE deleted = 0 ORDER BY saved_at DESC LIMIT 1").first<{ text: string }>();
+  const draft = await env.DB.prepare(`SELECT text FROM documents WHERE deleted = 0 AND ${READABLE} ORDER BY saved_at DESC LIMIT 1`).first<{ text: string }>();
 
-  return text(draft && draft.text.trim() ? draft.text : "The draft is empty.");
+  if (draft) return text(draft.text.trim() ? draft.text : "The draft is empty.");
+
+  return (await env.DB.prepare("SELECT 1 FROM documents WHERE deleted = 0").first()) ? problem(CLOSED) : text("The draft is empty.");
 }
 
 /** A document's title: its first line with text, without a heading's `#`s, as `documents::title`. */
@@ -272,7 +276,7 @@ function titleOf(head: string): string {
 
 async function listDocuments(env: Env): Promise<ToolResult> {
   const { results } = await env.DB.prepare(
-    "SELECT id, substr(text, 1, 512) AS head, saved_at FROM documents WHERE deleted = 0 ORDER BY saved_at DESC, id DESC",
+    `SELECT id, substr(text, 1, 512) AS head, saved_at FROM documents WHERE deleted = 0 AND ${READABLE} ORDER BY saved_at DESC, id DESC`,
   ).all<{
     id: string;
     head: string;
@@ -289,7 +293,7 @@ async function readDocument(env: Env, args: ToolArguments): Promise<ToolResult> 
 
   if (!parsed.success) return refuse(parsed.error);
   const { document_id } = parsed.data;
-  const doc = await env.DB.prepare("SELECT text FROM documents WHERE id = ? AND deleted = 0").bind(document_id).first<{ text: string }>();
+  const doc = await env.DB.prepare(`SELECT text FROM documents WHERE id = ? AND deleted = 0 AND ${READABLE}`).bind(document_id).first<{ text: string }>();
 
   if (!doc) return problem(`That document couldn't be read: No document has the id ${document_id}.`);
 
