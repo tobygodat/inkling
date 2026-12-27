@@ -4,7 +4,22 @@ priv fn table_words(s:str,mut positions:Vec<u64>,mut out:std.bytes.Bytes,track:b
     let i=0u64
     while i<s.len() {
         let c=s.byte(i)
-        if c==0xc2 && i+1<s.len() && s.byte(i+1)==0xa0 { i+=2; continue }
+        if c>=128 {
+            let rune=std.text.decode_char(s,i)
+            if rune.c==0xa0 || books.markdown.is_space(rune.c) { i+=rune.len; continue }
+            if rune.c>=0x2018 && rune.c<=0x201d && (rune.c<=0x2019 || rune.c>=0x201c) {
+                if track { positions.push(i+rune.len-1) }
+                out.push_byte(if rune.c<=0x2019 { 39u8 } else { 34u8 })
+                i+=rune.len
+                continue
+            }
+            for j in i..i+rune.len {
+                if track { positions.push(j) }
+                out.push_byte(s.byte(j))
+            }
+            i+=rune.len
+            continue
+        }
         if c>32 {
             if track { positions.push(i) }
             out.push_byte(c)
@@ -13,7 +28,7 @@ priv fn table_words(s:str,mut positions:Vec<u64>,mut out:std.bytes.Bytes,track:b
     }
 }
 
-priv fn table_range(g:importing.Grid,words:[u8],positions:[u64],mut from:u64) -> Option<(u64,u64)> {
+priv fn table_key(g:importing.Grid) -> Option<Vec<u8>> {
     if g.cells.len()>384 || g.rows<2 || g.rows>128 || g.columns<2 || g.columns>40 { return .None }
     let needle=std.bytes.Bytes.new()
     let unused:Vec<u64>=[]
@@ -22,32 +37,79 @@ priv fn table_range(g:importing.Grid,words:[u8],positions:[u64],mut from:u64) ->
         table_words(c.text,mut unused,mut needle,false)
     }
     if needle.len()<4 { return .None }
-    let at=std.bytes.find(words,from,words.len(),needle)
-    if at==words.len() { return .None }
-    from=at+needle.len()
-    .Some((positions[at],positions[from-1]+1))
+    .Some(needle.into_vec())
 }
 
-pub fn reader_tables(job:native.Obj,doc:markup.RenderedDoc,idx:markup.Utf16Index,path:str,p:native.Palette) needs { native.Apple,std.sys.Fs } {
-    if doc.text.len()>2097152 || (std.sys.Fs.stat(path) ?? return).len>1048576 { return }
+fn prepare_tables(job:native.Obj) needs { native.Apple,std.sys.Fs,ReaderEvents } {
+    let id=native.text(node(job,"reader.id"))
+    if !reader_valid_id(id) { return }
+    let dir=native.text(node(job,"reader.dir"))
+    let path="$dir/${books.import.image_dir(books.book.BookId.new(id))}/tables.json"
+    if (std.sys.Fs.stat(path) ?? return).len>1048576 { return }
+    let task=native.Apple.auto(native.get(job,c"mutableCopy"))
+    native.put(task,"path",native.string(path))
+    let group=native.Apple.group()
+    native.put(job,"reader.tableGroup",group)
+    native.put(job,"reader.tables",task)
+    native.Apple.submit(group,native.Apple.background(25,0),native.Apple.retain(task),ReaderEvents.tables())
+    native.Apple.dispose_group(group)
+}
+
+@c_fn("ink_reader_tables")
+pub fn measure_tables(move task:native.Obj) {
+    provide { Services,native.Apple } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(task)
+        table_blocks(task,native.text(node(task,"path")))
+    }
+}
+
+priv fn table_blocks(job:native.Obj,path:str) needs { native.Apple,std.sys.Fs } {
     let grids=std.json.decode<Vec<importing.Grid>>(std.sys.Fs.read_text(path) ?? return) ?? return
     if grids.len()>96 { return }
-    let positions:Vec<u64>=[]
-    let words=std.bytes.Bytes.with_capacity(doc.text.len())
-    table_words(doc.text,mut positions,mut words,true)
-    let from=0u64
+    let p=reader_palette(job,if value(job,"reader.dark")==1.0 { native.DARK } else { native.LIGHT })
+    p.ink=value(job,"reader.ink").to_u64()
     let column=value(job,"reader.column")
     let size=std.f64.max(14.0,value(job,"reader.size")*0.78)
     let face=native.text(node(job,"reader.face"))
     let body=reader_face_font(face,false,false,size)
     let bold=reader_face_font(face,true,false,size)
+    let blocks=native.make(c"NSMutableArray")
+    let total=0u64
     for g in grids.view_of() {
-        let (lo,hi)=table_range(g,words,positions,mut from) ?? continue
+        let key=table_key(g) ?? continue
+        total+=g.cells.len()
+        if total>8192 { break }
+        let block=table_layout(g,column,body,bold,p)
+        native.put(block,"key",native.data(key))
+        native.set(blocks,c"addObject:",block)
+    }
+    native.put(job,"blocks",blocks)
+}
+
+fn reader_tables(job:native.Obj,doc:markup.RenderedDoc,idx:markup.Utf16Index) needs { native.Apple } {
+    let group=node(job,"reader.tableGroup")
+    if group==native.nil() || doc.text.len()>2097152 { return }
+    let positions:Vec<u64>=[]
+    let words=std.bytes.Bytes.with_capacity(doc.text.len())
+    table_words(doc.text,mut positions,mut words,true)
+    let from=0u64
+    if native.Apple.join(group,std.u64.MAX)!=0 { return }
+    let blocks=node(node(job,"reader.tables"),"blocks")
+    for i in 0u64..native.get(blocks,c"count").bits() {
+        let block=native.send(blocks,c"objectAtIndex:",native.num(i))
+        let key=native.bytes(node(block,"key"))
+        let at=std.bytes.find(words,from,words.len(),key)
+        if at==words.len() { continue }
+        from=at+key.len()
+        let lo=positions[at]
+        let hi=positions[from-1]+1
+        while lo>0 && !doc.text.is_char_boundary(lo) { lo-=1 }
         if !doc.text.is_char_boundary(lo) || !doc.text.is_char_boundary(hi) || hi-lo>65536 || doc.text[lo..hi].contains("\u{fffc}") { continue }
         let start=idx.to_utf16(doc.text,lo)
         let span=markup.Utf16Range {location:start,length:idx.to_utf16(doc.text,hi)-start}
-        let block=table_layout(g,column,body,bold,p)
-        reader_block(job,span,block,column,value(block,"height"))
+        reader_block(job,span,block,value(block,"column"),value(block,"height"))
     }
 }
 
@@ -125,18 +187,61 @@ pub fn table_view(block:native.Obj) -> native.Obj needs { native.Apple } {
     let cells=node(block,"cells")
     for i in 0u64..native.get(cells,c"count").bits() {
         let c=native.send(cells,c"objectAtIndex:",native.num(i))
-        let view=native.make(c"UITextView")
-        place(view,value(c,"x")+0.5,value(c,"y")+0.5,value(c,"w")-1.0,value(c,"h")-1.0)
-        native.set(view,c"setEditable:",native.nil())
-        native.set(view,c"setScrollEnabled:",native.nil())
-        native.set(view,c"setBackgroundColor:",node(c,"background"))
+        let w=value(c,"w")
+        let h=value(c,"h")
+        let cell=native.view(.Box,native.frame(value(c,"x")+0.5,value(c,"y")+0.5,w-1.0,h-1.0))
+        native.set(cell,c"setBackgroundColor:",node(c,"background"))
+        native.add(paper,cell)
+        let view=native.make(c"UILabel")
+        place(view,9.0,0.0,w-19.0,h-1.0)
+        native.set(view,c"setNumberOfLines:",native.nil())
         native.set(view,c"setTextColor:",node(block,"ink"))
         native.set(view,c"setFont:",node(c,"font"))
         native.set(view,c"setTextAlignment:",native.num(value(c,"align").to_u64()))
-        let _=native.Apple.rect(view,native.Apple.sel(c"setTextContainerInset:"),native.frame(9.0,9.0,7.0,9.0))
-        let _=native.Apple.scalar(native.get(view,c"textContainer"),native.Apple.sel(c"setLineFragmentPadding:"),0.0)
         native.set(view,c"setText:",node(c,"text"))
-        native.add(paper,view)
+        native.add(cell,view)
     }
     scroll
+}
+
+fn table_tap(m:native.Obj,reader:native.Obj,point:native.Size) -> bool needs { native.Apple } {
+    for j in 0u64..value(m,"reader.blocks").to_u64() {
+        let block=node(m,"reader.block$j")
+        let scroll=node(block,"view")
+        if scroll==native.nil() { continue }
+        let p=native.Apple.convert_point(reader,native.Apple.sel(c"convertPoint:toView:"),point,scroll)
+        let b=bounds(scroll)
+        if p.w<b.x || p.w>b.x+b.w || p.h<0.0 || p.h>b.h { continue }
+        let cells=node(block,"cells")
+        for i in 0u64..native.get(cells,c"count").bits() {
+            let c=native.send(cells,c"objectAtIndex:",native.num(i))
+            let x=value(c,"x")
+            let y=value(c,"y")
+            let w=value(c,"w")
+            let h=value(c,"h")
+            if p.w<x || p.w>x+w || p.h<y || p.h>y+h { continue }
+            let current=native.Apple.associated(scroll,native.Apple.sel(c"activeCell"))
+            if current!=native.nil() && native.get(current,c"tag").bits()==i+1 { return true }
+            let _=native.get(current,c"removeFromSuperview")
+            let view=native.make(c"UITextView")
+            native.set(view,c"setTag:",native.num(i+1))
+            place(view,x+0.5,y+0.5,w-1.0,h-1.0)
+            native.set(view,c"setEditable:",native.nil())
+            native.set(view,c"setScrollEnabled:",native.nil())
+            native.set(view,c"setBackgroundColor:",node(c,"background"))
+            native.set(view,c"setTextColor:",node(block,"ink"))
+            native.set(view,c"setFont:",node(c,"font"))
+            native.set(view,c"setTextAlignment:",native.num(value(c,"align").to_u64()))
+            let _=native.Apple.rect(view,native.Apple.sel(c"setTextContainerInset:"),native.frame(9.0,9.0,7.0,9.0))
+            let _=native.Apple.scalar(native.get(view,c"textContainer"),native.Apple.sel(c"setLineFragmentPadding:"),0.0)
+            native.set(view,c"setText:",node(c,"text"))
+            native.add(scroll,view)
+            native.Apple.associate(scroll,native.Apple.sel(c"activeCell"),view,1)
+            let _=native.get(view,c"becomeFirstResponder")
+            native.set(view,c"selectAll:",native.nil())
+            break
+        }
+        return true
+    }
+    false
 }
