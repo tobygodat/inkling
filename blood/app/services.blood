@@ -242,6 +242,30 @@ priv fn put_place(dir: str,id: books.book.BookId,chapters: u64,position: books.b
     if done { .Noted(at) } else { .Refused }
 }
 
+/// Saves his place before the app is suspended or quits. A place can't be noted in a text that is being
+/// replaced, and `reread_done` may never run to bring it along, so this waits for the new text.
+pub fn keep_place(db: native.Obj) needs { Library, IndexGuard, native.Apple, std.sys.Fs, std.sys.Clock } {
+    remember(db)
+    let id = native.text(node(node(db,"reader.item"),"id"))
+    if value(db,"movedReader") != 0.0 && value(db,"reread.busy") != 0.0 && !id.is_empty() && native.text(node(db,"reread.id")) == id {
+        // `movedReader` stays set: if the app lives on, `reread_done` does the same and shows it.
+        carry_place(db)
+    }
+    settle_places(directory(db))
+}
+/// Saves the place in the open article after its text may have changed under it.
+pub fn carry_place(db: native.Obj) needs { IndexGuard, native.Apple, std.sys.Fs, std.sys.Clock } {
+    let item = node(db,"reader.item")
+    let dir = directory(db)
+    let id = books.book.BookId.new(native.text(node(item,"id")))
+    let was = books.book.Position { chapter: value(item,"chapter").to_u64(),fraction: value(item,"fraction").to_f32() }
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    let same = books.library.text_stamp("$dir/library",id) == native.text(node(item,"reader.file"))
+    let to = if same { was } else { books.library.place_between("$dir/library",id,was,false) ?? return }
+    if (try remember_position(dir,id,value(node(db,"reader.model"),"reader.count").to_u64(),to)) is .Err(_) { issue(db,"Couldn’t save your place.") }
+}
+
 /// Takes the places noted since into the index, which older builds and the Swift app read.
 pub fn settle_places(dir: str) needs { IndexGuard, std.sys.Fs } {
     if dir.is_empty() || !books.library.places_wait("$dir/library") { return }

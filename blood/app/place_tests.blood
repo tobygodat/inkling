@@ -240,3 +240,52 @@ test "places noted without the index lock survive everything else that writes th
         assert lib.highlights(ids[0]).len() == 40 && lib.entry(ids[1]) is .Some(e) && e.archived == 0
     }
 }
+
+test "a place held by a rebuild is saved before the app is suspended or quits" {
+    provide { Services,native.Apple,IndexLock } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        // Its new text is in place, or it kept the old one.
+        for changes in [true,false] { for tab in [1.0f64,2.0] {
+            let temp = std.r#test.TempDir.with_prefix("inkling-place-leave")?
+            defer { let _ = try temp.close() }
+            let db = store(open_reader(temp.path())?)
+            let dir = "${temp.path()}/library"
+            let old = old_tide(dir)?
+            let item = voice_dict()
+            native.put(item,"id",native.string(old.id.value))
+            native.put(item,"reader.file",native.string(books.library.text_stamp(dir,old.id)))
+            save(item,"fraction",0.75)
+            save(node(db,"reader.model"),"reader.count",1.0)
+            for key in ["reader.item","loaded"] { native.put(db,key,item) }
+            native.put(db,"reread.id",native.string(old.id.value))
+            save(db,"reread.busy",1.0)
+            save(db,"movedReader",1.0)
+            if changes { assert reread_article(dir,old.id) }
+            save(db,"tab",tab)
+            // reread_done hasn't run, so an ordinary save can't tell where this is in the new text.
+            if changes { remember(db); assert value(db,"movedReader") == 1.0 && place_at(dir,old.id)? == 0.0f32 }
+            keep_place(db)
+            let e = indexed(dir,old.id)?
+            let .Some(sent) = books.library.place_between(dir,old.id,e.position,true) else { assert false; return }
+            assert std.f32.abs(sent.fraction-0.75f32) < 0.0005f32
+            assert (e.position.fraction == 0.75f32) != changes
+        } }
+    }
+}
+
+test "a place left beside an older index brought back harms nothing" {
+    provide { std.sys.MemFs,std.sys.Clock.Live } {
+        let ids = place_shelf("shelf")?
+        let entries = books.library.decode_index_bytes(std.sys.Fs.read("shelf/library.json")?.view_of())?
+        let _ = note("shelf",ids[0],0.4f32)?
+        let _ = note("shelf",ids[1],0.6f32)?
+        // The older index has neither the second book nor the later place in the first.
+        let older: Vec<books.library.Entry> = []
+        for e in entries { if e.id != ids[1] { older.push(e.clone()) } }
+        std.sys.write_text("shelf/library.json",books.library.encode_index_pretty(older.view_of()))?
+        settle("shelf")?
+        assert open_library("shelf")?.entries().len == 2 && !books.library.places_wait("shelf")
+        assert indexed("shelf",ids[0])?.position.fraction == 0.4f32 && indexed("shelf",ids[2])?.position == books.book.Position {}
+    }
+}
