@@ -1,0 +1,128 @@
+// A page's videos, as the still, its caption and a line that leads to the video. Nothing plays here,
+// and nothing is asked of a video's own site until he follows the line.
+namespace html
+
+/// The words of the line. The reader opens the video from the picture above a line that says this.
+pub const WATCH: str = "Watch the video"
+priv const VIDEO: str = "data-inkling-video"
+fn is_video(n: Node) -> bool { has(n,VIDEO) }
+
+/// The name of a video in the part of an address or id after `mark`.
+priv fn video_name(value: str, mark: str) -> str {
+    let at = value.find(mark) ?? return ""
+    let start = at+mark.len()
+    let end = start
+    while end < value.len() && end-start < 64 && (letter(value.byte(end)) || digit(value.byte(end)) || value.byte(end) == '-' || value.byte(end) == '_') { end += 1 }
+    value[start..end].clone()
+}
+priv fn youtube(id: str) -> str { if id.len() == 11 { "https://www.youtube.com/watch?v=${id}" } else { "" } }
+priv fn youtube_still(src: str) -> bool { src.contains("//i.ytimg.com/") || src.contains("//img.youtube.com/") || src.contains("//i.vimeocdn.com/") }
+/// Where a person would watch what a player's address plays.
+priv fn watch(player: str) -> str {
+    let host = lower(origin(player)).replace("://www.","://")
+    if one(host,"https://youtube.com https://youtube-nocookie.com http://youtube.com") {
+        for mark in ["/embed/","?v=","&v=","/shorts/","/live/"] { let id = youtube(video_name(player,mark)); if !id.is_empty() { return move id } }
+        return ""
+    }
+    if host == "https://youtu.be" { return youtube(video_name(player,"youtu.be/")) }
+    if host == "https://player.vimeo.com" {
+        let id = video_name(player,"/video/")
+        return if id.is_empty() { "" } else { "https://vimeo.com/${id}" }
+    }
+    if one(host,"https://dailymotion.com https://player.twitch.tv https://player.bilibili.com https://v.qq.com https://archive.org") { return player.clone() }
+    ""
+}
+/// The address of the video that `i` is or stands for, or nothing.
+priv fn video_address(d: Dom, i: u64, base: str) -> str {
+    let n = d.nodes[i]
+    if n.tag == "video" {
+        let page = attr(n,"resource")
+        if !page.is_empty() { let url = resolve(base,page); if !url.is_empty() { return move url } }
+        let best = resolve(base,attr(n,"src"))
+        if best.is_empty() {
+            for j in descendants(d,i) {
+                if d.nodes[j].tag != "source" { continue }
+                let url = resolve(base,attr(d.nodes[j],"src"))
+                if best.is_empty() || (attr(d.nodes[j],"type").starts_with("video/mp4") && !url.is_empty()) { best = url.clone() }
+                if attr(d.nodes[j],"type").starts_with("video/mp4") { break }
+            }
+        }
+        return move best
+    }
+    if one(n.tag,"iframe embed object") {
+        for key in ["src","data-src","data"] {
+            let url = watch(resolve(base,attr(n,key)))
+            if !url.is_empty() { return move url }
+        }
+        return ""
+    }
+    // Pages often put a still in the player's place until it is clicked.
+    if n.tag == "lite-youtube" { return youtube(attr(n,"videoid")) }
+    if n.tag == "img" { return if attr(n,"src").contains("//i.ytimg.com/") || attr(n,"src").contains("//img.youtube.com/") { youtube(video_name(attr(n,"src"),"/vi/")) } else { "" } }
+    if attr(n,"id").starts_with("youtube-") { return youtube(attr(n,"id")[8..].clone()) }
+    ""
+}
+/// The box a player fills: the outermost one with nothing to read in it.
+priv fn frame(d: Dom, i: u64) -> u64 {
+    let box = i
+    for _ in 0..12 {
+        let p = d.nodes[box].parent
+        if p == 0 || !one(d.nodes[p].tag,"div span p a center") { break }
+        // A figure keeps its caption beside the player, so what else is said there is the player's.
+        if !blank(d,p) && !ancestor(d,p,"figure",12) { break }
+        if any_inside(d,p,"figcaption table pre") { break }
+        let more = for j in descendants(d,p) { if j != i && one(d.nodes[j].tag,"video iframe") && !above(d,i,j) { break true } } else { false }
+        if more { break }
+        box = p
+    }
+    box
+}
+
+/// Puts a still and a line in each player's place.
+fn show_videos(mut d: Dom, body: u64, base: str) fails { Limit } {
+    let found: Vec<u64> = []
+    for i in select(d,"video,iframe,embed,object,lite-youtube,img,[id]") { if found.len() < 4096 && !video_address(d,i,base).is_empty() { found.push(i) } }
+    let shown: u64 = 0
+    for i in found {
+        if shown == 64 { break }
+        if !ancestor(d,i,"body",MAX_CLIMB) || furniture(d,i) || ancestor(d,i,"template,noscript",MAX_CLIMB) { continue }
+        // A picture inside a link leads somewhere of its own.
+        if d.nodes[i].tag == "img" && ancestor(d,i,"a",12) { continue }
+        let url = video_address(d,i,base)
+        let figure = d.nodes[i].parent
+        for _ in 0..12 { if figure != 0 && d.nodes[figure].tag != "figure" { figure = d.nodes[figure].parent } }
+        if d.nodes[figure].tag != "figure" { figure = 0 }
+        // One that plays by itself, with nothing to control it, is there for looks.
+        if figure == 0 && d.nodes[i].tag == "video" && has(d.nodes[i],"autoplay") && !has(d.nodes[i],"controls") { continue }
+        shown += 1
+        let box = frame(d,i)
+        let still = resolve(base,attr(d.nodes[i],"poster"))
+        if still.is_empty() {
+            for j in descendants(d,box) {
+                if d.nodes[j].tag == "img" && !attr(d.nodes[j],"src").starts_with("data:") { still = resolve(base,attr(d.nodes[j],"src")); if !still.is_empty() { break } }
+            }
+        }
+        let part = add(mut d,d.nodes[box].parent,Node { tag: "div" },box)?
+        set(mut d.nodes[part],VIDEO,"true")
+        keep(mut d,part)
+        if !still.is_empty() && !youtube_still(still) {
+            let holder = if figure == 0 { add(mut d,part,Node { tag: "figure" },0)? } else { part }
+            let img = add(mut d,holder,Node { tag: "img" },0)?
+            set(mut d.nodes[img],"src",still)
+            set(mut d.nodes[img],"alt","Video")
+        }
+        detach(mut d,box)
+        if figure != 0 {
+            // The line comes after the caption, which belongs to the picture.
+            let whole = add(mut d,d.nodes[figure].parent,Node { tag: "div" },figure)?
+            set(mut d.nodes[whole],VIDEO,"true")
+            keep(mut d,whole)
+            insert(mut d,whole,figure,0)?
+            part = whole
+        }
+        let line = add(mut d,part,Node { tag: "p" },0)?
+        let link = add(mut d,line,Node { tag: "a" },0)?
+        set(mut d.nodes[link],"href",url)
+        let _ = add(mut d,link,Node { tag: "#text", data: WATCH.clone() },0)?
+    }
+}

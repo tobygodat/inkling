@@ -52,7 +52,12 @@ pub enum LinkTarget {
     Location { chapter: u64, byte: u64 }
     /// Validated external HTTP/HTTPS article URL (fragment stripped, lowercase scheme & host).
     External { url: str }
+    /// A video's own page or file, opened without a preview (`inkling-video:<url>`).
+    Video { url: str }
 }
+
+/// A line of only these words, linked, leads to a video, whose still may be the picture above it.
+pub const WATCH: str = "Watch the video"
 
 /// Opens a quote that is a callout: a tip, a warning or an aside set apart from the text.
 pub const CALLOUT: str = "<!-- callout -->"
@@ -990,6 +995,8 @@ priv struct ReaderBuilder {
     priv prose_start: u64
     priv notes: u64
     priv dropping: u64
+    /// The style of the picture that the last block was.
+    priv still: Option<u64>
 }
 
 priv fn reader_builder_new(platform: ReaderPlatform, byline: Option<str>) -> ReaderBuilder {
@@ -1006,6 +1013,7 @@ priv fn reader_builder_new(platform: ReaderPlatform, byline: Option<str>) -> Rea
         prose_start: 0u64,
         notes: 0u64,
         dropping: 0u64,
+        still: .None,
     }
 }
 
@@ -1082,6 +1090,7 @@ priv fn rb_block(
     depth: u64,
 ) {
     if depth >= MAX_AST_DEPTH { return }
+    let above = std.mem.replace(mut b.still, Option<u64>.None)
     match node {
         .Heading { level, inlines, .. } => {
             let is_title: bool = level == 1u8 && !b.titled
@@ -1149,6 +1158,7 @@ priv fn rb_block(
                             source: source.clone(),
                             caption: caption.clone(),
                         })
+                        b.still = .Some(b.styles.len())
                         rb_append(
                             mut b, "\u{fffc}", .Picture, .Reading, .Ink, 1.0,
                             false, false, false, false, false, false, indent, .None, .None,
@@ -1165,6 +1175,21 @@ priv fn rb_block(
                         )
                     }
                     return
+                }
+                if marker is .None && iv.len == 1u64 && iv[0u64] is .Link { destination, children, .. } && inlines_plain_text(children.view_of()) == WATCH {
+                    if parse_destination(destination) is .Some(.External { url }) {
+                        let target = LinkTarget.Video { url }
+                        if above is .Some(at) { b.styles[at].link = .Some(target.clone()) }
+                        let st = ReaderInlineStyle {
+                            paragraph: if quoted { .Quote } else { .Body }, size_scale: 1.0,
+                            bold: false, italic: false, code: false, link_styled: true, strike: false,
+                            color: .Link, indent_depth: indent,
+                        }
+                        for ch in children.view_of() { rb_inline(mut b, ch, st, .Some(target.clone()), 0u64) }
+                        st.link_styled = false
+                        rb_append_styled(mut b, "\n", st, .None, .None)
+                        return
+                    }
                 }
             }
             let para_role: ReaderParagraphRole = if marker.is_some() { .ListItem } else if quoted { .Quote } else { .Body }

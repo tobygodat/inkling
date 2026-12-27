@@ -870,6 +870,10 @@ pub struct Places {
     /// Why the article was left as it is, or empty.
     pub kept: str = ""
     pub steps: Vec<Step> = []
+    /// Once an article has been read again twice, the stamp of the text that this one took the
+    /// place of, and the steps from that one. `steps` are from the first.
+    pub from: str = ""
+    pub last: Vec<Step> = []
 }
 
 /// A character of an article's older text and the same one in the text it has now, in UTF-16 units.
@@ -957,6 +961,13 @@ pub fn place_between(dir: str, id: books.book.BookId, p: books.book.Position, ba
     .Some(step(steps.view_of(), p, back))
 }
 
+/// Where a place in the text stamped `stamp` is in the one that has replaced it.
+pub fn place_from(dir: str, id: books.book.BookId, p: books.book.Position, stamp: str) -> Option<books.book.Position> needs { std.sys.Fs } {
+    let places = load_places(dir, id)
+    if !stamp.is_empty() && places.from == stamp && !places.last.is_empty() { return .Some(step(places.last.view_of(), p, false)) }
+    place_between(dir, id, p, false)
+}
+
 priv fn unsent_path(dir: str, id: books.book.BookId) -> str { std.path.join(std.path.join(dir, "unsent"), "${id.value}.json") }
 
 /// Highlights of words that only the newer text of an article has, with their places in it. No
@@ -1020,6 +1031,7 @@ pub fn Library.reread(mut lib: Library, book: books.book.Book, images: [books.ep
     let folder = std.path.join(lib.dir, books.import.image_dir(book.id))
     if images.len > 0 { std.sys.Fs.make_dir_all(folder)? }
     let was = load(lib.dir, book.id)?
+    let kept = places.clone()
     if was != book {
         if !path_exists(before_path(lib.dir, book.id)) {
             std.sys.Fs.make_dir_all(std.path.join(lib.dir, "before"))?
@@ -1042,6 +1054,7 @@ pub fn Library.reread(mut lib: Library, book: books.book.Book, images: [books.ep
                 write_atomic(unsent_path(lib.dir, book.id), std.bytes.of_str(std.json.encode(Unsent { text: text_key(book), highlights, next: next.clone() })).view_of())?
             }
         }
+        if !kept.last.is_empty() { kept.from = text_stamp(lib.dir, book.id) }
         // They are for the text that goes.
         remove_file_if_exists(places_path(lib.dir, book.id))
         store_book(lib.dir, book)?
@@ -1062,7 +1075,7 @@ pub fn Library.reread(mut lib: Library, book: books.book.Book, images: [books.ep
             }
         }
     }
-    save_places(lib.dir, book.id, places)?
+    save_places(lib.dir, book.id, kept)?
     if unsent is .Some(next) && !next.is_empty() { save_unsent(lib.dir, book.id, next)? }
     remove_file_if_exists(began_path(lib.dir, book.id))
 }
