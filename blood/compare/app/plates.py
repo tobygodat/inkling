@@ -126,7 +126,7 @@ BULK = [f"https://example.invalid/{i}.bin" for i in range(7)]
 def live(folder, device, bundle, udp, key):
     """The same page in the chart's live view, against a name that passes the content rules and only the loader can refuse."""
     run("xcrun", "-sdk", "iphonesimulator", "clang", "-Wall", "-Werror", "-dynamiclib", "-target", "arm64-apple-ios18.0-simulator",
-        "-fobjc-arc", "-framework", "UIKit", "-framework", "WebKit", "compare/app/live.m", "-o", folder / "live.dylib")
+        "-fobjc-arc", "-framework", "UIKit", "-framework", "WebKit", "-framework", "QuartzCore", "compare/app/live.m", "-o", folder / "live.dylib")
     run("codesign", "-s", "-", "-f", folder / "live.dylib", stderr=subprocess.DEVNULL)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(folder / "crt", folder / "key")
@@ -177,6 +177,30 @@ def live(folder, device, bundle, udp, key):
         except TimeoutError:
             continue
         raise AssertionError("The live view sent a datagram")
+
+
+def stuck(folder, device, bundle):
+    """A page that never answers, before its chart is drawn and once it fills the screen."""
+    loop = CHART.replace("<canvas", "<script>for(;;);</script><canvas")
+    drawn = CHART.replace('<script src="https://example.invalid/chart.js"></script>', f"<script>{DRAW.decode()}</script>")
+    at = json.dumps([0, " ".join(CHART.split("<p>")[1].split("</p>")[0].split())[:120], "The tally appears here after a full month of careful observation."])
+    for mode, html, key, limit in (("start", loop, "gave", 21.5), ("full", drawn, "left", 0.7)):
+        out = folder / f"stuck-{mode}.json"
+        (folder / "live.html").write_text(html)
+        run("xcrun", "simctl", "launch", "--terminate-running-process", device, bundle, env={
+            **os.environ, "SIMCTL_CHILD_INKLING_DATA_DIR": str(folder), "SIMCTL_CHILD_INKLING_FAKE_AI": "1",
+            "SIMCTL_CHILD_INKLING_MEMORY_KEYS": "1", "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES": str(folder / "live.dylib"),
+            "SIMCTL_CHILD_LIVE_HTML": str(folder / "live.html"), "SIMCTL_CHILD_LIVE_OUT": str(out),
+            "SIMCTL_CHILD_LIVE_AT": at, "SIMCTL_CHILD_LIVE_MODE": mode})
+        deadline = time.monotonic() + 45
+        while not out.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        try:
+            got = json.loads(out.read_text())
+        finally:
+            run("xcrun", "simctl", "terminate", device, bundle)
+        assert 0 <= got[key] <= limit, f"Trapped by a page that stopped answering: {got}"
+        assert mode == "start" or got["full"]
 
 
 def recover(folder, device, bundle):
@@ -371,6 +395,7 @@ def capture(folder, device, bundle):
         finally:
             sim("terminate", bundle)
         live(folder, device, bundle, udp, key)
+        stuck(folder, device, bundle)
 
 
 if __name__ == "__main__":
@@ -384,6 +409,6 @@ if __name__ == "__main__":
         capture(folder, *sys.argv[1:])
         recover(folder, *sys.argv[1:])
         print("Passed: mixed, private and NAT64 DNS, wrong TLS certificate, WebKit TCP and UDP isolation, "
-              "a hostile page in the live view, "
+              "a hostile page in the live view, a page that stops answering, "
               "killed app, killed web process, leaving the app, a chart library, a page past its allowance, "
               "and a later try after no connection")

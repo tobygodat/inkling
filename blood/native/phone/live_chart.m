@@ -10,6 +10,12 @@ int ink_public_host(const char *name, size_t n);
 
 static const CGFloat PageWidth = 430, PageHeight = 1000;
 static const NSUInteger SessionBytes = 268435456;
+static const NSTimeInterval StartLimit = 20, ReturnLimit = 0.4;
+
+// Kept apart from everything that waits on the page, which may never answer.
+static void after(NSTimeInterval seconds, dispatch_block_t work) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), work);
+}
 
 static NSError *refused(void) { return [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotConnectToHost userInfo:nil]; }
 
@@ -302,6 +308,10 @@ static NSString *const Rules = @"[{\"trigger\":{\"url-filter\":\".*\",\"resource
     if (self.closed) return;
     self.info = info;
     self.root = info[@"root"];
+    if (!self.fresh) {
+        __weak InkLiveChart *me = self;
+        after(StartLimit, ^{ if (!me.shown) [me give]; });
+    }
     self.began = CACurrentMediaTime();
     [WKContentRuleListStore.defaultStore compileContentRuleListForIdentifier:@"InkLive" encodedContentRuleList:Rules
         completionHandler:^(WKContentRuleList *rules, NSError *error) {
@@ -347,7 +357,7 @@ static NSString *const Rules = @"[{\"trigger\":{\"url-filter\":\".*\",\"resource
     CFTimeInterval waited = CACurrentMediaTime() - self.began;
     BOOL idle = !self.loader.running.count;
     if (self.loader.offline && !self.loader.arrived && idle) { [self give]; return; }
-    if (waited > 20 || (idle && !self.web.loading && waited > 6)) {
+    if (idle && !self.web.loading && waited > 6) {
         [self retry];
         return;
     }
@@ -625,13 +635,21 @@ static NSString *const Rules = @"[{\"trigger\":{\"url-filter\":\".*\",\"resource
     self.view.userInteractionEnabled = NO;
     web.scrollView.scrollEnabled = NO;
     [web.scrollView setZoomScale:web.scrollView.minimumZoomScale animated:NO];
+    // The page is asked where its chart is now, but not waited for: one that can't answer gives way to the still.
+    __block BOOL answered = NO;
+    after(ReturnLimit, ^{
+        if (answered || chart.closed) return;
+        answered = YES;
+        [UIView animateWithDuration:0.12 animations:^{ self.view.alpha = 0; } completion:^(BOOL finished) { [chart stop]; }];
+    });
     // Back to the window the chart was measured in, whose extra height falls below the screen, and measured again there.
     CGPoint top = web.layer.position;
     web.bounds = CGRectMake(0, 0, PageWidth, PageHeight);
     web.layer.position = top;
     [web callAsyncJavaScript:@"await new Promise(r => setTimeout(r, 50)); return plateAgain()" arguments:nil inFrame:nil
         inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id result, NSError *error) {
-        if (chart.closed) return;
+        if (answered || chart.closed) return;
+        answered = YES;
         [chart read:result];
         CGFloat k = chart.scale;
         CGPoint origin = [chart originAt:k], home = [chart convertPoint:origin toView:self.view];

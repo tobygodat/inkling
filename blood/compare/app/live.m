@@ -2,10 +2,13 @@
 // over its real loader, with things planted in the app that the page must not see.
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
+#import <QuartzCore/QuartzCore.h>
 
 @protocol InkLive
 - (void)start:(NSDictionary *)info;
 - (NSURLSession *)session;
+- (void)open;
+- (void)leave;
 - (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t willPerformHTTPRedirection:(NSHTTPURLResponse *)r
         newRequest:(NSURLRequest *)q completionHandler:(void (^)(NSURLRequest *))done;
 @end
@@ -50,6 +53,27 @@ static void probe(UIView *chart) {
     }];
 }
 
+static void closed(UIView *chart, double began, NSString *key, double limit) {
+    BOOL gone = [[chart valueForKey:@"closed"] boolValue] && !chart.superview;
+    if (gone || CACurrentMediaTime() - began > limit) { result[key] = gone ? @(CACurrentMediaTime() - began) : @-1; finish(); return; }
+    after(0.02, ^{ closed(chart, began, key, limit); });
+}
+
+// Full screen, and then a script that never ends.
+static void stuck(UIView *chart, UIViewController *root) {
+    if (![[chart valueForKey:@"shown"] boolValue]) { after(0.1, ^{ stuck(chart, root); }); return; }
+    [(id<InkLive>)chart open];
+    after(1.5, ^{
+        result[@"full"] = @(root.presentedViewController != nil);
+        [(WKWebView *)[chart valueForKey:@"web"] evaluateJavaScript:@"for(;;);" completionHandler:nil];
+        after(0.5, ^{
+            double began = CACurrentMediaTime();
+            [(id<InkLive>)chart leave];
+            closed(chart, began, @"left", 5);
+        });
+    });
+}
+
 static void begin(void) {
     UIWindow *window = ((UIWindowScene *)UIApplication.sharedApplication.connectedScenes.anyObject).keyWindow;
     NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:@{NSHTTPCookieName: @"planted", NSHTTPCookieValue: @"1",
@@ -62,8 +86,11 @@ static void begin(void) {
         NSString *script = [NSString stringWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"plates" ofType:@"js"] encoding:NSUTF8StringEncoding error:nil];
         [(id<InkLive>)chart start:@{@"url": @"https://example.invalid/tides", @"html": [NSData dataWithContentsOfFile:env(@"LIVE_HTML")],
             @"script": [@"globalThis.inkPlots=true;\n" stringByAppendingString:script], @"index": at[0], @"before": at[1], @"after": at[2],
-            @"root": window, @"item": @{}, @"ink": UIColor.blackColor, @"ground": UIColor.whiteColor}];
-        after(14, ^{ probe(chart); });
+            @"root": window.rootViewController.view, @"item": @{}, @"ink": UIColor.blackColor, @"ground": UIColor.whiteColor}];
+        NSString *mode = env(@"LIVE_MODE");
+        if ([mode isEqual:@"start"]) closed(chart, CACurrentMediaTime(), @"gave", 30);
+        else if ([mode isEqual:@"full"]) stuck(chart, window.rootViewController);
+        else after(14, ^{ probe(chart); });
     }];
 }
 
