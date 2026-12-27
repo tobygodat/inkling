@@ -1,0 +1,291 @@
+namespace app
+
+// A place he reads is a line in `places.log` first, and in the index a moment later.
+
+priv fn place_shelf(dir: str) -> Vec<books.book.BookId> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let lib = open_library(dir)?
+    let ids: Vec<books.book.BookId> = []
+    for n in ["tide","harbor","lamp"] {
+        let book = make_sample_book(n,"About $n","The words of $n go on for a while.")
+        let _ = lib.insert(book)?
+        ids.push(book.id.clone())
+    }
+    ids
+}
+priv fn put(dir: str, id: books.book.BookId, chapters: u64, position: books.book.Position, after: u64, stamp: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if books.library.text_stamp(dir,id) != stamp { return .None }
+    let at = books.library.place_time(after)
+    let .Some(line) = books.library.place_line(id,chapters,position,at) else { return .None }
+    if books.library.note_place(dir,line.view_of())? { .Some(at) } else { .None }
+}
+priv fn note(dir: str, id: books.book.BookId, fraction: f32) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let entry = open_library(dir)?.entry(id) ?? return .None
+    put(dir,id,entry.chapters,books.book.Position { fraction },entry.position_at,books.library.text_stamp(dir,id))?
+}
+priv fn place_at(dir: str, id: books.book.BookId) -> f32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if open_library(dir)?.entry(id) is .Some(e) { e.position.fraction } else { -1.0f32 }
+}
+/// What the Swift app or an older build finds, which reads the index alone.
+priv fn indexed(dir: str, id: books.book.BookId) -> books.library.Entry needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.NotFound } {
+    for e in books.library.decode_index_bytes(std.sys.Fs.read("$dir/library.json")?.view_of())? { if e.id == id { return e.clone() } }
+    fail std.NotFound {}
+}
+priv fn settle(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } { let lib = open_library(dir)?; lib.settle()? }
+
+test "a place noted is there at once, and in the index for older builds once settled" {
+    provide { std.sys.MemFs,std.sys.Clock.Live } {
+        let ids = place_shelf("shelf")?
+        for i in 0u64..200 {
+            if i%50 == 0 { settle("shelf")? }
+            let fraction = i.to_f32()/199.7f32
+            let .Some(at) = note("shelf",ids[0],fraction)? else { assert false; return }
+            let .Some(e) = open_library("shelf")?.entry(ids[0]) else { assert false; return }
+            assert e.position == books.book.Position { fraction } && e.position_at == at
+        }
+        let _ = note("shelf",ids[1],0.5f32)?
+        assert indexed("shelf",ids[0])?.position.fraction == 149.0f32/199.7f32
+        settle("shelf")?
+        assert !books.library.places_wait("shelf")
+        assert indexed("shelf",ids[0])?.position.fraction == 199.0f32/199.7f32 && indexed("shelf",ids[1])?.position.fraction == 0.5f32
+        assert indexed("shelf",ids[2])?.position_at == 0
+        // Any other change to the index takes the places in too.
+        let _ = note("shelf",ids[2],0.25f32)?
+        let lib = open_library("shelf")?
+        lib.set_archived(ids[1],true)?
+        assert indexed("shelf",ids[2])?.position.fraction == 0.25f32 && !books.library.places_wait("shelf")
+    }
+}
+
+test "cut short at any write, a place is the last one saved or the one being saved" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-place-cut")?
+        defer { let _ = try temp.close() }
+        for kind in [FaultKind.CrashBefore,FaultKind.CrashAfter,FaultKind.ShortWrite,FaultKind.DiskFull] {
+            let n = 0u64
+            loop {
+                n += 1
+                let dir = "${temp.path()}/${kind}$n"
+                let ids = place_shelf(dir)?
+                let _ = note(dir,ids[0],0.1f32)?
+                settle(dir)?
+                let (kept,tried) = (0.1f32,0.1f32)
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind,target_op: n } }
+                provide { FaultFs(ctrl) } {
+                    for i in 2u64..6 {
+                        let next = i.to_f32()/10.0f32
+                        if (std.sync.Shared.with_mutex(ctrl) { st => st.tripped }) { break }
+                        tried = next
+                        if (try note(dir,ids[0],next)) is .Ok(.Some(_)) { kept = next }
+                        // Two places go in together the second time.
+                        if i != 4 { let _ = try settle(dir) }
+                    }
+                }
+                let past = std.sync.Shared.with_mutex(ctrl) { st => !st.tripped && st.op_count < n }
+                let now = place_at(dir,ids[0])?
+                assert now == kept || now == tried
+                assert open_library(dir)?.entries().len == 3 && indexed(dir,ids[0])?.position.fraction <= now
+                // The half line left behind spoils nothing after it.
+                let _ = note(dir,ids[0],0.9f32)?
+                assert place_at(dir,ids[0])? == 0.9f32
+                settle(dir)?
+                assert indexed(dir,ids[0])?.position.fraction == 0.9f32 && !books.library.places_wait(dir)
+                if past { break }
+            }
+            assert n > 12
+        }
+    }
+}
+
+test "the later of two places wins, whichever file or device it came from" {
+    provide { std.sys.MemFs,std.sys.Clock.Live } {
+        let ids = place_shelf("shelf")?
+        let .Some(at) = note("shelf",ids[0],0.4f32)? else { assert false; return }
+        let lib = open_library("shelf")?
+        assert !lib.take_position(ids[0],books.book.Position { fraction: 0.2f32 },1,at-1)?
+        assert !lib.take_position(ids[0],books.book.Position { fraction: 0.2f32 },1,at)?
+        // From a device whose clock is an hour ahead, before this one's place was settled.
+        assert lib.take_position(ids[0],books.book.Position { fraction: 0.6f32 },1,at+3600000)?
+        assert place_at("shelf",ids[0])? == 0.6f32
+        // Reading on here still counts as later.
+        let .Some(next) = note("shelf",ids[0],0.7f32)? else { assert false; return }
+        assert next == at+3600001 && place_at("shelf",ids[0])? == 0.7f32
+        // An older build that doesn't know the file moves one book on, and leaves the other alone.
+        let _ = note("shelf",ids[1],0.3f32)?
+        let entries = books.library.decode_index_bytes(std.sys.Fs.read("shelf/library.json")?.view_of())?
+        for i in 0u64..entries.len() {
+            if entries[i].id == ids[0] { entries[i].position.fraction = 0.8f32; entries[i].position_at = next+1 }
+        }
+        std.sys.write_text("shelf/library.json",books.library.encode_index_pretty(entries.view_of()))?
+        assert place_at("shelf",ids[0])? == 0.8f32 && place_at("shelf",ids[1])? == 0.3f32
+        // A book taken out takes its place with it.
+        let again = open_library("shelf")?
+        let removed = again.remove(ids[1])?
+        assert !books.library.places_wait("shelf")
+        again.restore(move removed)?
+        assert place_at("shelf",ids[1])? == 0.3f32
+    }
+}
+
+test "a place in a text the book no longer has is refused" {
+    provide { std.sys.MemFs,std.sys.Clock.Live } {
+        let ids = place_shelf("shelf")?
+        let was = books.library.text_stamp("shelf",ids[0])
+        let book = books.library.load("shelf",ids[0])?
+        std.sys.write_text(books.library.book_path("shelf",ids[0]),"${book.to_json_str()} ")?
+        assert put("shelf",ids[0],1,books.book.Position { fraction: 0.5f32 },0,was)? is .None
+        assert !books.library.places_wait("shelf") && place_at("shelf",ids[0])? == 0.0f32
+        // Divided into other chapters after it was noted.
+        let _ = put("shelf",ids[1],7,books.book.Position { chapter: 5,fraction: 0.5f32 },0,books.library.text_stamp("shelf",ids[1]))?
+        assert place_at("shelf",ids[1])? == 0.0f32
+    }
+}
+
+test "an article waits for a place noted while its new text was being made" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter } {
+        let old = old_tide("shelf")?
+        let lib = open_library("shelf")?
+        let _ = note("shelf",old.id,0.75f32)?
+        let new = old.clone()
+        new.chapters[0].text = "${old.chapters[0].text}\n\nMore."
+        let steps: Vec<books.library.Step> = [books.library.Step { old: 0,new: 0 },books.library.Step { old: 100,new: 400 }]
+        let tried = try lib.reread(new,[],books.book.Position {},books.library.Places { steps },.None)
+        assert tried is .Err(e) && e.kind == .WouldBlock
+        assert books.library.load("shelf",old.id)? == old && place_at("shelf",old.id)? == 0.75f32
+        let stamp = books.library.text_stamp("shelf",old.id)
+        assert reread_article("shelf",old.id)
+        let .Some(e) = open_library("shelf")?.entry(old.id) else { assert false; return }
+        let .Some(sent) = books.library.place_between("shelf",old.id,e.position,true) else { assert false; return }
+        assert e.position.fraction != 0.75f32 && std.f32.abs(sent.fraction-0.75f32) < 0.0005f32
+        // The page still up is in the old text, so its next place isn't taken for one in the new.
+        assert put("shelf",old.id,1,books.book.Position { fraction: 0.8f32 },e.position_at,stamp)? is .None
+    }
+}
+
+test "cut short at any write, a rebuild keeps a place that was only noted" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash,SingleWriter } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-place-reread")?
+        defer { let _ = try temp.close() }
+        for kind in [FaultKind.CrashBefore,FaultKind.CrashAfter] {
+            let (halfway,n) = (0u64,0u64)
+            loop {
+                n += 1
+                let dir = "${temp.path()}/${kind}$n"
+                let old = old_tide(dir)?
+                let _ = note(dir,old.id,0.75f32)?
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind,target_op: n } }
+                provide { FaultFs(ctrl) } { let _ = reread_article(dir,old.id) }
+                let cut = std.sync.Shared.with_mutex(ctrl) { st => st.tripped }
+                if cut && books.library.load(dir,old.id)? != old && !open_library(dir)?.to_reread().is_empty() { halfway += 1 }
+                let _ = reread_article(dir,old.id)
+                let .Some(e) = open_library(dir)?.entry(old.id) else { assert false; return }
+                let .Some(sent) = books.library.place_between(dir,old.id,e.position,true) else { assert false; return }
+                assert std.f32.abs(sent.fraction-0.75f32) < 0.0005f32
+                if !cut { break }
+            }
+            assert halfway > 0 && n > 6
+        }
+    }
+}
+
+test "places noted without the index lock survive everything else that writes the index" {
+    let sem = std.sync.Channel.new<u64>(1)
+    let _ = sem.try_send(1u64)
+    defer std.sync.Channel.release(move sem)
+    provide { std.sys.Host,std.tasks.PoolTasks,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-place-par")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let ids = place_shelf("$dir/library")?
+        let errs = std.sync.Atomic.new(0u64)
+        scope {
+            let reading = fork {
+                let stamp = books.library.text_stamp("$dir/library",ids[0])
+                let last = 0u64
+                for i in 1u64..401 {
+                    let took = put("$dir/library",ids[0],1,books.book.Position { fraction: i.to_f32()/400.0f32 },last,stamp) ?? .None
+                    // Every slot is full until the next settling.
+                    while took is .None { took = put("$dir/library",ids[0],1,books.book.Position { fraction: i.to_f32()/400.0f32 },last,stamp) ?? .None }
+                    if took is .Some(at) { last = at }
+                }
+            }
+            let settling = fork { provide { ChanIndexGuard(sem) } { for _ in 0u64..60 { settle_places(dir) } } }
+            let others = fork {
+                provide { ChanIndexGuard(sem) } {
+                    for i in 0u64..40 {
+                        IndexGuard.acquire()
+                        let ok = try {
+                            let lib = open_library("$dir/library")?
+                            lib.set_archived(ids[1],i%2 == 0)?
+                            lib.edit_highlights(ids[0],[books.highlights.Highlight { chapter: 0,start: i,end: i+3,words: "w$i",made: i+1 }],[])?
+                            true
+                        } catch { std.sys.IoError { .. } => false }
+                        IndexGuard.release()
+                        if !ok { let _ = errs.fetch_add(1,std.sync.Ordering.Relaxed) }
+                    }
+                }
+            }
+            std.tasks.Task.join_ok(move reading)
+            std.tasks.Task.join_ok(move settling)
+            std.tasks.Task.join_ok(move others)
+        }
+        assert errs.load(std.sync.Ordering.Relaxed) == 0
+        assert place_at("$dir/library",ids[0])? == 1.0f32
+        provide { ChanIndexGuard(sem) } { settle_places(dir) }
+        let lib = open_library("$dir/library")?
+        assert indexed("$dir/library",ids[0])?.position.fraction == 1.0f32 && !books.library.places_wait("$dir/library")
+        assert lib.highlights(ids[0]).len() == 40 && lib.entry(ids[1]) is .Some(e) && e.archived == 0
+    }
+}
+
+test "a place held by a rebuild is saved before the app is suspended or quits" {
+    provide { Services,native.Apple,IndexLock } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        // Its new text is in place, or it kept the old one.
+        for changes in [true,false] { for tab in [1.0f64,2.0] {
+            let temp = std.r#test.TempDir.with_prefix("inkling-place-leave")?
+            defer { let _ = try temp.close() }
+            let db = store(open_reader(temp.path())?)
+            let dir = "${temp.path()}/library"
+            let old = old_tide(dir)?
+            let item = voice_dict()
+            native.put(item,"id",native.string(old.id.value))
+            native.put(item,"reader.file",native.string(books.library.text_stamp(dir,old.id)))
+            save(item,"fraction",0.75)
+            save(node(db,"reader.model"),"reader.count",1.0)
+            for key in ["reader.item","loaded"] { native.put(db,key,item) }
+            native.put(db,"reread.id",native.string(old.id.value))
+            save(db,"reread.busy",1.0)
+            save(db,"movedReader",1.0)
+            if changes { assert reread_article(dir,old.id) }
+            save(db,"tab",tab)
+            // reread_done hasn't run, so an ordinary save can't tell where this is in the new text.
+            if changes { remember(db); assert value(db,"movedReader") == 1.0 && place_at(dir,old.id)? == 0.0f32 }
+            keep_place(db)
+            let e = indexed(dir,old.id)?
+            let .Some(sent) = books.library.place_between(dir,old.id,e.position,true) else { assert false; return }
+            assert std.f32.abs(sent.fraction-0.75f32) < 0.0005f32
+            assert (e.position.fraction == 0.75f32) != changes
+        } }
+    }
+}
+
+test "a place left beside an older index brought back harms nothing" {
+    provide { std.sys.MemFs,std.sys.Clock.Live } {
+        let ids = place_shelf("shelf")?
+        let entries = books.library.decode_index_bytes(std.sys.Fs.read("shelf/library.json")?.view_of())?
+        let _ = note("shelf",ids[0],0.4f32)?
+        let _ = note("shelf",ids[1],0.6f32)?
+        // The older index has neither the second book nor the later place in the first.
+        let older: Vec<books.library.Entry> = []
+        for e in entries { if e.id != ids[1] { older.push(e.clone()) } }
+        std.sys.write_text("shelf/library.json",books.library.encode_index_pretty(older.view_of()))?
+        settle("shelf")?
+        assert open_library("shelf")?.entries().len == 2 && !books.library.places_wait("shelf")
+        assert indexed("shelf",ids[0])?.position.fraction == 0.4f32 && indexed("shelf",ids[2])?.position == books.book.Position {}
+    }
+}

@@ -82,6 +82,8 @@ pub layer Shelf: Library needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sy
         }
         native.put(db,"directory",native.string(dir))
         if dir.is_empty() { return }
+        // The last run may have ended before it did this.
+        native.Apple.post(native.Apple.background(17,0),native.Apple.retain(node(db,"directory")),ReaderEvents.settle_places())
         if !isolated() && core.store.Secret.ServerSignIn.has() { save(db,"account.signed",1.0) }
         if native.snapshots() && node(env,"INKLING_DEMO") != native.nil() {
             let resources = native.text(native.get(native.bundle(),c"resourcePath"))
@@ -94,17 +96,30 @@ pub layer Shelf: Library needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sy
         let item = node(db,"loaded")
         let dir = directory(db)
         if item == native.nil() || item!=node(db,"reader.item") || dir.is_empty() || value(db,"tab") == 2.0 || value(db,"movedReader") == 0.0 { return }
-        lock_index()
-        defer unlock_index()
         let id = books.book.BookId.new(native.text(node(item,"id")))
         let rendered = value(node(db,"reader.model"),"reader.count").to_u64()
         let position = books.book.Position { chapter: value(item,"chapter").to_u64(),fraction: value(item,"fraction").to_f32() }
-        let saved = remember_position(dir,id,rendered,position)?
+        let last = value(item,"placeAt").to_u64()
+        let noted = put_place("$dir/library",id,rendered,position,last,native.text(node(item,"reader.file")))
+        // The new text brings his place along with it.
+        if noted is .Held { return }
+        let saved = if noted is .Noted(at) {
+            save(item,"placeAt",at.to_f64())
+            native.Apple.post(native.Apple.background(17,0),native.Apple.retain(node(db,"directory")),ReaderEvents.settle_places())
+            Option<f64>.Some(books.library.progress_of(position,rendered).to_f64())
+        } else {
+            if value(db,"reread.busy") != 0.0 && native.text(node(db,"reread.id")) == id.value { return }
+            lock_index()
+            defer unlock_index()
+            save(item,"placeAt",std.f64.max(wall()*1000.0,value(item,"placeAt")+1.0).to_u64().to_f64())
+            remember_position(dir,id,rendered,position)?
+        }
         save(db,"movedReader",0.0)
         if saved is .Some(progress) {
             save(item,"progress",progress)
             // A reload may have put a new item for the same book on the shelf.
             for tab in 0u64..2 {
+                if native.send(node(db,"items$tab"),c"indexOfObjectIdenticalTo:",item).bits() != 9223372036854775807 { break }
                 for i in 0u64..native.get(node(db,"items$tab"),c"count").bits() {
                     let other = entry(db,tab,i)
                     if other == item || native.text(node(other,"id")) != id.value { continue }
@@ -209,6 +224,68 @@ pub fn show_failure(root: native.Obj) needs { native.Apple } {
 }
 pub fn remember(db: native.Obj) needs { Library, native.Apple } {
     Library.remember(db) ?? issue(db,"Couldn’t save your place.")
+}
+
+@derive(Copy) priv enum PlaceNote { Noted(u64), Held, Refused }
+/// Notes a place in the text `stamp` names, which has `chapters` of them. Refused when the book has
+/// another text by now, and held while it is getting one.
+priv fn put_place(dir: str,id: books.book.BookId,chapters: u64,position: books.book.Position,after: u64,stamp: str) -> PlaceNote needs { native.Apple,std.sys.Fs,std.sys.Clock } {
+    let door = provide { std.mem.Arena } {
+        native.Apple.place_begin(std.ffi.CStr.from_str(books.library.noted_path(dir)) ?? return .Refused,std.ffi.CStr.from_str(id.value) ?? return .Refused)
+    }
+    if door == 1 { return .Held }
+    defer { if door == 0 { native.Apple.place_end() } }
+    if books.library.text_stamp(dir,id) != stamp { return .Refused }
+    let at = books.library.place_time(after)
+    let .Some(line) = books.library.place_line(id,chapters,position,at) else { return .Refused }
+    let done = if door == 0 { native.Apple.place_put(line.view_of(),line.len()) == 1 } else { books.library.note_place(dir,line.view_of()) ?? false }
+    if done { .Noted(at) } else { .Refused }
+}
+
+/// Saves his place before the app is suspended or quits. A place can't be noted in a text that is being
+/// replaced, and `reread_done` may never run to bring it along, so this waits for the new text.
+pub fn keep_place(db: native.Obj) needs { Library, IndexGuard, native.Apple, std.sys.Fs, std.sys.Clock } {
+    remember(db)
+    let id = native.text(node(node(db,"reader.item"),"id"))
+    if value(db,"movedReader") != 0.0 && value(db,"reread.busy") != 0.0 && !id.is_empty() && native.text(node(db,"reread.id")) == id {
+        // `movedReader` stays set: if the app lives on, `reread_done` does the same and shows it.
+        carry_place(db)
+    }
+    settle_places(directory(db))
+}
+/// Saves the place in the open article after its text may have changed under it.
+pub fn carry_place(db: native.Obj) needs { IndexGuard, native.Apple, std.sys.Fs, std.sys.Clock } {
+    let item = node(db,"reader.item")
+    let dir = directory(db)
+    let id = books.book.BookId.new(native.text(node(item,"id")))
+    let was = books.book.Position { chapter: value(item,"chapter").to_u64(),fraction: value(item,"fraction").to_f32() }
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    let same = books.library.text_stamp("$dir/library",id) == native.text(node(item,"reader.file"))
+    let to = if same { was } else { books.library.place_between("$dir/library",id,was,false) ?? return }
+    if (try remember_position(dir,id,value(node(db,"reader.model"),"reader.count").to_u64(),to)) is .Err(_) { issue(db,"Couldn’t save your place.") }
+}
+
+/// Takes the places noted since into the index, which older builds and the Swift app read.
+pub fn settle_places(dir: str) needs { IndexGuard, std.sys.Fs } {
+    if dir.is_empty() || !books.library.places_wait("$dir/library") { return }
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    let lib = open_library("$dir/library") ?? return
+    lib.settle() ?? {}
+}
+@c_fn("ink_settle_places")
+pub fn settle_work(move dir: native.Obj) {
+    provide { Services, native.Apple, IndexLock } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(dir)
+        // The first time, at launch, this also has the file ready before he reads anything.
+        provide { std.mem.Arena } {
+            if (try std.ffi.CStr.from_str(books.library.noted_path("${native.text(dir)}/library"))) is .Ok(path) { let _ = native.Apple.place_map(path) }
+        }
+        settle_places(native.text(dir))
+    }
 }
 
 /// Persist a reader position only while the on-disk chapter count matches the

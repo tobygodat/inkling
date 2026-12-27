@@ -6,6 +6,9 @@ Keep the same TextKit view mounted across tab switches. The writer owns its
 own editor. Open an item with `open_row` or dispatch.
   The phone skips hidden pages. Writes to the library index or highlights
   hold `lock_index`, which sync and imports take too.
+  A place he reads doesn't: `put_place` stores it in `library/places.log`, which
+  is mapped, and `settle_places` takes it into the index on a worker. Opening
+  the library reads both. `compare/app/place-kill.sh` kills it part way.
 
 - Profile can call `reader_activity(root,260)` and
   `reader_open_passage(root,id,highlight)` after dismissing its navigation.
