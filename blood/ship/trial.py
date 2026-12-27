@@ -12,6 +12,7 @@ import plistlib
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,7 @@ REVIEWED_UPDATERS = {
     "6eb2321d7cd2718eb491030b7d25519de735e06b3f8bbbfcbb0e1cb9edfb5687": "a5367c7d",
     "948f425615651bd3c6fc2cf209ba06fb739035b63f287fd3c7f554c099663571": "fff13614",
 }
+PARTS = ("Inkling.app", "inkling-mcp", "older")
 STORES = ("Inkling", "InklingVoices", "InklingBookAudio")
 MIB = 1024 * 1024
 ERRORS = (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError, plistlib.InvalidFileException, ExpatError)
@@ -71,6 +73,22 @@ def inventory(root):
 
 def size(files):
     return sum(item[0] for item in files.values() if item)
+
+
+def plain(value):
+    """A library row without what was left at its default, which each app may write or leave out."""
+    if isinstance(value, dict):
+        return {k: v for k, v in ((k, plain(v)) for k, v in value.items()) if v}
+    if isinstance(value, list):
+        return [plain(v) for v in value]
+    return struct.pack("f", value) if isinstance(value, float) and value else value
+
+
+def waiting(shelf):
+    """The books with a place that isn't in the index yet. `noted_path` in `books/library.blood` has the format."""
+    log = shelf / "places.log"
+    data = log.read_bytes() if log.exists() else b""
+    return {data[at:].split(b" ", 1)[0].decode(errors="replace") for at in range(0, len(data), 256) if data[at]}
 
 
 def stores(folder):
@@ -131,9 +149,10 @@ def preview(main, beta, bring_beta):
 
 
 def stopped():
-    for name in ("Inkling", "Inkling Blood"):
-        result = subprocess.run(["pgrep", "-x", name], capture_output=True)
-        require(result.returncode == 1, "Quit both Inkling apps and retry. Could not confirm they are stopped.")
+    for line in run("ps", "-axo", "comm=").decode(errors="replace").splitlines():
+        # A simulator's copy has its own data and can stay open.
+        require(Path(line).name not in ("Inkling", "Inkling Blood") or "/CoreSimulator/Devices/" in line,
+                f"Quit both Inkling apps and retry. Still open: {line}")
 
 
 def updater(home):
@@ -201,8 +220,38 @@ def build(stage, signer):
     subprocess.run(["./build.sh", "mac"], env=env, cwd=BLOOD, check=True)
     subprocess.run(["blood", "build", "mcp", "-o", stage / "inkling-mcp"], cwd=BLOOD, check=True)
     stamp = "--timestamp=none" if signer == "-" else "--timestamp"
-    for path in (stage / "Inkling.app", stage / "inkling-mcp"):
+    subprocess.run(["blood", "build", "older.main", "--release", "-o", stage / "older"], cwd=BLOOD, check=True)
+    for path in (stage / "Inkling.app", stage / "inkling-mcp", stage / "older"):
         subprocess.run(["codesign", "--force", "--options", "runtime", stamp, "--sign", signer, path], check=True)
+
+
+def prepare(folder, signer):
+    """Builds an update to install later, so the app is closed only while files are copied."""
+    require(not os.path.lexists(folder), f"Already there: {folder}")
+    git = ["git", "-C", BLOOD.parent]
+    require(not run(*git, "status", "--porcelain").strip(), "Commit or set aside local changes first.")
+    commit = run(*git, "rev-parse", "HEAD").decode().strip()
+    folder.mkdir(parents=True)
+    build(folder, signer)
+    info, _ = inspect(folder / "Inkling.app", signer)
+    (folder / "build.json").write_text(json.dumps(
+        {"commit": commit, "build": info["CFBundleVersion"], "files": {name: inventory_of(folder / name) for name in PARTS}}))
+    print(f"Prepared {info['CFBundleVersion']} from {commit[:8]} in {folder}")
+
+
+def inventory_of(path):
+    return inventory(path) if path.is_dir() else [path.stat().st_size, digest(path)]
+
+
+def prepared(folder, signer):
+    """The update in `folder`, checked against what was built and against the app's identity."""
+    build = json.loads((folder / "build.json").read_text())
+    require({name: inventory_of(folder / name) for name in PARTS} == build["files"], "The prepared update was changed or is incomplete.")
+    info, requirement = inspect(folder / "Inkling.app", signer)
+    require(info["CFBundleVersion"] == build["build"] and info.get("InklingDataFolder") == "Inkling"
+            and info.get("InklingSnapshots") is False and info.get("InklingAppGroup") == "group." + BUNDLE,
+            "Incorrect Blood configuration.")
+    return build, requirement
 
 
 def verify_mcp(binary, folder, books, drafts):
@@ -259,10 +308,11 @@ class Trial:
         self.app = apps / "Inkling.app"
         self.active = self.support / "Inkling Mac Trial"
         self.slot = self.active / "Inkling.app"
+        self.update = self.support / "Inkling Mac Update"
         self.signer = signer
         self.domain = domain
 
-    def preflight(self, bring_beta=False):
+    def checks(self):
         blockers = []
 
         @contextmanager
@@ -282,6 +332,10 @@ class Trial:
                     require(key not in os.environ and not result.stdout.strip(), f"Unset {key} in the shell and launchd.")
         with check("Apps stopped"):
             stopped()
+        return check, blockers
+
+    def preflight(self, bring_beta=False):
+        check, blockers = self.checks()
         with check("Shipping app"):
             info, requirement = inspect(self.app, self.signer)
             require("InklingDataFolder" not in info, "Not the original shipping app.")
@@ -376,8 +430,167 @@ class Trial:
         swap(self.slot, self.app)
         print(f"Blood installed. Kept the original in {self.active}. Local agent entry: {self.active / 'mcp.json'}")
 
-    def restore(self):
-        before = self.active / "before"
+    def update_preflight(self, folder):
+        check, blockers = self.checks()
+        found = requirement = None
+        with check("Installed app"):
+            require(self.active.is_dir(), "No Blood app in place of the original. Use switch.")
+            require(inventory(self.app) == json.loads((self.active / "apps.json").read_text())["new"],
+                    "The installed app isn't the one the trial put there.")
+            _, requirement = inspect(self.app, self.signer)
+        with check("Prepared update"):
+            build, replacement = prepared(folder, self.signer)
+            require(requirement, "No installed app to compare it with.")
+            run("codesign", "--verify", "-R=" + requirement, folder / "Inkling.app")
+            run("codesign", "--verify", "-R=" + replacement, self.app)
+        with check("Library"):
+            current = stores(self.support)
+            require("Inkling" in current, "No shipping library.")
+            books, drafts = items(self.library, current["Inkling"])
+            found = current, books, drafts
+        with check("Beta updater"):
+            updater(self.home)
+        with check("Update folder"):
+            require(not os.path.lexists(self.update), "An update is already in place or was cut short. Run undo first.")
+        with check("Volume"):
+            require(self.support.stat().st_dev == self.app.stat().st_dev, "Need one volume for the atomic swap.")
+        with check("Permissions"):
+            require(os.access(self.app.parent, os.W_OK) and os.access(self.support, os.W_OK), "No installation permission.")
+        with check("Preferences"):
+            preferences(self.domain)
+        with check("Free space"):
+            require(found, "Cannot size the backup.")
+            # The backup, and later the copy and backup undo makes.
+            space(self.support, 3 * sum(map(size, found[0].values())) + 1024 * MIB)
+        if blockers:
+            raise ValueError("Blockers:\n- " + "\n- ".join(blockers))
+        print(f"Plan: back up the library and settings to {self.update}, then swap in {build['build']} ({build['commit'][:8]}). No launch.")
+        return found
+
+    def install_update(self, folder):
+        current, books, drafts = self.update_preflight(folder)
+        began = time.monotonic()
+        stage = Path(tempfile.mkdtemp(prefix=".inkling-stage-", dir=self.support))
+        try:
+            for name in (*PARTS, "build.json"):
+                run("ditto", folder / name, stage / name)
+            prepared(stage, self.signer)
+            verify_mcp(stage / "inkling-mcp", self.library, books, drafts)
+            entry = {"command": str(self.update / "inkling-mcp"), "args": ["--stdio"],
+                     "env": {"INKLING_DATA_DIR": str(self.library)}}
+            (stage / "mcp.json").write_text(json.dumps(entry, indent=2))
+            stopped()
+            snapshot(self.support, self.domain, stage / "before", current)
+            (stage / "apps.json").write_text(json.dumps({"old": inventory(self.app), "new": inventory(stage / "Inkling.app")}))
+            stopped()
+            stage.rename(self.update)
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+        os.sync()
+        stopped()
+        swap(self.update / "Inkling.app", self.app)
+        print(f"Updated in {time.monotonic() - began:.0f} s. Backup and the previous app: {self.update}")
+
+    def put_back(self):
+        """Readies the library for an older app, on a copy, then swaps it in: the articles read again get
+        their first text, and the index the places that wait in `places.log`."""
+        work = Path(tempfile.mkdtemp(prefix="undo-", dir=self.update))
+        live = stores(self.support)
+        space(self.support, 2 * sum(map(size, live.values())) + 128 * MIB)
+        snapshot(self.support, self.domain, work / "after", live)
+        print(f"Kept all work since the update in {work / 'after'}", flush=True)
+        shelf = self.library / "library"
+        reread = {p.stem for p in (shelf / "before").glob("*.json")}
+        moved = waiting(shelf)
+        if not reread and not moved:
+            print("No article was read again. The library stays as it is.")
+            return
+        copy = work / "library"
+        run("ditto", work / "after/Inkling", copy)
+        done = json.loads(run(self.update / "older", copy / "library"))
+        was, now = live["Inkling"], inventory(copy)
+        require(done["articles"] == len(reread) and not any((copy / "library/before").glob("*.json")),
+                "Some articles couldn't be put back. The library is unchanged.")
+        require(not waiting(copy / "library"), "A reading place couldn't be kept. The library is unchanged.")
+        for key in reread:
+            require(now.get(f"library/books/{key}.json") == was[f"library/before/{key}.json"], "An article came back different.")
+        theirs = {f"library/{part}/{key}{end}" for key in reread for part, end in
+                  (("books", ".json"), ("before", ".json"), ("places", ".json"), ("places", ".began"), ("places", ".pictures"), ("unsent", ".json"))}
+        theirs |= {str(bring.INDEX), "library/places.log"}
+        require(all(was.get(k) == now.get(k) for k in was.keys() | now.keys() if k not in theirs), "Other files changed. Nothing was swapped.")
+        def fixed(row):
+            free = {"position", "words"} if row["id"] in reread else set()
+            free |= {"position", "position_at"} if row["id"] in moved else set()
+            return plain({k: v for k, v in row.items() if k not in free})
+
+        lists = [bring.index(d)["books"] for d in (self.library, copy)]
+        rows = [[fixed(e) for e in books] for books in lists]
+        require(rows[0] == rows[1] and all(a.get("position_at", 0) <= b.get("position_at", 0) for a, b in zip(*lists)),
+                "The library's list changed. Nothing was swapped.")
+        stopped()
+        require(inventory(self.library) == was, "The library changed meanwhile. Retry.")
+        swap(copy, self.library)
+        os.sync()
+        print(f"Articles back in their first text: {done['articles']}. Highlights only the newer text has: {done['waiting']}, kept but not shown.")
+
+    def undo(self, restore=False):
+        stopped()
+        require(self.update.is_dir() and not self.update.is_symlink(), "No update to undo.")
+        require(restore or not (self.update / "restoring").exists(), "Restore interrupted. Retry undo --restore.")
+        slot = self.update / "Inkling.app"
+        apps = json.loads((self.update / "apps.json").read_text())
+        installed, spare = inventory(self.app), inventory(slot)
+        switched = installed == apps["new"] and spare == apps["old"]
+        require(switched or (installed == apps["old"] and spare == apps["new"]),
+                "App checksum mismatch. Inspect both copies before proceeding.")
+        inspect(slot if switched else self.app, self.signer)
+        if restore:
+            self.restore(self.update)
+        else:
+            self.put_back()
+        if switched:
+            stopped()
+            swap(slot, self.app)
+        archive = self.support / ("Inkling Update Archive " + os.urandom(6).hex())
+        self.update.rename(archive)
+        print(f"Previous build in place. {'Restored backup' if restore else 'Kept live data and settings'}. Archive: {archive}")
+
+    def compare(self):
+        """After an update: what of the backup is still there. Counts only, and changes nothing."""
+        before = self.update / "before"
+        manifest = json.loads((before / "SHA256.json").read_text())
+        apps = json.loads((self.update / "apps.json").read_text())
+        require(inventory(self.app) == apps["new"], "The updated app isn't in place.")
+        inspect(self.app, self.signer)
+        require(stores(before) == manifest["stores"], "Backup checksum mismatch.")
+        print("Backup: intact")
+        was, now = manifest["stores"]["Inkling"], inventory(self.library)
+        old, new = ({e["id"]: e for e in bring.index(d)["books"]} for d in (before / "Inkling", self.library))
+        shelf = self.library / "library"
+        read = lambda p: json.loads(p.read_text()) if p.exists() else {}
+        gone = marks = taken = 0
+        for path in (before / "Inkling/library/highlights").glob("*.json"):
+            old_marks, new_marks = read(path), read(shelf / "highlights" / path.name)
+            kept = new_marks.get("highlights", [])
+            taken += len({r["id"] for r in new_marks.get("removed", [])} - {r["id"] for r in old_marks.get("removed", [])})
+            for h in old_marks["highlights"]:
+                marks += 1
+                gone += h not in kept
+        drafts = [k for k in was if k.startswith("documents/") and k.endswith(".md") and "/." not in k]
+        places = [read(p) for p in (shelf / "places").glob("*.json")]
+        print(f"Books and articles: {len(old)} before, {len(old.keys() - new.keys())} missing, {len(new.keys() - old.keys())} new")
+        print(f"Highlights: {marks} before, {gone} missing, {taken} removed in an app since")
+        print(f"Drafts: {len(drafts)} before, {sum(k not in now for k in drafts)} missing, {sum(k in now and was[k] != now[k] for k in drafts)} edited")
+        print(f"Articles read again: {len(list((shelf / 'before').glob('*.json')))} changed, {sum(bool(p.get('kept')) for p in places)} left as they were")
+        for name in STORES[1:]:
+            if name in manifest["stores"]:
+                live = inventory(self.support / name) if (self.support / name).is_dir() else {}
+                print(f"{name}: {sum(k not in live for k in manifest['stores'][name])} files missing")
+        print("Something missing can be something you deleted since. The backup still has it.")
+
+    def restore(self, active):
+        before = active / "before"
         manifest = json.loads((before / "SHA256.json").read_text())
         prefs = before / "Preferences.plist"
         saved = manifest["stores"]
@@ -385,13 +598,13 @@ class Trial:
                 "Backup checksum mismatch. Nothing restored.")
         live = stores(self.support)
         space(self.support, sum(map(size, live.values())) + sum(map(size, saved.values())) + 128 * MIB)
-        recovery = Path(tempfile.mkdtemp(prefix="recovery-", dir=self.active))
+        recovery = Path(tempfile.mkdtemp(prefix="recovery-", dir=active))
         snapshot(self.support, self.domain, recovery / "after", live)
         for name in saved:
             run("ditto", before / name, recovery / name)
         require(stores(recovery) == saved, "Restore copy mismatch.")
         print(f"Kept all pre-restore work in {recovery / 'after'}", flush=True)
-        (self.active / "restoring").touch()
+        (active / "restoring").touch()
         os.sync()
         for name in STORES:
             stopped()
@@ -408,12 +621,14 @@ class Trial:
             run("defaults", "delete", self.domain)
         if old:
             run("defaults", "import", self.domain, prefs)
-        require(stores(self.support) == saved, "Restored files differ. Keep backups and retry back --restore.")
-        require(preferences(self.domain) == old, "Restored preferences differ. Keep backups and retry back --restore.")
+        require(stores(self.support) == saved, "Restored files differ. Keep backups and retry with --restore.")
+        require(preferences(self.domain) == old, "Restored preferences differ. Keep backups and retry with --restore.")
 
     def back(self, restore):
         stopped()
         require(self.active.is_dir() and not self.active.is_symlink(), "No active trial.")
+        if os.path.lexists(self.update):
+            self.undo()
         require(restore or not (self.active / "restoring").exists(), "Restore interrupted. Retry back --restore.")
         apps = json.loads((self.active / "apps.json").read_text())
         installed, spare = inventory(self.app), inventory(self.slot)
@@ -422,7 +637,7 @@ class Trial:
                 "App checksum mismatch. Inspect both copies before proceeding.")
         inspect(self.slot if switched else self.app, self.signer)
         if restore:
-            self.restore()
+            self.restore(self.active)
         if switched:
             stopped()
             swap(self.slot, self.app)
@@ -433,25 +648,44 @@ class Trial:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "switch", "back"])
-    parser.add_argument("--restore", action="store_true", help="with back only: restore files and defaults too")
+    parser.add_argument("action", choices=["check", "switch", "back", "prepare", "update", "undo"])
+    parser.add_argument("folder", nargs="?", type=Path, help="prepare or update: the folder of the prepared update")
+    parser.add_argument("--check", action="store_true", help="with update only: check everything and change nothing")
+    parser.add_argument("--restore", action="store_true", help="with back or undo: restore files and defaults too")
     parser.add_argument("--bring-beta", action="store_true", help="check or switch: include beta-only books and drafts")
     args = parser.parse_args()
-    if args.restore and args.action != "back":
-        parser.error("--restore requires back")
-    if args.bring_beta and args.action == "back":
+    if args.restore and args.action not in ("back", "undo"):
+        parser.error("--restore requires back or undo")
+    if bool(args.folder) != (args.action in ("prepare", "update")):
+        parser.error("prepare and update, and only they, take a folder")
+    if args.check and args.action != "update":
+        parser.error("--check requires update")
+    if args.bring_beta and args.action not in ("check", "switch"):
         parser.error("--bring-beta requires check or switch")
     require(sys.platform == "darwin" and os.getuid() != 0, "Run as your normal Mac user.")
     require(platform.machine() == "arm64" and int(platform.mac_ver()[0].split(".")[0]) >= 26, "Need Apple silicon and macOS 26+.")
     os.umask(0o077)
     os.environ["PATH"] = f"{Path.home()}/.blood/bin:" + os.environ["PATH"]
+    if args.action == "prepare":
+        prepare(args.folder.absolute(), SIGNER)
+        return
     trial = Trial(Path.home(), Path("/Applications"))
     lock = os.open(trial.support, os.O_RDONLY)
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if args.action == "back":
         trial.back(args.restore)
         return
-    if args.action == "check":
+    if args.action == "undo":
+        trial.undo(args.restore)
+    elif args.action == "update" and not args.check:
+        trial.install_update(args.folder.absolute())
+    elif args.action == "update":
+        trial.update_preflight(args.folder.absolute())
+        print("Check only. Nothing changed.")
+    elif args.action == "check" and os.path.lexists(trial.update):
+        trial.compare()
+        print("Check only. Nothing changed.")
+    elif args.action == "check":
         trial.preflight(args.bring_beta)
         print("Check only. Nothing changed.")
     else:

@@ -32,7 +32,6 @@ priv const ARRIVAL_TRIES:u64=3
 priv const ARRIVAL_TIME:u64=45000
 
 priv fn arriving(dir:str,id:books.book.BookId) -> str { "$dir/arriving/${id.value}" }
-priv fn gathered_path(dir:str,id:books.book.BookId) -> str { "$dir/places/${id.value}.pictures" }
 
 /// Whether an article's missing pictures, or its newer page, are all here and not in it yet.
 pub fn arrived(dir:str,id:books.book.BookId) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${arriving(dir,id)}/ready") ?? false }
@@ -53,7 +52,7 @@ priv fn keep_arrivals(dir:str,id:books.book.BookId,all:Arrivals) needs { std.sys
 pub fn arrival_over(dir:str,id:books.book.BookId,whole:bool) needs { std.sys.Fs } {
     if whole {
         std.sys.Fs.make_dir_all("$dir/places") ?? return
-        books.library.write_atomic(gathered_path(dir,id),std.bytes.of_str("${books.library.IMPORTER}").view_of()) ?? return
+        books.library.write_atomic(books.library.gathered_path(dir,id),std.bytes.of_str("${books.library.IMPORTER}").view_of()) ?? return
     }
     // Without its mark the rest is only pictures that would be asked for again.
     let path=arriving(dir,id)
@@ -79,7 +78,7 @@ pub layer Waiting(dir:str,id:books.book.BookId): books.import.ImageFetcher needs
 /// Asks for the pictures of its page an article lacks. Returns whether it is ready to be read again.
 pub fn gather_missing(dir:str,id:books.book.BookId) -> bool needs { PictureSite,std.sys.Fs,std.sys.Clock,std.sys.Random,host.Hash } {
     if arrived(dir,id) { return true }
-    if (std.sys.Fs.read_text(gathered_path(dir,id)) ?? "")=="${books.library.IMPORTER}" { return false }
+    if (std.sys.Fs.read_text(books.library.gathered_path(dir,id)) ?? "")=="${books.library.IMPORTER}" { return false }
     let page=match arrived_page(dir,id) { .Some(p) => p, .None => std.sys.Fs.read_text(books.library.original_path(dir,id,.Article)) ?? return false }
     gather_from(dir,id,page,false) { url => PictureSite.ask(url) }
 }
@@ -190,6 +189,23 @@ test "an article he already has gets its pictures when he opens it, once" {
         std.sync.Shared.with_mutex(asked) { mut a => a.clear() }
         provide { Pier(asked,0,0) } { assert !gather_missing("shelf",id) }
         assert std.sync.Shared.with_mutex(asked) { a => a.is_empty() }
+    }
+}
+
+test "put back for an older app, an article asks for its pictures again once this one is back" {
+    let asked=std.sync.Shared.new_mutex(Vec<str>.new())
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter } {
+        let old=old_pier("shelf")?
+        let id=old.id.clone()
+        for _ in 0u64..2 {
+            let _=reread_article("shelf",id)
+            provide { Pier(asked,0,0) } { assert gather_missing("shelf",id) }
+            assert reread_article("shelf",id) && pictures_in(books.library.load("shelf",id)?)==2
+            let lib=open_library("shelf")?
+            lib.unread(id,books.library.load_places("shelf",id).steps.view_of())?
+            assert books.library.load("shelf",id)?==old
+        }
     }
 }
 
