@@ -36,7 +36,7 @@ priv fn passage_turn(db: native.Obj,tab: u64) needs { native.Apple } {
     if was == tab { return }
     save(db,"passage.tab",tab.to_f64())
     for key in ["passage","passage.stand"] { let _ = native.get(node(db,key),c"removeFromSuperview") }
-    for key in ["passage","passage.stand","passage.key","passage.had","passage.lift","passage.at","passage.seen","passage.line","passage.tall","passage.waited"] {
+    for key in ["passage","passage.stand","passage.key","passage.had","passage.lift","passage.at","passage.seen","passage.line","passage.tall","passage.short","passage.waited"] {
         let now = node(db,key)
         if now == native.nil() { forget(db,"$key.kept$was") } else { native.put(db,"$key.kept$was",now) }
         let next = node(db,"$key.kept$tab")
@@ -130,7 +130,7 @@ priv fn passage_paragraph(text: native.Obj,at: u64) -> Option<native.Range> need
     let len = native.get(text,c"length").bits()
     let words = native.get(text,c"string")
     let from = at
-    for _ in 0u64..12 {
+    for _ in 0u64..60 {
         if from >= len { return .None }
         let r = native.Apple.range_for(words,native.Apple.sel(c"paragraphRangeForRange:"),native.Range { location: from,length: 0 })
         let part = native.Apple.substring(words,native.Apple.sel(c"substringWithRange:"),r)
@@ -139,7 +139,20 @@ priv fn passage_paragraph(text: native.Obj,at: u64) -> Option<native.Range> need
     }
     .None
 }
-priv fn passage_drawn(words: native.Obj) -> bool needs { native.Apple } { native.text(words).contains("\u{FFFC}") }
+priv fn passage_drawn(words: native.Obj) -> bool needs { native.Apple } { !passage_prose(native.text(words)) }
+/// A list's number is set off by a tab, and a table's cells are too, further along.
+pub fn passage_prose(words: str) -> bool {
+    if words.contains("\u{FFFC}") { return false }
+    let first = words.find("\t") ?? return true
+    first < 8 && !words[first+1..words.len()].contains("\t")
+}
+test "a passage is prose, never a picture or a row of a table" {
+    assert passage_prose("I wish to speak a word for Nature")
+    assert passage_prose("12.\tThe twelfth thing")
+    assert !passage_prose("Row 7 of the guild\t21\t7")
+    assert !passage_prose("7\t21\t7")
+    assert !passage_prose("\u{FFFC}\n")
+}
 
 /// The words before the sentence you left, on its first line. They stay, quieter.
 pub fn sentence_start(words: str) -> u64 {
@@ -227,7 +240,12 @@ pub fn passage_prepare(root: native.Obj,w: f64,start: f64,p: native.Palette) nee
         if node(db,"passage.at") != native.nil() { lift = reader_top(lm,above,0.0) }
         save(db,"passage.lift",lift)
     }
-    let seen = lift+line*PASSAGE_LINES
+    // Fewer lines before a picture take less room, and none of them fades.
+    let full = lift+line*PASSAGE_LINES
+    let used = native.Apple.bounds(lm,native.Apple.sel(c"usageBoundsForTextContainer")).h
+    let short = node(db,"passage.at") != native.nil() && used < full-line*0.5
+    let seen = if short { used+4.0 } else { full }
+    save(db,"passage.short",if short { 1.0 } else { 0.0 })
     save(db,"passage.seen",seen)
     save(db,"passage.line",line)
     save(db,"passage.tall",PAGE_TOP-start+seen+22.0)
@@ -270,7 +288,7 @@ pub fn passage_draw(db: native.Obj,cell: native.Obj,slot: u64,w: f64,h: f64,p: n
     native.set(tx,c"setDisableActions:",native.num(1))
     let _ = native.Apple.rect(mask,native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,w,seen))
     let fade = 1.0-value(db,"passage.line")*1.6/std.f64.max(1.0,seen)
-    reader_gradient(mask,native.LIGHT,[0.0,fade,1.0],[1.0,1.0,0.0])
+    reader_gradient(mask,native.LIGHT,[0.0,fade,1.0],[1.0,1.0,if value(db,"passage.short") == 1.0 { 1.0 } else { 0.0 }])
     let _ = native.get(tx,c"commit")
     let item = node(db,"passage.item")
     let book = value(item,"settings.article") != 1.0

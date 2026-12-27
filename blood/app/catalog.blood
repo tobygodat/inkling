@@ -6,6 +6,30 @@ pub fn entry(db: native.Obj, tab: u64, row: u64) -> native.Obj needs { native.Ap
     if row >= native.get(items,c"count").bits() { return native.nil() }
     native.send(items,c"objectAtIndex:",native.num(row))
 }
+/// A PDF is often named by the program that printed it: "Microsoft Word - RFC2616.doc". The shelf
+/// keeps that name, and this is the one it shows.
+pub fn document_title(title: str) -> str {
+    let name = title.clone()
+    let at = title.find(" - ") ?? title.len()
+    if title.starts_with("Microsoft ") && at < 24 { name = core.words.trim(title[at+3..title.len()]).clone() }
+    let small = std.text.ascii_lower_str(name)
+    for end in [".docx",".doc",".pptx",".ppt",".xlsx",".xls",".pdf",".rtf",".odt",".tex",".dvi",".indd",".pages",".qxd"] {
+        if small.ends_with(end) && name.len() > end.len() { name = name[0..name.len()-end.len()].clone(); break }
+    }
+    if !name.contains(" ") { name = name.replace("_"," ") }
+    name = core.words.trim(name).clone()
+    if name.is_empty() { title.clone() } else { name }
+}
+test "a document is shown without its program and its ending" {
+    assert document_title("Microsoft Word - RFC2616.doc") == "RFC2616"
+    assert document_title("Microsoft PowerPoint - Q3_review.pptx") == "Q3 review"
+    assert document_title("annual_report_2024.PDF") == "annual report 2024"
+    assert document_title("Microsoft Word - ") == "Microsoft Word - "
+    assert document_title("Microsoft and the Browser Wars - A History") == "Microsoft and the Browser Wars - A History"
+    assert document_title("Deep Residual Learning") == "Deep Residual Learning"
+    assert document_title("Résumé – été.doc") == "Résumé – été"
+    assert document_title(".pdf") == ".pdf"
+}
 pub fn append_item(db: native.Obj, tab: u64, id: str, title: str) -> native.Obj needs { native.Apple } {
     let item = native.make(c"NSMutableDictionary")
     native.put(item,"id",native.string(id))
@@ -76,7 +100,7 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
         save(item,"settings.article",if article { 1.0 } else { 0.0 })
         save(item,"sources.restore",if article && !e.newsletter { 1.0 } else { 0.0 })
         save(item,"sources.library",if library { 1.0 } else { 0.0 })
-        native.put(item,"title",native.string(e.title))
+        native.put(item,"title",native.string(if e.format == .Pdf { document_title(e.title) } else { e.title.clone() }))
         native.set(all,c"addObject:",item)
         if e.archived != 0 { recent.push(ArchivedRow { stamp: e.archived,index: native.get(all,c"count").bits()-1 }) }
         if e.archived == 0 || library { native.set(node(db,if library { "items1" } else { "items0" }),c"addObject:",item) }
