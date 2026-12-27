@@ -49,14 +49,14 @@ P
 library=130,818 inbox=51,818 ask=201,807 back=38,84
 script() {
   case $1 in
-    book) echo "tap:library:$library:700 page:open-book:200,365:3500 scroll:book-down:50:70 rest:300 scroll:book-down-fast:150:70 rest:300 scroll:book-up:-50:70 rest:300 scroll:book-up-fast:-150:120 still:save-place:1000 tap:leave-book:$back:900 page:reopen-book:200,365:3000" ;;
-    fresh) echo "tap:-:$library:700 page:-:200,365:3500 scroll:first-up:-50:70 rest:200 scroll:first-up-fast:-150:400 rest:900" ;;
+    book) echo "tap:library:$library:700 page:open-book:200,318:3500 scroll:book-down:50:70 rest:300 scroll:book-down-fast:150:70 rest:300 scroll:book-up:-50:70 rest:300 scroll:book-up-fast:-150:120 still:save-place:1000 tap:leave-book:$back:900 page:reopen-book:200,318:3000" ;;
+    fresh) echo "tap:-:$library:700 page:-:200,318:3500 scroll:first-up:-50:70 rest:200 scroll:first-up-fast:-150:400 rest:900" ;;
     article) echo "page:open-article:200,200:1500 scroll:article-down:50:70 rest:300 scroll:article-up:-50:70 rest:900 tap:ask-on-page:$ask:1200" ;;
     inbox) echo "scroll:list-down:30:60 rest:200 scroll:list-down-fast:120:90 rest:200 scroll:list-up-fast:-120:90 rest:400 tap:tab-away:$library:700 tap:tab-back:$inbox:700 tap:filter:110,138:700 tap:-:30,138:700 page:open-from-long:200,200:1500 scroll:-:50:20 still:save-place-long:1000" ;;
     ask) echo "tap:ask-first:$ask:1500" ;;
     # Eight times round a long book, an article and the lists: what is still held at the end.
     session) for n in 1 2 3 4 5 6 7 8; do
-        echo "tap:-:$library:400 page:-:200,365:1500 scroll:-:150:60 scroll:-:-150:60 tap:round-$n:$back:700 tap:-:$inbox:400 page:-:200,200:700 scroll:-:50:30 tap:-:$back:600"
+        echo "tap:-:$library:400 page:-:200,318:1500 scroll:-:150:60 scroll:-:-150:60 tap:round-$n:$back:700 tap:-:$inbox:400 page:-:200,200:700 scroll:-:50:30 tap:-:$back:600"
       done | tr '\n' ' ' ;;
     # The same random reading for every build from one seed, with memory warnings and time in the background.
     mixed-*) python3 - "${1#*-}" "$library" "$inbox" "$back" <<'P' ;;
@@ -64,7 +64,7 @@ import random, sys
 seed, library, inbox, back = sys.argv[1:]
 r = random.Random(int(seed)); out = []
 for n in range(1, 16):
-    if r.random() < .5: out += [f"tap:-:{library}:400", "page:-:200,365:1000"]
+    if r.random() < .5: out += [f"tap:-:{library}:400", "page:-:200,318:1000"]
     else: out += [f"tap:-:{inbox}:400", "page:-:200,200:700"]
     for _ in range(r.randint(1, 3)): out.append(f"scroll:-:{r.choice([-150, -50, 50, 150])}:{r.randint(5, 40)}")
     out += r.choice([[], [], ["warn:-:200"], ["away:-:300"], ["away:-:100", "warn:-:100"]])
