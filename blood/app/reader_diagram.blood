@@ -9,7 +9,10 @@ pub fn read_diagram(url:native.Obj) -> Option<(native.Obj,f64,f64)> needs { nati
     .Some((native.data(xml),w,h))
 }
 
-priv fn diagram_pixels(svg:native.Obj,box:native.Rect,clip:native.Rect,scale:f64) -> native.Obj needs { native.Apple } {
+/// Draws part of a file, away from the main thread. One that couldn't be drawn isn't tried again: what
+/// it did to fail is still held in memory.
+priv fn diagram_pixels(svg:native.Obj,box:native.Rect,clip:native.Rect,scale:f64,failed:native.Obj) -> native.Obj needs { native.Apple } {
+    if native.Apple.associated(svg,failed)!=native.nil() { return native.nil() }
     let w=std.f64.floor(clip.w*scale+0.5)
     let h=std.f64.floor(clip.h*scale+0.5)
     if !(w>=1.0 && h>=1.0 && w<=4096.0 && h<=4096.0 && w*h<=4194304.0) { return native.nil() }
@@ -29,14 +32,7 @@ priv fn diagram_pixels(svg:native.Obj,box:native.Rect,clip:native.Rect,scale:f64
         }
         native.Apple.svg_family(options,c"Inter")
     }
-    let tree=0u64
-    if native.Apple.svg_parse(xml,options,mut tree)!=0 { return native.nil() }
-    defer native.Apple.svg_destroy(tree)
-    let size=native.Apple.svg_size(tree)
-    let transform=native.SvgTransform {
-        a:(scale*box.w/size.w.to_f64()).to_f32(),b:0.0,c:0.0,d:(scale*box.h/size.h.to_f64()).to_f32(),
-        e:(-scale*clip.x).to_f32(),f:(-scale*clip.y).to_f32()
-    }
+    let place=native.SvgTransform { a:(scale*box.w).to_f32(),b:0.0,c:0.0,d:(scale*box.h).to_f32(),e:(-scale*clip.x).to_f32(),f:(-scale*clip.y).to_f32() }
     let space=native.Apple.device_rgb()
     defer native.Apple.dispose(space)
     let ctx=native.Apple.mask(native.nil(),w.to_u64(),h.to_u64(),8,w.to_u64()*4,space,1)
@@ -44,13 +40,13 @@ priv fn diagram_pixels(svg:native.Obj,box:native.Rect,clip:native.Rect,scale:f64
     defer native.Apple.dispose(ctx)
     native.Apple.gray_fill(ctx,1.0,1.0)
     native.Apple.fill_rect(ctx,native.frame(0.0,0.0,w,h))
-    native.Apple.svg_draw(tree,transform,w.to_u32(),h.to_u32(),native.Apple.pixels(ctx))
+    if !native.Apple.svg_draw(xml,options,place,w.to_u32(),h.to_u32(),native.Apple.pixels(ctx)) { native.Apple.associate(svg,failed,native.string("yes"),1); return native.nil() }
     native.Apple.painted(ctx)
 }
 
 pub fn diagram_thumbnail(svg:native.Obj,size:native.Size) -> native.Obj needs { native.Apple } {
     let box=native.frame(0.0,0.0,size.w,size.h)
-    let cg=diagram_pixels(svg,box,box,if native.phone() { 3.0 } else { 2.0 })
+    let cg=diagram_pixels(svg,box,box,if native.phone() { 3.0 } else { 2.0 },native.Apple.sel(c"inkDiagramFailed"))
     if cg==native.nil() { return native.nil() }
     defer native.Apple.dispose(cg)
     native.reader_bitmap(cg,size)
@@ -75,7 +71,7 @@ pub fn diagram_tile(move layer:native.Obj,move cmd:native.Obj,move ctx:native.Ob
         if svg==native.nil() { return }
         let clip=native.Apple.svg_clip(ctx)
         let box=native.Apple.bounds(layer,native.Apple.sel(c"bounds"))
-        let cg=diagram_pixels(svg,box,clip,std.f64.abs(native.Apple.svg_transform(ctx).a))
+        let cg=diagram_pixels(svg,box,clip,std.f64.abs(native.Apple.svg_transform(ctx).a),native.Apple.sel(c"inkDetailFailed"))
         if cg==native.nil() { return }
         defer native.Apple.dispose(cg)
         native.Graphics.save_state(ctx)
@@ -83,5 +79,31 @@ pub fn diagram_tile(move layer:native.Obj,move cmd:native.Obj,move ctx:native.Ob
         native.Graphics.scale(ctx,1.0,-1.0)
         native.Apple.paint(ctx,native.frame(0.0,0.0,clip.w,clip.h),cg)
         native.Graphics.restore_state(ctx)
+    }
+}
+
+test "a drawing that fails takes only itself with it, and the next one is drawn" {
+    provide { native.Apple } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        let size=native.Size { w:1000.0,h:1000.0 }
+        let blurs=std.text.repeat("<feGaussianBlur stdDeviation='1.9'/>",150)
+        for bad in [
+            // These two panic inside the library.
+            "<svg width='400' height='400' viewBox='0 0 1e-6 1e-6'><ellipse rx='151.6' ry='151.6'/></svg>",
+            "<svg width='400' height='400'><filter id='f' x='0' width='1e-9'/><ellipse rx='99' ry='99' filter='url(#f)'/></svg>",
+            // This one asks for too much memory.
+            "<svg width='400' height='400'><filter id='f' x='-1' y='-1' width='3' height='3'>$blurs</filter><g filter='url(#f)'><rect width='400' height='400'/></g></svg>",
+        ] {
+            // Every one of them is within the limits on what is read.
+            let .Some((xml,_,_))=importing.diagram(std.bytes.of_str(bad)) else { assert false; return }
+            let svg=native.data(xml)
+            assert diagram_thumbnail(svg,size)==native.nil()
+            // It isn't tried again.
+            assert native.Apple.associated(svg,native.Apple.sel(c"inkDiagramFailed"))!=native.nil()
+            assert diagram_thumbnail(svg,size)==native.nil()
+            let good=native.data("<svg xmlns='http://www.w3.org/2000/svg' width='400' height='400'><circle cx='200' cy='200' r='90' fill='red'/></svg>")
+            assert diagram_thumbnail(good,size)!=native.nil()
+        }
     }
 }

@@ -40,22 +40,82 @@ pub fn reader_decode(obj:native.Obj) -> native.Obj needs { native.Apple } {
     if image!=native.nil() { let _=native.msg_three(cache,native.Apple.sel(c"setObject:forKey:cost:"),image,url,native.num((4.0*pixels*pixels).to_u64())) }
     image
 }
+/// A picture without waiting for a drawing.
+pub fn reader_at_hand(obj:native.Obj) -> native.Obj needs { native.Apple } {
+    let picture=native.Apple.associated(obj,native.Apple.sel(c"readerPicture"))
+    if node(picture,"reader.svg")==native.nil() { return reader_decode(obj) }
+    native.send(node(picture,"reader.cache"),c"objectForKey:",node(picture,"reader.file"))
+}
+/// The picture for a page on screen. A diagram that isn't drawn yet is nothing for now: a web page's
+/// drawing can take long enough to hold up the page, so it is only ever drawn in the background.
+/// Then it goes in `view`, or where there is none, is asked for again at `loc`.
+pub fn reader_show(obj:native.Obj,view:native.Obj,container:native.Obj,loc:native.Obj) -> native.Obj needs { native.Apple,ReaderEvents } {
+    if !reader_main() { return reader_decode(obj) }
+    let picture=native.Apple.associated(obj,native.Apple.sel(c"readerPicture"))
+    let cached=reader_at_hand(obj)
+    if cached!=native.nil() || node(picture,"reader.svg")==native.nil() || (view==native.nil() && value(picture,"reader.drawing")!=0.0) { return cached }
+    save(picture,"reader.drawing",1.0)
+    let job=native.make(c"NSMutableDictionary")
+    native.put(job,"attachment",obj)
+    if view!=native.nil() { native.put(job,"view",view) }
+    if container!=native.nil() && loc!=native.nil() { native.put(job,"container",container); native.put(job,"loc",loc) }
+    native.Apple.post(native.Apple.background(25,0),native.Apple.retain(job),ReaderEvents.draw())
+    native.nil()
+}
+priv fn reader_main() -> bool needs { native.Apple } { native.get(native.Apple.cls(c"NSThread"),c"isMainThread").bits() & 255 != 0 }
+
+@c_fn("ink_reader_draw")
+pub fn reader_draw(move job:native.Obj) {
+    provide { native.Apple,ReaderEvents } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let image=reader_decode(node(job,"attachment"))
+        if image!=native.nil() { native.put(job,"image",image) }
+        native.post(job,ReaderEvents.drawn())
+    }
+}
+
+@c_fn("ink_reader_drawn")
+pub fn reader_drawn(move job:native.Obj) {
+    provide { native.Apple } {
+        defer native.Apple.release(job)
+        let image=node(job,"image")
+        // One that can't be drawn stays marked, and isn't asked for again.
+        if image==native.nil() { return }
+        save(native.Apple.associated(node(job,"attachment"),native.Apple.sel(c"readerPicture")),"reader.drawing",0.0)
+        if node(job,"view")!=native.nil() { native.set(node(job,"view"),c"setImage:",image); return }
+        let container=node(job,"container")
+        let lm=native.get(container,c"textLayoutManager")
+        if lm==native.nil() { return }
+        let at=native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSTextRange"),c"alloc"),c"initWithLocation:",node(job,"loc")))
+        let next=native.msg_two(native.get(lm,c"textContentManager"),native.Apple.sel(c"locationFromLocation:withOffset:"),node(job,"loc"),native.num(1))
+        if next!=native.nil() { at=native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSTextRange"),c"alloc"),native.Apple.sel(c"initWithLocation:endLocation:"),node(job,"loc"),next)) }
+        native.set(lm,c"invalidateLayoutForRange:",at)
+        let page=native.get(container,c"textView")
+        native.set(page,c"setNeedsLayout:",native.num(1))
+        native.set(page,c"setNeedsDisplay:",native.num(1))
+    }
+}
+
 @c_fn("ink_reader_image")
 pub fn reader_image(move obj:native.Obj,move cmd:native.Obj,move r:native.Rect,move attrs:native.Obj,move loc:native.Obj,move container:native.Obj) -> native.Obj {
-    provide { native.Apple } {
+    provide { native.Apple,ReaderEvents } {
         if native.Apple.associated(obj,native.Apple.sel(c"readerBlock"))!=native.nil() { return native.nil() }
         // Left out while the Mac takes a picture of the page, which lays it over instead.
         if value(native.Apple.associated(obj,native.Apple.sel(c"readerPicture")),"reader.aside")!=0.0 { return native.make(c"NSImage") }
-        reader_decode(obj)
+        let image=reader_show(obj,native.nil(),container,loc)
+        // AppKit draws a document's icon where it is given nothing.
+        if image==native.nil() { native.make(c"NSImage") } else { image }
     }
 }
 @c_fn("ink_reader_image_view")
 pub fn reader_image_view(move obj:native.Obj,move cmd:native.Obj) {
-    provide { native.Apple } {
+    provide { native.Apple,ReaderEvents } {
         let attachment=native.get(obj,c"textAttachment")
         if native.Apple.associated(attachment,native.Apple.sel(c"readerBlock"))!=native.nil() { native.set(obj,c"setView:",native.make(c"UIView")); return }
         let view=native.view(.Image,native.Apple.bounds(attachment,native.Apple.sel(c"bounds")))
-        native.set(view,c"setImage:",reader_decode(attachment))
+        native.set(view,c"setImage:",reader_show(attachment,view,native.nil(),native.nil()))
         native.set(view,if native.phone() { c"setContentMode:" } else { c"setImageScaling:" },native.num(1))
         if native.phone() {
             native.set(view,c"setBackgroundColor:",native.color(0xffffff))
@@ -83,6 +143,7 @@ pub fn reader_pictures(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.O
     let warmed=0u64
     let seen=0u64
     let vector_bytes=0u64
+    let drawing:f64=0.0
     for pic in doc.pictures.view_of() {
         let pool=native.pool()
         defer native.Apple.pop(pool)
@@ -112,7 +173,14 @@ pub fn reader_pictures(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.O
         native.put(job,"reader.picture$index",attachment)
         index+=1
         // UIKit draws the first page before it goes to the place, so its pictures are wanted too.
-        if (native.phone() && location<2000) || (warmed<8 && location+4000>=anchor && location<=anchor+12000) { let _=reader_decode(attachment); warmed+=1 }
+        if (native.phone() && location<2000) || (warmed<8 && location+4000>=anchor && location<=anchor+12000) {
+            // Drawings from an awkward page come in after it opens, rather than keep him waiting.
+            if vector && drawing>0.25 { continue }
+            let began=wall()
+            let _=reader_decode(attachment)
+            if vector { drawing+=wall()-began }
+            warmed+=1
+        }
     }
     save(job,"reader.pictures",index.to_f64())
     native.put(job,"reader.known",kept)
