@@ -35,8 +35,8 @@ def browse(work):
     run(data)
     run(data)
     changed = body + b"\n\nAcross the river, a heron settles on a post."
-    before[note] = changed + b"\n\nThe river glows in the moonlight."
-    before[note.with_name("A walk at dusk (Inkling).md")] = changed + b"\n\nThe river falls quiet."
+    before[note] = b"Evening walk.\n\n" + changed + b"\n\nThe river falls quiet.\n\nNightjar."
+    before[note.with_name("A walk at dusk, edited outside Inkling.md")] = changed + b"\n\nThe river glows in the moonlight."
     before[vault / "Trips" / "Sketches" / "Morning.md"] = "朝".encode()
     before[vault / "Field guide.md"] += b"crosses the grain, i dont want, which holds."
     assert {p: p.read_bytes() for p in vault.rglob("*") if p.is_file()} == before

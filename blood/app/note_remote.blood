@@ -1,0 +1,170 @@
+/// What a device knows about the notes on the server, beside what it has on disk.
+///
+/// `agreed` is what both last had, `remote` what the server had when it was last asked. An item changed here
+/// when it differs from `agreed`, and there when `remote` does. `bases` holds the text both had for a note
+/// edited since, so two edits can be merged.
+namespace app
+
+priv fn note_sync_schema(conn: u64) needs { native.Apple } fails { NoteError } {
+    note_exec(conn,r#"
+        ALTER TABLE notes ADD COLUMN hash TEXT NOT NULL DEFAULT '';
+        ALTER TABLE notes ADD COLUMN place_at INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE notes ADD COLUMN trash TEXT NOT NULL DEFAULT '';
+        ALTER TABLE notes ADD COLUMN trashed_at INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE notes ADD COLUMN draft INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE agreed(
+            id TEXT PRIMARY KEY, parent TEXT NOT NULL, name TEXT NOT NULL, folder INTEGER NOT NULL,
+            version INTEGER NOT NULL, hash TEXT NOT NULL, reading TEXT NOT NULL, editing TEXT NOT NULL,
+            trash TEXT NOT NULL, sent TEXT NOT NULL
+        );
+        CREATE TABLE remote(
+            id TEXT PRIMARY KEY, parent TEXT NOT NULL, name TEXT NOT NULL, folder INTEGER NOT NULL,
+            version INTEGER NOT NULL, hash TEXT NOT NULL, saved_at INTEGER NOT NULL, device TEXT NOT NULL,
+            reading TEXT NOT NULL, editing TEXT NOT NULL, trash TEXT NOT NULL, trashed_at INTEGER NOT NULL
+        );
+        CREATE TABLE bases(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+        CREATE TABLE sync_state(cursor TEXT NOT NULL, moved INTEGER NOT NULL);
+        INSERT INTO sync_state VALUES('0.',0);
+        -- Every note is read once more, for its hash.
+        UPDATE notes SET pending=1 WHERE folder=0 AND gone=0;
+        DROP TRIGGER invalidate_body;
+        CREATE TRIGGER invalidate_body AFTER UPDATE OF pending ON notes WHEN NEW.pending=1 AND OLD.pending=0 BEGIN
+            INSERT OR IGNORE INTO bases SELECT OLD.id,body FROM note_fts
+                WHERE rowid=OLD.pk AND EXISTS(SELECT 1 FROM agreed WHERE id=OLD.id AND hash=OLD.hash);
+            DELETE FROM note_fts WHERE rowid=OLD.pk;
+        END;
+        CREATE TRIGGER note_back AFTER UPDATE OF gone ON notes WHEN NEW.gone=0 AND OLD.gone=1 BEGIN
+            UPDATE notes SET trash='',trashed_at=0 WHERE pk=NEW.pk;
+        END;
+        CREATE TRIGGER note_gone AFTER UPDATE OF gone ON notes WHEN NEW.gone=1 AND OLD.gone=0 AND NEW.trashed_at=0 BEGIN
+            UPDATE notes SET trashed_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE pk=NEW.pk;
+        END;
+        CREATE TRIGGER note_placed AFTER UPDATE OF path ON notes WHEN NEW.path<>OLD.path BEGIN
+            UPDATE notes SET place_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE pk=NEW.pk;
+        END;
+        CREATE TRIGGER note_came AFTER INSERT ON notes BEGIN
+            UPDATE notes SET place_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE pk=NEW.pk;
+            UPDATE sync_state SET moved=moved+1;
+        END;
+        CREATE TRIGGER note_moved AFTER UPDATE OF path,gone,identity ON notes BEGIN
+            UPDATE sync_state SET moved=moved+1;
+        END;
+        PRAGMA user_version=3;"#)?
+}
+
+/// Before a note's text is replaced: keeps the text both sides had, if this is still it.
+priv const NOTE_ORIGIN: str = r#"
+    INSERT OR IGNORE INTO bases SELECT n.id,f.body FROM notes n JOIN note_fts f ON f.rowid=n.pk
+    JOIN agreed a ON a.id=n.id AND a.hash=n.hash WHERE n.id=?1 AND ?2=''"#
+
+priv fn note_hash(body: str) -> str needs { native.Apple } {
+    let digest = [0u8; 32]
+    let bytes = std.bytes.of_str(body)
+    let _ = native.Apple.note_digest(bytes.view_of(),body.len().to_u32(),mut digest)
+    host.hex32(digest)
+}
+
+/// The server's copy of one item, as `shown` in server/src/notes/index.ts.
+@derive(Eq, Show, std.Json)
+pub struct RemoteNote {
+    id: str, parent: str, name: str, folder: bool, version: u64, hash: str, saved_at: u64, device: str,
+    reading: Option<u64>, editing: Option<u64>, trash: str, trashed_at: u64
+}
+@derive(std.Json) priv struct RemotePage { notes: Vec<RemoteNote>, next: str, more: bool, reset: bool }
+@derive(std.Json) priv struct RemotePush { notes: Vec<RemoteNote>, refused: Vec<str> }
+@derive(std.Json) priv struct RemoteText { id: str, version: u64, text: Option<str> }
+@derive(std.Json) priv struct RemoteTexts { texts: Vec<RemoteText> }
+
+/// One side's state of an item. An agent setting is "" where the folder above decides.
+@derive(Eq, Show)
+priv struct NoteState {
+    parent: str = "", name: str = "", version: u64 = 0, hash: str = "", reading: str = "", editing: str = "",
+    trash: str = "", sent: str = ""
+}
+
+/// One item that isn't the same here, there and in what was agreed.
+@derive(Eq, Show)
+priv struct SyncItem {
+    id: str, folder: bool
+    here: bool, path: str, local: NoteState, placed: u64, saved: u64, gone_at: u64, draft: bool, unread: bool
+    known: bool, agreed: NoteState
+    there: bool, remote: NoteState, saved_at: u64, device: str, trashed_at: u64
+}
+
+priv fn setting(v: Option<u64>) -> str { if v is .Some(n) { "$n" } else { "" } }
+priv fn note_number(text: str) -> u64 { std.num.parse_u64(text) ?? 0 }
+
+priv fn remote_take(conn: u64,notes: [RemoteNote]) needs { native.Apple } fails { NoteError } {
+    let put = note_prepare(conn,"INSERT OR REPLACE INTO remote VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")?
+    defer { let _ = native.Apple.sql_finalize(put) }
+    for n in notes {
+        let row = [n.id.clone(),n.parent.clone(),n.name.clone(),if n.folder { "1" } else { "0" },"${n.version}",n.hash.clone(),
+            "${n.saved_at}",n.device.clone(),setting(n.reading),setting(n.editing),n.trash.clone(),"${n.trashed_at}"]
+        for i in 0u64..row.len() { note_bind(put,(i+1).to_i32(),row[i])? }
+        note_apply(put)?
+    }
+}
+
+/// Records what both sides now have. `text` is the note's text there, kept as the base while it differs here.
+priv fn note_agree(conn: u64,id: str,folder: bool,a: NoteState,text: Option<str>) needs { native.Apple } fails { NoteError } {
+    agent_exec(conn,"INSERT OR REPLACE INTO agreed(id,parent,name,folder,version,hash,reading,editing,trash,sent) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        [id.clone(),a.parent.clone(),a.name.clone(),if folder { "1" } else { "0" },"${a.version}",a.hash.clone(),
+        a.reading.clone(),a.editing.clone(),a.trash.clone(),a.sent.clone()])?
+    if text is .Some(body) { agent_exec(conn,"INSERT OR REPLACE INTO bases VALUES(?,?)",[id.clone(),body.clone()])? }
+    agent_exec(conn,"DELETE FROM bases WHERE id=?1 AND EXISTS(SELECT 1 FROM notes WHERE id=?1 AND pending=0 AND hash=?2)",[id.clone(),a.hash.clone()])?
+}
+
+priv const SYNC_ITEMS: str = r#"
+    WITH here AS (
+        SELECT n.id,n.folder,n.gone,n.path,n.hash,coalesce(p.id,'') AS parent,
+            CASE WHEN n.parent='' THEN n.path ELSE substr(n.path,length(n.parent)+2) END AS name,
+            CASE WHEN r.id IS NULL OR r.identity=n.identity THEN coalesce(r.reading,'') END AS reading,
+            CASE WHEN r.id IS NULL OR r.identity=n.identity THEN coalesce(r.editing,'') END AS editing,
+            n.place_at,n.draft,n.trashed_at,(n.folder=0 AND n.gone=0 AND (n.pending=1 OR n.hash='')) AS unread,
+            CAST(substr(n.stamp,instr(n.stamp,':')+1) AS INTEGER)*1000 AS saved
+        FROM notes n LEFT JOIN notes p ON n.parent<>'' AND p.path=n.parent AND p.gone=0
+        LEFT JOIN agent_rules r ON r.id=n.id
+        UNION ALL SELECT '',1,0,'','','','',coalesce((SELECT reading FROM agent_rules WHERE id=''),''),
+            coalesce((SELECT editing FROM agent_rules WHERE id=''),''),0,0,0,0,0
+    ), ids AS (SELECT id FROM here UNION SELECT id FROM remote UNION SELECT id FROM agreed)
+    SELECT i.id,coalesce(h.folder,r.folder,a.folder),h.id IS NOT NULL AND h.gone=0,coalesce(h.path,''),
+        coalesce(h.parent,''),coalesce(h.name,''),coalesce(h.hash,''),coalesce(h.reading,a.reading,''),coalesce(h.editing,a.editing,''),
+        coalesce(h.place_at,0),coalesce(h.saved,0),coalesce(h.trashed_at,0),coalesce(h.draft,0),coalesce(h.unread,0),
+        a.id IS NOT NULL,coalesce(a.parent,''),coalesce(a.name,''),coalesce(a.version,0),coalesce(a.hash,''),
+        coalesce(a.reading,''),coalesce(a.editing,''),coalesce(a.trash,''),coalesce(a.sent,''),
+        r.id IS NOT NULL,coalesce(r.parent,''),coalesce(r.name,''),coalesce(r.version,0),coalesce(r.hash,''),
+        coalesce(r.reading,''),coalesce(r.editing,''),coalesce(r.trash,''),coalesce(r.saved_at,0),coalesce(r.device,''),coalesce(r.trashed_at,0)
+    FROM ids i LEFT JOIN here h ON h.id=i.id LEFT JOIN agreed a ON a.id=i.id LEFT JOIN remote r ON r.id=i.id
+    WHERE NOT CASE WHEN h.id IS NOT NULL AND h.gone=0
+        THEN a.id IS NOT NULL AND r.id IS NOT NULL AND a.trash='' AND r.trash='' AND h.parent=a.parent AND a.parent=r.parent
+            AND h.name=a.name AND a.name=r.name AND h.hash=a.hash AND a.hash=r.hash
+            AND coalesce(h.reading,a.reading)=a.reading AND a.reading=r.reading AND coalesce(h.editing,a.editing)=a.editing AND a.editing=r.editing
+        ELSE (r.id IS NULL AND a.id IS NULL) OR (r.id IS NOT NULL AND r.trash<>'' AND (a.id IS NULL OR a.trash<>'')) END
+        AND NOT (i.id='' AND r.id IS NULL AND h.reading='' AND h.editing='' AND a.id IS NULL)
+    ORDER BY coalesce(h.path,''),i.id"#
+
+/// Every item that isn't settled, folders before what is in them.
+priv fn sync_items(db: str) -> Vec<SyncItem> needs { native.Apple } fails { NoteError } {
+    let conn = note_open(db)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let stmt = note_prepare(conn,SYNC_ITEMS)?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    let out: Vec<SyncItem> = []
+    while note_step(stmt)? {
+        let c: Vec<str> = []
+        for i in 0i32..34 { c.push(note_column(stmt,i)?) }
+        out.push(SyncItem {
+            id: c[0].clone(),folder: c[1] == "1",here: c[2] == "1",path: c[3].clone(),
+            local: NoteState { parent: c[4].clone(),name: c[5].clone(),hash: c[6].clone(),reading: c[7].clone(),editing: c[8].clone() },
+            placed: note_number(c[9]),saved: note_number(c[10]),gone_at: note_number(c[11]),draft: c[12] == "1",unread: c[13] == "1",
+            known: c[14] == "1",
+            agreed: NoteState { parent: c[15].clone(),name: c[16].clone(),version: note_number(c[17]),hash: c[18].clone(),
+                reading: c[19].clone(),editing: c[20].clone(),trash: c[21].clone(),sent: c[22].clone() },
+            there: c[23] == "1",
+            remote: NoteState { parent: c[24].clone(),name: c[25].clone(),version: note_number(c[26]),hash: c[27].clone(),
+                reading: c[28].clone(),editing: c[29].clone(),trash: c[30].clone() },
+            saved_at: note_number(c[31]),device: c[32].clone(),trashed_at: note_number(c[33])
+        })
+    }
+    out
+}

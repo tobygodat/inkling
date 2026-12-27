@@ -33,7 +33,7 @@ pub fn note_enabled(db: native.Obj) -> bool needs { native.Apple } {
 }
 
 pub fn note_browsing(db: native.Obj) -> bool needs { native.Apple } {
-    value(db,"tab") == 2.0 && value(db,"notes.show") == 1.0
+    value(db,"tab") == 2.0 && (if native.phone() { node(db,"notes.item") != native.nil() } else { value(db,"notes.show") == 1.0 })
 }
 
 pub fn note_selected(db: native.Obj) -> bool needs { native.Apple } {
@@ -68,6 +68,8 @@ pub fn note_boot(root: native.Obj) needs { native.Apple,Events } {
     let path = native.text(node(config,"path"))
     let identity = native.text(node(config,"identity"))
     if identity.is_empty() || !note_valid_folder(path,data) { return }
+    // Folders chosen before notes could sync stay on this Mac until the writer says otherwise.
+    save(db,"notes.sync",value(config,"sync"))
     note_attach(root,NoteRoot { path,identity })
     save(db,"page2",0.0)
 }
@@ -85,7 +87,6 @@ priv fn note_attach(root: native.Obj, folder: NoteRoot) needs { native.Apple,Eve
     save(db,"notes.show",1.0)
     save(db,"notes.writable",0.0)
     save(db,"notes.sweeping",0.0)
-    save(db,"notes.recover",0.0)
     note_arm_sweep(root,0.1)
     if note_root(folder.path) != .Some(folder.identity.clone()) || !note_watch(root) {
         note_status(db,"Folder unavailable. Choose it again.")
@@ -105,12 +106,17 @@ pub fn note_choose(root: native.Obj, path: str) -> bool needs { native.Apple,Lib
     let config = native.make(c"NSMutableDictionary")
     native.put(config,"path",native.string(path))
     native.put(config,"identity",native.string(identity))
+    let same = identity == native.text(node(db,"notes.identity"))
+    let syncs = !same || value(db,"notes.sync") == 1.0
+    save(config,"sync",if syncs { 1.0 } else { 0.0 })
     let base = "$data/Folders"
     std.sys.Fs.make_dir_all(data) ?? return false
     if !(std.sys.Fs.exists(base) ?? return false) { std.sys.Fs.create_dir_mode(base,0o700u32) ?? return false }
     if native.msg_two(config,native.Apple.sel(c"writeToFile:atomically:"),native.string("$base/selected.plist"),native.num(1)).bits() & 1 == 0 { return false }
+    save(db,"notes.sync",value(config,"sync"))
     note_attach(root,NoteRoot { path: path.clone(),identity })
     note_tree_reload(root)
+    sync_soon(db)
     save(db,"panel.overlay",0.0)
     save(db,"sidebarHidden",0.0)
     go(root,0.0)
@@ -125,7 +131,7 @@ priv fn note_pick(root: native.Obj) needs { native.Apple,Library,Events,std.sys.
     native.set(panel,c"setDirectoryURL:",documents)
     native.set(panel,c"setTitle:",native.string("Writing folder"))
     native.set(panel,c"setPrompt:",native.string("Use Folder"))
-    native.set(panel,c"setMessage:",native.string("Create an Inkling folder in Documents with New Folder, or choose a local folder. Notes don’t sync. Your drafts stay where they are."))
+    native.set(panel,c"setMessage:",native.string("Create an Inkling folder in Documents with New Folder, or choose a local folder. While you’re signed in, it syncs with your iPhone, and your drafts move into it."))
     native.set(panel,c"setCanChooseFiles:",native.nil())
     native.set(panel,c"setCanChooseDirectories:",native.num(1))
     native.set(panel,c"setCanCreateDirectories:",native.num(1))
@@ -134,6 +140,24 @@ priv fn note_pick(root: native.Obj) needs { native.Apple,Library,Events,std.sys.
     if !note_choose(root,native.text(native.get(native.get(panel,c"URL"),c"path"))) {
         issue(store(root),"Choose a readable local folder outside the app’s library.")
     }
+}
+
+/// Turns the sync of this folder on or off. Off, nothing more goes up or comes down, and what is on the
+/// server and the other devices stays.
+pub fn note_sync_switch(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    if !note_enabled(db) || node(db,"notes.db") == native.nil() { return }
+    let on = value(db,"notes.sync") != 1.0
+    let config = native.make(c"NSMutableDictionary")
+    native.put(config,"path",node(db,"notes.path"))
+    native.put(config,"identity",node(db,"notes.identity"))
+    save(config,"sync",if on { 1.0 } else { 0.0 })
+    if native.msg_two(config,native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/Folders/selected.plist"),native.num(1)).bits() & 1 == 0 {
+        issue(db,"Couldn’t change this. Check free space.")
+        return
+    }
+    save(db,"notes.sync",if on { 1.0 } else { 0.0 })
+    if on { sync_soon(db) }
 }
 
 pub fn note_status(db: native.Obj, status: str) needs { native.Apple } {
@@ -207,9 +231,11 @@ pub fn note_load(db: native.Obj) -> bool needs { native.Apple } {
     let index = note_database(db)
     let id = native.text(node(node(db,"notes.item"),"note"))
     let folder = note_local(db)
-    if note_intent(index,id) is .Some(intent) {
-        native.put(db,"writer.disk",native.string(note_read(folder,intent.path) ?? intent.base))
-        native.put(db,"notes.resume",native.string(intent.body))
+    lock_index()
+    let waits = note_sweep(index,folder)
+    unlock_index()
+    if waits && note_intent(index,"kept:$id") is .Some(intent) {
+        native.put(db,"writer.disk",native.string(intent.body))
         return true
     }
     let row = note_lookup(index,id) ?? return false
@@ -238,18 +264,18 @@ pub fn note_panel(root: native.Obj,l: Layout,p: native.Palette) needs { native.A
     hidden(node(db,"rows"),browsing)
     hidden(node(db,"panel.search"),browsing)
     hidden(node(db,"add"),browsing)
-    hidden(node(db,"notes.recoverButton"),true)
     if !browsing { return }
     hidden(node(db,"search"),true)
     hidden(node(db,"settings.searchPlate"),true)
     hidden(node(db,"page-heading"),false)
     if parent == native.nil() { parent = box(db,list,"notes.panel") }
-    let recover = node(db,"notes.recoverButton")
-    if recover == native.nil() { recover = button(root,list,"notes.recoverButton","Recover edits",968) }
-    hidden(recover,value(db,"notes.recover") != 1.0)
-    place(recover,l.list-135.0,7.0,119.0,33.0)
-    shade(recover,p,true)
     place(parent,0.0,48.0,l.list,bounds(node(db,"rows")).h)
     native.fill(parent,p.surface,0.0)
     note_tree(root,parent,p)
+}
+
+/// Whether this folder syncs, once the server keeps folders: always on the iPhone, on the Mac when the writer
+/// turned it on.
+pub fn note_syncs(db: native.Obj) -> bool needs { native.Apple } {
+    note_enabled(db) && node(db,"notes.db") != native.nil() && (native.phone() || value(db,"notes.sync") == 1.0)
 }
