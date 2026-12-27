@@ -1,40 +1,24 @@
 # Inkling
 
-Linear: team `TOB`, project Inkling. Notion: `eudaimonia/projects/inkling`.
-Architectural, design, and security invariants are enforced by `core/tests/repo_invariants.rs` and `server/test/invariants.test.ts`.
-Comments cite ADRs, `DESIGN.md` and `PRODUCT.md`, which were removed in `c7c4a61`. Read one with `git show c7c4a61^:<path>` (ADRs are in `docs/adr/`).
+A writing and reading app for Mac and iPhone, built for one person, Toby. Make the best version of it you can: change any design, structure or test that stands in the way, and say why in the PR.
+
+The app being built is in `blood/` on `blood-main`. Read `blood/PORTING.md` before writing Blood. The shipping Swift, Rust and TypeScript app is in `apple/`, `core/`, `books/`, `sync/`, `mcp/`, `ffi/` and `server/`, on `main`.
+
+Work is tracked in Linear, team `TOB`, project Inkling. Research is in Notion, `eudaimonia/projects/inkling`. Older comments cite ADRs, `DESIGN.md` and `PRODUCT.md`; read one with `git show c7c4a61^:<path>` for history, not as a requirement.
 
 ## Commands
 
 Prepend Homebrew rustup first: `export PATH=/opt/homebrew/opt/rustup/bin:$PATH`
 
-- Rust workspace: `books/fetch-fixtures.sh && cargo test --workspace && cargo clippy --workspace --all-targets --all-features -- -D warnings`
-- App (when `apple/` or `ffi/` UniFFI surface changes): `apple/core.sh && swift test --package-path apple/InklingCore && apple/snap.sh mac` and `apple/snap.sh iphone <udid>` (CI only compiles the iPhone journeys, so run them here)
-- Worker (`server/`): `cd server && bun install && bun run lint && bun run check && bun run test` (CI deploys on push to `main`)
-- Install on the Mac, without opening it: `apple/install.sh`
-- Free the disk that idle worktrees' builds take: `tools/clean-targets.sh` lists it, `--delete` deletes it
-- Blood (`blood/`): PRs go to `blood-main`. Every push there that passes CI installs itself on Toby's Mac and iPhone page as Inkling Blood; `blood/ship/install.sh --off` stops it
-- Real-device dev OTA (`com.tobygodat.inkling.dev`, no Apple upload): `apple/ota.sh`
+- Blood: from `blood/`, `blood pkg fetch && blood check && blood lint && ./test.sh`, then `./build.sh mac|sim|device`. PRs go to `blood-main`. Every push there that passes CI installs itself on Toby's Mac and iPhone page as Inkling Blood.
+- Rust: `books/fetch-fixtures.sh && cargo test --workspace && cargo clippy --workspace --all-targets --all-features -- -D warnings`. Blood PRs don't run these in CI, so run them when you change Rust.
+- Swift app, or `ffi/`: `apple/core.sh && swift test --package-path apple/InklingCore && apple/snap.sh mac`, and `apple/snap.sh iphone <udid>` (CI only compiles the iPhone journeys)
+- Worker: `cd server && bun install && bun run lint && bun run check && bun run test`. CI deploys it on a push to `main`.
+- Disk taken by idle worktrees' builds: `tools/clean-targets.sh` lists it, `--delete` deletes it
 
-## Product & Design Restraint
+## Protect
 
-- One writer (Toby), BYOK AI, optional single-owner sync; signed out, nothing leaves the device.
-- The page comes first: no persistent sidebar/toolbar beside the writing column; AI never edits the draft unasked, and rejecting is as cheap as accepting.
-- Red and green are reserved strictly for diff changes and their controls; destructive settings actions and sync-stopped notices stay in Ink.
-- Body/titles use Source Serif 4 (or chosen reading face), UI uses Inter; body text never uses the UI face.
-- Touch targets on iPhone are >=44 pt; Reduce Motion replaces spatial motion with short crossfades; nothing on the writing page moves.
-
-## Testing & Review Judgment
-
-- Test behavior that can break; skip tests for type guarantees, trivial logic, copy text, or impossible inputs.
-- Extend an existing test or property before adding a new one. Test at the lowest layer that fails without the change; prefer `proptest` in `core/`.
-- For bugs in logic, data, or parsing, write a failing test first.
-- The app (`apple/`) proves visuals and flows via `apple/snap.sh`, not unit tests.
-- One final check per PR after CI is green; fail only on broken "Done when" user journeys, lost data, or security holes. At most one fix round; fix 1–2 file findings directly.
-
-## Rules
-
-- Never take focus, move the pointer or open `Simulator.app` on Toby's Mac. Prove UI headless.
-- Headless runs set `INKLING_FAKE_AI=1` and a temp `INKLING_DATA_DIR`, never touching the real Keychain or paid APIs.
-- Never run `apple/testflight.sh` or `core`'s `ask` example unless Toby asks.
-- Always call `device_close` after using a T3 Simulator session.
+- **Toby's writing and library.** `~/Library/Application Support/Inkling`, "Inkling Mac Trial", the installed apps and their Keychain items are real. Test with a temporary `INKLING_DATA_DIR`, `INKLING_FAKE_AI=1` and another bundle ID. A change to how existing data is stored needs a tested migration that loses nothing.
+- **His privacy and his words.** AI changes his writing only as he has allowed. Signed out, nothing leaves the device except the requests he makes.
+- **Live services and money.** Don't deploy the Worker, change its data, upload to TestFlight (`apple/testflight.sh`) or call a paid API (`core`'s `ask` example does) unless he asks. Never commit or print a key.
+- **His Mac, while he uses it.** Don't take focus, move the pointer or open `Simulator.app`. Run simulators headless and delete the ones you made. Call `device_close` after a T3 Simulator session.
