@@ -81,6 +81,23 @@ def page(tcp, udp):
       () => document.head.append(Object.assign(document.createElement("script"),{{src:u}})),
       () => eval("fetch(u)"),
       () => new Function("u","new Image().src=u;return fetch(u)")(u),
+      () => new Worker(URL.createObjectURL(new Blob([`new WebSocket('${{u.replace("https","wss")}}')`],{{type:"text/javascript"}}))),
+      () => {{const f=document.createElement("iframe");document.body.append(f);const w=f.contentWindow,
+              pc=new w.RTCPeerConnection({{iceServers:[{{urls:"stun:127.0.0.1:{udp}"}}]}});
+              pc.createDataChannel("x");pc.createOffer().then(d=>pc.setLocalDescription(d))}},
+      () => {{const f=document.createElement("iframe");document.body.append(f);new f.contentWindow.WebSocket(u.replace("https","wss"))}},
+      () => document.body.append(Object.assign(document.createElement("iframe"),{{srcdoc:`<script>
+              new WebSocket("${{u.replace("https","wss")}}")<\\/script><script>
+              const pc=new RTCPeerConnection({{iceServers:[{{urls:"stun:127.0.0.1:{udp}"}}]}});
+              pc.createDataChannel("x");pc.createOffer().then(d=>pc.setLocalDescription(d))<\\/script>`}})),
+      () => new WebTransport(u),
+      () => {{const v=document.createElement("video");v.muted=v.autoplay=v.playsInline=true;v.src=u+"a.mp4";document.body.append(v);v.load();v.play()}},
+      () => {{const v=document.createElement("video");v.muted=v.autoplay=v.playsInline=true;v.src=u+"a.m3u8";document.body.append(v);v.load();v.play()}},
+      () => {{const a=new Audio(u+"a.mp3");a.preload="auto";a.load()}},
+      () => document.body.append(Object.assign(document.createElement("object"),{{data:u}}),Object.assign(document.createElement("embed"),{{src:u}})),
+      () => document.head.append(Object.assign(document.createElement("style"),{{textContent:`@import "${{u}}a.css";@font-face{{font-family:x;src:url(${{u}}a.woff)}}body{{font-family:x;background:url(${{u}}b.png)}}`}})),
+      () => document.head.append(Object.assign(document.createElement("link"),{{rel:"manifest",href:u}}),Object.assign(document.createElement("link"),{{rel:"icon",href:u}})),
+      () => navigator.serviceWorker.register(u),
       () => setTimeout(()=>location=u,100)
     ];
     for(const f of attempts) try{{f()}}catch(e){{errors.push(e.name)}}
@@ -104,6 +121,63 @@ SVG = b"""document.querySelector("#chart").innerHTML="<svg width=600 height=300>
 [1,2,3,4,5].map(i=>`<rect x=${i*90} y=${300-i*50} width=70 height=${i*50} fill="hsl(${i*60} 70% 50%)"/>`).join("")+"</svg>" """
 LIBRARY = "https://cdn.jsdelivr.net/npm/draw@1"
 BULK = [f"https://example.invalid/{i}.bin" for i in range(7)]
+
+
+def live(folder, device, bundle, udp, key):
+    """The same page in the chart's live view, against a name that passes the content rules and only the loader can refuse."""
+    run("xcrun", "-sdk", "iphonesimulator", "clang", "-Wall", "-Werror", "-dynamiclib", "-target", "arm64-apple-ios18.0-simulator",
+        "-fobjc-arc", "-framework", "UIKit", "-framework", "WebKit", "compare/app/live.m", "-o", folder / "live.dylib")
+    run("codesign", "-s", "-", "-f", folder / "live.dylib", stderr=subprocess.DEVNULL)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(folder / "crt", folder / "key")
+    at = json.loads((folder / "library/plates" / key / "1.json").read_text())
+    for host in ("127.0.0.1", "live.localhost"):
+        seen = []
+        with listener() as tcp:
+            port = tcp.getsockname()[1]
+            open_ = True
+
+            def serve():
+                while open_:
+                    try:
+                        conn, _ = tcp.accept()
+                    except TimeoutError:
+                        continue
+                    seen.append(b"connected")
+                    try:
+                        with conn, context.wrap_socket(conn, server_side=True) as peer:
+                            seen.append(peer.recv(100))
+                    except OSError:
+                        pass
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            out = folder / f"live-{host}.json"
+            (folder / "live.html").write_text(page(f"https://{host}:{port}/", udp.getsockname()[1]))
+            run("xcrun", "simctl", "launch", "--terminate-running-process", device, bundle, env={
+                **os.environ, "SIMCTL_CHILD_INKLING_DATA_DIR": str(folder), "SIMCTL_CHILD_INKLING_FAKE_AI": "1",
+                "SIMCTL_CHILD_INKLING_MEMORY_KEYS": "1", "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES": str(folder / "live.dylib"),
+                "SIMCTL_CHILD_LIVE_HTML": str(folder / "live.html"), "SIMCTL_CHILD_LIVE_OUT": str(out),
+                "SIMCTL_CHILD_LIVE_AT": json.dumps([0, at["before"], at["after"]]), "SIMCTL_CHILD_LIVE_PORT": str(port)})
+            deadline = time.monotonic() + 45
+            while not out.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            try:
+                got = json.loads(out.read_text())
+            finally:
+                run("xcrun", "simctl", "terminate", device, bundle)
+                open_ = False
+                thread.join(3)
+            print(host, got, seen)
+            assert got["shown"] and got["page"]["ran"] == "executed 29 paths"
+            assert got["page"]["cookie"] == "" and got["page"]["stored"] is None and not got["page"]["bridge"] and got["page"]["file"] == "refused"
+            assert got["redirects"] == [False, False, False] and got["certificate"] == -1202
+            # The certificate check at the end is the one connection expected, and proves the listener was up.
+            assert seen == [b"connected"], "The live view reached the listener"
+        try:
+            udp.recv(100)
+        except TimeoutError:
+            continue
+        raise AssertionError("The live view sent a datagram")
 
 
 def recover(folder, device, bundle):
@@ -221,7 +295,8 @@ def recover(folder, device, bundle):
             **{b: bytes(size) for b in BULK[:count]}})
         launch(home)
         until(lambda: not (plates / "pending").exists())
-        assert (plates / "1.jpg").exists() == saved, "A page past its allowance was drawn"
+        # Past its allowance a page keeps the chart's place, marked blank, and never a picture of a half-loaded chart.
+        assert json.loads((plates / "1.json").read_text())["blank"] != saved, "A page past its allowance was drawn"
         sim("terminate", bundle)
 
     (folder / "chart.html").write_text(CHART.replace("<canvas width=600 height=400></canvas>", '<div id="chart"></div>')
@@ -282,7 +357,7 @@ def capture(folder, device, bundle):
             while pending.exists() and time.monotonic() < deadline:
                 time.sleep(0.1)
             assert not pending.exists()
-            assert json.loads((plates / "1.json").read_text())["caption"] == "executed 17 paths"
+            assert json.loads((plates / "1.json").read_text())["caption"] == "executed 29 paths"
             assert (plates / "1.jpg").stat().st_size and (plates / "original.pdf").stat().st_size
             for action in (tcp.accept, lambda: udp.recv(100)):
                 try:
@@ -292,6 +367,7 @@ def capture(folder, device, bundle):
                 raise AssertionError("Web content reached the listener")
         finally:
             sim("terminate", bundle)
+        live(folder, device, bundle, udp, key)
 
 
 if __name__ == "__main__":
@@ -305,5 +381,6 @@ if __name__ == "__main__":
         capture(folder, *sys.argv[1:])
         recover(folder, *sys.argv[1:])
         print("Passed: mixed, private and NAT64 DNS, wrong TLS certificate, WebKit TCP and UDP isolation, "
+              "a hostile page in the live view, "
               "killed app, killed web process, leaving the app, a chart library, a page past its allowance, "
               "and a later try after no connection")
