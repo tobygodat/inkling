@@ -43,8 +43,9 @@ one reload. Use its stable `id` across reloads. On iPhone each reading
 list keeps a prefix of measured row bottoms through the visible range.
 The width, font size, base height or visible index changing invalidates
 those measurements. Archive uses the same title wrapping and vertical
-spacing. The two filter font weights share a measured width, including
-during scrubbing. The live tab bar and its preview share an icon pill and
+spacing. On iPhone, Inbox and Library share a checked Filter menu. Tap
+the active filter under the title to return to All. More Filters opens
+the Inbox’s extra controls. The live tab bar and its preview share an icon pill and
 optional captions. Hold the active tab for Ask, or choose Ask from selected
 text or a reading list row. Reading progress is independent of tab selection.
 
@@ -56,7 +57,7 @@ text or a reading list row. Reading progress is independent of tab selection.
 | state.blood, layout.blood | Page transition, scroll intent and geometry |
 | header.blood, narrowing.blood | Root navigation item, search, filters and removable chips |
 | shortcuts.blood, profile.blood, customize.blood | Pinned destinations, tab state and native pushes |
-| collection.blood, scrub.blood, archive.blood | UIKit collection document, adjacent filter pages and row actions |
+| collection.blood, scrub.blood, archive.blood | UIKit collection document, list transitions and row actions |
 | account.blood, account_form.blood, oauth.blood | Serialized account operations, sync and system sign-in |
 | source_jobs.blood, source_import.blood, source_settings.blood, source_store.blood | Worker, pagination, concurrent settings, native library adapter and fixture transport |
 | source_form.blood, source_items.blood, source_actions.blood | Sources and setup, a source's items made as the page scrolls, and their commands |
