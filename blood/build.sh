@@ -88,7 +88,7 @@ X
   xcrun --sdk "$sdk" clang -target "$triple" ${sim_entitlements[@]+"${sim_entitlements[@]}"} -fblocks native/phone/main.c native/blocks.c app/note_stream.c app/note_disk.c app/plate_address.c speech/ort.c "$out/phone.a" "speech/.ort/$1/libonnxruntime.a" \
     -Xlinker -force_load -Xlinker "$out/math.a" \
     -framework PhotosUI -framework UniformTypeIdentifiers -framework AuthenticationServices -framework Foundation -framework UIKit -framework QuartzCore -framework CoreText -framework CoreGraphics \
-    -framework ImageIO -framework Security -framework CoreML -framework WebKit -framework PDFKit "app/out/resvg/$1/libresvg.a" -Wl,-dead_strip,-no_compact_unwind -lobjc -lsqlite3 -lc++ -o "$bin/Inkling"
+    -framework ImageIO -framework Security -framework CoreML -framework WebKit -framework PDFKit "app/out/resvg/$1/libresvg.a" -Wl,-dead_strip -lobjc -lsqlite3 -lc++ -o "$bin/Inkling"
   # The extension needs an App Group, which only Apple's website can make. INKLING_SHARE=NO leaves it
   # out of a build whose bundle ID has none.
   rm -rf "$app/PlugIns"
