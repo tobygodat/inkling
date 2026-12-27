@@ -51,8 +51,8 @@ priv fn note_schema(conn: u64) needs { native.Apple } fails { NoteError } {
     if !note_step(stmt)? { fail NoteError {} }
     let version = note_column(stmt,0)?
     if note_step(stmt)? { fail NoteError {} }
-    if version == "2" { return }
-    if version != "0" && version != "1" { fail NoteError {} }
+    if version == "3" { return }
+    if version != "0" && version != "1" && version != "2" { fail NoteError {} }
     if version == "0" { note_exec(conn,"PRAGMA journal_mode=WAL")? }
     note_exec(conn,"BEGIN IMMEDIATE")?
     let check = note_prepare(conn,"PRAGMA user_version")?
@@ -95,7 +95,8 @@ priv fn note_schema(conn: u64) needs { native.Apple } fails { NoteError } {
         );
         "#)? }
     if current == "0" || current == "1" { agent_schema(conn)? }
-    else if current != "2" { fail NoteError {} }
+    if current == "0" || current == "1" || current == "2" { note_sync_schema(conn)? }
+    else if current != "3" { fail NoteError {} }
     note_exec(conn,"COMMIT")?
 }
 
@@ -132,7 +133,12 @@ priv fn note_file_bind(stmt: u64, file: NoteFile) needs { native.Apple } fails {
     note_bind(stmt,6,if file.folder { "1" } else { "0" })?
 }
 
-priv fn note_reconcile(db: str, files: Vec<NoteFile>) -> bool needs { native.Apple } fails { NoteError } {
+/// Counts up whenever an item comes, goes or moves, so a listing of the disk made before can be told.
+pub fn note_moment(db: str) -> str needs { native.Apple } {
+    agent_scalar(db,"SELECT moved FROM sync_state") ?? ""
+}
+
+priv fn note_reconcile(db: str, files: Vec<NoteFile>, moment: str) -> bool needs { native.Apple } fails { NoteError } {
     let conn = note_open(db)?
     defer { let _ = native.Apple.sql_close(conn) }
     note_exec(conn,r#"
@@ -147,11 +153,24 @@ priv fn note_reconcile(db: str, files: Vec<NoteFile>) -> bool needs { native.App
     }
     note_exec(conn,r#"
         COMMIT;
-        BEGIN IMMEDIATE;
+        BEGIN IMMEDIATE;"#)?
+    if !moment.is_empty() {
+        let now = note_prepare(conn,"SELECT moved FROM sync_state")?
+        defer { let _ = native.Apple.sql_finalize(now) }
+        if !note_step(now)? || note_column(now,0)? != moment { return false }
+    }
+    note_exec(conn,r#"
         UPDATE scan SET pk=(SELECT pk FROM notes WHERE identity<>'' AND identity=scan.identity AND folder=scan.folder);
         UPDATE scan SET pk=(
             SELECT pk FROM notes WHERE gone=0 AND path=scan.path AND folder=scan.folder
             AND NOT EXISTS (SELECT 1 FROM scan claimed WHERE claimed.pk=notes.pk)
+        ) WHERE pk IS NULL;
+        -- An editor that removes a file and writes it again was seen between the two.
+        UPDATE scan SET pk=(
+            SELECT pk FROM notes WHERE gone=1 AND trash='' AND path=scan.path AND folder=scan.folder
+            AND NOT EXISTS (SELECT 1 FROM scan claimed WHERE claimed.pk=notes.pk)
+            AND EXISTS (SELECT 1 FROM agreed a WHERE a.id=notes.id AND a.trash='')
+            ORDER BY pk DESC LIMIT 1
         ) WHERE pk IS NULL;
         UPDATE notes SET gone=1,pending=1-folder
             WHERE gone=0 AND NOT EXISTS (SELECT 1 FROM scan WHERE scan.pk=notes.pk);
@@ -173,7 +192,47 @@ priv fn note_reconcile(db: str, files: Vec<NoteFile>) -> bool needs { native.App
 }
 
 pub fn note_index(db: str, files: Vec<NoteFile>) -> bool needs { native.Apple } {
-    note_reconcile(db,files) ?? false
+    note_reconcile(db,files,"") ?? false
+}
+
+/// Puts what is in the folder now into the index. A listing that something moved during is made again.
+pub fn note_list(db: str, folder: NoteRoot) -> Option<NoteWalk> needs { native.Apple } {
+    for _ in 0..5 {
+        let moment = note_moment(db)
+        let walk = note_walk(folder)?
+        if note_reconcile(db,walk.files,moment) ?? false { return .Some(walk) }
+    }
+    .None
+}
+
+/// Reads up to `limit` notes that changed. Returns how many can't be read, or `.None` if the folder is gone.
+pub fn note_catch_up(db: str, folder: NoteRoot, limit: u64) -> Option<u64> needs { native.Apple } {
+    let left = limit
+    let skipped = 0u64
+    while left > 0 {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let rows = note_pending(db,128)
+        if rows.is_empty() { break }
+        let batch: Vec<NoteRow> = []
+        let bodies: Vec<str> = []
+        let bytes = 0u64
+        for row in rows {
+            if left == 0 { break }
+            left -= 1
+            let .Some(body) = note_read(folder,row.file.path) else {
+                if note_root(folder.path) != .Some(folder.identity.clone()) || !note_skip(db,row) { return .None }
+                skipped += 1
+                continue
+            }
+            bytes += body.len()
+            bodies.push(body)
+            batch.push(row.clone())
+            if bytes >= NOTE_LIMIT { break }
+        }
+        if !batch.is_empty() && !note_batch(db,batch,bodies) { return .None }
+    }
+    .Some(skipped)
 }
 
 priv fn note_select(db: str, clause: str, args: [str]) -> Vec<NoteRow> needs { native.Apple } fails { NoteError } {
@@ -339,27 +398,36 @@ priv fn note_ingest(db: str, rows: [NoteRow], bodies: [str], replace: bool) -> b
     if rows.len() != bodies.len() { return false }
     let conn = note_open(db)?
     defer { let _ = native.Apple.sql_close(conn) }
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    if !note_take_in(conn,rows,bodies,replace)? { return false }
+    note_exec(conn,"COMMIT")?
+    true
+}
+
+priv fn note_take_in(conn: u64, rows: [NoteRow], bodies: [str], replace: bool) -> bool needs { native.Apple } fails { NoteError } {
     let update = note_prepare(conn,if replace {
-        "UPDATE notes SET pending=0,identity=?3,stamp=?4,preview=?5 WHERE id=?1 AND path=?2 AND folder=0 AND gone=0"
+        "UPDATE notes SET pending=0,identity=?3,stamp=?4,preview=?5,hash=?6 WHERE id=?1 AND path=?2 AND folder=0 AND gone=0"
     } else {
-        "UPDATE notes SET pending=0,preview=?5 WHERE id=?1 AND path=?2 AND identity=?3 AND stamp=?4 AND folder=0 AND gone=0"
+        "UPDATE notes SET pending=0,preview=?5,hash=?6 WHERE id=?1 AND path=?2 AND identity=?3 AND stamp=?4 AND folder=0 AND gone=0"
     })?
     defer { let _ = native.Apple.sql_finalize(update) }
+    let origin = note_prepare(conn,NOTE_ORIGIN)?
+    defer { let _ = native.Apple.sql_finalize(origin) }
     let search = note_prepare(conn,"INSERT OR REPLACE INTO note_fts(rowid,body) SELECT pk,?2 FROM notes WHERE id=?1")?
     defer { let _ = native.Apple.sql_finalize(search) }
     let version = note_history_stmt(conn)?
     defer { let _ = native.Apple.sql_finalize(version) }
-    note_exec(conn,"BEGIN IMMEDIATE")?
     for i in 0u64..rows.len() {
         let row = rows[i]
         note_row_bind(update,row)?
         note_bind(update,5,note_preview(bodies[i]))?
+        note_bind(update,6,note_hash(bodies[i]))?
+        note_append(origin,row.id,"")?
         note_apply(update)?
         if native.Apple.sql_changes(conn) != 1 { return false }
         note_append(search,row.id,bodies[i])?
         note_append(version,row.id,bodies[i])?
     }
-    note_exec(conn,"COMMIT")?
     true
 }
 
@@ -379,7 +447,7 @@ priv fn note_mark_invalid(db: str, row: NoteRow) -> bool needs { native.Apple } 
     let conn = note_open(db)?
     defer { let _ = native.Apple.sql_close(conn) }
     let stmt = note_prepare(conn,r#"
-        UPDATE notes SET pending=0,preview=''
+        UPDATE notes SET pending=0,preview='',hash=''
         WHERE id=?1 AND path=?2 AND identity=?3 AND stamp=?4 AND folder=0 AND gone=0 AND pending=1"#)?
     defer { let _ = native.Apple.sql_finalize(stmt) }
     note_row_bind(stmt,row)?

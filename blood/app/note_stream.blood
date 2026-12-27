@@ -87,37 +87,14 @@ priv fn note_incremental(job: native.Obj,folder: NoteRoot,index: str) -> bool ne
 }
 
 priv fn note_rebuild(job: native.Obj,folder: NoteRoot,index: str) -> bool needs { native.Apple,Events } {
-    let walk = note_walk(folder) ?? return false
-    if !note_index(index,walk.files) { return false }
+    let walk = note_list(index,folder) ?? return false
     save(job,"skipped",walk.skipped.to_f64())
     save(job,"listing",1.0)
     let listing = native.get(job,c"copy")
     native.Apple.post(native.Apple.queue(),listing,Events.note_scanned())
     save(job,"listing",0.0)
-    let left = walk.files.len()
-    while left > 0 {
-        let pool = native.pool()
-        defer native.Apple.pop(pool)
-        let rows = note_pending(index,128)
-        if rows.is_empty() { break }
-        let batch: Vec<NoteRow> = []
-        let bodies: Vec<str> = []
-        let bytes = 0u64
-        for row in rows {
-            if left == 0 { break }
-            left -= 1
-            let .Some(body) = note_read(folder,row.file.path) else {
-                if note_root(folder.path) != .Some(folder.identity.clone()) || !note_skip(index,row) { return false }
-                save(job,"skipped",value(job,"skipped")+1.0)
-                continue
-            }
-            bytes += body.len()
-            bodies.push(body)
-            batch.push(row.clone())
-            if bytes >= 8388608 { break }
-        }
-        if !batch.is_empty() && !note_batch(index,batch,bodies) { return false }
-    }
+    let unread = note_catch_up(index,folder,walk.files.len()) ?? return false
+    save(job,"skipped",(walk.skipped+unread).to_f64())
     true
 }
 

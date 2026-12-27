@@ -248,18 +248,35 @@ priv fn note_still_staged(stage: str, slot: NoteSlot, info: native.NoteInfo) -> 
     defer { let _ = native.Apple.note_close(current.dir.fd) }
     note_info(current.dir.fd, current.name) == .Some(info) && note_info(slot.dir.fd, slot.name) == .Some(info)
 }
+/// Nothing at all has this name, not even what notes ignore.
+priv fn note_absent(root: NoteRoot, path: str) -> bool needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let slot = note_slot(root, path) ?? return false
+        defer { let _ = native.Apple.note_close(slot.dir.fd) }
+        native.Apple.note_vacant(slot.dir.fd, std.ffi.CStr.from_str(slot.name) ?? return false)
+    }
+}
 pub fn note_create(root: NoteRoot, path: str, folder: bool, body: str) -> bool needs { native.Apple } {
+    if folder { return body.is_empty() && note_create_folder(root,path) }
+    note_write_new(root,note_staging_dir(root) ?? return false,path,body,.None)
+}
+priv fn note_create_folder(root: NoteRoot, path: str) -> bool needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let slot = note_slot(root, path) ?? return false
+        defer { let _ = native.Apple.note_close(slot.dir.fd) }
+        note_folder_name(slot.name) && native.Apple.note_mkdir(slot.dir.fd, std.ffi.CStr.from_str(slot.name) ?? return false, 0o700) == 0 &&
+            native.Apple.note_flush(slot.dir.fd) == 0
+    }
+}
+/// `saved_at`, in milliseconds, is for a text another device wrote. Such a file isn't safe from a power cut
+/// until one after it is written with `note_settle_disk`: that takes one wait for many files.
+priv fn note_write_new(root: NoteRoot, staging: str, path: str, body: str, saved_at: Option<u64>) -> bool needs { native.Apple } {
     provide { std.mem.Arena } {
         let slot = note_slot(root, path) ?? return false
         let dir = slot.dir.fd
         defer { let _ = native.Apple.note_close(dir) }
         let name = std.ffi.CStr.from_str(slot.name) ?? return false
-        if folder {
-            return body.is_empty() && note_folder_name(slot.name) &&
-                native.Apple.note_mkdir(dir, name, 0o700) == 0 && native.Apple.note_flush(dir) == 0
-        }
         if !note_markdown(slot.name) || body.len() > NOTE_LIMIT { return false }
-        let staging = note_staging_dir(root) ?? return false
         let parent = note_directory(staging,"",true) ?? return false
         defer { let _ = native.Apple.note_close(parent.fd) }
         if parent.device != slot.dir.device { return false }
@@ -274,11 +291,22 @@ pub fn note_create(root: NoteRoot, path: str, folder: bool, body: str) -> bool n
                 let _ = native.Apple.note_unlink(parent.fd, leaf, 0)
             }
         }
-        if !note_write_all(fd, body) || !native.Apple.note_sync(fd) || !note_still_here(root, path, slot) { return false }
+        if !note_write_all(fd, body) { return false }
+        if saved_at is .Some(ms) {
+            if !native.Apple.note_date(fd, ms) || native.Apple.note_flush(fd) != 0 { return false }
+        } else if !native.Apple.note_sync(fd) { return false }
+        if !note_still_here(root, path, slot) { return false }
         let info = note_info(fd, "") ?? return false
         if note_info(parent.fd, temp) != .Some(info) { return false }
         published = native.Apple.note_rename(parent.fd, leaf, dir, name, false)
         published && native.Apple.note_flush(dir) == 0
+    }
+}
+priv fn note_settle_disk(root: NoteRoot) -> bool needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let dir = note_directory(root.path, root.identity, false) ?? return false
+        defer { let _ = native.Apple.note_close(dir.fd) }
+        native.Apple.note_sync(dir.fd)
     }
 }
 pub fn note_move(root: NoteRoot, file: NoteFile, dest: str) -> bool needs { native.Apple } {
@@ -298,7 +326,8 @@ pub fn note_move(root: NoteRoot, file: NoteFile, dest: str) -> bool needs { nati
             native.Apple.note_flush(target.dir.fd) == 0 && native.Apple.note_flush(source.dir.fd) == 0
     }
 }
-pub fn note_swap(root: NoteRoot, file: NoteFile, body: str, stage: str) -> bool needs { native.Apple } {
+/// `saved_at` is as in `note_write_new`, for a text another device wrote.
+pub fn note_swap(root: NoteRoot, file: NoteFile, body: str, stage: str, saved_at: Option<u64> = .None) -> bool needs { native.Apple } {
     provide { std.mem.Arena } {
         if file.folder || body.len() > NOTE_LIMIT { return false }
         let source = note_slot(root, file.path) ?? return false
@@ -321,6 +350,7 @@ pub fn note_swap(root: NoteRoot, file: NoteFile, body: str, stage: str) -> bool 
         if next < 0 { return false }
         defer { let _ = native.Apple.note_close(next) }
         if !note_write_all(next, body) || !native.Apple.note_permissions(fd, next) ||
+            (saved_at is .Some(ms) && !native.Apple.note_date(next, ms)) ||
             !native.Apple.note_sync(next) || native.Apple.note_flush(target.dir.fd) != 0 { return false }
         let staged = note_info(next, "") ?? return false
         if !note_still_staged(stage, target, staged) || !note_still_here(root, file.path, source) ||
@@ -340,11 +370,12 @@ priv fn note_disk_empty(slot: NoteSlot) -> bool needs { native.Apple, std.mem.Ar
     if stream.is_null() { return false }
     defer { let _ = native.Apple.note_finish(stream) }
     let buf = Vec.zeroed_u8(1024)
-    for _ in 0..3 {
+    for _ in 0..4 {
         let n = native.Apple.note_next(stream, mut buf)
         if n <= 0 { return n == 0 }
         let name = std.bytes.to_str(buf[0..n.to_u64()]) ?? return false
-        if name != "." && name != ".." { return false }
+        // Finder leaves one in every folder it shows.
+        if name != "." && name != ".." && name != ".DS_Store" { return false }
     }
     false
 }

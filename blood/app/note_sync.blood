@@ -1,0 +1,653 @@
+/// Keeps the writing folder and the notes on the server the same.
+///
+/// Each round reads the folder, makes the server's changes here, then sends the ones made here. An item
+/// is compared as in note_remote.blood, a field at a time, so a rename here and an edit there both stay.
+///
+/// - Edits to different lines come together. When both sides changed the same lines, the text here stays
+///   and the other one goes beside it as a note of its own.
+/// - An edit beats a deletion, and a folder stays while something is in it.
+/// - A file is changed before `agreed` says so. Stopped anywhere between, the next round finds the two
+///   the same, or merges what it had already merged.
+namespace app
+
+pub struct NoteSyncing {
+    index: str, folder: NoteRoot, api: sync.Api
+    /// "Mac" or "iPhone", as another device names a text that came from here.
+    device: str
+    /// Where a deleted file goes: "" for the Mac's own Trash.
+    trash: str
+    /// The note on the writing page, and whether it has words that aren't saved yet.
+    open: str, dirty: bool
+}
+
+/// Rounds after which a name that stays taken is given up for a numbered one.
+priv const NOTE_PATIENCE: u64 = 3
+priv const NOTE_BATCH: u64 = 200
+priv const NOTE_SEND_BYTES: u64 = 2000000
+
+/// Whether the server keeps notes at all: until its update, it only has drafts.
+pub fn note_sync(s: NoteSyncing) -> bool needs { native.Apple,sync.Transport } fails { NoteError,sync.Error } {
+    if !notes_pull(s)? { return false }
+    for round in 0u64..8 {
+        let walk = note_list(s.index,s.folder) ?? fail NoteError {}
+        let _ = note_catch_up(s.index,s.folder,walk.files.len()) ?? fail NoteError {}
+        let took = notes_take(s,round)?
+        let sent = notes_send(s)?
+        if !took && !sent { break }
+    }
+    true
+}
+
+priv fn notes_decode<T: std.Json>(answer: sync.Response) -> T fails { sync.Error } {
+    if answer.status < 200u16 || answer.status > 299u16 { fail sync.refused(answer) }
+    try { std.json.decode_bytes<T>(answer.body.view_of())? } catch { e => fail sync.bad_answer(e) }
+}
+
+priv fn notes_pull(s: NoteSyncing) -> bool needs { native.Apple,sync.Transport } fails { NoteError,sync.Error } {
+    let cursor = agent_scalar(s.index,"SELECT cursor FROM sync_state") ?? fail NoteError {}
+    while true {
+        let answer = s.api.answer(.Get,"/v1/notes?after=$cursor",.None)?
+        if answer.status == 404u16 { return false }
+        let page: RemotePage = notes_decode<RemotePage>(answer)?
+        let conn = note_open(s.index)?
+        defer { let _ = native.Apple.sql_close(conn) }
+        note_exec(conn,"BEGIN IMMEDIATE")?
+        // The server lost some of what it had. What is here is new to it again.
+        if page.reset { note_exec(conn,"DELETE FROM remote; DELETE FROM agreed; DELETE FROM bases")? }
+        remote_take(conn,page.notes)?
+        agent_exec(conn,"UPDATE sync_state SET cursor=?",[page.next.clone()])?
+        note_exec(conn,"COMMIT")?
+        cursor = page.next.clone()
+        if !page.more { return true }
+    }
+    true
+}
+
+priv fn note_live(item: SyncItem) -> bool { item.there && item.remote.trash.is_empty() }
+
+/// On the server and not here, and not because it was deleted here.
+priv fn note_comes(item: SyncItem) -> bool {
+    !item.here && note_live(item) &&
+        (!item.known || !item.agreed.trash.is_empty() || (!item.folder && item.remote.hash != item.agreed.hash))
+}
+
+/// What needs no change on either side, only recording: both already have the same.
+priv fn notes_settled(s: NoteSyncing) -> Vec<SyncItem> needs { native.Apple } fails { NoteError } {
+    let items = sync_items(s.index)?
+    let conn = note_open(s.index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    let left: Vec<SyncItem> = []
+    for item in items {
+        let r = item.remote
+        let a = item.agreed.clone()
+        if !item.here && !item.there {
+            agent_exec(conn,"DELETE FROM agreed WHERE id=?",[item.id.clone()])?
+            agent_exec(conn,"DELETE FROM bases WHERE id=?",[item.id.clone()])?
+            continue
+        }
+        if !a.sent.is_empty() && item.there && r.hash == a.sent {
+            // Our own words, from an answer that never arrived.
+            a.hash = r.hash.clone()
+            a.version = r.version
+            a.sent = ""
+        }
+        if item.here && note_live(item) {
+            let h = item.local
+            a.trash = ""
+            if !item.known {
+                a.parent = h.parent.clone()
+                a.name = h.name.clone()
+            }
+            if h.parent == r.parent { a.parent = r.parent.clone() }
+            if h.name == r.name { a.name = r.name.clone() }
+            if h.reading == r.reading { a.reading = r.reading.clone() }
+            if h.editing == r.editing { a.editing = r.editing.clone() }
+            if !item.unread && h.hash == r.hash {
+                a.hash = r.hash.clone()
+                a.version = r.version
+                a.sent = ""
+            }
+        } else if !item.here && !note_live(item) && item.known { a = r.clone() }
+        let next = item.clone()
+        if a != item.agreed || (item.here && note_live(item) && !item.known) {
+            note_agree(conn,item.id,item.folder,a,.None)?
+            next.agreed = a
+            next.known = true
+        }
+        left.push(next)
+    }
+    note_exec(conn,"COMMIT")?
+    left
+}
+
+/// The same folders and files, put on both sides before they knew each other, become one.
+priv fn notes_match(s: NoteSyncing,items: [SyncItem]) -> bool needs { native.Apple } fails { NoteError } {
+    let there: Map<str,str> = Map.new()
+    for item in items {
+        if note_comes(item) && !item.known {
+            let _ = there.insert(notes_key(item.remote.parent,item.remote,item.folder),item.id.clone())
+        }
+    }
+    if there.is_empty() { return false }
+    let conn = note_open(s.index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let parents: Map<str,str> = Map.new()
+    let matched = false
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    for item in items {
+        if !item.here || item.known || item.there || item.unread || item.id.is_empty() || item.id == s.open { continue }
+        let key = notes_key(parents.get(item.local.parent) ?? item.local.parent.clone(),item.local,item.folder)
+        let .Some(id) = there.remove(key) else { continue }
+        for table in ["history","agent_rules"] { agent_exec(conn,"UPDATE $table SET id=?2 WHERE id=?1",[item.id.clone(),id.clone()])? }
+        agent_exec(conn,"UPDATE notes SET id=?2 WHERE id=?1",[item.id.clone(),id.clone()])?
+        let _ = parents.insert(item.id.clone(),id)
+        matched = true
+    }
+    note_exec(conn,"COMMIT")?
+    matched
+}
+priv fn notes_key(parent: str,a: NoteState,folder: bool) -> str {
+    "$parent/${books.narration.unicode.to_lowercase(a.name)}/${if folder { "" } else { a.hash.clone() }}"
+}
+
+/// Makes the server's changes here. Returns whether there were any.
+priv fn notes_take(s: NoteSyncing,round: u64) -> bool needs { native.Apple,sync.Transport } fails { NoteError,sync.Error } {
+    let items = notes_settled(s)?
+    if notes_match(s,items)? { items = notes_settled(s)? }
+    let did = notes_add_folders(s,items,round)?
+    for item in items {
+        if !item.here || !item.known || !note_live(item) || item.id.is_empty() { continue }
+        let to = item.local.clone()
+        if item.local.parent == item.agreed.parent { to.parent = item.remote.parent.clone() }
+        if item.local.name == item.agreed.name { to.name = item.remote.name.clone() }
+        if (to.parent != item.local.parent || to.name != item.local.name) && notes_place(s,item,to,round)? { did = true }
+        if item.folder && notes_rule(s,item)? { did = true }
+    }
+    for i in 0u64..items.len() {
+        let item = items[items.len()-1-i]
+        if !item.here || !item.there || !item.known || note_live(item) || !item.agreed.trash.is_empty() || item.id == s.open { continue }
+        if !item.folder && (item.unread || item.local.hash != item.agreed.hash) { continue }
+        if notes_drop(s,item) { did = true }
+        else if item.folder && round >= NOTE_PATIENCE {
+            // Something the server doesn't know is in it, so it comes back there.
+            let a = item.agreed.clone()
+            a.trash = item.remote.trash.clone()
+            notes_agree(s,item,a,.None)?
+            did = true
+        }
+    }
+    let texts: Vec<SyncItem> = []
+    for item in items {
+        if item.folder { continue }
+        if note_comes(item) { texts.push(item.clone()); continue }
+        if !item.here || !item.there || item.unread || item.local.hash == item.remote.hash || item.remote.hash == item.agreed.hash { continue }
+        if item.id == s.open && s.dirty { continue }
+        if note_live(item) { texts.push(item.clone()) }
+        else if item.local.hash != item.agreed.hash {
+            // Edited here and deleted there: what is here goes back up over what was deleted.
+            let a = item.agreed.clone()
+            a.hash = item.remote.hash.clone()
+            a.version = item.remote.version
+            notes_agree(s,item,a,.None)?
+            did = true
+        }
+    }
+    let at = 0u64
+    while at < texts.len() {
+        let end = std.num.min(texts.len(),at+NOTE_BATCH/2)
+        if notes_take_texts(s,texts[at..end],round)? { did = true }
+        at = end
+    }
+    did
+}
+
+priv fn notes_agree(s: NoteSyncing,item: SyncItem,a: NoteState,text: Option<str>) needs { native.Apple } fails { NoteError } {
+    let conn = note_open(s.index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    note_agree(conn,item.id,item.folder,a,text)?
+    note_exec(conn,"COMMIT")?
+}
+
+/// Where the folder with this id is, "" for the top.
+priv fn notes_folder(s: NoteSyncing,id: str) -> Option<str> needs { native.Apple } {
+    if id.is_empty() { return .Some("") }
+    let row = note_lookup(s.index,id)?
+    if row.file.folder { .Some(row.file.path.clone()) } else { .None }
+}
+
+pub fn note_numbered(name: str,folder: bool,n: u64) -> str {
+    let stem = if folder { name.len() } else { name.len()-3 }
+    let cut = name.floor_char_boundary(std.num.min(stem,240))
+    "${name[..cut]} $n${name[stem..]}"
+}
+
+/// `path`, or the first numbered name beside it that is free.
+priv fn notes_free(s: NoteSyncing,parent: str,name: str,folder: bool) -> Option<str> needs { native.Apple } {
+    for n in 1u64..1000 {
+        let path = note_child(parent,if n == 1 { name.clone() } else { note_numbered(name,folder,n) })
+        if note_absent(s.folder,path) { return .Some(path) }
+    }
+    .None
+}
+
+/// Puts an item that came from the server into the index, with a folder's settings from the start, so an
+/// agent never sees it without them.
+priv fn notes_enter(conn: u64,item: SyncItem,file: NoteFile) needs { native.Apple } fails { NoteError } {
+    let put = note_prepare(conn,r#"
+        INSERT INTO notes(path,parent,name,identity,stamp,folder,id,pending) VALUES(?1,?2,?3,?4,?5,?6,?7,1-?6)
+        ON CONFLICT(id) DO UPDATE SET path=?1,parent=?2,name=?3,identity=?4,stamp=?5,gone=0,pending=1-?6"#)?
+    defer { let _ = native.Apple.sql_finalize(put) }
+    note_file_bind(put,file)?
+    note_bind(put,7,item.id)?
+    note_apply(put)?
+    if item.folder { note_rule_put(conn,item.id,file.identity,item.remote.reading,item.remote.editing)? }
+}
+
+priv fn note_rule_put(conn: u64,id: str,identity: str,reading: str,editing: str) needs { native.Apple } fails { NoteError } {
+    agent_exec(conn,"DELETE FROM agent_rules WHERE id=?",[id.clone()])?
+    if !reading.is_empty() || !editing.is_empty() {
+        agent_exec(conn,"INSERT INTO agent_rules VALUES(?,?,NULLIF(?,''),NULLIF(?,''))",[id.clone(),identity.clone(),reading.clone(),editing.clone()])?
+    }
+    note_exec(conn,"UPDATE agent_state SET policy=lower(hex(randomblob(16)))")?
+}
+
+priv fn notes_add_folders(s: NoteSyncing,items: [SyncItem],round: u64) -> bool needs { native.Apple } fails { NoteError } {
+    let left: Vec<SyncItem> = []
+    for item in items { if item.folder && note_comes(item) { left.push(item.clone()) } }
+    let did = false
+    while !left.is_empty() {
+        let next: Vec<SyncItem> = []
+        for item in left {
+            let .Some(parent) = notes_folder(s,item.remote.parent) else { next.push(item.clone()); continue }
+            lock_index()
+            defer unlock_index()
+            let path = note_child(parent,item.remote.name)
+            if !note_create_folder(s.folder,path) {
+                if round < NOTE_PATIENCE { continue }
+                path = notes_free(s,parent,item.remote.name,true) ?? continue
+                if !note_create_folder(s.folder,path) { continue }
+            }
+            let file = note_stat(s.folder,path) ?? continue
+            let conn = note_open(s.index)?
+            defer { let _ = native.Apple.sql_close(conn) }
+            note_exec(conn,"BEGIN IMMEDIATE")?
+            // A scan that saw it first gave it an id of its own.
+            agent_exec(conn,"DELETE FROM notes WHERE identity=? AND id<>?",[file.identity.clone(),item.id.clone()])?
+            notes_enter(conn,item,file)?
+            if item.known { note_agree(conn,item.id,true,NoteState { trash: "",..item.remote.clone() },.None)? }
+            note_exec(conn,"COMMIT")?
+            did = true
+        }
+        if next.len() == left.len() { break }
+        left = next
+    }
+    did
+}
+
+/// Moves or renames an item as the server has it. One whose new name is still taken by another that is to
+/// move on steps aside first, so two notes can trade names.
+priv fn notes_place(s: NoteSyncing,item: SyncItem,to: NoteState,round: u64) -> bool needs { native.Apple } fails { NoteError } {
+    let parent = notes_folder(s,to.parent) ?? return false
+    lock_index()
+    defer unlock_index()
+    let row = note_lookup(s.index,item.id) ?? return false
+    let file = note_stat(s.folder,row.file.path) ?? return false
+    if file.identity != row.file.identity || note_intent(s.index,item.id).is_some() { return false }
+    let _ = note_finish(s.index,"move:${item.id}")
+    let dest = note_child(parent,to.name)
+    if dest == row.file.path || dest.starts_with("${row.file.path}/") { return false }
+    if note_move_saved(s.index,s.folder,item.id,file,dest) { return true }
+    let _ = note_finish(s.index,"move:${item.id}")
+    if note_stat(s.folder,row.file.path) != .Some(file.clone()) || note_absent(s.folder,dest) { return false }
+    let settling = note_at(s.index,dest).is_some() && round < NOTE_PATIENCE
+    let other = notes_free(s,parent,to.name,item.folder) ?? return false
+    if !note_move_saved(s.index,s.folder,item.id,file,other) { return false }
+    let a = item.agreed.clone()
+    a.parent = to.parent.clone()
+    a.name = to.name.clone()
+    // Agreed on where it steps aside to, it goes on from there. Otherwise its new name is ours, and goes up.
+    if settling { a.name = std.path.file_name(other) ?? fail NoteError {} }
+    notes_agree(s,item,a,.None)?
+    true
+}
+
+/// Takes over the server's agent settings where they weren't changed here too.
+priv fn notes_rule(s: NoteSyncing,item: SyncItem) -> bool needs { native.Apple } fails { NoteError } {
+    let h = item.local
+    let read = if h.reading == item.agreed.reading { item.remote.reading.clone() } else { h.reading.clone() }
+    let edit = if h.editing == item.agreed.editing { item.remote.editing.clone() } else { h.editing.clone() }
+    if read == h.reading && edit == h.editing { return false }
+    let conn = note_open(s.index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    let identity = ""
+    if !item.id.is_empty() {
+        let get = agent_query(conn,"SELECT identity FROM notes WHERE id=? AND gone=0",[item.id.clone()])?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        if !note_step(get)? { return false }
+        identity = note_column(get,0)?
+    }
+    note_rule_put(conn,item.id,identity,read,edit)?
+    note_exec(conn,"COMMIT")?
+    true
+}
+
+/// Deletes what was deleted on another device. The last text stays in the note's history.
+priv fn notes_drop(s: NoteSyncing,item: SyncItem) -> bool needs { native.Apple } {
+    lock_index()
+    defer unlock_index()
+    let row = note_lookup(s.index,item.id) ?? return false
+    let file = note_stat(s.folder,row.file.path) ?? return false
+    if file.identity != row.file.identity || (!file.folder && file != row.file) || note_intent(s.index,item.id).is_some() { return false }
+    if !note_bin(s,file) { return false }
+    note_forget(s.index,item.id,item.remote.trash,item.trashed_at) ?? false
+}
+priv fn note_bin(s: NoteSyncing,file: NoteFile) -> bool needs { native.Apple } {
+    if s.trash.is_empty() { note_trash(s.folder,file) } else { note_to_trash(s.folder,file,s.trash) }
+}
+/// `group` is the item whose deletion took this one along.
+priv fn note_forget(index: str,id: str,group: str,at: u64) -> bool needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    agent_exec(conn,"UPDATE notes SET gone=1,pending=1-folder,trash=?2,trashed_at=?3 WHERE id=?1 AND gone=0",[id.clone(),group.clone(),"$at"])?
+    native.Apple.sql_changes(conn) == 1
+}
+
+@derive(std.Json) priv struct WantedText { id: str, version: u64 }
+@derive(std.Json) priv struct WantedTexts { texts: Vec<WantedText> }
+
+priv fn notes_fetch(s: NoteSyncing,wanted: Vec<WantedText>) -> Map<str,str> needs { sync.Transport } fails { sync.Error } {
+    let found: Map<str,str> = Map.new()
+    let left = wanted.clone()
+    while !left.is_empty() {
+        let answer = s.api.answer(.Post,"/v1/notes/texts",.Json { text: std.json.encode(WantedTexts { texts: left.clone() }) })?
+        let got: RemoteTexts = notes_decode<RemoteTexts>(answer)?
+        let done: Set<str> = Set.new()
+        for t in got.texts {
+            let key = "${t.id} ${t.version}"
+            if t.text is .Some(text) { let _ = found.insert(key.clone(),text.clone()) }
+            let _ = done.insert(key)
+        }
+        let next: Vec<WantedText> = []
+        for w in left { if !done.contains("${w.id} ${w.version}") { next.push(w.clone()) } }
+        if next.len() == left.len() { fail sync.Error.Refused { status: 200u16,message: "The server didn’t send the notes it lists." } }
+        left = next
+    }
+    found
+}
+
+/// The text both sides had: kept here since the first edit, or among the server's earlier versions.
+priv fn notes_base(s: NoteSyncing,item: SyncItem) -> Option<str> needs { native.Apple } {
+    if item.agreed.hash.is_empty() { return .None }
+    let conn = note_open(s.index) ?? return .None
+    defer { let _ = native.Apple.sql_close(conn) }
+    let get = agent_query(conn,"SELECT body FROM bases WHERE id=?",[item.id.clone()]) ?? return .None
+    defer { let _ = native.Apple.sql_finalize(get) }
+    if !(note_step(get) ?? false) { return .None }
+    let body = note_column(get,0) ?? return .None
+    if note_hash(body) == item.agreed.hash { .Some(body) } else { .None }
+}
+
+priv fn notes_take_texts(s: NoteSyncing,items: [SyncItem],round: u64) -> bool needs { native.Apple,sync.Transport } fails { NoteError,sync.Error } {
+    let wanted: Vec<WantedText> = []
+    let bases: Map<str,str> = Map.new()
+    for item in items {
+        wanted.push(WantedText { id: item.id.clone(),version: item.remote.version })
+        if !item.here || item.local.hash == item.agreed.hash { continue }
+        if notes_base(s,item) is .Some(base) { let _ = bases.insert(item.id.clone(),base) }
+        else if item.agreed.version > 0 && !item.agreed.hash.is_empty() { wanted.push(WantedText { id: item.id.clone(),version: item.agreed.version }) }
+    }
+    let texts = notes_fetch(s,wanted)?
+    let fresh: Vec<SyncItem> = []
+    let did = false
+    for item in items {
+        if !item.here { fresh.push(item.clone()); continue }
+        let .Some(theirs) = texts.get_cloned("${item.id} ${item.remote.version}") else { continue }
+        let base = bases.get_cloned(item.id)
+        if base.is_none() && texts.get_cloned("${item.id} ${item.agreed.version}") is .Some(old) && note_hash(old) == item.agreed.hash { base = .Some(old) }
+        if notes_change(s,item,theirs,base)? { did = true }
+    }
+    if notes_add(s,fresh,texts,round)? { did = true }
+    did
+}
+
+/// Writes notes that aren't here yet, all of them on disk before the index says so.
+priv fn notes_add(s: NoteSyncing,items: [SyncItem],texts: Map<str,str>,round: u64) -> bool needs { native.Apple } fails { NoteError } {
+    if items.is_empty() { return false }
+    let staging = note_staging_dir(s.folder) ?? fail NoteError {}
+    lock_index()
+    defer unlock_index()
+    let places: Vec<Option<str>> = []
+    for item in items { places.push(notes_folder(s,item.remote.parent)) }
+    let conn = note_open(s.index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    let did = false
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let .Some(parent) = places[i].clone() else { continue }
+        let .Some(body) = texts.get_cloned("${item.id} ${item.remote.version}") else { continue }
+        let path = note_child(parent,item.remote.name)
+        if !note_write_new(s.folder,staging,path,body,.Some(item.saved_at)) {
+            if round < NOTE_PATIENCE { continue }
+            path = notes_free(s,parent,item.remote.name,false) ?? continue
+            if !note_write_new(s.folder,staging,path,body,.Some(item.saved_at)) { continue }
+        }
+        let file = note_stat(s.folder,path) ?? continue
+        notes_enter(conn,item,file)?
+        if !note_take_in(conn,[NoteRow { id: item.id.clone(),file }],[body.clone()],false)? { fail NoteError {} }
+        did = true
+    }
+    if did && !note_settle_disk(s.folder) { fail NoteError {} }
+    note_exec(conn,"COMMIT")?
+    did
+}
+
+/// Brings the server's text into a note that is here: as it is, merged, or as a note beside it.
+priv fn notes_change(s: NoteSyncing,item: SyncItem,theirs: str,base: Option<str>) -> bool needs { native.Apple } fails { NoteError } {
+    lock_index()
+    defer unlock_index()
+    let row = note_lookup(s.index,item.id) ?? return false
+    let file = note_stat(s.folder,row.file.path) ?? return false
+    let ours = note_read(s.folder,row.file.path) ?? return false
+    if file != row.file || note_hash(ours) != item.local.hash || note_intent(s.index,item.id).is_some() { return false }
+    let edited = item.local.hash != item.agreed.hash
+    let next = theirs.clone()
+    if edited {
+        let merged: Option<str> = if base is .Some(old) { sync.merge(old,ours,theirs) } else { .None }
+        if merged is .Some(text) && text.len() <= NOTE_LIMIT { next = text }
+        else {
+            if !notes_beside(s,row.file.path,theirs,item.device,item.saved_at) { return false }
+            next = ours.clone()
+        }
+    }
+    if next != ours {
+        let change = DraftChange { id: "note:${item.id}",base: ours.clone(),body: next }
+        if note_exchange(s.index,s.folder,item.id,file,change,if edited { .None } else { .Some(item.saved_at) }) != .Saved { return false }
+    }
+    let a = item.agreed.clone()
+    a.hash = item.remote.hash.clone()
+    a.version = item.remote.version
+    a.sent = ""
+    notes_agree(s,item,a,.Some(theirs.clone()))?
+    true
+}
+
+/// "Essay, edited on Mac.md", in the same folder.
+pub fn note_beside(name: str,device: str) -> str {
+    let on = if device == "Mac" || device == "iPhone" { device.clone() } else { "another device" }
+    let stem = name.len()-3
+    let cut = name.floor_char_boundary(std.num.min(stem,200))
+    "${name[..cut]}, edited on $on.md"
+}
+priv fn notes_beside(s: NoteSyncing,path: str,theirs: str,device: str,saved_at: u64) -> bool needs { native.Apple } {
+    let parent = note_above(path)
+    let name = note_beside(std.path.file_name(path) ?? return false,device)
+    for n in 1u64..1000 {
+        let dest = note_child(parent,if n == 1 { name.clone() } else { note_numbered(name,false,n) })
+        if note_read(s.folder,dest) == .Some(theirs.clone()) { return true }
+        if !note_absent(s.folder,dest) { continue }
+        if !note_write_new(s.folder,note_staging_dir(s.folder) ?? return false,dest,theirs,.Some(saved_at)) || !note_settle_disk(s.folder) { return false }
+        let file = note_stat(s.folder,dest) ?? return false
+        let row = note_add(s.index,file) ?? note_at(s.index,dest) ?? return false
+        return note_record(s.index,row,theirs)
+    }
+    false
+}
+pub fn note_above(path: str) -> str {
+    if path.contains("/") { std.path.parent(path) ?? "" } else { "" }
+}
+
+/// One item's change on its way to the server.
+priv struct NoteOut { item: SyncItem, json: str, next: NoteState, body: Option<str> }
+
+priv fn note_choice(mut w: std.json.Writer,key: str,value: str) {
+    if value.is_empty() { w.field_null(key) } else { w.field_u64(key,note_number(value)) }
+}
+
+/// What to tell the server about an item, or `.None` if nothing.
+priv fn notes_out(s: NoteSyncing,item: SyncItem,groups: Map<str,str>) -> Option<NoteOut> needs { native.Apple } {
+    let h = item.local
+    let r = item.remote
+    let next = item.agreed.clone()
+    let body: Option<str> = .None
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id",item.id)
+    w.field_bool("folder",item.folder)
+    if !item.here {
+        let group = groups.get_cloned(item.id)?
+        w.field_u64("at",item.gone_at)
+        w.field_object("trash") { mut t => t.field_str("group",group); t.field_u64("seen",r.version) }
+        next.trash = group
+        w.end_object()
+        return .Some(NoteOut { item: item.clone(),json: w.finish(),next,body })
+    }
+    if item.unread { return .None }
+    let new = !item.there
+    let back = item.there && !r.trash.is_empty() && (!item.known || !item.agreed.trash.is_empty())
+    let parent = new || (note_live(item) && h.parent != item.agreed.parent && h.parent != r.parent)
+    let name = new || (note_live(item) && h.name != item.agreed.name && h.name != r.name)
+    let rule = item.folder && (new || note_live(item)) && ((h.reading != item.agreed.reading && h.reading != r.reading) || (h.editing != item.agreed.editing && h.editing != r.editing))
+    let text = !item.folder && (new || (h.hash != r.hash && (r.hash == item.agreed.hash || (back && !item.known))))
+    if !item.id.is_empty() {
+        if parent { w.field_str("parent",h.parent); next.parent = h.parent.clone() }
+        if name { w.field_str("name",h.name); next.name = h.name.clone() }
+    }
+    w.field_u64("at",item.placed)
+    if new && item.draft { w.field_bool("draft",true) }
+    if rule {
+        w.field_object("rule") { mut o =>
+            note_choice(mut o,"reading",h.reading)
+            note_choice(mut o,"editing",h.editing)
+            o.field_object("was") { mut was =>
+                note_choice(mut was,"reading",item.agreed.reading)
+                note_choice(mut was,"editing",item.agreed.editing)
+            }
+        }
+        next.reading = h.reading.clone()
+        next.editing = h.editing.clone()
+    }
+    if text {
+        let words = note_read(s.folder,note_lookup(s.index,item.id)?.file.path)?
+        // Typed since the folder was read: the next round has it.
+        if note_hash(words) != h.hash { return .None }
+        w.field_object("text") { mut t =>
+            t.field_str("body",words)
+            t.field_u64("base",if new { item.agreed.version } else { r.version })
+            t.field_u64("saved_at",item.saved)
+        }
+        next.hash = h.hash.clone()
+        next.trash = ""
+        body = .Some(words)
+    }
+    if back { w.field_bool("restore",true); next.trash = "" }
+    if !(new || parent || name || rule || text || back) { return .None }
+    w.end_object()
+    .Some(NoteOut { item: item.clone(),json: w.finish(),next,body })
+}
+
+/// For each item deleted here, the topmost item deleted with it.
+priv fn notes_groups(items: [SyncItem]) -> Map<str,str> {
+    let parents: Map<str,str> = Map.new()
+    for item in items {
+        if !item.here && item.known && item.agreed.trash.is_empty() && note_live(item) && !item.id.is_empty() &&
+            (item.folder || item.remote.hash == item.agreed.hash) { let _ = parents.insert(item.id.clone(),item.agreed.parent.clone()) }
+    }
+    let groups: Map<str,str> = Map.new()
+    for item in items {
+        if !parents.contains(item.id) { continue }
+        let top = item.id.clone()
+        for _ in 0..48 {
+            let above = parents.get(top) ?? ""
+            if !parents.contains(above) { break }
+            top = above
+        }
+        let _ = groups.insert(item.id.clone(),top)
+    }
+    groups
+}
+
+/// Sends the changes made here. Returns whether the server took any.
+priv fn notes_send(s: NoteSyncing) -> bool needs { native.Apple,sync.Transport } fails { NoteError,sync.Error } {
+    let items = notes_settled(s)?
+    let groups = notes_groups(items)
+    let batch: Vec<NoteOut> = []
+    let bytes = 0u64
+    let sent = false
+    for item in items {
+        let out = notes_out(s,item,groups) ?? continue
+        if !batch.is_empty() && (batch.len() == NOTE_BATCH || bytes+out.json.len() > NOTE_SEND_BYTES) {
+            if notes_post(s,batch)? { sent = true }
+            batch = []
+            bytes = 0
+        }
+        bytes += out.json.len()
+        batch.push(out)
+    }
+    if !batch.is_empty() && notes_post(s,batch)? { sent = true }
+    sent
+}
+
+priv fn notes_post(s: NoteSyncing,batch: [NoteOut]) -> bool needs { native.Apple,sync.Transport } fails { NoteError,sync.Error } {
+    let conn = note_open(s.index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    let w = ""
+    w.push("{\"device\":${std.json.encode(s.device)},\"changes\":[")
+    for i in 0u64..batch.len() {
+        let out = batch[i]
+        if i > 0 { w.push(",") }
+        w.push(out.json)
+        if out.body.is_some() { note_agree(conn,out.item.id,out.item.folder,NoteState { sent: out.next.hash.clone(),..out.item.agreed.clone() },.None)? }
+    }
+    w.push("]}")
+    note_exec(conn,"COMMIT")?
+    let answer = s.api.answer(.Post,"/v1/notes",.Json { text: w })?
+    if (answer.status == 400u16 || answer.status == 413u16) && batch.len() > 1 {
+        // One of them can't be taken. The others go without it.
+        let half = batch.len()/2
+        let first = notes_post(s,batch[..half])?
+        return notes_post(s,batch[half..])? || first
+    }
+    if answer.status == 400u16 || answer.status == 413u16 { return false }
+    let took: RemotePush = notes_decode<RemotePush>(answer)?
+    let refused: Set<str> = Set.new()
+    for id in took.refused { let _ = refused.insert(id.clone()) }
+    let now: Map<str,u64> = Map.new()
+    for n in took.notes { let _ = now.insert(n.id.clone(),n.version) }
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    remote_take(conn,took.notes)?
+    for out in batch {
+        let version = now.get(out.item.id) ?? continue
+        let next = out.next.clone()
+        next.sent = ""
+        if refused.contains(out.item.id) { next.hash = out.item.agreed.hash.clone() }
+        else if out.body.is_some() { next.version = version }
+        note_agree(conn,out.item.id,out.item.folder,next,if refused.contains(out.item.id) { .None } else { out.body.clone() })?
+    }
+    note_exec(conn,"COMMIT")?
+    true
+}
