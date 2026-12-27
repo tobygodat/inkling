@@ -456,6 +456,14 @@ final class FoundationJourney: XCTestCase {
         clear.tap()
         XCTAssertTrue(idlers.waitForExistence(timeout: 5))
 
+        // Found only in its first lines, a row shows the words around it.
+        field.typeText("admonition")
+        XCTAssertTrue(walking.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(emerson.label.contains("admonition"), "a row found by its excerpt shows where: \(emerson.label)")
+        capture("search-excerpt")
+        clear.tap()
+        XCTAssertTrue(idlers.waitForExistence(timeout: 5))
+
         // What the Inbox doesn't have, the Library may.
         field.typeText("pride")
         let elsewhere = app.buttons["search-elsewhere"]
@@ -487,6 +495,61 @@ final class FoundationJourney: XCTestCase {
         capture("search-writing")
         close.tap()
         XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+    }
+
+    /// Each page of Appearance opens over the one before it, from Profile and from a tab, and Back goes one page.
+    @MainActor func testAppearancePages() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_SNAPSHOTS": "YES", "INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": "light",
+            "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
+        app.launch()
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["item-Walking"].waitForExistence(timeout: 45))
+        @MainActor func tap(_ button: XCUIElement) {
+            XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 10), "\(button)")
+            button.tap()
+        }
+        let back = app.buttons["BackButton"], face = app.buttons["reader-face"], tabs = app.otherElements["tab-bar"]
+        @MainActor func pages() {
+            tap(app.buttons["typography"])
+            XCTAssertTrue(app.navigationBars["Typography"].waitForExistence(timeout: 5))
+            tap(app.buttons["weight"])
+            tap(app.buttons["Bold"])
+            sleep(1)
+            XCTAssertEqual(app.buttons["weight"].value as? String, "Bold")
+            tap(app.buttons["weight"])
+            tap(app.buttons["Regular"])
+            tap(back)
+            tap(face)
+            XCTAssertTrue(app.navigationBars["Fonts"].waitForExistence(timeout: 5))
+            tap(app.buttons["Literata"])
+            XCTAssertTrue(app.buttons["Literata"].wait(for: \.isSelected, toEqual: true, timeout: 5), "the faces stay up to be compared")
+            tap(back)
+            XCTAssertTrue(face.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertEqual(face.value as? String, "Literata")
+            tap(face)
+            tap(app.buttons["Source Serif 4"])
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
+                .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)))
+            XCTAssertTrue(face.wait(for: \.isHittable, toEqual: true, timeout: 5), "a swipe goes back one page")
+            XCTAssertEqual(face.value as? String, "Source Serif 4")
+        }
+        tap(tabs.buttons["Appearance"])
+        pages()
+        XCTAssertTrue(app.buttons["open-profile"].isHittable, "the tab is under its last page")
+        tap(app.buttons["open-profile"])
+        tap(app.buttons["profile-appearance"])
+        pages()
+        tap(back)
+        tap(app.buttons["profile-provider"])
+        let provider = app.buttons["provider"]
+        tap(provider)
+        tap(app.buttons["Gemini"])
+        sleep(1)
+        XCTAssertEqual(provider.value as? String, "Gemini")
+        tap(provider)
+        tap(app.buttons["Claude"])
     }
 
     @MainActor func testBrowseAndDiscover() throws {
@@ -800,15 +863,19 @@ final class SettingsPictures: XCTestCase {
                 tap(back)
             }
             tap(app.buttons["profile-appearance"])
-            let density = app.otherElements["list-density"]
-            tap(density.buttons["Comfortable"])
+            let density = app.buttons["list-density"]
+            tap(density)
+            tap(app.buttons["Comfortable"])
+            sleep(1)
+            XCTAssertEqual(density.value as? String, "Comfortable")
             shoot("reading-settings")
             tap(back)
             tap(dock.buttons["Inbox"])
             shoot("inbox-comfortable")
             tap(openProfile)
             tap(app.buttons["profile-appearance"])
-            tap(density.buttons["Compact"])
+            tap(density)
+            tap(app.buttons["Compact"])
             if env["INKLING_EXTRA_SETTINGS"] == "1" {
                 tap(back)
                 tap(app.buttons["profile-sources"])

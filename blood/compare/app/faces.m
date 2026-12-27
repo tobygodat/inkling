@@ -176,7 +176,7 @@ static void custom(void) {
                     tap(@"appearance-back");
                     confirm(@"appearance-reset", nil, ^{
                         require(!db[@"theme.dark"] && [db[@"reader.face"] isEqual:@"Source Serif 4"], @"reset");
-                        tap(@"appearance-mode-2");
+                        pick(@"appearance-mode", 2);
                         tap(@"dark-theme");
                         tap(@"theme-6");
                         require([db[@"theme.dark"][@"name"] isEqual:@"Nocturne"], @"restore saved theme");
