@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Device, root, world } from "./world.mjs";
 
 const tmp = fs.mkdtempSync("/private/tmp/inkling-notes.");
@@ -48,6 +49,25 @@ const steps = {
     const all = Object.values(mac.tree()).join("\n");
     assert.ok(all.includes("thaws in March") && all.includes("opens in June"), all);
     assert.equal((await w.sql("SELECT id FROM documents WHERE deleted = 1")).length, 0);
+  },
+  // The phone lets agents read Essays. The Mac hears of it, and has them ask before they change anything.
+  async agents() {
+    const rule = () => {
+      const db = new DatabaseSync(mac.index);
+      try {
+        return { ...db.prepare("SELECT r.reading, r.editing FROM agent_rules r JOIN notes n ON n.id = r.id WHERE n.path = 'Essays'").get() };
+      } finally {
+        db.close();
+      }
+    };
+    await until(async () => (await w.sql("SELECT reading FROM notes WHERE name = 'Essays'"))[0].reading === 1);
+    await mac.settle();
+    assert.equal(rule().reading, 1);
+    const db = new DatabaseSync(mac.index);
+    db.exec("UPDATE agent_rules SET editing = 1 WHERE id = (SELECT id FROM notes WHERE path = 'Essays')");
+    db.close();
+    await mac.settle();
+    assert.equal((await w.sql("SELECT editing FROM notes WHERE name = 'Essays'"))[0].editing, 1);
   },
 };
 const front = http.createServer(async (req, res) => {

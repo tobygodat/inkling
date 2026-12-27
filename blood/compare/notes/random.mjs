@@ -1,10 +1,10 @@
 // Devices that make changes apart, lose requests and get killed, end up the same with nothing lost.
 //   node random.mjs [SEED] [ROUNDS] [SEEDS]
+// With MAC=1 the first is the Mac app, as compare/app/notes.py builds it.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { Device, world } from "./world.mjs";
+import { Device, MacApp, world } from "./world.mjs";
 
 const first = Number(process.argv[2] ?? 1);
 const rounds = Number(process.argv[3] ?? 40);
@@ -25,9 +25,9 @@ const NAMES = ["Essay", "essay", "Draft", "Notes", "Ideas", "Café", "Journal", 
 
 async function run(seed) {
   const r = random(seed);
-  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "inkling-notes-"));
+  const tmp = fs.mkdtempSync("/private/tmp/inkling-notes.");
   const w = await world(tmp);
-  const devices = [new Device(w, tmp, "mac", "Mac"), new Device(w, tmp, "phone", "iPhone"), new Device(w, tmp, "other", "iPhone")];
+  const devices = [process.env.MAC ? new MacApp(w, tmp, "mac") : new Device(w, tmp, "mac", "Mac"), new Device(w, tmp, "phone", "iPhone"), new Device(w, tmp, "other", "iPhone")];
   // Every line ever written has a mark of its own. One stops counting when it is deleted where it can be seen.
   const alive = new Map();
   let n = 0;
@@ -115,7 +115,8 @@ async function run(seed) {
       const dies = r.below(5) === 0 ? 5 + r.below(120) : 0;
       const got = await d.sync({ dies });
       log.push(`${who}: sync ${got.code ?? got.signal} ${got.said.trim()}`);
-      assert.ok(got.signal || got.code === 0 || got.code === 5, `sync answered ${got.code} ${got.said}`);
+      // The app stops at 162 when a request is lost.
+      assert.ok(got.signal || [0, 5].includes(got.code) || (d instanceof MacApp && got.code === 162), `sync answered ${got.code} ${got.said}`);
       // Two at once.
       if (r.below(4) === 0) await Promise.all(devices.map((x) => x.sync()));
     }
@@ -127,9 +128,11 @@ async function run(seed) {
     const all = Object.values(trees[0]).join("\n");
     const lost = [...alive].filter(([m]) => !all.includes(m));
     assert.deepEqual(lost, []);
+    // The app asks for more than its folder.
+    const alone = devices.filter((d) => !(d instanceof MacApp));
     const before = w.requests;
-    for (const d of devices) assert.equal((await d.sync()).code, 0);
-    assert.equal(w.requests - before, devices.length, "a settled folder asks once and sends nothing");
+    for (const d of alone) assert.equal((await d.sync()).code, 0);
+    assert.equal(w.requests - before, alone.length, "a settled folder asks once and sends nothing");
     const beside = Object.keys(trees[0]).filter((p) => p.includes(", edited on")).length;
     console.log(`seed ${seed}: ${Object.keys(trees[0]).length} items, ${alive.size} lines, ${beside} kept beside, ${w.requests} requests`);
     fs.rmSync(tmp, { recursive: true });

@@ -154,3 +154,24 @@ export class Device {
     return path.join(this.folder, p);
   }
 }
+
+/** The Mac app itself, launched once for each sync. */
+export class MacApp extends Device {
+  constructor(w, tmp, name) {
+    super(w, tmp, name, "Mac");
+    fs.rmSync(this.folder, { recursive: true });
+    this.folder = path.join(this.home, "Field notes");
+    fs.mkdirSync(this.folder);
+    this.data = path.join(this.home, "Data");
+    fs.mkdirSync(this.data);
+  }
+
+  sync({ dies = 0, mode = "on" } = {}) {
+    return new Promise((done) => {
+      const env = { ...process.env, INKLING_SNAPSHOTS: "YES", INKLING_FAKE_AI: "1", INKLING_NOTE_PROOF: "1", INKLING_NOTE_SYNC: mode, INKLING_DATA_DIR: this.data, INKLING_PROOF_SERVER: this.w.url };
+      const p = spawn(path.join(out, "Inkling.app/Contents/MacOS/Inkling"), [], { stdio: "inherit", env });
+      const late = setTimeout(() => p.kill("SIGKILL"), dies ? dies * 15 : 90000);
+      p.on("close", (code, signal) => (clearTimeout(late), done({ code, signal, said: "" })));
+    });
+  }
+}

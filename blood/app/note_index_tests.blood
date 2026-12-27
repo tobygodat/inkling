@@ -177,3 +177,90 @@ test "note index drains pending batches without dropping children at the search 
         assert note_rows(db,"","inode 124").get(0)?.file.path == "124.md"
     }
 }
+
+test "an index from before folders synced keeps its ids, history, agent rules and unfinished saves" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-index")?
+        defer { let _ = try temp.close() }
+        let db = temp.join("index.sqlite")?
+        let conn = 0u64
+        provide { std.mem.Arena } {
+            assert native.Apple.sql_open(std.ffi.CStr.from_str(db)?,mut conn,6,0) == 0
+        }
+        note_exec(conn,NOTE_INDEX_2)?
+        assert native.Apple.sql_close(conn) == 0
+        assert note_at(db,"Essays/A.md") is .Some(row) && row.id == "note-a"
+        assert note_versions(db,"note-a").len() == 2
+        assert note_rows(db,"","").len() == 1
+        assert agent_scalar(db,"SELECT reading||editing FROM agent_rules WHERE id='folder-e'") == .Some("12")
+        assert agent_scalar(db,"SELECT link||policy FROM agent_state") == .Some("lp")
+        assert agent_scalar(db,"SELECT body FROM intents WHERE id='note-a'") == .Some("Unfinished")
+        assert agent_scalar(db,"SELECT preview FROM notes WHERE id='note-a'") == .Some("Seen")
+        assert note_lookup(db,"note-gone").is_none()
+        // The text is read once more, for its hash.
+        assert note_pending(db,10).len() == 1
+    }
+}
+
+/// The index as the app wrote it before folders synced, version 2, with a note in a folder.
+priv const NOTE_INDEX_2: str = r#"CREATE TABLE IF NOT EXISTS notes(
+    pk INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, path TEXT NOT NULL,
+    parent TEXT NOT NULL, name TEXT NOT NULL, identity TEXT NOT NULL,
+    stamp TEXT NOT NULL, folder INTEGER NOT NULL, pending INTEGER NOT NULL,
+    gone INTEGER NOT NULL DEFAULT 0, visit INTEGER NOT NULL DEFAULT 0, preview TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS note_path ON notes(path) WHERE gone=0;
+CREATE UNIQUE INDEX IF NOT EXISTS note_identity ON notes(identity) WHERE identity<>'';
+CREATE INDEX IF NOT EXISTS note_parent ON notes(parent,folder DESC,name) WHERE gone=0;
+CREATE INDEX IF NOT EXISTS note_pending ON notes(pk) WHERE gone=0 AND pending=1;
+CREATE INDEX IF NOT EXISTS note_visit ON notes(visit DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS note_fts USING fts5(body);
+CREATE TRIGGER IF NOT EXISTS invalidate_body AFTER UPDATE OF pending ON notes
+    WHEN NEW.pending=1 AND OLD.pending=0 BEGIN
+    DELETE FROM note_fts WHERE rowid=OLD.pk;
+END;
+CREATE TABLE IF NOT EXISTS history(
+    seq INTEGER PRIMARY KEY, id TEXT NOT NULL, date TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    body TEXT NOT NULL, bytes INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS history_note ON history(id,seq DESC);
+CREATE TRIGGER IF NOT EXISTS prune_history AFTER INSERT ON history BEGIN
+    DELETE FROM history WHERE seq IN (
+        SELECT seq FROM (
+            SELECT seq,date,row_number() OVER newest AS n,sum(bytes) OVER newest AS total
+            FROM history WHERE id=NEW.id WINDOW newest AS (ORDER BY seq DESC)
+        ) WHERE n>1 AND (n>50 OR total>16777216 OR date<datetime('now','-90 days'))
+    );
+END;
+CREATE TABLE IF NOT EXISTS intents(
+    id TEXT PRIMARY KEY NOT NULL, path TEXT NOT NULL, stage TEXT NOT NULL, base TEXT NOT NULL, body TEXT NOT NULL
+);
+ALTER TABLE history ADD COLUMN actor TEXT NOT NULL DEFAULT '';
+CREATE TABLE agent_state(link TEXT NOT NULL,policy TEXT NOT NULL);
+INSERT INTO agent_state VALUES(lower(hex(randomblob(16))),lower(hex(randomblob(16))));
+CREATE TABLE agent_rules(
+    id TEXT PRIMARY KEY,identity TEXT NOT NULL,reading INTEGER,editing INTEGER
+);
+CREATE TABLE suggestions(id TEXT PRIMARY KEY,request TEXT NOT NULL);
+CREATE TABLE agent_write(path TEXT PRIMARY KEY,id TEXT NOT NULL,body TEXT NOT NULL,seq INTEGER NOT NULL,actor TEXT NOT NULL);
+CREATE VIEW agent_folders AS
+WITH RECURSIVE tree(path,id,identity,reading,editing,depth) AS (
+    SELECT '','','',coalesce(r.reading,0),coalesce(r.editing,0),0
+    FROM agent_state LEFT JOIN agent_rules r ON r.id=''
+    UNION ALL
+    SELECT n.path,n.id,n.identity,
+        CASE WHEN r.identity<>n.identity THEN 0 ELSE coalesce(r.reading,t.reading) END,
+        CASE WHEN r.identity<>n.identity THEN 0 ELSE coalesce(r.editing,t.editing) END,t.depth+1
+    FROM tree t JOIN notes n ON n.parent=t.path AND n.gone=0 AND n.folder=1
+    LEFT JOIN agent_rules r ON r.id=n.id WHERE t.depth<48
+) SELECT * FROM tree;
+PRAGMA user_version=2;
+DELETE FROM agent_state;
+INSERT INTO agent_state VALUES('l','p');
+INSERT INTO notes VALUES(1,'folder-e','Essays','','Essays','e','1',1,0,0,0,'');
+INSERT INTO notes VALUES(2,'note-a','Essays/A.md','Essays','A.md','a','1',0,0,0,5,'Seen');
+INSERT INTO notes VALUES(3,'note-gone','B.md','','B.md','b','1',0,0,1,0,'');
+INSERT INTO note_fts(rowid,body) VALUES(2,'Seen');
+INSERT INTO history(id,body,bytes) VALUES('note-a','Before',6),('note-a','Seen',4);
+INSERT INTO agent_rules VALUES('folder-e','e',1,2);
+INSERT INTO intents VALUES('note-a','Essays/A.md','mine','','Unfinished');"#
