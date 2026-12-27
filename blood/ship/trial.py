@@ -553,16 +553,18 @@ class Trial:
         old, new = ({e["id"]: e for e in bring.index(d)["books"]} for d in (before / "Inkling", self.library))
         shelf = self.library / "library"
         read = lambda p: json.loads(p.read_text()) if p.exists() else {}
-        gone = marks = 0
+        gone = marks = taken = 0
         for path in (before / "Inkling/library/highlights").glob("*.json"):
-            kept = read(shelf / "highlights" / path.name).get("highlights", [])
-            for h in read(path)["highlights"]:
+            old_marks, new_marks = read(path), read(shelf / "highlights" / path.name)
+            kept = new_marks.get("highlights", [])
+            taken += len({r["id"] for r in new_marks.get("removed", [])} - {r["id"] for r in old_marks.get("removed", [])})
+            for h in old_marks["highlights"]:
                 marks += 1
                 gone += h not in kept
         drafts = [k for k in was if k.startswith("documents/") and k.endswith(".md") and "/." not in k]
         places = [read(p) for p in (shelf / "places").glob("*.json")]
         print(f"Books and articles: {len(old)} before, {len(old.keys() - new.keys())} missing, {len(new.keys() - old.keys())} new")
-        print(f"Highlights: {marks} before, {gone} missing")
+        print(f"Highlights: {marks} before, {gone} missing, {taken} removed in an app since")
         print(f"Drafts: {len(drafts)} before, {sum(k not in now for k in drafts)} missing, {sum(k in now and was[k] != now[k] for k in drafts)} edited")
         print(f"Articles read again: {len(list((shelf / 'before').glob('*.json')))} changed, {sum(bool(p.get('kept')) for p in places)} left as they were")
         for name in STORES[1:]:
