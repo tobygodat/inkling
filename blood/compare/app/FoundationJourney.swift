@@ -74,6 +74,91 @@ final class FoundationJourney: XCTestCase {
         return app
     }
 
+    /// Folders and notes on the Writing list: made, named, nested, moved, searched, deleted and put back.
+    @MainActor func testWritingFolders() {
+        let app = demo()
+        defer { app.terminate() }
+        app.buttons["tab-writing"].tap()
+        sleep(1)
+        capture("folders-top")
+        func menu(_ name: String) {
+            app.buttons["folder-menu"].tap()
+            let item = app.buttons[name]
+            XCTAssertTrue(item.waitForExistence(timeout: 4), name)
+            item.tap()
+        }
+        func answer(_ name: String, _ action: String) {
+            let field = app.alerts.textFields.firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 4))
+            field.typeText(name)
+            app.alerts.buttons[action].tap()
+        }
+        menu("New Folder…")
+        answer("Essays", "Create")
+        let essays = app.buttons["doc-Essays"]
+        XCTAssertTrue(essays.waitForExistence(timeout: 5))
+        essays.tap()
+        XCTAssertTrue(app.buttons["folder-back"].waitForExistence(timeout: 4))
+        capture("folders-empty")
+        menu("New Folder…")
+        answer("Travel", "Create")
+        XCTAssertTrue(app.buttons["doc-Travel"].waitForExistence(timeout: 5))
+        app.buttons["new-document"].tap()
+        let editor = app.textViews["editor"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        editor.tap()
+        editor.typeText("Winter light\nThe harbour freezes in January.")
+        sleep(1)
+        capture("folders-note")
+        app.buttons["BackButton"].tap()
+        let note = app.buttons["doc-Winter light"]
+        XCTAssertTrue(note.waitForExistence(timeout: 5))
+        sleep(1)
+        capture("folders-inside")
+        note.press(forDuration: 1)
+        XCTAssertTrue(app.buttons["Move to"].waitForExistence(timeout: 4))
+        capture("folders-held")
+        app.buttons["Move to"].tap()
+        app.buttons["Essays / Travel"].tap()
+        XCTAssertTrue(note.waitForNonExistence(timeout: 5))
+        app.buttons["doc-Travel"].tap()
+        XCTAssertTrue(note.waitForExistence(timeout: 5))
+        capture("folders-nested")
+        app.buttons["folder-back"].tap()
+        app.buttons["folder-back"].tap()
+        XCTAssertTrue(essays.waitForExistence(timeout: 5))
+        app.buttons["list-search"].tap()
+        app.typeText("harbour")
+        XCTAssertTrue(note.waitForExistence(timeout: 5))
+        capture("folders-search")
+        app.buttons["close-search"].firstMatch.tap()
+        XCTAssertTrue(essays.waitForExistence(timeout: 5))
+        essays.press(forDuration: 1)
+        XCTAssertTrue(app.buttons["Agents"].waitForExistence(timeout: 4))
+        app.buttons["Agents"].tap()
+        sleep(1)
+        capture("folders-agents")
+        app.buttons["Ask me first"].tap()
+        sleep(1)
+        essays.press(forDuration: 1)
+        app.buttons["Delete"].tap()
+        XCTAssertTrue(essays.waitForNonExistence(timeout: 5))
+        menu("Recently Deleted")
+        XCTAssertTrue(essays.waitForExistence(timeout: 5))
+        capture("folders-deleted")
+        essays.tap()
+        app.alerts.buttons["Put Back"].tap()
+        app.buttons["folder-back"].tap()
+        XCTAssertTrue(essays.waitForExistence(timeout: 5))
+        essays.tap()
+        app.buttons["doc-Travel"].tap()
+        XCTAssertTrue(note.waitForExistence(timeout: 5))
+        note.tap()
+        sleep(1)
+        XCTAssertTrue((editor.value as? String ?? "").contains("harbour freezes"))
+    }
+
     @MainActor func testTabBar() {
         for tone in ["light", "dark"] {
             let app = demo(tone)

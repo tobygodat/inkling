@@ -1,0 +1,92 @@
+/// The writing folder's part of an account sync, after the library's.
+///
+/// Until the server keeps folders, the drafts go on syncing as documents and the folder stays on this
+/// device. The first time it answers for notes, the drafts move into the folder, and from then on the file
+/// "synced" in Folders keeps the old way off.
+namespace app
+
+priv fn note_mark(dir: str) -> str { "$dir/Folders/synced" }
+
+pub fn note_account_job(db: native.Obj,job: native.Obj) needs { native.Apple } {
+    if !note_syncs(db) { return }
+    for key in ["notes.db","notes.path","notes.identity","notes.trash"] {
+        if node(db,key) != native.nil() { native.put(job,key,node(db,key)) }
+    }
+    if native.yes_to(native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager"),c"fileExistsAtPath:",native.string(note_mark(directory(db)))) { native.put(job,"notes.settled",native.number(1.0)) }
+    if note_browsing(db) && note_selected(db) && value(db,"target") == 1.0 {
+        native.put(job,"notes.open",node(node(db,"writer.item"),"note"))
+        save(job,"notes.dirty",if value(db,"writer.dirty") != 0.0 || composing(node(db,"writer.editor")) || value(db,"review.active") != 0.0 { 1.0 } else { 0.0 })
+    }
+}
+
+pub fn note_account(job: native.Obj,mut client: sync.SyncClient) needs { native.Apple,sync.Transport,host.Secrets,std.sys.Clock } {
+    if node(job,"notes.db") == native.nil() { return }
+    let work = NoteSyncing {
+        index: note_database(job),folder: note_local(job),api: client.api() ?? return,
+        device: if native.phone() { "iPhone" } else { "Mac" },trash: native.text(node(job,"notes.trash")),
+        open: native.text(node(job,"notes.open")),dirty: value(job,"notes.dirty") == 1.0
+    }
+    // Before the drafts are in the folder, only ask what is there: they are the same notes.
+    try {
+        if if node(job,"notes.settled") == native.nil() { notes_pull(work)? } else { note_sync(work)? } { save(job,"notes.there",1.0) }
+    } catch {
+        sync.Error.Offline => native.put(job,"account.error",native.string(problem(sync.map_sync_error(sync.Error.Offline)))),
+        sync.Error.Refused { status,message } => native.put(job,"account.error",native.string(problem(sync.map_sync_error(sync.Error.Refused { status,message: message.clone() })))),
+        _ => native.put(job,"account.error",native.string("Your writing couldn’t sync just now. It’s safe on this device.")),
+    }
+}
+
+/// How many drafts say something else than the server's copy, as `notes_pull` left it. Moving waits for the
+/// old way to settle them, so that they aren't taken for two versions.
+priv fn note_unsettled(dir: str,index: str) -> u64 needs { native.Apple,std.sys.Fs } {
+    let docs = core.documents.Documents.new(dir)
+    let conn = note_open(index) ?? return 1
+    defer { let _ = native.Apple.sql_close(conn) }
+    let left = 0u64
+    for doc in docs.list() {
+        let hash = note_hash(docs.read(doc.id) ?? { left += 1; continue })
+        let get = agent_query(conn,"SELECT 1 FROM remote WHERE id=? AND hash=? AND trash=''",[doc.id.clone(),hash]) ?? return 1
+        defer { let _ = native.Apple.sql_finalize(get) }
+        if !(note_step(get) ?? false) { left += 1 }
+    }
+    left
+}
+
+pub fn note_landed(root: native.Obj,job: native.Obj) needs { native.Apple,Library,std.sys.Fs,Events } {
+    let db = store(root)
+    if node(job,"notes.db") == native.nil() || node(job,"notes.db") != node(db,"notes.db") { return }
+    if value(job,"notes.there") == 1.0 && node(job,"notes.settled") == native.nil() { save(db,"notes.adopting",1.0) }
+    if note_selected(db) { note_refresh(root) }
+    if native.phone() { note_phone_changed(root) } else { note_tree_reload(root) }
+}
+
+/// Moves the drafts once a sync has settled them, on the main thread with nothing syncing. The draft on the
+/// page stays there as the note it now is.
+pub fn note_move_in(root: native.Obj) needs { native.Apple,Library,std.sys.Fs } {
+    let db = store(root)
+    if value(db,"notes.adopting") == 0.0 || value(db,"account.busy") != 0.0 { return }
+    if value(db,"review.active") != 0.0 || node(db,"ask.token") != native.nil() || composing(node(db,"writer.editor")) { return }
+    if !writer_leave(db) { return }
+    let dir = directory(db)
+    let index = note_database(db)
+    let tries = value(db,"notes.tries")
+    save(db,"notes.adopting",0.0)
+    if tries < 3.0 && note_unsettled(dir,index) != 0 {
+        save(db,"notes.tries",tries+1.0)
+        sync_soon(db)
+        return
+    }
+    let open = if node(node(db,"writer.item"),"note") == native.nil() { native.text(node(db,"writer.id")) } else { "" }
+    lock_index()
+    let left = note_adopt_all(dir,index,note_local(db))
+    let marked = left == 0 && (try std.sys.write_text(note_mark(dir),"1")).is_ok()
+    unlock_index()
+    if !open.is_empty() && note_lookup(index,open) is .Some(row) {
+        if native.phone() || value(db,"page") == 1.0 { note_hold(db,open,row.file.path); save(db,"writer.reload",1.0) }
+        if !native.phone() { save(db,"notes.show",1.0) }
+    }
+    if native.phone() { save(db,"notes.stale",1.0) }
+    reload(db)
+    if marked { sync_soon(db) } else { issue(db,"Some drafts couldn’t move into your writing folder. They’re still here and still sync.") }
+    refresh(root,false)
+}
