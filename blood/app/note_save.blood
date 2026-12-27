@@ -42,15 +42,31 @@ pub fn note_sweep(index: str,folder: NoteRoot) -> bool needs { native.Apple } {
         }
         if !intent.id.contains(":") { let _ = note_reopen(index,folder,intent); continue }
         if intent.id.starts_with("kept:") { let _ = note_deliver(index,folder,intent); continue }
-        let parts = std.text.split_views(intent.id,":")
-        if parts.len() != 3 { continue }
-        let id = parts[1].to_owned()
-        let .Some(bytes) = note_displaced(intent.stage) else { continue }
-        if bytes != intent.base &&
-            (!note_preserve(index,id,bytes) || note_write(index,folder,id,intent.path,intent.base,bytes,false) != .Saved) { continue }
-        if note_discard_stage(intent.stage,bytes) { let _ = note_finish(index,intent.id) }
+        note_let_go(index,folder,intent)
     }
     !note_intents(index).is_empty()
+}
+
+/// Deletes a file that was replaced, once anything written to it since is safe.
+priv fn note_let_go(index: str,folder: NoteRoot,intent: NoteIntent) needs { native.Apple } {
+    let parts = std.text.split_views(intent.id,":")
+    if parts.len() != 3 { return }
+    let id = parts[1].to_owned()
+    let .Some(bytes) = note_displaced(intent.stage) else { return }
+    if bytes != intent.base &&
+        (!note_preserve(index,id,bytes) || note_write(index,folder,id,intent.path,intent.base,bytes,false) != .Saved) { return }
+    if note_discard_stage(intent.stage,bytes) { let _ = note_finish(index,intent.id) }
+}
+
+/// Uninterrupted typing saves twice a second and never reaches a sweep, so each save lets go of the files
+/// replaced before the last few. Those last few keep an editor that is still writing to one covered.
+priv const NOTE_RETIRED: u64 = 6
+
+priv fn note_trim(index: str,folder: NoteRoot,id: str) needs { native.Apple } {
+    let old: Vec<NoteIntent> = []
+    for intent in note_intents(index) { if intent.id.starts_with("retired:$id:") { old.push(intent.clone()) } }
+    if old.len() <= NOTE_RETIRED { return }
+    for i in 0..old.len()-NOTE_RETIRED { note_let_go(index,folder,old[i]) }
 }
 
 /// Takes up a save that was stopped while it replaced the file.
@@ -83,7 +99,9 @@ pub fn note_put(index: str,folder: NoteRoot,id: str,path: str,base: str,body: st
     }
     if note_intent(index,id) is .Some(stopped) && !note_reopen(index,folder,stopped) { return .Failed }
     if note_intent(index,kept) is .Some(waiting) && !note_deliver(index,folder,waiting) { return .Failed }
-    note_write(index,folder,id,path,base,body,true)
+    let saved = note_write(index,folder,id,path,base,body,true)
+    if saved == .Saved { note_trim(index,folder,id) }
+    saved
 }
 
 priv fn note_known_path(row: Option<NoteRow>,path: str) -> str {
