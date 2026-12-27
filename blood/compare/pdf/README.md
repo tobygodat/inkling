@@ -1,6 +1,6 @@
 # PDF reference comparison
 
-From blood/ on macOS with Blood 0.0.19, rustup, cupsfilter and uv installed, start with a fresh compare/pdf/tmp directory.
+From blood/ on macOS with Blood, rustup, cupsfilter and uv installed, start with a fresh compare/pdf/tmp directory.
 
 ```sh
 export PATH="$HOME/.blood/bin:/opt/homebrew/opt/rustup/bin:$PATH"

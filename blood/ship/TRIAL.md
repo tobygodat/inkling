@@ -1,7 +1,7 @@
 # Try Blood in place of Inkling on Mac
 
 Use a trusted `blood-main` checkout on Apple silicon with macOS 26+, Xcode, Python 3,
-Blood 0.0.19, and the Developer ID used by `apple/install.sh`. Run from the repo root
+Blood, and the Developer ID used by `apple/install.sh`. Run from the repo root
 as the account that owns the library. Don't use `sudo`. Leave the phone alone.
 
 ## Check first

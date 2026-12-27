@@ -19,7 +19,7 @@ if [ -f "$feeds/xml.blood" ]; then
   cp server/*.blood "$tmp/server/"
   cp server/feed-adapter.in "$tmp/server/adapter.blood"
   if [ -f "$feeds/mime.blood" ]; then cat server/mail-adapter.in >> "$tmp/server/adapter.blood"; fi
-  echo 'Workspace { members: ["host","server","feeds","html"] }' > "$tmp/workspace.blood"
+  sed 's/members: \[.*\]/members: ["host","server","feeds","html"]/' workspace.blood > "$tmp/workspace.blood"
   cat > "$tmp/server/package.blood" <<'EOF'
 Package {
     name: "server"
@@ -32,5 +32,7 @@ Package {
 }
 EOF
   cd "$tmp"
+  # Each build has a new folder, whose store Blood would otherwise keep in ~/.cache for good.
+  export BLOOD_DB="$tmp/.blood"
 fi
 blood build server --target wasm32-unknown-unknown --emit cdylib -o "$out"

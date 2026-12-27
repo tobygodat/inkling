@@ -8,7 +8,7 @@ the Rust, Swift and TypeScript, which stay as the reference and the shipping app
 The same app, not a new design: same behaviour, same files on disk, same server API, same look.
 Inkling's own code is Blood. Three small exceptions, each as small as it can be:
 
-- C or a linker flag where Blood 0.0.19 can't express it (`image_info.c`, the iPhone's `main`).
+- C or a linker flag where Blood 0.0.19 can't express it (`blocks.c`, the iPhone's `main`).
 - The Worker's JavaScript shim, which holds the Cloudflare bindings and the existing audited
   `@cloudflare/workers-oauth-provider`. Token issuing and checking are not rewritten.
 - Apple's frameworks, called through the Objective-C runtime. UI is AppKit and UIKit: no `pkg/ui`.
@@ -73,7 +73,7 @@ Security. Never use Blood's `pkg/tls`, `pkg/http` client or `std.crypto` for the
 - Only a local package that declares `ffi` may use `std.Unsafe`, so `pkg/objc`'s class builder is
   refused as a dependency. `native` binds the Objective-C runtime; use its helpers, see `native/README.md`.
 - `@objc` calls crash as unrecognized selectors unless the image has `__objc_imageinfo`, which this
-  release leaves out. `native/image_info.c` supplies it and must be referenced to be linked.
+  release leaves out. `native/blocks.c` supplies it and must be referenced to be linked.
 - Every C symbol, selector and class goes in `ffi.symbols`, your own `@export` and `@c_fn` names too.
 - `@export("main")` is reserved. The iPhone's `main` is one line of C that calls `ink_main`.
 - iPhone: `blood build PKG --emit staticlib --target ios-arm64` (or `ios-sim-arm64`), then link with
