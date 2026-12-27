@@ -63,6 +63,34 @@ nonisolated final class WriterFiles: XCTestCase {
         app.terminate()
     }
 
+    @MainActor func testAutosaveWhileTyping() throws {
+        let parent = try XCTUnwrap(ProcessInfo.processInfo.environment["INKLING_SNAP_DATA"])
+        let base = URL(fileURLWithPath: parent).appendingPathComponent("continuous-typing")
+        let folder = base.appendingPathComponent("documents")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let path = folder.appendingPathComponent("draft.md")
+        let original = "# Desk\n\nFirst watch "
+        try Data(original.utf8).write(to: path)
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_DATA_DIR": base.path, "INKLING_SNAPSHOTS":"YES", "INKLING_FAKE_AI":"1"]
+        app.launch()
+        defer { app.terminate() }
+        let tab = app.otherElements["tab-bar"].buttons["Writing"]
+        XCTAssertTrue(tab.waitForExistence(timeout: 10))
+        tab.tap()
+        app.buttons["doc-Desk"].tap()
+        let editor = app.textViews["editor"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 6))
+        editor.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.45)).tap()
+        let text = String(repeating: "northbound ", count: 16)
+        editor.typeText(text)
+        let saved = try String(contentsOf: path, encoding: .utf8)
+        XCTAssertTrue(saved.hasPrefix(original + "northbound "), "Continuous typing must reach disk before Done or an idle pause")
+        XCTAssertTrue((original + text).hasPrefix(saved))
+        app.buttons["done-typing"].tap()
+        XCTAssertEqual(try String(contentsOf: path, encoding: .utf8), original + text)
+    }
+
     @MainActor func testClearDraftSearch() throws {
         let parent = try XCTUnwrap(ProcessInfo.processInfo.environment["INKLING_SNAP_DATA"])
         let base = URL(fileURLWithPath: parent).appendingPathComponent("clear-search")
