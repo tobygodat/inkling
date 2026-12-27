@@ -105,7 +105,7 @@ function bundleWorkers() {
       fs.readFileSync(path.join(repoRoot, "blood/server/feed-adapter.in"), "utf8") +
       fs.readFileSync(path.join(repoRoot, "blood/server/mail-adapter.in"), "utf8");
     fs.writeFileSync(path.join(wasmBuild, "server/adapter.blood"), adapter);
-    fs.writeFileSync(path.join(wasmBuild, "workspace.blood"), 'Workspace { members: ["host","server","feeds","html"] }\n');
+    fs.writeFileSync(path.join(wasmBuild, "workspace.blood"), fs.readFileSync(path.join(repoRoot, "blood/workspace.blood"), "utf8").replace(/members: \[.*\]/u, 'members: ["host","server","feeds","html"]'));
     fs.writeFileSync(
       path.join(wasmBuild, "server/package.blood"),
       `Package {\n    name: "server"\n    version: "0.1.0"\n    deps: [Dep { name: "feeds" }]\n    ffi: Ffi {\n        symbols: ["ink_step", "ink_mail", "ink_feed", "ink_decode_charset"]\n        common: Link { ld_flags: ["--allow-undefined"] }\n    }\n}\n`,

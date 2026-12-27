@@ -239,19 +239,24 @@ priv fn state_of(coord: Coordinator, book_id: str, fp: Option<str>) -> Option<Re
     }
 }
 
-priv fn wait_state(coord: Coordinator, book_id: str, want: RenderState, timeout_ms: u64) -> bool needs { std.sys.Clock, host.Hash } {
+/// Whether `done` holds before the time is up.
+@inline priv fn wait_until(timeout_ms: u64, done: () -> bool) -> bool needs { std.sys.Clock } {
     let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
-    while std.sys.Clock.now() < deadline {
-        if coord.status(book_id, .None) is .Some(st) {
-            if st.state == want { return true }
-        }
+    while !done() {
+        if std.sys.Clock.now() >= deadline { return false }
         std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
     }
-    if coord.status(book_id, .None) is .Some(st) {
-        st.state == want
-    } else {
-        false
-    }
+    true
+}
+
+/// Books render in the order they were asked for, so the next one needs a later time.
+priv fn wait_tick() needs { std.sys.Clock } {
+    let start = now_apple_secs()
+    while now_apple_secs() <= start {}
+}
+
+priv fn wait_state(coord: Coordinator, book_id: str, want: RenderState, timeout_ms: u64) -> bool needs { std.sys.Clock, host.Hash } {
+    wait_until(timeout_ms) { state_of(coord, book_id, .None) == .Some(want) }
 }
 
 priv fn register_book(reg: std.sync.Shared<std.sync.Mutex<BookRegistry>>, spec: FakeBookSpec) -> BookInfo {
@@ -779,8 +784,7 @@ test "conditions, storage reserve, queued cap across books, and background time"
                 c.set_conditions(Conditions { external_power: false })
                 desk.release()
                 assert wait_state(c, "book", .Waiting(.Power), 5000)
-                std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
-                assert desk.made().len() == 2
+                assert !wait_until(30) { desk.made().len() != 2 }
 
                 c.shutdown()
                 std.tasks.Task.join_ok(move wt)
@@ -826,7 +830,7 @@ test "conditions, storage reserve, queued cap across books, and background time"
             scope {
                 let wt = fork { provide { host.PureHash } { c3_w.run_worker() } }
                 c3.start(one)
-                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+                wait_tick()
                 c3.start(two)
                 assert c3.book_ids() == ["one", "two"]
                 assert wait_state(c3, "two", .Waiting(.Limit), 5000)
@@ -943,8 +947,7 @@ test "stale fingerprints, cancelled late results, one retry, and isolated failur
                 desk.wait_arrived()
                 c2.cancel("book")
                 desk.release()
-                std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
-                assert c2.status("book", .None).is_none()
+                assert !wait_until(30) { c2.status("book", .None).is_some() }
                 let books_entries = std.sys.Fs.list(std.path.join(dir_b, "books")) ?? []
                 assert books_entries.is_empty()
 
@@ -987,11 +990,11 @@ test "stale fingerprints, cancelled late results, one retry, and isolated failur
             scope {
                 let wt = fork { provide { host.PureHash } { c3_w.run_worker() } }
                 c3.start(bad)
-                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+                wait_tick()
                 c3.start(missing)
-                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+                wait_tick()
                 c3.start(stall)
-                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+                wait_tick()
                 c3.start(good)
 
                 c3.set_conditions(Conditions { external_power: true })

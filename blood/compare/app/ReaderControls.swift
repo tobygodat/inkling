@@ -49,6 +49,30 @@ final class ReaderControls: XCTestCase {
         }
     }
 
+    @MainActor func testASmallPullKeepsTheBarsHidden() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": "light",
+            "INKLING_SNAPSHOTS": "YES", "INKLING_DEMO": "bundled",
+            "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
+        app.launch()
+        defer { app.terminate() }
+        let article = app.buttons["item-Walking"].firstMatch
+        XCTAssertTrue(article.waitForExistence(timeout: 12))
+        article.tap()
+        let reader = app.textViews["reader"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        sleep(1)
+        let inbox = app.buttons["tab-inbox"]
+        let spot = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.42))
+        spot.tap()
+        XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: false, timeout: 4))
+        for rest in [0.25, 0] {
+            spot.press(forDuration: 0.05, thenDragTo: spot.withOffset(CGVector(dx: 0, dy: 32)), withVelocity: .slow, thenHoldForDuration: rest)
+            sleep(1)
+            XCTAssertFalse(inbox.isHittable, "a small pull at the top respects a deliberate hide")
+        }
+    }
+
     @MainActor func testReaderControls() throws {
         let app = XCUIApplication()
         app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": "light",

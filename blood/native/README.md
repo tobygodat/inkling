@@ -1,6 +1,6 @@
 # Apple platform layer
 
-From `blood/`, set `export PATH="$HOME/.blood/bin:$PATH"`. Use Blood 0.0.19.
+From `blood/`, set `export PATH="$HOME/.blood/bin:$PATH"`.
 Add `Dep { name: "native", allow_ffi: true }` to the app package. A package
 using `host` types also declares `Dep { name: "host" }`. In a package with
 callbacks, list their exported names in its own `ffi.symbols`.
@@ -93,7 +93,7 @@ chooses default accessibility. `sha256` and `random_bytes` need `native.Security
 
 `./build.sh mac`, `./build.sh sim` and `./build.sh device` build into
 `out/<target>/Inkling.app` with no signing credentials. The iPhone linker
-needs `native/image_info.c` and `native/phone/main.c`. The manifest covers the
+needs `native/blocks.c` and `native/phone/main.c`. The manifest covers the
 Mac. Override `INKLING_BUNDLE_ID` for isolated installs.
 
 For headless checks use a temporary data directory, fake AI and a different
