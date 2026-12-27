@@ -66,3 +66,66 @@ test "Share indexes prose before capture; repeat saves, deletion and undo respec
         }
     }
 }
+
+priv fn still(before:str,blank:bool) -> str { std.json.encode(PlateRect { before:before.clone(),after:"next",caption:"",x:0.0,y:0.0,w:300.0,h:200.0,viewport:430.0,blank }) }
+priv fn stills_at(path:str,all:[(u64,str,bool,str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+    for (i,before,blank,drawing) in all {
+        std.sys.write_text("$path/$i.json",still(before,blank))?
+        std.sys.write_text("$path/$i.jpg",drawing)?
+    }
+}
+
+test "an older article is queued once when it is opened, whether or not it was ever captured" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,PlateWriter,ChartPage,books.import.NoImages,importing.Article } {
+        let page=Pages.load(sources.SharedArticle { url:"https://coast.example/tides" },false)?
+        let .Some(saved)=store_page("library",page.link,page.html) else { assert false; return }
+        let id=books.book.BookId.new(saved.id)
+        let path="library/plates/${id.value}"
+        // Its first capture is still to come.
+        assert !plates_due("library",id)
+        std.sys.Fs.remove_tree(path)?
+        // Without its page there is nothing to look at yet, and it may still arrive.
+        let original=books.library.original_path("library",id,.Article)
+        std.sys.Fs.rename(original,"away")?
+        assert !plates_due("library",id) && !std.sys.Fs.exists(path)?
+        std.sys.Fs.rename("away",original)?
+        assert plates_due("library",id) && std.sys.Fs.read_text("$path/pending")?==page.link.url && !std.sys.Fs.exists("$path/again")?
+        plate_forget(path)
+        assert !plates_due("library",id) && !std.sys.Fs.exists("$path/pending")?
+        // Captured before captures were marked.
+        std.sys.Fs.remove("$path/done")?
+        stills_at(path,[(1u64,"tide",false,"old")])?
+        assert plates_due("library",id) && std.sys.Fs.exists("$path/again")? && std.sys.Fs.read_text("$path/1.jpg")?=="old"
+        let plain=sources.SharedArticle { url:"https://coast.example/plain" }
+        let .Some(other)=store_page("library",plain,"<article><h1>The sea</h1><p>Between the headlands lies a long and quiet stretch of beach, and we walked along it until the light had gone from the water and the boats were in.</p></article>") else { assert false; return }
+        assert !plates_due("library",books.book.BookId.new(other.id)) && std.sys.Fs.exists("library/plates/${other.id}/done")? && !std.sys.Fs.exists("library/plates/${other.id}/pending")?
+    }
+}
+
+test "charts drawn again fill what was missing and never cost a good still" {
+    provide { std.sys.MemFs } {
+        // The second was missed before. The third came out empty this time, and moves to its new number.
+        stills_at("a",[(1u64,"one",false,"old 1"),(2u64,"three",false,"old 3")])?
+        stills_at("a/again",[(1u64,"one",false,"new 1"),(2u64,"two",false,"new 2"),(3u64,"three",true,"empty")])?
+        std.sys.write_text("a/pending","x")?
+        assert plate_settle("a")
+        assert std.sys.Fs.read_text("a/1.jpg")?=="new 1" && std.sys.Fs.read_text("a/2.jpg")?=="new 2" && std.sys.Fs.read_text("a/3.jpg")?=="old 3"
+        assert !std.json.decode<PlateRect>(std.sys.Fs.read_text("a/3.json")?)?.blank
+        assert std.sys.Fs.exists("a/done")? && !std.sys.Fs.exists("a/again")? && !std.sys.Fs.exists("a/pending")?
+        // One of three between the same paragraphs is missing, so which two it has can't be told.
+        stills_at("b",[(1u64,"one",false,"old 1"),(2u64,"one",false,"old 2")])?
+        stills_at("b/again",[(1u64,"one",false,"new 1"),(2u64,"one",true,"empty"),(3u64,"one",true,"empty")])?
+        assert !plate_settle("b") && std.sys.Fs.read_text("b/1.jpg")?=="old 1" && std.sys.Fs.read_text("b/2.jpg")?=="old 2" && !std.sys.Fs.exists("b/3.jpg")? && std.sys.Fs.exists("b/done")?
+        // Nothing was drawn at all.
+        stills_at("c",[(1u64,"one",false,"old 1")])?
+        std.sys.Fs.make_dir_all("c/again")?
+        assert !plate_settle("c") && std.sys.Fs.read_text("c/1.jpg")?=="old 1"
+        // Cut short halfway through the move.
+        stills_at("d",[(1u64,"one",false,"new 1"),(2u64,"three",false,"old 3")])?
+        stills_at("d/again",[(2u64,"two",false,"new 2"),(3u64,"three",false,"new 3")])?
+        std.sys.write_text("d/again/ready","1 2 3")?
+        assert plate_settle("d")
+        for i in 1u64..4 { assert std.sys.Fs.read_text("d/$i.jpg")?=="new $i" && std.sys.Fs.exists("d/$i.json")? }
+    }
+}
