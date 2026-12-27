@@ -4,7 +4,65 @@ pub fn may_have_plots(page:str) -> bool {
     page.len()<=4194304 && (page.contains("<canvas") || page.contains("<CANVAS") || page.contains("drawer_container")
         || page.contains("plotly-graph-div") || page.contains("data-grapher-src") || page.contains("datawrapper.dwcdn.net")
         || (page.contains("<iframe") && page.contains("ourworldindata.org/grapher/"))
-        || page.contains("GrapherImage") || (page.contains("<figure") && page.contains("role=\"group\"")))
+        || page.contains("GrapherImage") || page.contains("plotly") || page.contains("Plotly") || page.contains("d3") || page.contains("vegaEmbed") || page.contains("Plot.plot")
+        || (page.contains("<figure") && page.contains("role=\"group\"")))
+}
+
+/// Whether a script address names a charting library, such as `d3.v7.min.js` or `/npm/d3@7`.
+priv fn chart_library(src:str) -> bool {
+    let path=src[..src.find("?") ?? src.len()].clone()
+    for part in path.split("/") {
+        if part=="d3" || part=="d3.js" { return true }
+        for name in ["d3.min.","d3.v","d3@","d3-","plotly.","plotly-","plotly@","mpld3.","vega-embed"] { if part.starts_with(name) { return true } }
+    }
+    false
+}
+
+/// A chart drawn into a plain element leaves two traces: a script that creates it, or a library beside an empty element for it.
+priv fn draws_plots(doc:html.Dom) -> bool {
+    let library=false
+    let target=false
+    for i in 0u64..doc.nodes.len() {
+        let n=doc.nodes[i]
+        if n.tag=="script" {
+            if html.has(n,"src") { library=library || chart_library(html.attr(n,"src")); continue }
+            let text=html.text(doc,i)
+            for call in ["Plotly.newPlot(","Plotly.plot(","Plotly.react(","vegaEmbed(","Plot.plot("] { if text.contains(call) { return true } }
+            if text.contains("d3") {
+                for call in ["append(\"svg","append('svg","create(\"svg","create('svg"] { if text.contains(call) { return true } }
+            }
+            continue
+        }
+        if target || (n.tag!="div" && n.tag!="figure" && n.tag!="svg") || html.attr(n,"id").is_empty() || html.has(n,"hidden") { continue }
+        if !html.text(doc,i).trim().is_empty() { continue }
+        let bare=for child in html.descendants(doc,i) { if !doc.nodes[child].tag.starts_with("#") { break false } } else { true }
+        if !bare { continue }
+        let parent=n.parent
+        target=true
+        while parent!=0 {
+            let tag=doc.nodes[parent].tag
+            if tag=="nav" || tag=="header" || tag=="footer" || tag=="aside" || tag=="template" || html.has(doc.nodes[parent],"hidden") { target=false; break }
+            parent=doc.nodes[parent].parent
+        }
+    }
+    library && target
+}
+
+/// Marks the drawings a page already holds, so the ones its scripts add can be told apart.
+pub fn mark_drawings(page:str) -> str {
+    let out=std.text.Builder.new()
+    let at=0u64
+    loop {
+        let start=page.find_from("<svg",at) ?? break
+        out.push_str(page[at..start])
+        out.push_str("<svg")
+        at=start+4
+        let end=page.find_from(">",at) ?? break
+        let rest=page.find_from("<",end) ?? break
+        if !page[rest..].starts_with("</svg") { out.push_str(" data-ink-own") }
+    }
+    out.push_str(page[at..])
+    out.finish()
 }
 
 pub fn needs_plots(page:str) -> bool {
@@ -36,7 +94,7 @@ pub fn needs_plots(page:str) -> bool {
         } else { false }
         if !poster { return true }
     }
-    false
+    draws_plots(doc)
 }
 
 pub fn missing_posters(page:str,url:str) -> Vec<(str,str)> needs { std.sys.Random } {
@@ -79,4 +137,20 @@ test "ordinary images and publisher stills need no scripted load" {
     assert needs_plots("<div class='drawer_container ratio_60'></div>")
     assert needs_plots("<p>Paragraph</p><canvas></canvas>")
     assert needs_plots("<iframe src='https://ourworldindata.org/grapher/map'></iframe>")
+}
+
+test "a chart library needs a drawing or an empty element before a page is loaded" {
+    let library="<script src='https://cdn.jsdelivr.net/npm/d3@7'></script>"
+    assert needs_plots("<p>Prose</p><div id='chart'></div>$library<script src='chart.js'></script>")
+    assert needs_plots("<svg id='chart' width='600'> </svg><script src='//d3js.org/d3.v3.min.js?a'></script>")
+    assert needs_plots("<p>Prose</p><script>const svg=d3.select('body').append('svg')</script>")
+    assert needs_plots("<div id='a'></div><script>Plotly.newPlot('a',[])</script>")
+    assert !needs_plots("<p>Prose</p>$library")
+    assert !needs_plots("<nav><div id='menu'></div></nav><div id='notes'>Notes on d3</div>$library")
+    assert !needs_plots("<div id='comments'></div><script src='/js/d3js-notes.js'></script>")
+    assert !needs_plots("<pre>d3.select('body').append('svg')</pre><div id='comments'></div>")
+}
+
+test "only drawings a page already holds are marked" {
+    assert mark_drawings("<svg id=a><path/></svg><svg id=b> </svg><p>")=="<svg data-ink-own id=a><path/></svg><svg id=b> </svg><p>"
 }

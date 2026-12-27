@@ -25,6 +25,30 @@ final class ReaderControls: XCTestCase {
         XCTAssertTrue(note.waitForNonExistence(timeout: 3))
     }
 
+    @MainActor func testShortFlicksMoveTheBars() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": "light",
+            "INKLING_SNAPSHOTS": "YES", "INKLING_DEMO": "bundled",
+            "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
+        app.launch()
+        defer { app.terminate() }
+        let article = app.buttons["item-An Apology for Idlers"]
+        XCTAssertTrue(article.waitForExistence(timeout: 12))
+        article.tap()
+        let reader = app.textViews["reader"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        sleep(1)
+        let inbox = app.buttons["tab-inbox"]
+        let middle = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+        for _ in 0..<2 {
+            XCTAssertTrue(inbox.isHittable)
+            middle.press(forDuration: 0, thenDragTo: middle.withOffset(CGVector(dx: 0, dy: -48)), withVelocity: 1600, thenHoldForDuration: 0)
+            XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: false, timeout: 4), "a flick on through the page folds the bars")
+            middle.press(forDuration: 0, thenDragTo: middle.withOffset(CGVector(dx: 0, dy: 64)), withVelocity: 1600, thenHoldForDuration: 0)
+            XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 4), "a flick back brings them out")
+        }
+    }
+
     @MainActor func testReaderControls() throws {
         let app = XCUIApplication()
         app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": "light",
@@ -65,6 +89,15 @@ final class ReaderControls: XCTestCase {
         reader.swipeUp(velocity: .slow)
         sleep(1)
         XCTAssertTrue(app.buttons["appearance"].isHittable)
+        // Both choices outlive this app's data folder. Put them back for the next journey.
+        tabs.buttons["Appearance"].tap()
+        XCTAssertTrue(link.wait(for: \.isHittable, toEqual: true, timeout: 3))
+        link.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        XCTAssertEqual(link.value as? String, "0")
+        controls.tap()
+        app.buttons["Automatic"].tap()
+        XCTAssertEqual(controls.value as? String, "Automatic")
+        tabs.buttons["Inbox"].tap()
         reader.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.62)).press(forDuration: 1.2)
         let mark = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Highlight")).firstMatch
         XCTAssertTrue(mark.waitForExistence(timeout: 5))

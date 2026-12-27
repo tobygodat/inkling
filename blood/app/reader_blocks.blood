@@ -55,10 +55,15 @@ fn reader_block(job:native.Obj,range:markup.Utf16Range,block:native.Obj,width:f6
     save(job,"reader.blocks",(n+1).to_f64())
 }
 
-fn clear_blocks(m:native.Obj) needs { native.Apple } {
-    for i in 0u64..value(m,"reader.blocks").to_u64() {
-        let _=native.get(node(node(m,"reader.block$i"),"view"),c"removeFromSuperview")
+priv fn remove_block(block:native.Obj) needs { native.Apple } {
+    for key in ["view","copy"] {
+        let _=native.get(node(block,key),c"removeFromSuperview")
+        reader_drop(block,key)
     }
+}
+
+fn clear_blocks(m:native.Obj) needs { native.Apple } {
+    for i in 0u64..value(m,"reader.blocks").to_u64() { remove_block(node(m,"reader.block$i")) }
 }
 
 fn reader_blocks(root:native.Obj,view:native.Obj,m:native.Obj,at:u64) needs { native.Apple } {
@@ -74,13 +79,16 @@ fn reader_blocks(root:native.Obj,view:native.Obj,m:native.Obj,at:u64) needs { na
         let item=node(block,"view")
         let offset=value(block,"at").to_u64()
         if offset>at+2400 || value(block,"end").to_u64()+1000<at {
-            if item!=native.nil() {
-                let _=native.get(item,c"removeFromSuperview")
-                reader_drop(block,"view")
-            }
+            if item!=native.nil() { remove_block(block) }
             continue
         }
         let rect=reader_letter(view,offset) ?? continue
+        if rect.y>1e9 {
+            // The view cannot place its own letters until its page is on screen.
+            let lm=native.get(view,c"textLayoutManager")
+            reader_ensure_layout(lm,offset,offset+1)
+            rect=native.Rect {x:inset.y,y:reader_top(lm,offset,0.0)+inset.x-1.0,w:0.0,h:value(block,"height")}
+        }
         if rect.y+rect.h<visible.y-900.0 || rect.y>visible.y+visible.h+900.0 { continue }
         let shown=rect.y+rect.h>visible.y-60.0 && rect.y<visible.y+visible.h+60.0
         if item==native.nil() {
@@ -88,10 +96,16 @@ fn reader_blocks(root:native.Obj,view:native.Obj,m:native.Obj,at:u64) needs { na
             item=table_view(root,m,block)
             native.put(block,"view",item)
             native.add(view,item)
+            if value(block,"code")==1.0 {
+                let copy=code_button(m,block)
+                native.put(block,"copy",copy)
+                native.add(view,copy)
+            }
         }
         let made=value(block,"made").to_u64()
         fill_table(block,if shown { 384 } else { spare })
         spare-=std.num.min(spare,value(block,"made").to_u64()-made)
         place(item,inset.y,rect.y,value(block,"column"),value(block,"height"))
+        if node(block,"copy")!=native.nil() { place(node(block,"copy"),inset.y+value(block,"column")-44.0,rect.y,44.0,44.0) }
     }
 }

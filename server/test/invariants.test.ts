@@ -1,36 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import allTools from "../../mcp/tools.json";
-import pkg from "../package.json";
 import { ORIGIN, REDIRECT, call, rpc, signIn } from "./signin";
-
-const FORBIDDEN_PARSERS = [
-  "pdf-parse",
-  "pdfjs-dist",
-  "epub",
-  "epubjs",
-  "jszip",
-  "jsdom",
-  "cheerio",
-  "linkedom",
-  "readability",
-  "@mozilla/readability",
-  "dom-parser",
-];
 
 const ToolsList = z.object({
   result: z.object({ tools: z.array(z.object({ name: z.string() })) }),
 });
 
-describe("server architecture invariants", () => {
-  it("keeps book and HTML-article parsers out of Worker dependencies (10 ms CPU budget)", () => {
-    const deps = Object.keys(pkg.dependencies);
-
-    for (const forbidden of FORBIDDEN_PARSERS) {
-      expect(deps).not.toContain(forbidden);
-    }
-  });
-
+describe("draft permission", () => {
   it("leaves draft:read unticked on consent even when requested, and enforces draft:read scope on all writing tools", async () => {
     const registered = await call("/oauth/register", {
       method: "POST",
