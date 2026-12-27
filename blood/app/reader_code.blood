@@ -1,0 +1,142 @@
+namespace app
+
+const CODE_LINES:u64=60
+
+priv fn code_color(role:markup.CodeRole,p:native.Palette) -> u64 {
+    // Red and green are kept for edits, so strings and values take amber and violet.
+    match role {
+        .Comment => p.muted
+        .Keyword => p.link
+        .Text => if native.dark(p) { 0xE3B778 } else { 0x80500A }
+        .Value => if native.dark(p) { 0xCDB1F0 } else { 0x6B3FA0 }
+    }
+}
+
+/// Draws each block of an article's code on lines as long as they were written.
+fn reader_code(job:native.Obj,doc:markup.RenderedDoc,idx:markup.Utf16Index) needs { native.Apple } {
+    if !native.phone() || native.Apple.voiceover()!=0 { return }
+    let p=reader_palette(job,if value(job,"reader.dark")==1.0 { native.DARK } else { native.LIGHT })
+    p.ink=value(job,"reader.ink").to_u64()
+    let left=400u64
+    for s in doc.styles.view_of() {
+        if s.paragraph!=.CodeBlock || left==0 { continue }
+        let lo=s.range.start
+        let hi=s.range.end
+        while hi>lo && doc.text.byte(hi-1)<=32 { hi-=1 }
+        let text=doc.text[lo..hi]
+        if text.len()>65536 || text.trim().is_empty() { continue }
+        left-=1
+        let start=idx.to_utf16(doc.text,lo)
+        let span=markup.Utf16Range {location:start,length:idx.to_utf16(doc.text,hi)-start}
+        if table_at(job,span) is .Some(_) { continue }
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        let block=code_block(text,value(job,"reader.column"),value(job,"reader.size"),reading_detail(job).weight==1,p)
+        reader_block(job,span,block,value(block,"column"),value(block,"height"))
+    }
+}
+
+priv fn code_block(text:str,column:f64,em:f64,bold:bool,p:native.Palette) -> native.Obj needs { native.Apple } {
+    let block=native.make(c"NSMutableDictionary")
+    let paper=native.color(p.segment)
+    save(block,"code",1.0)
+    native.put(block,"ink",native.color(p.ink))
+    native.put(block,"line",paper)
+    native.put(block,"muted",native.color(p.muted))
+    let font=native.Apple.mono(native.Apple.cls(c"UIFont"),native.Apple.sel(c"monospacedSystemFontOfSize:weight:"),em*0.78,if bold || native.Apple.bold_text()!=0 { 0.4 } else { 0.0 })
+    let para=native.make(c"NSMutableParagraphStyle")
+    let line=std.f64.ceil(em*1.2)
+    for sel in [c"setMinimumLineHeight:",c"setMaximumLineHeight:"] { let _=native.Apple.scalar(para,native.Apple.sel(sel),line) }
+    save(block,"step",line)
+    let raise=(line-native.Apple.d(font,native.Apple.sel(c"lineHeight")))/4.0
+    let tokens=markup.code_tokens(text,markup.code_language(text))
+    let cells=native.make(c"NSMutableArray")
+    let measure=native.Apple.sel(c"boundingRectWithSize:options:context:")
+    let from=0u64
+    let next=0u64
+    let at=0u64
+    let y=12.0f64
+    let width=column
+    while at<text.len() {
+        let end=at
+        let lines=0u64
+        while end<text.len() && lines<CODE_LINES {
+            end=text.find_from("\n",end) ?? text.len()
+            lines+=1
+            if lines<CODE_LINES && end<text.len() { end+=1 }
+        }
+        let part=text[at..end].clone()
+        let words=native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSMutableAttributedString"),c"alloc"),c"initWithString:",native.string(part)))
+        let places=markup.Utf16Index.build(part)
+        let all=markup.Utf16Range {location:0,length:places.utf16_length()}
+        reader_attribute(words,"NSFont",font,all)
+        reader_attribute(words,"NSParagraphStyle",para,all)
+        reader_attribute(words,"NSBaselineOffset",native.number(raise),all)
+        reader_attribute(words,"NSColor",node(block,"ink"),all)
+        while next<tokens.len() && tokens[next].start<end {
+            let t=tokens[next]
+            let a=std.num.max(t.start,at)-at
+            let b=std.num.min(t.end,end)-at
+            if a<b { reader_attribute(words,"NSColor",native.color(code_color(t.role,p)),places.range_to_utf16(part,markup.ByteRange {start:a,end:b})) }
+            // A comment or string can run on into the next part.
+            if t.end>end { break }
+            next+=1
+        }
+        let box=native.Apple.measure_words(words,measure,native.Size {w:1e6,h:1e6},1,native.nil())
+        let h=lines.to_f64()*line
+        let cell=native.make(c"NSMutableDictionary")
+        native.put(cell,"text",native.string(part))
+        native.put(cell,"font",font)
+        native.put(cell,"base",words)
+        native.put(cell,"background",paper)
+        save(cell,"y",y)
+        save(cell,"h",h+1.0)
+        save(cell,"tall",h)
+        let count=written(part).len()
+        save(cell,"from",from.to_f64())
+        save(cell,"count",count.to_f64())
+        from+=count
+        native.set(cells,c"addObject:",cell)
+        // Room at the end of the longest line keeps it clear of the copy button.
+        width=std.f64.max(width,std.f64.ceil(box.w)+24.0+(if box.w+64.0>column { 40.0 } else { 0.0 }))
+        y+=h
+        at=if end<text.len() { end+1 } else { end }
+    }
+    for i in 0u64..native.get(cells,c"count").bits() {
+        let cell=native.send(cells,c"objectAtIndex:",native.num(i))
+        save(cell,"x",3.0)
+        save(cell,"w",width-3.0)
+    }
+    native.put(block,"cells",cells)
+    save(block,"width",width)
+    save(block,"column",column)
+    save(block,"height",y+18.0)
+    block
+}
+
+/// The button stays put while the code under it scrolls sideways.
+fn code_button(m:native.Obj,block:native.Obj) -> native.Obj needs { native.Apple } {
+    let b=native.view(.Button,native.frame(0.0,0.0,44.0,44.0))
+    let size=native.Apple.scalar(native.Apple.cls(c"UIImageSymbolConfiguration"),native.Apple.sel(c"configurationWithPointSize:"),14.0)
+    for (name,state) in [("doc.on.doc",0u64),("checkmark",4)] {
+        let image=native.msg_two(native.Apple.cls(c"UIImage"),native.Apple.sel(c"systemImageNamed:withConfiguration:"),native.string(name),size)
+        let _=native.msg_two(b,native.Apple.sel(c"setImage:forState:"),image,native.num(state))
+    }
+    native.set(b,c"setTintColor:",node(block,"muted"))
+    let back=native.view(.Box,native.frame(4.0,0.0,40.0,12.0+value(block,"step")))
+    native.set(back,c"setBackgroundColor:",node(block,"line"))
+    native.set(back,c"setUserInteractionEnabled:",native.nil())
+    let _=native.Apple.scalar(native.get(back,c"layer"),native.Apple.sel(c"setZPosition:"),-1.0)
+    native.add(b,back)
+    let at=value(block,"begin").to_u64()
+    let words=native.Apple.substring(native.get(node(m,"reader.text"),c"string"),native.Apple.sel(c"substringWithRange:"),native.Range {location:at,length:value(block,"end").to_u64()-at})
+    let a=native.make(c"NSObject")
+    native.Apple.associate(a,native.Apple.sel(c"readerCopy"),words,1)
+    // The button's action holds this, so it must not hold the button.
+    native.Apple.associate(a,native.Apple.sel(c"copyButton"),b,0)
+    let act=native.Apple.auto(native.Apple.context_block(native.Apple.reader_select(),a))
+    let action=native.msg_four(native.Apple.cls(c"UIAction"),native.Apple.sel(c"actionWithTitle:image:identifier:handler:"),native.string(""),native.nil(),native.nil(),act)
+    let _=native.msg_two(b,native.Apple.sel(c"addAction:forControlEvents:"),action,native.num(64))
+    native.identify(b,"copy-code","Copy code")
+    b
+}
