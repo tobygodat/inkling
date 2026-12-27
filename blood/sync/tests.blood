@@ -1155,6 +1155,37 @@ test "a book crosses once and the place read last wins both ways" {
     }
 }
 
+test "an article read again from its page is sent as the other devices have it" {
+    let fake = Fake.memory()
+    defer fake.close()
+    let rng = std.sync.Shared.new_mutex(24u64)
+    defer std.sync.Shared.release_mutex(move rng)
+
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), FakeTransport(fake), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let api = fake_signed_api()?
+        let mac = std.r#test.TempDir.with_prefix("sync-again-mac")?
+        defer { let _ = try mac.close() }
+        let phone = std.r#test.TempDir.with_prefix("sync-again-phone")?
+        defer { let _ = try phone.close() }
+        let old = make_test_book("Walden")
+        let new = old.clone()
+        new.chapters[0].text = "${old.chapters[0].text}\n\nMore."
+        let library = books.library.Library.open(phone.path())?
+        let _ = library.insert(old)?
+        let steps: Vec<books.library.Step> = [books.library.Step { old: 0, new: 0 }, books.library.Step { old: 100, new: 100 }, books.library.Step { old: 200, new: 400 }]
+        library.reread(new, [], books.book.Position {}, books.library.Places { steps: steps })?
+        library.set_position(old.id, books.book.Position { fraction: 0.625f32 })?
+        assert library_sync(api, phone.path())? == LibraryOutcome {}
+
+        let came = library_sync(api, mac.path())?
+        assert came.books.len() == 1 && came.books[0].position == books.book.Position { fraction: 0.75f32 }
+        let other = books.library.Library.open(mac.path())?
+        other.record(came.books[0].clone())?
+        assert other.load(old.id)? == old && library.load(old.id)? == new
+        assert books.library.place_between(phone.path(), old.id, books.book.Position { fraction: 0.25f32 }, false) == .Some(books.book.Position { fraction: 0.125f32 })
+    }
+}
+
 test "a first sync cut short goes on from the books it has" {
     let fake = Fake.memory()
     defer fake.close()

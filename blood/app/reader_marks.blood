@@ -201,6 +201,13 @@ pub fn reader_toggle_mark(
     reader_decide_mark(all, doc, idx, range, covered, made, moved)
 }
 
+priv fn crosses(drawn: Option<markup.Utf16Range>, new: markup.Utf16Range) -> bool {
+    match drawn {
+        .Some(old) => old.location < new.location + new.length && new.location < old.location + old.length
+        .None => false
+    }
+}
+
 /// Verified on-disk highlight edit: checks that the rendered saved copy still matches `shown_text`,
 /// refuses an unreadable highlights file without overwriting it, holds `IndexGuard`, and records
 /// only the passage made and the ones it replaced, or the one removed.
@@ -236,19 +243,17 @@ pub fn reader_edit_book_mark(
         let bytes = std.sys.Fs.read(path) ?? return .None
         all = (books.highlights.decode_file_bytes(bytes.view_of()) ?? return .None).highlights
     }
+    let unsent = books.library.load_unsent(dir, id) ?? return .None
+    let kept: Vec<books.highlights.Highlight> = []
     let new_marks: Vec<books.highlights.Highlight> = []
     let gone_marks: Vec<books.highlights.Highlight> = []
     if covered is .Some(target) {
-        let found = for h in all {
-            if h == target { break true }
-        } else {
-            false
-        }
-        if !found { return .None }
-        gone_marks.push(target.clone())
+        for h in all { if h == target { gone_marks.push(h.clone()); break } }
+        for h in unsent { if !gone_marks.is_empty() || h != target { kept.push(h.clone()) } }
+        if gone_marks.is_empty() && kept.len() == unsent.len() { return .None }
     } else {
         let moved = reader_moved_positions(lib, id)
-        let places = books.library.load_places(dir, id)
+        let traced = Tracer.of(dir, id)
         let .Some(mark) = doc.passage_for_utf16(idx, range, made) else { return .None }
         let added = books.highlights.Highlight {
             chapter: mark.chapter.to_u64(),
@@ -258,20 +263,25 @@ pub fn reader_edit_book_mark(
             made,
         }
         let .Some(draw) = reader_mark(doc, idx, added, moved_for(moved.view_of(), added.chapter)) else { return .None }
-        let draw_end = draw.location + draw.length
         for h in all {
-            if reader_mark(doc, idx, books.highlights.placed(places.view_of(), h), moved_for(moved.view_of(), h.chapter)) is .Some(old) {
-                if old.location < draw_end && draw.location < old.location + old.length {
-                    gone_marks.push(h.clone())
-                }
+            if traced.find(h) is .Some(now) && crosses(reader_mark(doc, idx, now, moved_for(moved.view_of(), h.chapter)), draw) { gone_marks.push(h.clone()) }
+        }
+        for h in unsent { if !crosses(reader_mark(doc, idx, h, .None), draw) { kept.push(h.clone()) } }
+        // Other devices have the older text, so they are sent the highlight as it is there, or not at all.
+        match traced.old() {
+            .None => new_marks.push(added)
+            .Some(old) => match importing.earlier(old, book, added) {
+                .Some(sent) => new_marks.push(sent)
+                .None => kept.push(added)
             }
         }
-        new_marks.push(added)
     }
+    if kept != unsent { books.library.save_unsent(dir, id, kept) ?? return .None }
+    if new_marks.is_empty() && gone_marks.is_empty() { return .Some((lib, doc, idx, lib.shown_highlights(id))) }
     provide { host.PureHash } {
         lib.edit_highlights(id, new_marks.view_of(), gone_marks.view_of()) ?? return .None
     }
-    .Some((lib, doc, idx, lib.highlights(id)))
+    .Some((lib, doc, idx, lib.shown_highlights(id)))
 }
 
 priv fn escape_quote_line(raw: str) -> str {
