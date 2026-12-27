@@ -40,7 +40,7 @@ extension FoundationJourney {
         capture("safari-menu")
         XCTAssertTrue(share.exists, safari.debugDescription)
         tapCenter(share)
-        let target = safari.descendants(matching: .any).matching(NSPredicate(format: "label == 'Inkling QA'")).firstMatch
+        let target = safari.descendants(matching: .any).matching(NSPredicate(format: "label == 'inkling qa'")).firstMatch
         if !target.waitForExistence(timeout: 15) {
             capture("safari-sheet")
             let more = safari.buttons.matching(NSPredicate(format: "label == 'More' AND identifier != 'MoreMenuButton'")).firstMatch

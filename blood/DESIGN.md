@@ -4,6 +4,8 @@ What is true of every screen today. Change it when you find something better, an
 
 **The idea.** You open the app where you stopped reading. The first thing on a list is your page: its title and the lines you left, set exactly as the reader sets them. Opening it leaves those lines where they are and brings the page in around them; going back does the reverse. Everything else stays quiet so that this can be noticed.
 
+**The name** is inkling, all lowercase, wherever a person sees or hears it, at the start of a sentence too. Its test version is inkling blood. If a sentence reads badly that way, reword it. The capital stays only in names a machine reads: bundle and file names, folders, settings and code. `build.sh` gives each app its shown name in `InfoPlist.strings`.
+
 | | |
 |---|---|
 | Your words and theirs | Source Serif 4: titles, excerpts, pages. A page follows the chosen face |
