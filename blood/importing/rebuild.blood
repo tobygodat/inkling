@@ -280,8 +280,83 @@ pub fn Following.dropped(f:Following) -> u64 {
 pub struct Rebuilt {
     pub book: books.book.Book
     pub images: Vec<books.epub.ImageData>
+    /// The words the page's formulas came to.
+    maths: Vec<str>
     /// What moved, or nothing when the text is the same.
     pub text: Option<Following>
+}
+
+/// What differs from the text he has, for a page its site has just sent, which may have been edited
+/// since. Nothing when it is all still here as he has it. A formula may come in where there was none or only its bare digits,
+/// and whole new blocks such as captions, but no word of a paragraph may go, change or be added.
+pub fn Rebuilt.edited(r:Rebuilt) -> Option<str> {
+    let f=match r.text { .Some(f) => f, .None => return .None }
+    let words=f.to.view_of()
+    let maths:Vec<str>=[]
+    for m in r.maths { maths.push(m.replace("...","…")) }
+    let hit:Vec<bool>=[]
+    for _ in 0..words.len { hit.push(false) }
+    let i=0u64
+    let next=0u64
+    while i<f.map.len() {
+        if f.map[i]!=NOWHERE { hit[f.map[i]]=true; next=f.map[i]+1; i+=1; continue }
+        let gone=""
+        while i<f.map.len() && f.map[i]==NOWHERE { gone.push(f.old.text[f.from[i].start..f.from[i].end]); i+=1 }
+        let put=""
+        let to=if i<f.map.len() { f.map[i] } else { words.len }
+        let all=""
+        for j in next..to { all.push(f.new.text[words[j].start..words[j].end]) }
+        // The same letters, now with the sign or the formula that belongs between them.
+        if all==gone || to>next && around_formula(f.new.text[words[next].start..words[to-1].end],gone,maths.view_of()) { for j in next..to { hit[j]=true }; continue }
+        for j in next..to {
+            if within(f.new.text,words[j],maths.view_of()) { put.push(f.new.text[words[j].start..words[j].end]) }
+        }
+        let k=0u64
+        for at in 0..put.len() { if k<gone.len() && gone.byte(k)==put.byte(at) { k+=1 } }
+        if k<gone.len() { return .Some("the page now lacks “$gone”") }
+    }
+    let more=0u64
+    let j=0u64
+    while j<words.len {
+        if hit[j] { j+=1; continue }
+        let first=j
+        while j<words.len && !hit[j] { j+=1 }
+        let before=if first>0 { words[first-1].end } else { 0u64 }
+        let after=if j<words.len { words[j].start } else { f.new.text.len() }
+        let block=(first==0 || f.new.text[before..words[first].start].contains("\n")) && (j==words.len || f.new.text[words[j-1].end..after].contains("\n"))
+        for k in first..j {
+            if within(f.new.text,words[k],maths.view_of()) { continue }
+            if !block { return .Some("the page now has “${f.new.text[words[k].start..words[k].end]}” within a paragraph") }
+            more+=1
+        }
+    }
+    if more*10>f.from.len() { .Some("the page has $more more words") } else { .None }
+}
+
+/// Whether `text` is `words` and one of the page's formulas.
+priv fn around_formula(text:str,words:str,maths:[str]) -> bool {
+    for m in maths {
+        if m.is_empty() { continue }
+        let at=text.find(m) ?? continue
+        let rest=""
+        for part in [text[..at].clone(),text[at+m.len()..].clone()] { for w in words_of(part) { rest.push(part[w.start..w.end]) } }
+        if rest==words { return true }
+    }
+    false
+}
+
+/// Whether a word stands in one of the page's formulas, written out in full around it.
+priv fn within(text:str,w:Word,maths:[str]) -> bool {
+    let word=text[w.start..w.end]
+    for m in maths {
+        let from=0u64
+        while from+word.len()<=m.len() {
+            let at=m.find_from(word,from) ?? break
+            from=at+word.len()
+            if w.start>=at && w.start-at+m.len()<=text.len() && text.is_char_boundary(w.start-at) && text.is_char_boundary(w.start-at+m.len()) && text[w.start-at..w.start-at+m.len()]==m { return true }
+        }
+    }
+    false
 }
 
 /// Reads `book` again from `page`, the HTML kept with it, without asking any site for anything.
@@ -294,7 +369,8 @@ pub fn rebuild_article(book:books.book.Book,page:str,names:[str]) -> Result<Rebu
     for name in names { first=std.num.max(first,(std.num.parse_u64(name.split(".")[0]) ?? 0)+1) }
     let urls:Vec<str>=[]
     // Once to learn where each picture goes, then again with those that are stored.
-    let draft=reread(source.url,page,first,|url:str| -> Option<str> {
+    let maths:Vec<str>=[]
+    let draft=reread(source.url,page,first,mut maths,|url:str| -> Option<str> {
         if url.starts_with("data:") { return .None }
         urls.push(url.clone())
         .Some("${folder}u${urls.len()-1}.x")
@@ -306,22 +382,22 @@ pub fn rebuild_article(book:books.book.Book,page:str,names:[str]) -> Result<Rebu
         .Ok(found) => { for (url,path) in found { stored.insert(url.clone(),path.clone()) } }
         .Err(why) => return .Err(why)
     }
-    let parsed=reread(source.url,page,first,|url:str| -> Option<str> { stored.lookup(url) }) ?? return .Err("its page can’t be read")
+    let parsed=reread(source.url,page,first,mut maths,|url:str| -> Option<str> { stored.lookup(url) }) ?? return .Err("its page can’t be read")
     let after=book.clone()
     after.chapters=parsed.book.chapters.clone()
     after.chapters[0].title=book.chapters[0].title.clone()
-    if after.chapters[0].text==book.chapters[0].text { return .Ok(Rebuilt {book:after,images:parsed.images,text:.None}) }
+    if after.chapters[0].text==book.chapters[0].text { return .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.None}) }
     let text=Following.of(book,after)
     if notes(after.chapters[0].text)<notes(book.chapters[0].text) { return .Err("it would lose a note") }
     let dropped=text.dropped()
     if dropped*100>text.from.len() { return .Err("$dropped of ${text.from.len()} words would go") }
-    .Ok(Rebuilt {book:after,images:parsed.images,text:.Some(text)})
+    .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.Some(text)})
 }
 
-priv fn reread(url:str,page:str,first:u64,kept:|str| -> Option<str>) -> Option<books.import.Parsed> needs { host.Hash,std.sys.Random } {
+priv fn reread(url:str,page:str,first:u64,mut maths:Vec<str>,kept:|str| -> Option<str>) -> Option<books.import.Parsed> needs { host.Hash,std.sys.Random } {
     provide { books.import.NoImages } {
         let rejected=DiagramFallbacks {}
-        if (try parse_stored(url,page,true,first,kept,mut rejected)) is .Ok(parsed) { .Some(parsed) } else { .None }
+        if (try parse_stored(url,page,true,first,kept,mut rejected)) is .Ok(parsed) { maths=rejected.maths.clone(); .Some(parsed) } else { .None }
     }
 }
 
@@ -374,4 +450,33 @@ priv fn around(f:Following,at:u64) -> (u64,u64) {
     let lo=i
     while lo>0 && in_step(f,lo-1) is .None { lo-=1 }
     (if lo>0 { f.to[f.map[lo-1]].end } else { 0u64 },if hi<f.map.len() { f.to[f.map[hi]].start } else { f.new.text.len()+1 })
+}
+
+priv const SHORE:str="https://shore.example/match"
+priv fn shore(body:str) -> str {
+    let calm=""
+    for i in 0u64..9 { calm.push("<p>Paragraph $i says that the water moved quietly over the sand while people watched from the wall above the harbor. It was the ${i*7+3}rd time that year.</p>") }
+    "<html><head><title>Tide</title></head><body><article><h1>Tide</h1>$calm$body$calm</article></body></html>"
+}
+priv fn still_matches(before:str,after:str) -> Option<bool> needs { host.Hash,std.sys.Random } {
+    let old=provide { books.import.NoImages } { parse_article(SHORE,shore(before),false) ?? return .None }
+    let done=match rebuild_article(old.book,shore(after),[]) { .Ok(r) => r, .Err(_) => return .None }
+    .Some(done.edited() is .None)
+}
+test "a page its site edited since is told from one that only reads better now" {
+    provide { std.sys.Random.Fixed,host.PureHash } {
+        let kept="<p>The tide rose by 10 meters before the boats came back to the harbor.</p>"
+        assert still_matches(kept,kept)==.Some(true)
+        // A caption or a list the older importer missed.
+        assert still_matches(kept,"$kept<p>The harbor wall at low tide.</p>")==.Some(true)
+        assert still_matches(kept,"<p>The tide rose by 12 meters before the boats came back to the harbor.</p>")==.Some(false)
+        assert still_matches(kept,"<p>The tide never rose by 10 meters before the boats came back to the harbor.</p>")==.Some(false)
+        assert still_matches(kept,"<p>The tide rose by 10 meters before the boats came back.</p>")==.Some(false)
+        let formula="<math><semantics><mrow><mn>8</mn><mo>×</mo><mn>22</mn></mrow><annotation encoding='application/x-tex'>8\\times 22</annotation></semantics></math>"
+        assert still_matches("<p>The model called 822 won the harbor race that year.</p>","<p>The model called $formula won the harbor race that year.</p>")==.Some(true)
+        assert still_matches("<p>The model called 823 won the harbor race that year.</p>","<p>The model called $formula won the harbor race that year.</p>")==.Some(false)
+        let long=""
+        for i in 0u64..12 { long.push("<p>Number $i is a new paragraph the site wrote after he had saved the page, with news he never read.</p>") }
+        assert still_matches(kept,"$kept$long")==.Some(false)
+    }
 }
