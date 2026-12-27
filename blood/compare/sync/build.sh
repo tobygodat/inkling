@@ -41,9 +41,7 @@ Package {
     ]
 }
 EOF
-cat > target/runner/workspace.blood <<'EOF'
-Workspace { members: ["host", "core", "books", "html", "importing", "sync", "compare_sync"] }
-EOF
+sed 's/members: \[.*\]/members: ["host", "core", "books", "html", "importing", "sync", "compare_sync"]/' "$ROOT/workspace.blood" > target/runner/workspace.blood
 
 (cd target/runner && blood build compare_sync.main -o ../sync-driver)
 cargo build --release -q

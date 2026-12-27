@@ -51,7 +51,5 @@ Package {
     deps: [Dep { name: "host" }, Dep { name: "core" }, Dep { name: "books" }, Dep { name: "importing" }, Dep { name: "sync" }]
 }
 END
-cat > target/runner/workspace.blood <<'END'
-Workspace { members: ["host", "core", "books", "html", "importing", "sync", "migrate_sync"] }
-END
+sed 's/members: \[.*\]/members: ["host", "core", "books", "html", "importing", "sync", "migrate_sync"]/' "$ROOT/blood/workspace.blood" > target/runner/workspace.blood
 (cd target/runner && blood build migrate_sync.main -o ../blood-client)

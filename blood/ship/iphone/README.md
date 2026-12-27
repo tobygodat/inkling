@@ -6,7 +6,7 @@ Neither command here installs on a device, signs a release, contacts an account,
 ## Rehearse with a test identity
 
 On an Apple silicon Mac with Xcode, an iOS 26+ simulator runtime, XcodeGen, Rust with the Apple
-silicon Mac and iOS simulator targets, Blood 0.0.19 and Python 3.10+, run from the repo root:
+silicon Mac and iOS simulator targets, Blood and Python 3.10+, run from the repo root:
 
 ```sh
 blood/ship/iphone/rehearse.sh origin/main

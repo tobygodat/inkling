@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
@@ -22,6 +23,7 @@ import bring
 
 
 BLOOD = Path(__file__).resolve().parents[1]
+BLOOD_VERSION = re.search(r'toolchain: "([^"]+)"', (BLOOD / "workspace.blood").read_text())[1]
 BUNDLE = "com.tobygodat.inkling.native"
 SIGNER = "Developer ID Application: Toby Godat (Q6NAWA42Y2)"
 UPDATER = "com.tobygodat.inkling-blood-update"
@@ -316,7 +318,7 @@ class Trial:
         with check("Blood version"):
             version = run("blood", "--version", cwd=BLOOD).decode().strip()
             print(version)
-            require(version.split()[:2] == ["blood", "0.0.19"], "Need Blood 0.0.19.")
+            require(version.split()[:2] == ["blood", BLOOD_VERSION], f"Need Blood {BLOOD_VERSION}.")
         with check("Xcode tools"):
             print(run("xcrun", "--find", "clang").decode().strip())
         with check("Build tools"):

@@ -10,16 +10,17 @@ out="$PWD/server/worker.wasm"
 if [ -f "$feeds/xml.blood" ]; then
   # Compile against the sibling parser when available, without modifying
   # either package manifest or adding a dependency to the shipping workspace.
-  tmp=$(mktemp -d "$PWD/server/.bridge.XXXXXX")
-  trap 'rm -rf "$tmp"' EXIT
-  mkdir "$tmp/server" "$tmp/feeds" "$tmp/html" "$tmp/host"
+  root=$(mktemp -d)
+  trap 'rm -rf "$root"' EXIT
+  tmp="$root/src"
+  mkdir "$tmp" "$tmp/server" "$tmp/feeds" "$tmp/html" "$tmp/host"
   cp "$host_pkg"/*.blood "$tmp/host/"
   cp "$feeds"/*.blood "$tmp/feeds/"
   cp "$html_pkg"/*.blood "$tmp/html/"
   cp server/*.blood "$tmp/server/"
   cp server/feed-adapter.in "$tmp/server/adapter.blood"
   if [ -f "$feeds/mime.blood" ]; then cat server/mail-adapter.in >> "$tmp/server/adapter.blood"; fi
-  echo 'Workspace { members: ["host","server","feeds","html"] }' > "$tmp/workspace.blood"
+  sed 's/members: \[.*\]/members: ["host","server","feeds","html"]/' workspace.blood > "$tmp/workspace.blood"
   cat > "$tmp/server/package.blood" <<'EOF'
 Package {
     name: "server"
@@ -32,5 +33,7 @@ Package {
 }
 EOF
   cd "$tmp"
+  # Every build has a new folder, so its store would only pile up in ~/.cache.
+  export BLOOD_DB="$root/store"
 fi
 blood build server --target wasm32-unknown-unknown --emit cdylib -o "$out"
