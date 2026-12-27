@@ -77,14 +77,22 @@ priv fn theme_delete(mut book:Themes,dark:bool) {
 priv fn theme_tokens(t:Theme) -> core.appearance.Tokens {
     let (_,_,l)=core.appearance.hsl(t.background)
     let surface=if l>0.5f32 { 0xffffffu32 } else { 0u32 }
-    let p=core.appearance.Palette { background:t.background,text:t.text,accent:t.accent,
+    let p=core.appearance.Palette { background:t.background,text:t.text,accent:control_color(t.accent,t.background),
         foreground:core.appearance.mix(t.background,surface,0.08) }
     core.appearance.Appearance { mode:.Custom,custom:p }.tokens()
 }
 
+/// The color itself when it can be read on this ground, or the nearest shade of it that can.
 priv fn control_color(rgb:u32,ground:u32) -> u32 {
     if core.appearance.contrast(rgb,ground)>=4.5f32 { return rgb }
-    if core.appearance.contrast(0,ground)>=4.5f32 { 0 } else { 0xFFFFFF }
+    let darker=core.appearance.contrast(0,ground)>=4.5f32
+    let (hue,saturation,lightness)=core.appearance.hsl(rgb)
+    for i in 1u64..50 {
+        let t=i.to_f32()/50.0f32
+        let shade=core.appearance.from_hsl(hue,saturation,if darker { lightness*(1.0f32-t) } else { lightness+(1.0f32-lightness)*t })
+        if core.appearance.contrast(shade,ground)>=4.5f32 { return shade }
+    }
+    if darker { 0 } else { 0xFFFFFF }
 }
 
 priv fn store_theme(db:native.Obj,key:str,t:Theme) needs { native.Apple } {
@@ -174,6 +182,19 @@ test "day and night selections survive editing copies, deleting one and restorin
     assert book.light==2 && book.dark==0 && book.night.is_empty()
     book.dark=100
     assert parse_themes(std.json.encode(book))==Themes {}
+}
+
+test "an accent too faint for its page keeps its hue in a shade that can be read" {
+    for pair in [(0xFFDD55u32,0x8A9BA8u32),(0xFFE680,0xFFFFFF),(0x203060,0x101418),(0x8A9BA8,0x8A9BA8)] {
+        let (accent,ground)=pair
+        let p=theme_tokens(Theme { name:"Mine",background:ground,text:0,accent })
+        assert core.appearance.contrast(p.link,ground)>=4.5f32
+        let (was,_,_)=core.appearance.hsl(accent)
+        let (now,_,_)=core.appearance.hsl(p.link)
+        assert (was-now).abs()<8.0f32
+        assert p.link!=0 && p.link!=0xFFFFFF
+    }
+    assert control_color(0x7A4A12,0xF4ECD8)==0x7A4A12
 }
 
 test "all built-in themes keep body, highlighted passages, controls and links readable" {
