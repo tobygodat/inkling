@@ -4,60 +4,92 @@ namespace app
 // from the page saved with them: one at a time, quietly, once each, and without contacting a site.
 // One that came from another device has no page here. Its site is asked for it when he opens it.
 
-/// Reads one article's page again. Returns true when what he sees changed. When a highlight or a
-/// picture has no certain place in the new text, everything stays as it is.
+/// Reads one article's page again, with what has arrived for it. Returns true when what he sees
+/// changed. When a highlight or a picture has no certain place in the new text, everything stays as it is.
 pub fn reread_article(dir:str,id:books.book.BookId) -> bool needs { IndexGuard,std.sys.Fs,std.sys.Random,host.Hash } {
-    let old=books.library.load(dir,id) ?? return false
+    if arrived(dir,id) {
+        let page=arrived_page(dir,id)
+        match (provide { Waiting(dir,id) } { reread_from(dir,id,page) }) {
+            .Changed(so) => { arrival_over(dir,id,arrived_whole(dir,id)); return so }
+            .Refused(_,so) => {
+                // What he has can still gain what its own page holds.
+                arrival_over(dir,id,page is .None)
+                if so || books.library.settled(dir,id) { return so }
+            }
+            .Later(so) => return so
+        }
+    }
+    match (provide { books.import.NoImages } { reread_from(dir,id,.None) }) {
+        .Changed(so) => so
+        .Later(so) => so
+        .Refused(why,so) => refuse(dir,id,why) || so
+    }
+}
+priv enum Reread { Changed(bool), Refused(str,bool), Later(bool) }
+priv fn reread_from(dir:str,id:books.book.BookId,fresh:Option<str>) -> Reread needs { IndexGuard,std.sys.Fs,std.sys.Random,host.Hash,books.import.ImageFetcher } {
+    let old=books.library.load(dir,id) ?? return .Later(false)
     // The text other devices have, once the one here is newer.
     let first=books.library.load_before(dir,id)
     let settled=false
     if first is .Some(was) && was!=old && books.library.load_places(dir,id).steps.is_empty() {
         settled=reread_rest(dir,id,was,old)
-        if books.library.load_places(dir,id).steps.is_empty() { return false }
+        if books.library.load_places(dir,id).steps.is_empty() { return .Later(false) }
     }
-    let page=std.sys.Fs.read_text(books.library.original_path(dir,id,.Article)) ?? return refuse(dir,id,"its page can’t be read") || settled
+    let page=match fresh { .Some(p) => p.clone(), .None => std.sys.Fs.read_text(books.library.original_path(dir,id,.Article)) ?? return .Refused("its page can’t be read",settled) }
     let names:Vec<str>=[]
     for f in std.sys.Fs.list("$dir/${books.import.image_dir(id)}") ?? [] { names.push(f.name.clone()) }
-    let done=match importing.rebuild_article(old,page,names.view_of()) { .Ok(r) => r, .Err(why) => return refuse(dir,id,why) || settled }
+    let done=match importing.rebuild_with_pictures(old,page,names.view_of()) { .Ok(r) => r, .Err(why) => return .Refused(why,settled) }
     IndexGuard.acquire()
     defer IndexGuard.release()
-    let lib=open_library(dir) ?? return settled
-    let entry=lib.entry(id) ?? return settled
-    if (books.library.load(dir,id) ?? return settled)!=old { return settled }
-    let path="$dir/highlights/${id.value}.json"
-    let marks=books.highlights.Marks {}
-    if std.sys.Fs.exists(path) ?? return settled {
-        let bytes=std.sys.Fs.read(path) ?? return settled
-        marks=books.highlights.decode_file_bytes(bytes.view_of()) ?? return refuse(dir,id,"its highlights can’t be read") || settled
-    }
-    let position=entry.position
-    let places=books.library.load_places(dir,id)
-    places.kept=""
-    places.importer=books.library.IMPORTER
-    let unsent:Option<Vec<books.highlights.Highlight>>=.None
-    if done.text is .Some(text) {
-        let whole:Option<importing.Following>=match first { .Some(was) if was!=old => .Some(importing.Following.of(was,done.book)), _ => .None }
-        let (found,_)=match whole { .Some(w) => w.places(marks.highlights.view_of()), .None => text.places(marks.highlights.view_of()) }
-        // One that had no place in the text he has now can't lose it.
-        let traced=Tracer.of(dir,id)
-        let lost=0u64
-        for h in marks.highlights {
-            let had=for p in found { if p.from==h { break true } } else { false }
-            if had { continue }
-            if traced.find(h) is .Some(_) { lost+=1 } else { found.push(books.highlights.Placed {from:h.clone(),to:.None}) }
+    // He may read on in the old text until the new one takes its place.
+    for _ in 0u64..5 {
+        let lib=open_library(dir) ?? return .Later(settled)
+        let entry=lib.entry(id) ?? return .Later(settled)
+        if (books.library.load(dir,id) ?? return .Later(settled))!=old { return .Later(settled) }
+        let path="$dir/highlights/${id.value}.json"
+        let marks=books.highlights.Marks {}
+        if std.sys.Fs.exists(path) ?? return .Later(settled) {
+            let bytes=std.sys.Fs.read(path) ?? return .Later(settled)
+            marks=books.highlights.decode_file_bytes(bytes.view_of()) ?? return .Refused("its highlights can’t be read",settled)
         }
-        let own:Vec<books.highlights.Highlight>=[]
-        for h in books.library.load_unsent(dir,id) ?? return refuse(dir,id,"its highlights can’t be read") || settled {
-            match text.highlight(h) { .Same => own.push(h.clone()), .Moved(to) => own.push(to), .Lost => lost+=1 }
+        let position=entry.position
+        let places=books.library.load_places(dir,id)
+        places.kept=""
+        places.importer=books.library.IMPORTER
+        let unsent:Option<Vec<books.highlights.Highlight>>=.None
+        if done.text is .Some(text) {
+            let whole:Option<importing.Following>=match first { .Some(was) if was!=old => .Some(importing.Following.of(was,done.book)), _ => .None }
+            let (found,_)=match whole { .Some(w) => w.places(marks.highlights.view_of()), .None => text.places(marks.highlights.view_of()) }
+            // One that had no place in the text he has now can't lose it.
+            let traced=Tracer.of(dir,id)
+            let lost=0u64
+            for h in marks.highlights {
+                let had=for p in found { if p.from==h { break true } } else { false }
+                if had { continue }
+                if traced.find(h) is .Some(_) { lost+=1 } else { found.push(books.highlights.Placed {from:h.clone(),to:.None}) }
+            }
+            let own:Vec<books.highlights.Highlight>=[]
+            for h in books.library.load_unsent(dir,id) ?? return .Refused("its highlights can’t be read",settled) {
+                match text.highlight(h) { .Same => own.push(h.clone()), .Moved(to) => own.push(to), .Lost => lost+=1 }
+            }
+            if lost>0 { return .Refused("$lost of its highlights have no certain place",settled) }
+            unsent=.Some(own)
+            places.places=found
+            if whole is .Some(_) { places.last=text.steps() }
+            places.steps=match whole { .Some(w) => w.steps(), .None => text.steps() }
+            position=books.library.step(text.steps().view_of(),position,false)
         }
-        if lost>0 { return refuse(dir,id,"$lost of its highlights have no certain place") || settled }
-        unsent=.Some(own)
-        places.places=found
-        places.steps=match whole { .Some(w) => w.steps(), .None => text.steps() }
-        position=books.library.step(text.steps().view_of(),position,false)
+        // From here on it is the page he has, whichever text a cut leaves.
+        if fresh is .Some(p) { books.library.write_atomic(books.library.original_path(dir,id,.Article),std.bytes.of_str(p).view_of()) ?? return .Later(settled) }
+        IndexGuard.hold_places(id.value)
+        let tried=try lib.reread(done.book,done.images.view_of(),position,places,unsent)
+        IndexGuard.hold_places("")
+        match tried {
+            .Ok(_) => return .Changed(settled || old!=done.book || !done.images.is_empty())
+            .Err(e) => if e.kind!=.WouldBlock { return .Later(settled) }
+        }
     }
-    lib.reread(done.book,done.images.view_of(),position,places,unsent) ?? return settled
-    settled || old!=done.book || !done.images.is_empty()
+    .Later(settled)
 }
 
 /// Cut short last time, the new text took the old one's place but not where things are in it. He may
@@ -215,6 +247,8 @@ priv fn reread_post(root:native.Obj,id:str,fetch:bool) needs { native.Apple,Even
     native.put(job,"root",root)
     native.put(job,"directory",node(db,"directory"))
     native.put(job,"id",native.string(id))
+    // Fetching changes no text, so his place can be saved meanwhile.
+    native.put(db,"reread.id",native.string(if fetch { "" } else { id }))
     save(job,"fetch",if fetch { 1.0 } else { 0.0 })
     native.Apple.post(native.Apple.background(17,0),native.Apple.retain(job),Events.reread())
 }
@@ -246,7 +280,9 @@ pub fn reread_work(move job:native.Obj) {
         if id.is_empty() {
             let todo=native.make(c"NSMutableArray")
             if (try open_library(dir)) is .Ok(lib) {
-                for left in lib.to_reread() {
+                let due=lib.to_reread()
+                for id in all_arrived(dir) { if lib.entry(id) is .Some(_) && !due.contains(id) { due.push(id.clone()) } }
+                for left in due {
                     if recorded(home,left.value) { continue }
                     native.set(todo,c"addObject:",native.string(left.value))
                 }
@@ -254,14 +290,18 @@ pub fn reread_work(move job:native.Obj) {
             native.put(result,"todo",todo)
         } else if value(job,"fetch")!=0.0 {
             save(result,"fetch",1.0)
-            provide { NetworkPages(isolated()) } {
-                if !recorded(home,id) && fetch_page(dir,books.book.BookId.new(id)) { native.put(result,"left",native.string(id)) }
+            provide { NetworkPages(isolated()),LinkPictures } {
+                if !recorded(home,id) {
+                    let key=books.book.BookId.new(id)
+                    let page=fetch_page(dir,key)
+                    if gather_missing(dir,key) || page { native.put(result,"left",native.string(id)) }
+                }
             }
         } else if !recorded(home,id) && reread_article(dir,books.book.BookId.new(id)) {
             native.put(result,"changed",native.string(id))
             if (try open_library(dir)) is .Ok(lib) && lib.entry(books.book.BookId.new(id)) is .Some(e) {
                 save(result,"fraction",e.position.fraction.to_f64())
-                native.put(result,"file",native.string(text_stamp(dir,e.id)))
+                native.put(result,"file",native.string(books.library.text_stamp(dir,e.id)))
             }
         }
         if !id.is_empty() && value(job,"fetch")==0.0 { native.put(result,"read",native.string(id)) }
@@ -291,6 +331,8 @@ pub fn reread_done(move result:native.Obj) {
             if native.phone() && value(db,"page")==1.0 && value(db,"target")==1.0 && item!=native.nil() && native.text(node(item,"id"))==native.text(changed)
                 && node(db,"reader.model")!=native.nil() && node(result,"file")!=native.nil() && value(db,"reader.speech")==0.0 {
                 native.put(item,"reader.file",node(result,"file"))
+                // He read on while the text changed, and where that is in it isn't saved yet.
+                save(item,"reader.rereadMoved",value(db,"movedReader"))
                 save(db,"movedReader",0.0)
                 reload(db)
                 save(db,"reader.synced",0.0)
@@ -301,9 +343,16 @@ pub fn reread_done(move result:native.Obj) {
                 reread_next(root)
                 return
             }
+            if value(db,"movedReader")!=0.0 && native.text(node(item,"id"))==native.text(changed) {
+                // He read on and left before the new text came, so his last place is still the old one's.
+                save(db,"movedReader",0.0)
+                provide { IndexLock } { carry_place(db) }
+            }
             reload(db)
             if reread_open(db,native.text(changed)) { refresh(root,false) }
         }
+        // One that was held while the text was changing.
+        remember(db)
         reread_next(root)
     }
 }

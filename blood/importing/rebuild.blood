@@ -344,6 +344,8 @@ pub struct Rebuilt {
     maths: Vec<str>
     /// What moved, or nothing when the text is the same.
     pub text: Option<Following>
+    /// Addresses of the page's pictures the article still lacks.
+    pub wanted: Vec<str>
 }
 
 /// What differs from the text he has, for a page its site has just sent, which may have been edited
@@ -426,15 +428,18 @@ pub fn Rebuilt.site_edited(r:Rebuilt,book:books.book.Book,page:str,names:[str]) 
     let n=books.library.IMPORTER
     while n>1 {
         n-=1
-        if rebuild_as(book,page,names,n) is .Ok(before) { if before.edited() is .None { return .None } }
+        let older=provide { books.import.NoImages } { rebuild_as(book,page,names,n) }
+        if older is .Ok(before) { if before.edited() is .None { return .None } }
     }
     .Some(why)
 }
 
 /// Reads `book` again from `page`, the HTML kept with it, without asking any site for anything.
 /// `names` are the files its pictures are in. When it can't all be followed, the reason why not.
-pub fn rebuild_article(book:books.book.Book,page:str,names:[str]) -> Result<Rebuilt,str> needs { host.Hash,std.sys.Random } { rebuild_as(book,page,names,0) }
-priv fn rebuild_as(book:books.book.Book,page:str,names:[str],importer:u64) -> Result<Rebuilt,str> needs { host.Hash,std.sys.Random } {
+pub fn rebuild_article(book:books.book.Book,page:str,names:[str]) -> Result<Rebuilt,str> needs { host.Hash,std.sys.Random } { provide { books.import.NoImages } { rebuild_as(book,page,names,0) } }
+/// The same, with those pictures of the page he doesn't have yet from `ImageFetcher`.
+pub fn rebuild_with_pictures(book:books.book.Book,page:str,names:[str]) -> Result<Rebuilt,str> needs { host.Hash,std.sys.Random,books.import.ImageFetcher } { rebuild_as(book,page,names,0) }
+priv fn rebuild_as(book:books.book.Book,page:str,names:[str],importer:u64) -> Result<Rebuilt,str> needs { host.Hash,std.sys.Random,books.import.ImageFetcher } {
     let source=book.source.clone() ?? return .Err("it has no source")
     if book.chapters.len()!=1 { return .Err("it is not one chapter") }
     let folder="${books.import.image_dir(book.id)}/"
@@ -448,11 +453,11 @@ priv fn rebuild_as(book:books.book.Book,page:str,names:[str],importer:u64) -> Re
     let n=importer
     loop {
         let urls:Vec<str>=[]
-        let draft=reread(source.url,page,first,n,mut maths,mut embedded,|url:str| -> Option<str> {
+        let draft=provide { books.import.NoImages } { reread(source.url,page,first,n,mut maths,mut embedded,|url:str| -> Option<str> {
             if url.starts_with("data:") { return .None }
             urls.push(url.clone())
             .Some("${folder}u${urls.len()-1}.x")
-        }) ?? return .Err("its page can’t be read")
+        }) } ?? return .Err("its page can’t be read")
         if draft.book.chapters.len()!=1 { return .Err("its page is not one chapter") }
         match pictures(Following.of(book,draft.book),folder,urls.view_of(),draft.images.view_of(),embedded.view_of()) {
             .Ok(found) => { for (url,path) in found { stored.insert(url.clone(),path.clone()) }; break }
@@ -462,24 +467,27 @@ priv fn rebuild_as(book:books.book.Book,page:str,names:[str],importer:u64) -> Re
         n=if n==0 { books.library.IMPORTER-1 } else { n-1 }
         if n==0 { return .Err(refused) }
     }
-    let parsed=reread(source.url,page,first,importer,mut maths,mut embedded,|url:str| -> Option<str> { stored.lookup(url) }) ?? return .Err("its page can’t be read")
+    let wanted:Vec<str>=[]
+    let parsed=reread(source.url,page,first,importer,mut maths,mut embedded,|url:str| -> Option<str> {
+        let have=stored.lookup(url)
+        if have is .None && !url.starts_with("data:") && !wanted.contains(url) { wanted.push(url.clone()) }
+        have
+    }) ?? return .Err("its page can’t be read")
     let after=book.clone()
     after.chapters=parsed.book.chapters.clone()
     after.chapters[0].title=book.chapters[0].title.clone()
-    if after.chapters[0].text==book.chapters[0].text { return .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.None}) }
+    if after.chapters[0].text==book.chapters[0].text { return .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.None,wanted}) }
     let text=Following.of(book,after)
     if notes(after.chapters[0].text)<notes(book.chapters[0].text) { return .Err("it would lose a note") }
     let dropped=text.missing()
     dropped-=std.num.min(dropped,permalinks(book.chapters[0].text))
     if dropped*100>text.from.len() { return .Err("$dropped of ${text.from.len()} words would go") }
-    .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.Some(text)})
+    .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.Some(text),wanted})
 }
 
-priv fn reread(url:str,page:str,first:u64,importer:u64,mut maths:Vec<str>,mut embedded:Vec<str>,kept:|str| -> Option<str>) -> Option<books.import.Parsed> needs { host.Hash,std.sys.Random } {
-    provide { books.import.NoImages } {
-        let rejected=DiagramFallbacks {}
-        if (try parse_stored(url,page,true,first,kept,mut rejected,importer)) is .Ok(parsed) { maths=rejected.maths.clone(); embedded=rejected.embedded.clone(); .Some(parsed) } else { .None }
-    }
+priv fn reread(url:str,page:str,first:u64,importer:u64,mut maths:Vec<str>,mut embedded:Vec<str>,kept:|str| -> Option<str>) -> Option<books.import.Parsed> needs { host.Hash,std.sys.Random,books.import.ImageFetcher } {
+    let rejected=DiagramFallbacks {}
+    if (try parse_stored(url,page,true,first,kept,mut rejected,importer)) is .Ok(parsed) { maths=rejected.maths.clone(); embedded=rejected.embedded.clone(); .Some(parsed) } else { .None }
 }
 
 /// How many words of an older text are only a heading's link to itself, which headings no longer have.
