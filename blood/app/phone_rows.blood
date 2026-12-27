@@ -64,17 +64,74 @@ pub fn row_cover(parts: native.Obj,slot: str,item: native.Obj,at: native.Rect,p:
     picture_busy(plate,busy,p)
 }
 
-/// A picture is read once for each item a row shows.
+/// A picture is read once for each item a row shows. Decoding one takes longer than a frame, so a
+/// worker does it, and the picture comes in on its plate. True while it is on its way.
 priv fn row_picture(parts: native.Obj,view: native.Obj,key: str,path: native.Obj,side: f64) -> bool needs { native.Apple } {
+    let wanted = native.Apple.sel(c"inkPicture")
     if path == native.nil() {
         native.set(view,c"setImage:",native.nil())
+        native.Apple.associate(view,wanted,native.nil(),1)
         forget(parts,key)
-    } else if node(parts,key) != path {
-        let size = side
-        native.set(view,c"setImage:",native.thumbnail(native.text(path),side,mut size))
-        native.put(parts,key,path)
+        return false
     }
-    native.get(view,c"image") != native.nil()
+    if node(parts,key) != path {
+        native.put(parts,key,path)
+        let file = native.text(path)
+        let kept = native.thumbnail_kept(file,side)
+        native.set(view,c"setImage:",kept)
+        let there = kept == native.nil() && native.send(native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager"),c"fileExistsAtPath:",path).bits() & 1 != 0
+        native.Apple.associate(view,wanted,if there { path } else { native.nil() },1)
+        if there { picture_ask(view,path,side) }
+    }
+    native.get(view,c"image") != native.nil() || native.Apple.associated(view,wanted) != native.nil()
+}
+/// The queue, the views that wait on it, and the root that hears of it live as long as the pictures.
+pub fn pictures_for(root: native.Obj) needs { native.Apple } {
+    let all = native.thumbnails()
+    if native.Apple.associated(all,native.Apple.sel(c"inkQueue")) != native.nil() { return }
+    let queue = native.make(c"NSOperationQueue")
+    native.set(queue,c"setMaxConcurrentOperationCount:",native.num(2))
+    native.set(queue,c"setQualityOfService:",native.num(25))
+    native.Apple.associate(all,native.Apple.sel(c"inkQueue"),queue,1)
+    native.Apple.associate(all,native.Apple.sel(c"inkWaiting"),native.make(c"NSMutableArray"),1)
+    native.Apple.associate(all,native.Apple.sel(c"inkRoot"),root,1)
+}
+priv fn picture_ask(view: native.Obj,path: native.Obj,side: f64) needs { native.Apple } {
+    let all = native.thumbnails()
+    let waiting = native.Apple.associated(all,native.Apple.sel(c"inkWaiting"))
+    if native.send(waiting,c"containsObject:",view).bits() & 1 == 0 { native.set(waiting,c"addObject:",view) }
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"path",path)
+    save(job,"side",side)
+    voice_operation(native.Apple.associated(all,native.Apple.sel(c"inkQueue")),native.Apple.associated(all,native.Apple.sel(c"inkRoot")),c"readPicture:",job)
+}
+/// On the worker. Nothing here may touch the window.
+pub fn picture_read(root: native.Obj,job: native.Obj) needs { native.Apple } {
+    let size = 0.0
+    let made = native.thumbnail(native.text(node(job,"path")),value(job,"side"),mut size)
+    if made != native.nil() { native.put(job,"image",made) }
+    let _ = native.msg_three(root,native.Apple.sel(c"performSelectorOnMainThread:withObject:waitUntilDone:"),native.Apple.sel(c"showPicture:"),job,native.nil())
+}
+pub fn picture_show(root: native.Obj,job: native.Obj) needs { native.Apple } {
+    let waiting = native.Apple.associated(native.thumbnails(),native.Apple.sel(c"inkWaiting"))
+    let wanted = native.Apple.sel(c"inkPicture")
+    let made = node(job,"image")
+    let missed = false
+    let i = native.get(waiting,c"count").bits()
+    while i > 0 {
+        i -= 1
+        let view = native.send(waiting,c"objectAtIndex:",native.num(i))
+        let path = native.Apple.associated(view,wanted)
+        if path != native.nil() && native.send(path,c"isEqual:",node(job,"path")).bits() & 1 == 0 { continue }
+        native.set(waiting,c"removeObjectAtIndex:",native.num(i))
+        if path == native.nil() { continue }
+        native.Apple.associate(view,wanted,native.nil(),1)
+        if made == native.nil() { missed = true; continue }
+        native.set(view,c"setImage:",made)
+        native.fade(view,0.18)
+    }
+    // It could not be read: a book goes back to its cloth.
+    if missed && node(store(root),"rows") != native.nil() { render_rows(root,true) }
 }
 
 /// Draws the row and gives back what it says, for VoiceOver.
