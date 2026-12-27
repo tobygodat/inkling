@@ -387,6 +387,8 @@ final class FirstScreen: XCTestCase {
             let row = app.buttons["item-First screen"]
             XCTAssertTrue(row.waitForExistence(timeout: 30))
             row.tap()
+            // GitHub's simulator can drop a tap right after a slow launch.
+            if !app.buttons["BackButton"].waitForExistence(timeout: 10) { row.tap() }
             XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
             sleep(2)
             let screen = XCUIScreen.main.screenshot()
