@@ -140,6 +140,7 @@ pub fn plate_resource(move run:native.Obj,move cmd:native.Obj,move web:native.Ob
         native.put(job,"origin",node(db,"origin"))
         native.put(job,"path",node(db,"path"))
         native.put(job,"offline",node(db,"offline"))
+        if node(node(db,"fixtures"),"away")!=native.nil() { save(job,"away",1.0) }
         let fixture=node(node(db,"fixtures"),url)
         if fixture!=native.nil() { native.put(job,"fixture",fixture) }
         native.set(node(db,"waiting"),c"addObject:",job)
@@ -173,6 +174,7 @@ pub fn plate_fetch(move job:native.Obj) {
         if value(job,"bytes")<=0.0 || native.Apple.media_time()>=value(job,"until") { return }
         if !(std.sys.Fs.exists("${native.text(node(job,"path"))}/pending") ?? false) { return }
         if value(job,"offline")!=0.0 {
+            if node(job,"away")!=native.nil() { save(job,"missed",1.0); return }
             let body=node(job,"fixture")
             let size=native.get(body,c"length").bits().to_f64()
             if size>0.0 && size<=value(job,"bytes") {
@@ -190,11 +192,21 @@ pub fn plate_fetch(move job:native.Obj) {
             return
         }
         for hop in 0u64..3 {
+            let found=1i32
             let req=plate_request(url,origin,value(job,"bytes").to_u64(),value(job,"until")-native.Apple.media_time(),|name:str| -> bool {
-                PlateKit.public_host(std.bytes.of_str(name).view_of())!=0
-            }) ?? return
+                found=PlateKit.public_host(std.bytes.of_str(name).view_of())
+                found==1
+            }) ?? {
+                if found<0 { save(job,"missed",1.0) }
+                return
+            }
             if native.Apple.media_time()>=value(job,"until") { return }
-            let response=host.Http.send(req) ?? { save(job,"bytes",0.0); return }
+            let response=try { host.Http.send(req)? } catch { error => {
+                if plate_unreached(error) { save(job,"missed",1.0) }
+                save(job,"bytes",0.0)
+                return
+            } }
+            save(job,"answered",1.0)
             save(job,"bytes",value(job,"bytes")-response.body.len().to_f64())
             if response.status==200 {
                 let expected=plate_type(native.text(node(job,"url"))) ?? return
@@ -207,6 +219,7 @@ pub fn plate_fetch(move job:native.Obj) {
                 books.library.write_atomic(cache,response.body.view_of()) ?? return
                 return
             }
+            if plate_unready(response.status) { save(job,"missed",1.0) }
             url=plate_redirect(url,response,hop) ?? return
         }
     }
@@ -234,6 +247,9 @@ test "capture transport refuses an untrusted TLS peer before HTTP" {
     provide { native.Apple,native.Session,native.URLSession } {
         let p=native.pool()
         defer native.Apple.pop(p)
+        let refused:Result<host.Response,host.HttpError>=try host.Http.send(host.Request { url:"https://127.0.0.1:9/plot.js",total_ms:3000 })
+        let .Err(error)=refused else { assert false; return }
+        assert plate_unreached(error)
         let port=native.text(node(native.get(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),c"environment"),"INK_PLATE_TLS_PORT"))
         if port.is_empty() { return }
         let number=std.num.parse_u64(port) ?? 0
@@ -249,6 +265,7 @@ pub fn plate_return(move job:native.Obj) {
         defer native.Apple.release(job)
         let db=store(node(job,"run"))
         if value(db,"closed")!=0.0 { return }
+        for key in ["missed","answered"] { if value(job,key)!=0.0 { save(db,key,1.0) } }
         let url=native.text(node(job,"url"))
         let list=node(node(db,"pending"),url)
         let tasks=node(db,"tasks")

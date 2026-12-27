@@ -88,6 +88,129 @@ def page(tcp, udp):
     <p>The tally appears here after a full month of careful observation.</p></article>"""
 
 
+CHART = """<!doctype html><meta name="viewport" content="width=device-width"><article><h1>Tides</h1>
+<p>The shoreline is an ideal place to watch the rising tide. Every morning the volunteers count the
+signals and draw the results on a large chart.</p><canvas width=600 height=400></canvas>
+<p>The tally appears here after a full month of careful observation.</p></article>
+<script src="https://example.invalid/chart.js"></script>"""
+DRAW = b"""const g=document.querySelector("canvas").getContext("2d");
+for(let i=0;i<9;i++){g.fillStyle=`hsl(${i*40} 70% 50%)`;g.fillRect(i*60,20,50,40+i*35)}"""
+
+
+def recover(folder, device, bundle):
+    """The app killed twice, the web process killed twice, and a page whose script can't be reached."""
+    def sim(op, *args, **kwargs):
+        return run("xcrun", "simctl", op, device, *args, **kwargs)
+
+    def until(test, seconds=20):
+        end = time.monotonic() + seconds
+        while not test():
+            assert time.monotonic() < end, "Timed out"
+            time.sleep(0.02)
+
+    def web():
+        rows = [r.split(None, 2) for r in subprocess.check_output(["ps", "-Ao", "pid=,ppid=,command="], text=True).splitlines()]
+        ours = {r[0] for r in rows if "launchd_sim" in r[2] and device in r[2]}
+        return [int(r[0]) for r in rows if r[1] in ours and "WebKit.WebContent" in r[2]]
+
+    url = "https://example.invalid/chart"
+    key = hashlib.sha256(url.encode()).hexdigest()
+    (folder / "chart.html").write_text(CHART)
+
+    def fresh(name, fixtures):
+        home = folder / name
+        library = home / "library"
+        library.mkdir(parents=True)
+        request = dict(op="article", dir=str(library), html_path=str(folder / "chart.html"), url=url)
+        run(folder / "import", input=json.dumps(request) + "\n", text=True, capture_output=True)
+        plates = library / "plates" / key
+        plates.mkdir(parents=True)
+        (plates / "pending").write_text(url)
+        (home / "plate-fixtures").mkdir()
+        load(home, fixtures)
+        return home, plates
+
+    def load(home, fixtures):
+        (home / "plate-fixtures" / f"{key}.plist").write_bytes(plistlib.dumps(fixtures))
+
+    def launch(home):
+        out = sim("launch", bundle, capture_output=True, text=True, env={
+            **os.environ, "SIMCTL_CHILD_INKLING_DATA_DIR": str(home), "SIMCTL_CHILD_INKLING_FAKE_AI": "1",
+            "SIMCTL_CHILD_INKLING_MEMORY_KEYS": "1"}).stdout
+        return int(out.split(":")[1])
+
+    def tries(plates):
+        try:
+            return json.loads((plates / "attempts").read_text())
+        except FileNotFoundError:
+            return {}
+
+    def due(plates):
+        (plates / "attempts").write_text(json.dumps({**tries(plates), "after": 0}))
+
+    drawn = {"https://example.invalid/chart.js": DRAW}
+    home, plates = fresh("crash", drawn)
+    for n in (1, 2):
+        pid = launch(home)
+        until(lambda: tries(plates).get("started") == n)
+        os.kill(pid, 9)
+        time.sleep(0.5)
+        assert (plates / "pending").exists() and not list(plates.glob("*.jpg"))
+    pid = launch(home)
+    until(lambda: not (plates / "pending").exists())
+    time.sleep(2)
+    os.kill(pid, 0)
+    assert not list(plates.glob("*.jpg")) and not web(), "A third launch started the capture again"
+    sim("terminate", bundle)
+
+    home, plates = fresh("web", drawn)
+    for n in (1, 2):
+        pid = launch(home)
+        until(web)
+        began = time.monotonic()
+        for p in web():
+            os.kill(p, 9)
+        if n == 1:
+            until(lambda: tries(plates).get("after"))
+            assert (plates / "pending").exists()
+            due(plates)
+        else:
+            until(lambda: not (plates / "pending").exists())
+        assert time.monotonic() - began < 5, "Waited out the pass"
+        os.kill(pid, 0)
+        sim("terminate", bundle)
+
+    home, plates = fresh("leave", drawn)
+    for _ in range(3):
+        launch(home)
+        until(lambda: tries(plates).get("started") == 1)
+        sim("launch", "com.apple.Preferences", capture_output=True)
+        until(lambda: tries(plates).get("started") == 0 or not (plates / "pending").exists())
+        sim("terminate", bundle)
+        if not (plates / "pending").exists():
+            raise AssertionError("Finished before it could be left; nothing was tested")
+    launch(home)
+    until(lambda: not (plates / "pending").exists())
+    assert (plates / "1.jpg").exists()
+    sim("terminate", bundle)
+
+    home, plates = fresh("away", {"away": True})
+    launch(home)
+    until(lambda: tries(plates).get("waits") == 1)
+    assert (plates / "pending").exists() and not list(plates.glob("*.jpg"))
+    sim("terminate", bundle)
+    load(home, drawn)
+    launch(home)
+    time.sleep(4)
+    assert (plates / "pending").exists() and tries(plates)["waits"] == 1, "Tried again too soon"
+    sim("terminate", bundle)
+    due(plates)
+    launch(home)
+    until(lambda: not (plates / "pending").exists())
+    assert (plates / "1.jpg").exists()
+    sim("terminate", bundle)
+
+
 def capture(folder, device, bundle):
     def sim(op, *args, **kwargs):
         return run("xcrun", "simctl", op, device, *args, **kwargs)
@@ -140,4 +263,6 @@ if __name__ == "__main__":
         transport(folder)
         run("blood", "build", "compare_importing.main", "-o", folder / "import")
         capture(folder, *sys.argv[1:])
-        print("Passed: mixed and private DNS, wrong TLS certificate, WebKit TCP and UDP isolation")
+        recover(folder, *sys.argv[1:])
+        print("Passed: mixed, private and NAT64 DNS, wrong TLS certificate, WebKit TCP and UDP isolation, "
+              "killed app, killed web process, leaving the app, and a later try after no connection")

@@ -12,11 +12,11 @@ priv fn plate_block(run:native.Obj,callback:std.ffi.CFn<fn(native.Obj,native.Obj
 
 @c_fn("ink_plate_rules")
 pub fn plate_rules(move run:native.Obj,move rules:native.Obj,move error:native.Obj) {
-    provide { native.Apple,PlateKit,PlateEvents } {
+    provide { native.Apple,PlateKit,PlateEvents,std.sys.Host } {
         defer native.Apple.release(run)
         let db=store(run)
         if value(db,"closed")!=0.0 { return }
-        if rules==native.nil() || error!=native.nil() { plate_close(run,true); return }
+        if rules==native.nil() || error!=native.nil() { plate_close(run,.Done); return }
         let cfg=native.make(c"WKWebViewConfiguration")
         native.set(cfg,c"setWebsiteDataStore:",native.get(native.Apple.cls(c"WKWebsiteDataStore"),c"nonPersistentDataStore"))
         if value(db,"static")!=0.0 { native.set(native.get(cfg,c"defaultWebpagePreferences"),c"setAllowsContentJavaScript:",native.nil()) }
@@ -38,7 +38,7 @@ pub fn plate_rules(move run:native.Obj,move rules:native.Obj,move error:native.O
         let _=native.msg_two(window,native.Apple.sel(c"insertSubview:atIndex:"),web,native.nil())
         native.put(db,"web",web)
         let url=native.url(native.text(node(db,"address")))
-        if url==native.nil() { plate_close(run,true); return }
+        if url==native.nil() { plate_close(run,.Done); return }
         native.set(web,c"loadRequest:",native.send(native.Apple.cls(c"NSURLRequest"),c"requestWithURL:",url))
     }
 }
@@ -48,19 +48,29 @@ pub fn plate_loaded(move run:native.Obj,move cmd:native.Obj,move web:native.Obj,
     provide { native.Apple } { plate_later(run,"index",0.6) }
 }
 
+/// The web process was killed, most likely for its memory.
+@c_fn("ink_plate_died")
+pub fn plate_died(move run:native.Obj,move cmd:native.Obj,move web:native.Obj) {
+    provide { native.Apple,PlateEvents,std.sys.Host } {
+        plate_close(run,if value(store(run),"fresh")!=0.0 { .More } else { .Died })
+    }
+}
+
+priv fn plate_broke(run:native.Obj,error:native.Obj) needs { native.Apple,PlateEvents,std.sys.Fs,std.sys.Clock } {
+    let died=native.text(native.get(error,c"domain"))=="WKErrorDomain" && native.get(error,c"code").bits()==2
+    plate_close(run,if !died { .Done } else if value(store(run),"fresh")!=0.0 { .More } else { .Died })
+}
+
 @c_fn("ink_plate_step")
 pub fn plate_step(move run:native.Obj,move cmd:native.Obj,move step:native.Obj) {
-    provide { native.Apple,PlateEvents } {
+    provide { native.Apple,PlateEvents,std.sys.Host } {
         let db=store(run)
         if value(db,"closed")!=0.0 { return }
         let stage=native.text(step)
         let web=node(db,"web")
         if stage=="timeout" {
             // What a pass saved is skipped by the next, so a slow phone finishes a long page and a stuck one stops.
-            let root=node(db,"root")
-            let more=value(db,"fresh")!=0.0
-            plate_close(run,!more)
-            if more { plate_active(root,true) }
+            plate_close(run,if value(db,"fresh")!=0.0 { .More } else { .Done })
             return
         }
         if stage=="snap" {
@@ -71,10 +81,10 @@ pub fn plate_step(move run:native.Obj,move cmd:native.Obj,move step:native.Obj) 
         let i=value(db,"next").to_u64()
         while i<128 && native.send(node(db,"kept"),c"containsObject:",native.string("${i+1}")).bits()!=0 { i+=1 }
         save(db,"next",i.to_f64())
-        if value(db,"saved")>=16777216.0 || value(db,"pixels")>=150000000.0 { plate_close(run,true); return }
+        if value(db,"saved")>=16777216.0 || value(db,"pixels")>=150000000.0 { plate_close(run,.Done); return }
         if stage=="original" {
             let size=native.Apple.dimensions(native.get(web,c"scrollView"),native.Apple.sel(c"contentSize"))
-            if value(db,"saved")==0.0 || value(db,"posters")!=0.0 || size.h*size.w>65000000.0 || size.h>145000.0 || size.w>1200.0 { plate_close(run,true); return }
+            if value(db,"saved")==0.0 || value(db,"posters")!=0.0 || size.h*size.w>65000000.0 || size.h>145000.0 || size.w>1200.0 { plate_close(run,.Done); return }
             let cfg=native.make(c"WKPDFConfiguration")
             let _=native.Apple.rect(cfg,native.Apple.sel(c"setRect:"),native.frame(0.0,0.0,size.w,size.h))
             let _=native.msg_two(web,native.Apple.sel(c"createPDFWithConfiguration:completionHandler:"),cfg,plate_block(run,PlateEvents.pdf()))
@@ -95,11 +105,11 @@ priv fn plate_bounds(r:PlateRect) -> Option<native.Rect> {
 
 @c_fn("ink_plate_found")
 pub fn plate_found(move run:native.Obj,move output:native.Obj,move error:native.Obj) {
-    provide { native.Apple,PlateEvents } {
+    provide { native.Apple,PlateEvents,std.sys.Host } {
         defer native.Apple.release(run)
         let db=store(run)
         if value(db,"closed")!=0.0 { return }
-        if output==native.nil() || error!=native.nil() { plate_close(run,true); return }
+        if output==native.nil() || error!=native.nil() { plate_broke(run,error); return }
         let result=native.text(output)
         if node(db,"count")==native.nil() {
             let count=std.num.parse_u64(result) ?? 0
@@ -123,7 +133,7 @@ pub fn plate_found(move run:native.Obj,move output:native.Obj,move error:native.
 
 @c_fn("ink_plate_snapshot")
 pub fn plate_snapshot(move run:native.Obj,move image:native.Obj,move error:native.Obj) {
-    provide { native.Apple,PlateEvents } {
+    provide { native.Apple,PlateEvents,std.sys.Host } {
         defer native.Apple.release(run)
         let db=store(run)
         if value(db,"closed")!=0.0 { return }
@@ -133,7 +143,7 @@ pub fn plate_snapshot(move run:native.Obj,move image:native.Obj,move error:nativ
         if pixels>2200000 || pixels==0 { plate_later(run,"next",0.0); return }
         save(db,"pixels",value(db,"pixels")+pixels.to_f64())
         let job=native.make(c"NSMutableDictionary")
-        for key in ["path","info","next","saved"] { native.put(job,key,node(db,key)) }
+        for key in ["path","info","next","saved","redo"] { native.put(job,key,node(db,key)) }
         native.put(job,"run",run)
         native.put(job,"image",image)
         native.Apple.post(native.Apple.background(17,0),native.Apple.retain(job),PlateEvents.write())
@@ -154,6 +164,7 @@ pub fn plate_write(move job:native.Obj) {
         let data=native.encode_jpeg(cg)
         let n=native.get(data,c"length").bits()
         if n==0 || n.to_f64()+value(job,"saved")>16777216.0 { return }
+        if value(job,"redo")!=0.0 { plate_replace(path) }
         books.library.write_atomic("$path/$i.jpg",native.bytes(data).view_of()) ?? return
         books.library.write_atomic("$path/$i.json",std.bytes.of_str(native.text(node(job,"info"))).view_of()) ?? return
         save(job,"bytes",n.to_f64())
@@ -200,14 +211,14 @@ pub fn plate_written(move job:native.Obj) {
         let db=store(run)
         if value(db,"closed")!=0.0 { return }
         save(db,"saved",value(db,"saved")+value(job,"bytes"))
-        if value(job,"bytes")>0.0 { save(db,"fresh",1.0) }
+        if value(job,"bytes")>0.0 { save(db,"fresh",1.0); save(db,"redo",0.0) }
         plate_later(run,"next",0.0)
     }
 }
 
 @c_fn("ink_plate_pdf")
 pub fn plate_pdf(move run:native.Obj,move data:native.Obj,move error:native.Obj) {
-    provide { native.Apple,PlateEvents } {
+    provide { native.Apple,PlateEvents,std.sys.Host } {
         defer native.Apple.release(run)
         let db=store(run)
         if value(db,"closed")!=0.0 { return }
@@ -224,6 +235,6 @@ pub fn plate_pdf(move run:native.Obj,move data:native.Obj,move error:native.Obj)
                 let _=native.msg_two(clean,native.Apple.sel(c"writeToFile:atomically:"),native.string("$path/original.pdf"),native.num(1))
             }
         }
-        plate_close(run,true)
+        if error!=native.nil() { plate_broke(run,error) } else { plate_close(run,.Done) }
     }
 }
