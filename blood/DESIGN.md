@@ -19,11 +19,13 @@ What is true of every screen today. Change it when you find something better, an
 
 **Passage** (`app/passage.blood`). The last thing opened that is neither new nor finished, on an unfiltered Inbox or Library. The end of the sentence before yours stays on its line, muted. A picture or a table near your place is passed over for the prose after it, and a passage of fewer lines takes less room and does not fade.
 
+**Browse and Discover** (`app/browse.blood`, `app/discovery_view.blood`). Browse shows one unread article to a screen, set exactly as its page sets it and fading at the foot, so an article not yet started opens around the words that are up. Discover lists what it found in the usual rows, with a few lines of each and a bookmark that saves it unopened. What a page is for is one accent button at its lower left; its other actions are symbols at the lower right; anything rarer is in the bar's menu, in words. Discover is off until it is turned on, and ranks on the phone.
+
 **The words you are on.** Read aloud or asked about, words take the same mark: a wash and a fine line under each (`mark_lines`). While Ask is open the page lifts only as far as it must to keep them above the answer, and closing puts it back, unless you have read on. The selection's handles are the accent.
 
 **Pages.** The title comes into the bar, over the small line, once it has scrolled under it. This holds for reading and writing alike. A page you read folds its bars away as you go down; the writing page keeps them, for Back, the save state and Done.
 
-**Movement.** Things already on screen stay where they are, or travel to their new place. A page that is not the passage slides in from the right with the list a third behind it, and so does a folder of notes. A swipe to the right goes back from either. A pressed row dips and takes the wash; the passage takes only the wash. Under Reduce Motion all of it becomes a short crossfade. The springs are the `INKLINGMOTION_` constants in `native/design.blood`.
+**Movement.** Things already on screen stay where they are, or travel to their new place. A page that is not the passage slides in from the right with the list a third behind it, and so do a folder of notes, Browse and Discover. A swipe to the right goes back from any of them. A pressed row dips and takes the wash; the passage takes only the wash. Under Reduce Motion all of it becomes a short crossfade. The springs are the `INKLINGMOTION_` constants in `native/design.blood`.
 
 **Large text.** Above 25 pt body text, pictures leave the rows, titles wrap freely and the small line breaks in two.
 

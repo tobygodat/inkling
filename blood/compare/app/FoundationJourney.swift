@@ -430,6 +430,86 @@ final class FoundationJourney: XCTestCase {
         XCTAssertEqual((editor.value as? String ?? "").count, plain + 4)
     }
 
+    @MainActor func testBrowseAndDiscover() throws {
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        let links = """
+        {"kind":"links","schemaVersion":1,"nextCursor":null,"items":[
+        {"category":"clean_article","url":"https://quietgardens.org/walls","title":"Why old gardens have walls","snippet":"A wall holds the warmth of the day.","words":1450},
+        {"category":"clean_article","url":"https://tidenotes.net/atlas","title":"The last tide atlas","snippet":"One office drew every current by hand.","words":2300}]}
+        """
+        try links.write(to: data.appending(path: "links.json"), atomically: true, encoding: .utf8)
+        let words = String(repeating: "<p>The brick matters less than the direction it faces, and gardeners used to speak of the two sides as different counties.</p>", count: 8)
+        try "<html><head><title>Why old gardens have walls</title></head><body><article><h1>Why old gardens have walls</h1>\(words)</article></body></html>"
+            .write(to: data.appending(path: "publisher.html"), atomically: true, encoding: .utf8)
+        let app = XCUIApplication()
+        app.launchArguments = ["-inkling.browse.discover", "0", "-inkling.browse.later", "()", "-inkling.browse.less", "()", "-inkling.browse.place", ""]
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        let walking = app.buttons["item-Walking"], read = app.buttons["browse-read"], first = app.buttons["suggestion-0"]
+        XCTAssertTrue(walking.waitForExistence(timeout: 15))
+        func point(_ x: CGFloat) -> XCUICoordinate { app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.6)) }
+        func back() { point(0.1).press(forDuration: 0.05, thenDragTo: point(0.9), withVelocity: 500, thenHoldForDuration: 0.2) }
+        func choose(_ name: String) {
+            app.buttons["browse-more"].tap()
+            let choice = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
+            XCTAssertTrue(choice.waitForExistence(timeout: 5), name)
+            choice.tap()
+        }
+        app.buttons["filter"].tap()
+        app.buttons["Browse openings"].tap()
+        XCTAssertTrue(read.waitForExistence(timeout: 5))
+        XCTAssertEqual(read.label, "Read", "an unread article comes first")
+        sleep(1)
+        capture("browse")
+
+        // It opens and comes back to where it was. A swipe let go early leaves Browse up.
+        read.tap()
+        XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 5))
+        sleep(1)
+        capture("browse-opened")
+        app.buttons["BackButton"].tap()
+        XCTAssertTrue(read.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        point(0.2).press(forDuration: 0.05, thenDragTo: point(0.4), withVelocity: 300, thenHoldForDuration: 0.4)
+        sleep(1)
+        XCTAssertTrue(read.isHittable, "Browse came back")
+
+        // Discover asks first, and Cancel leaves it off.
+        choose("Discover")
+        XCTAssertTrue(app.alerts.buttons["Cancel"].waitForExistence(timeout: 5))
+        app.alerts.buttons["Cancel"].tap()
+        sleep(1)
+        XCTAssertTrue(read.isHittable && !first.exists, "nothing was fetched")
+        choose("Discover")
+        XCTAssertTrue(app.alerts.buttons["Turn On"].waitForExistence(timeout: 5))
+        app.alerts.buttons["Turn On"].tap()
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        sleep(1)
+        capture("discover")
+
+        // Both can be saved, one from the list and one from its page.
+        app.buttons["suggestion-save-1"].tap()
+        XCTAssertTrue(app.buttons["suggestion-save-1"].wait(for: \.label, toEqual: "Saved to Inbox", timeout: 5))
+        first.tap()
+        let save = app.buttons["discover-save"]
+        XCTAssertTrue(save.waitForExistence(timeout: 5))
+        XCTAssertTrue((app.textViews["discover-page"].value as? String ?? "").contains("Why old gardens have walls"))
+        sleep(1)
+        capture("discover-article")
+        save.tap()
+        XCTAssertTrue(save.wait(for: \.label, toEqual: "Saved to Inbox", timeout: 10))
+
+        // Three swipes go back to the Inbox, where the saved article now is.
+        back()
+        XCTAssertTrue(first.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        back()
+        XCTAssertTrue(read.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        back()
+        XCTAssertTrue(app.buttons.matching(identifier: "item-Why old gardens have walls").firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertFalse(app.buttons["browse-more"].exists)
+    }
+
     @MainActor func testFoldersVersionsAndTheWritingBar() throws {
         let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
         let writing = data.appending(path: "Writing")

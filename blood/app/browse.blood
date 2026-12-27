@@ -88,21 +88,40 @@ pub fn browse_refresh(db:native.Obj) needs { native.Apple } {
     forget(db,"browse.layout")
 }
 
+/// How deep in it is: 0 the Inbox, 1 Browse, 2 Discover's list, 3 one of its articles.
+pub fn browse_level(db:native.Obj) -> u64 needs { native.Apple } {
+    if !browsing(db) { 0 } else if node(db,"discover.items")==native.nil() { 1 } else if node(db,"discover.open")==native.nil() { 2 } else { 3 }
+}
+
 pub fn browse_nav(db:native.Obj,item:native.Obj) needs { native.Apple } {
-    if discovering(db) { discover_nav(db,item); return }
+    let level=browse_level(db)
     let later=value(db,"browse.laterOnly")==1.0
-    let right=node(db,if later { "browse.allButton" } else { "browse.laterButton" })
-    if node(db,"navState")==right { return }
-    native.put(db,"navState",right)
+    let name=if level==3 { native.text(node(node(db,"discover.open"),"source")) } else if level==2 { "Discover" } else if later { "Read later" } else { "Browse" }
+    let state=node(db,"browse.navState")
+    if state!=native.nil() && native.text(state)==name && node(db,"navState")==state { return }
+    state=native.string(name)
+    native.put(db,"browse.navState",state)
+    native.put(db,"navState",state)
     save(db,"reader.navChapters",0.0)
+    save(db,"reader.navOriginal",0.0)
     native.set(item,c"setLeftBarButtonItems:",native.nil())
     native.set(item,c"setRightBarButtonItems:",native.nil())
-    native.set(item,c"setLeftBarButtonItem:",node(db,"browse.back"))
-    let buttons=native.make(c"NSMutableArray")
-    native.set(buttons,c"addObject:",right)
-    if !later { native.set(buttons,c"addObject:",node(db,"discover.start")) }
-    native.set(item,c"setRightBarButtonItems:",buttons)
-    bar_title(item,if later { "Read later" } else { "Browse" },surfaces_ink(db))
+    let back=node(db,"browse.back")
+    bar_label(back,if level==1 { "Inbox" } else if level==2 { "Browse" } else { "Discover" })
+    native.set(item,c"setLeftBarButtonItem:",back)
+    if level<3 { native.set(item,c"setRightBarButtonItem:",node(db,"browse.more")) }
+    bar_title(item,name,surfaces_ink(db))
+}
+
+/// One step back: out of an article to Discover, out of Discover to Browse, and out of Browse to the Inbox.
+pub fn browse_back(root:native.Obj,dragged:f64) needs { native.Apple,Library } {
+    let db=store(root)
+    let from=browse_level(db)
+    if from==3 { discover_close(db) }
+    else if from==2 { discover_reset(db) }
+    else { for key in ["order","catalog","layout","less","later","job"] { forget(db,"browse.$key") } }
+    refresh(root,false)
+    browse_glide(db,from,from-1,dragged)
 }
 
 pub fn browse_action(root:native.Obj,tag:u64) needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
@@ -123,24 +142,18 @@ pub fn browse_action(root:native.Obj,tag:u64) needs { native.Apple,Library,Setti
         save(db,"browse.laterOnly",0.0)
         browse_start(db)
         refresh(root,false)
+        browse_glide(db,0,1,0.0)
         return
     }
     if !browsing(db) || value(db,"page")!=0.0 || value(db,"target")!=0.0 { return }
-    if discovering(db) {
-        if tag==131 || tag==139 { discover_action(root,139) }
-        else if tag==133 || tag==134 || tag==140 { discover_action(root,tag) }
-        return
-    }
-    if tag==137 || tag==138 { discover_action(root,tag); return }
-    if tag==131 {
-        for key in ["order","catalog","layout","less","later"] { forget(db,"browse.$key") }
-        refresh(root,false)
-        return
-    }
+    if tag==131 { browse_back(root,0.0); return }
+    if tag==137 || tag==138 || tag==140 || browse_level(db)>1 { discover_action(root,tag); return }
     if tag==132 {
         save(db,"browse.laterOnly",1.0-value(db,"browse.laterOnly"))
         browse_start(db)
         refresh(root,false)
+        native.fade(node(db,"browse.pane"),native.INKLINGMOTION_REDUCEDDURATION)
+        native.fade(node(db,"nav.bar"),native.INKLINGMOTION_REDUCEDDURATION)
         return
     }
     let index=value(db,"browse.index").to_u64()
@@ -149,8 +162,10 @@ pub fn browse_action(root:native.Obj,tag:u64) needs { native.Apple,Library,Setti
     let id=node(item,"id")
     if tag==133 {
         remember(db)
+        browse_open(db,item)
         open_phone_page(root)
     } else if tag==134 {
+        tick_feel()
         browse_toggle(node(db,"browse.later"),id,"inkling.browse.later")
         if value(db,"browse.laterOnly")==1.0 {
             native.set(node(db,"browse.order"),c"removeObjectAtIndex:",native.num(index))
@@ -187,7 +202,6 @@ pub fn browse_scroll(root:native.Obj) needs { native.Apple,Library } {
     let count=native.get(node(db,"browse.order"),c"count").bits()
     let index=std.f64.min(count.to_f64(),std.f64.max(0.0,std.f64.floor(r.y/r.h+0.5)))
     if index==value(db,"browse.index") { return }
-    if discovering(db) && node(db,"discover.ticket")==native.nil() { forget(db,"discover.message") }
     save(db,"browse.index",index)
     browse_screen(root,surfaces(root).paper)
 }
@@ -197,12 +211,9 @@ pub fn browse_screen(root:native.Obj,p:native.Palette) needs { native.Apple,Libr
     let pane=node(db,"browse.pane")
     if pane==native.nil() { return }
     let active=browsing(db)
-    hidden(pane,!active)
-    hidden(node(db,"rows"),active)
+    browse_layers(db)
     if !active { return }
-    native.set(node(db,"list"),c"bringSubviewToFront:",pane)
-    let web=discovering(db)
-    if !web { browse_refresh(db) }
+    browse_refresh(db)
     let scroll=node(db,"browse.scroll")
     let r=bounds(node(db,"list"))
     let h=std.f64.max(1.0,r.h-64.0)
@@ -216,31 +227,28 @@ pub fn browse_screen(root:native.Obj,p:native.Palette) needs { native.Apple,Libr
         save(db,"browse.index",index.to_f64())
         native.put(db,"browse.layout",native.string(key))
         native.fill(pane,p.ground,0.0)
-        place(pane,0.0,0.0,r.w,r.h)
         place(scroll,0.0,0.0,r.w,h)
         native.Apple.size(scroll,native.Apple.sel(c"setContentSize:"),native.Size { w:r.w,h:(count+1).to_f64()*h })
         native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:index.to_f64()*h })
+        browse_end(root,p,native.frame(0.0,count.to_f64()*h,r.w,h),count)
     }
     let current=browse_at(db,index)
-    if !web {
-        if current!=native.nil() { native.put(native.preferences(),browse_place(db),node(current,"id")) }
-        else { forget(native.preferences(),browse_place(db)) }
-    }
+    if current!=native.nil() { native.put(native.preferences(),browse_place(db),node(current,"id")) }
+    else { forget(native.preferences(),browse_place(db)) }
     for slot in 0u64..3 {
         let page=node(db,"browse.page$slot")
         let i=if slot==index%3 { index } else if slot==(index+1)%3 { index+1 } else if index>0 { index-1 } else { count+1 }
-        hidden(page,i>count)
-        if i>count { continue }
+        hidden(page,i>=count)
+        if i>=count { save(db,"browse.slot$slot",0.0); continue }
         native.set(page,c"setAccessibilityElementsHidden:",native.num(if i==index { 0 } else { 1 }))
         if !changed && value(db,"browse.slot$slot")==i.to_f64()+1.0 { continue }
         save(db,"browse.slot$slot",i.to_f64()+1.0)
         place(page,0.0,h*i.to_f64(),r.w,h)
         browse_page(root,slot,browse_at(db,i),p,r.w,h)
     }
-    if web && node(db,"discover.html")!=native.nil() && node(db,"discover.ticket")==native.nil() && native.text(node(db,"discover.layout"))!=key {
-        discover_action(root,133)
-    } else if web { discover_controls(db,current,p,r.w,h) }
-    else { browse_controls(db,current,p,r.w,h) }
+    if browse_level(db)==1 && current!=native.nil() { let _=page_ahead(root,current,"browse.job",reader_column(db,r.w,reader_margin(db)).1) }
+    browse_controls(root,current,p,r.w,h)
+    discover_screen(root,p,r)
 }
 
 test "Browse orders unread first, defers a source within each group and keeps Later separate" {
