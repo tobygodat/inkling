@@ -15,7 +15,7 @@ pub fn reader_plates_ready(root:native.Obj,id:native.Obj) needs { native.Apple,L
     refresh(root,false)
 }
 
-priv fn plate_match(text:str,words:str) -> Option<u64> {
+fn plate_match(text:str,words:str) -> Option<u64> {
     if words.len()<12 { return .None }
     for limit in [70u64,38,18] {
         let prefix=words.clone()
@@ -51,6 +51,42 @@ test "chart placement finds the adjacent paragraph without changing any reader o
     assert plate_break("It’s interesting to compare.\nMore","It's interesting to compare.","")==.Some("It’s interesting to compare.".len())
 }
 
+/// The place of a still whose drawings are in the article: over all of them, for the live chart.
+priv fn reader_over(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.Obj,storage:native.Obj,stills:[(u64,PlateRect)],i:u64) -> Option<native.Obj> needs { native.Apple } {
+    let found:Option<PlateRect>=for (n,s) in stills { if n==i { break .Some(s.clone()) } } else { .None }
+    let info=found ?? return .None
+    let (from,to)=plate_gap(doc.text,info.before,info.after) ?? return .None
+    let drawings:Vec<u64>=[]
+    for n in 0u64..doc.pictures.len() {
+        let pic=doc.pictures[n]
+        if pic.location<from || pic.location>=to || !pic.source.ends_with(".svg") { continue }
+        // One that couldn't be read isn't on the page, so the still has to be.
+        if node(node(job,"reader.known"),"$n")==native.nil() { return .None }
+        drawings.push(idx.to_utf16(doc.text,pic.location))
+    }
+    let own:Vec<Option<u64>>=[]
+    let mine=0u64
+    for (n,s) in stills {
+        if s.before!=info.before || s.after!=info.after { continue }
+        if n==i { mine=own.len() }
+        own.push(s.own)
+    }
+    let (first,count)=(plate_share(own.view_of(),drawings.len()) ?? return .None)[mine]
+    let attachment=native.msg_three(storage,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("NSAttachment"),native.num(drawings[first]),native.nil())
+    let picture=native.Apple.associated(attachment,native.Apple.sel(c"readerPicture"))
+    if picture==native.nil() { return .None }
+    if node(job,"reader.source")!=native.nil() { native.put(picture,"plate.live",node(job,"reader.source")) }
+    let item=native.make(c"NSMutableDictionary")
+    native.put(item,"attachment",attachment)
+    save(item,"at",drawings[first].to_f64()+1.0)
+    save(item,"last",drawings[first+count-1].to_f64())
+    save(item,"stop",(if first+count<drawings.len() { drawings[first+count] } else { idx.to_utf16(doc.text,to) }).to_f64())
+    save(item,"index",(i-1).to_f64())
+    native.put(item,"before",native.string(info.before))
+    native.put(item,"after",native.string(info.after))
+    .Some(item)
+}
+
 pub fn reader_plates(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.Obj,storage:native.Obj)
     needs { native.Apple,std.sys.Fs } {
     if !native.phone() || value(job,"reader.article")==0.0 { return }
@@ -69,12 +105,19 @@ pub fn reader_plates(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.Obj
     let cache=node(node(job,"reader.known"),"cache")
     let last=0u64
     let offset=0.0f64
+    let stills:Vec<(u64,PlateRect)>=[]
     for i in 1u64..129 {
         if native.send(names,c"containsObject:",native.string("$i.json")).bits()==0 { continue }
+        let info=std.json.decode<PlateRect>(std.sys.Fs.read_text("$dir/$folder/$i.json") ?? continue) ?? continue
+        if !info.over { stills.push((i,info)) }
+    }
+    for (i,info) in stills {
         let pool=native.pool()
         defer native.Apple.pop(pool)
-        let raw=std.sys.Fs.read_text("$dir/$folder/$i.json") ?? continue
-        let info=std.json.decode<PlateRect>(raw) ?? continue
+        if (info.own ?? 0)>0 && reader_over(doc,idx,job,storage,stills.view_of(),i) is .Some(item) {
+            native.set(plates,c"addObject:",item)
+            continue
+        }
         let end=plate_break(doc.text,info.before,info.after) ?? continue
         let at=idx.to_utf16(doc.text,end)
         if at==0 || at<last { continue }
@@ -97,7 +140,7 @@ pub fn reader_plates(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.Obj
         native.put(item,"after",native.string(info.after))
         save(item,"offset",offset)
         let h=value(picture,"reader.h")
-        let caption=if !info.caption.is_empty() && !doc.text.contains(info.caption) { info.caption.clone() } else { "" }
+        let caption=if info.caption==PLATE_DEMO { "Tap to use it live" } else if !info.caption.is_empty() && !doc.text.contains(info.caption) { info.caption.clone() } else { "" }
         if !caption.is_empty() {
             native.put(item,"caption",native.string(caption))
             save(item,"caption.h",std.f64.ceil(caption.len().to_f64()/std.f64.max(12.0,column/9.0))*21.0+8.0)
@@ -138,10 +181,19 @@ pub fn reader_place_plates(db:native.Obj,clear:bool) needs { native.Apple } {
         }
         let line=reader_top(native.get(view,c"textLayoutManager"),at.to_u64()-1,1.0)
         let y=line+value(db,"reader.insetTop")+14.0+value(item,"offset")
+        let over=node(item,"last")!=native.nil()
         let attachment=node(item,"attachment")
         let picture=native.Apple.associated(attachment,native.Apple.sel(c"readerPicture"))
         let w=value(picture,"reader.w")
         let h=value(picture,"reader.h")
+        let alive=h
+        if over {
+            // From the top of its first drawing to the foot of its last. The live chart has a caption of its own, so it covers the one below.
+            let lm=native.get(view,c"textLayoutManager")
+            y=reader_top(lm,at.to_u64()-1,0.0)+value(db,"reader.insetTop")
+            h=reader_top(lm,value(item,"last").to_u64(),1.0)+value(db,"reader.insetTop")-y
+            alive=std.f64.max(h,reader_top(lm,value(item,"stop").to_u64(),0.0)+value(db,"reader.insetTop")-y-12.0)
+        }
         if y+h+value(item,"caption.h")<visible.y-150.0 || y>visible.y+visible.h+150.0 {
             if node(item,"image")!=native.nil() { remove_plate(item) }
             continue
@@ -149,9 +201,9 @@ pub fn reader_place_plates(db:native.Obj,clear:bool) needs { native.Apple } {
         let image=node(item,"image")
         if image==native.nil() {
             image=native.make(c"UIImageView")
-            native.set(image,c"setImage:",reader_decode(attachment))
+            if !over { native.set(image,c"setImage:",reader_decode(attachment)) }
             native.set(image,c"setIsAccessibilityElement:",native.num(1))
-            native.identify(image,"chart.$i",if value(item,"blank")!=0.0 { "Interactive chart. Tap to load it." } else { "Saved chart. Tap to use it live." })
+            native.identify(image,"chart.$i",if value(item,"blank")!=0.0 { "Interactive chart. Tap to load it." } else if over { "Chart. Tap to use it live." } else { "Saved chart. Tap to use it live." })
             if value(item,"blank")!=0.0 { native.add(image,live_invite(w,h)) }
             native.add(view,image)
             native.put(item,"image",image)
@@ -165,7 +217,8 @@ pub fn reader_place_plates(db:native.Obj,clear:bool) needs { native.Apple } {
             }
         }
         place(image,(visible.w-w)/2.0,y,w,h)
-        if node(item,"live")!=native.nil() { place(node(item,"live"),(visible.w-w)/2.0,y,w,h) }
+        let wide=if over { std.f64.max(w,column+8.0) } else { w }
+        if node(item,"live")!=native.nil() { place(node(item,"live"),(visible.w-wide)/2.0,y,wide,alive) }
         if node(item,"label")!=native.nil() {
             native.set(node(item,"label"),c"setTextColor:",native.color(value(m,"reader.ink").to_u64()))
             place(node(item,"label"),(visible.w-column)/2.0,y+h,column,value(item,"caption.h"))
