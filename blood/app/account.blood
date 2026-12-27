@@ -15,6 +15,21 @@ pub fn isolated() -> bool needs { native.Apple } {
     native.snapshots() || node(env,"INKLING_DATA_DIR") != native.nil() || node(env,"INKLING_FAKE_AI") != native.nil() || node(env,"INKLING_MEMORY_KEYS") != native.nil()
 }
 
+/// A Worker on this Mac for the test builds to sync with, in place of the made-up server.
+priv fn proof_server() -> str needs { native.Apple } {
+    if !native.snapshots() { return "" }
+    let at = native.text(node(native.get(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),c"environment"),"INKLING_PROOF_SERVER"))
+    if at.starts_with("http://127.0.0.1:") { at } else { "" }
+}
+priv fn proof_sign_in(db: native.Obj) needs { native.Apple } {
+    if proof_server().is_empty() { return }
+    provide { DemoKeys(node(db,"account.keys")) } {
+        sync.SignIn { server: proof_server(),client_id: "proof",refresh_token: "proof" }.save() ?? return
+    }
+    keep_access(db,.Some(sync.Access { client_id: "proof",token: "proof",until: 9000000000000 }))
+    save(db,"account.signed",1.0)
+}
+
 priv struct Delivery { client: sync.SyncClient, pending: sync.PendingSync }
 priv fn problem(e: sync.ClientError) -> str {
     match e {
@@ -67,7 +82,7 @@ priv fn keep_access(job: native.Obj,access: Option<sync.Access>) needs { native.
 
 priv fn perform(job: native.Obj) needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, host.Random, host.Hash, host.Secrets, sync.Transport, books.import.ArticleParser, books.import.PdfParser, books.import.ImageFetcher, Events } fails { sync.ClientError } {
     let dir = directory(job)
-    let client = sync.SyncClient.open_with_server(dir,if native.phone() { "phone" } else { "mac" },if isolated() { sync.FAKE_SERVER } else { sync.SERVER },isolated())
+    let client = sync.SyncClient.open_with_server(dir,if native.phone() { "phone" } else { "mac" },if !proof_server().is_empty() { proof_server() } else if isolated() { sync.FAKE_SERVER } else { sync.SERVER },isolated())
     client.access = kept_access(job)
     let done = try work(job,mut client)
     keep_access(job,client.access)
@@ -145,7 +160,9 @@ pub fn account_worker(move job: native.Obj) {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         defer native.Apple.release(job)
-        let result = if isolated() {
+        let result = if !proof_server().is_empty() {
+            provide { DemoKeys(node(job,"account.keys")), sync.Net, sync.TransportImageFetcher, importing.Article } { try perform(job) }
+        } else if isolated() {
             let fake = sync.Fake.at("${directory(job)}/fake-server.json")
             defer fake.close()
             provide { DemoKeys(node(job,"account.keys")), sync.FakeTransport(fake), sync.TransportImageFetcher, importing.Article } { try perform(job) }
@@ -436,6 +453,7 @@ pub fn start_account(root: native.Obj) needs { native.Apple, Events, Library } {
     if directory(db).is_empty() { return }
     native.put(db,"account.keys",native.make(c"NSMutableDictionary"))
     native.put(db,"account.queue",native.make(c"NSMutableArray"))
+    proof_sign_in(db)
     native.put(db,"settings.keys",native.make(c"NSMutableDictionary"))
     native.put(db,"sources.keys",native.make(c"NSMutableDictionary"))
     native.observe(root,c"accountActive:",if native.phone() { "UIApplicationDidBecomeActiveNotification" } else { "NSApplicationDidBecomeActiveNotification" },native.nil())
