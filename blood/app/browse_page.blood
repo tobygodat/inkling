@@ -1,0 +1,170 @@
+namespace app
+
+pub fn browse_mount(root:native.Obj) needs { native.Apple } {
+    let db=store(root)
+    native.put(db,"browse.back",bar_button(root,"browse-back","Inbox","chevron.backward",131))
+    native.put(db,"browse.laterButton",bar_button(root,"browse-later","Read later","bookmark.fill",132))
+    native.put(db,"browse.allButton",bar_button(root,"browse-all","All openings","rectangle.stack",132))
+    let pane=box(db,node(db,"list"),"browse.pane")
+    let _=native.Apple.scalar(native.get(pane,c"layer"),native.Apple.sel(c"setZPosition:"),2.0)
+    native.set(pane,c"setAccessibilityViewIsModal:",native.num(1))
+    let scroll=native.view(.Scroll,native.frame(0.0,0.0,1.0,1.0))
+    native.add(pane,scroll)
+    native.put(db,"browse.scroll",scroll)
+    native.set(scroll,c"setContentInsetAdjustmentBehavior:",native.num(2))
+    native.set(scroll,c"setShowsVerticalScrollIndicator:",native.nil())
+    native.set(scroll,c"setPagingEnabled:",native.num(1))
+    native.set(scroll,c"setScrollsToTop:",native.nil())
+    native.set(scroll,c"setDelegate:",root)
+    for i in 0u64..3 {
+        let page=box(db,scroll,"browse.page$i")
+        let title=label(db,page,"browse.title$i","")
+        heading_trait(title)
+        let _=label(db,page,"browse.source$i","")
+        let body=label(db,page,"browse.body$i","")
+        wrapping(body)
+        let tap=native.view(.Button,native.frame(0.0,0.0,1.0,1.0))
+        native.wire(tap,native.Target { receiver:root,selector:native.Apple.sel(c"act:") },133)
+        native.set(tap,c"setIsAccessibilityElement:",native.nil())
+        native.add(page,tap)
+        native.put(db,"browse.tap$i",tap)
+    }
+    for (id,tag) in [("read",133u64),("save",134),("archive",135),("less",136)] {
+        let _=button(root,pane,"browse-$id","",tag)
+    }
+}
+
+pub fn browse_controls(db:native.Obj,item:native.Obj,p:native.Palette,w:f64,y:f64) needs { native.Apple } {
+    let source=native.text(node(item,"source"))
+    let saved=browse_has(node(db,"browse.later"),node(item,"id"))
+    let less=browse_has(node(db,"browse.less"),node(item,"source"))
+    for (i,id,symbol,title) in [
+        (0u64,"save",if saved { "bookmark.fill" } else { "bookmark" },if saved { "Remove from Read later" } else { "Save for later" }),
+        (1,"archive","archivebox","Archive"),
+        (2,"less",if less { "minus.circle.fill" } else { "minus.circle" },if less { "Undo less from $source" } else { "Show less from $source" })
+    ] {
+        let b=node(db,"browse-$id")
+        hidden(b,item==native.nil() || (id=="less" && source.is_empty()))
+        native.identify(b,"browse-$id",title)
+        if native.get(b,c"showsLargeContentViewer").bits()==0 { large_label(b,title,symbol) }
+        else { native.set(b,c"setLargeContentTitle:",native.string(title)) }
+        reader_button_symbol(b,reader_symbol(symbol,"Inter-Regular",20.0))
+        native.set(b,c"setTintColor:",native.color(p.ink))
+        native.fill(b,p.ground,0.0)
+        place(b,w-172.0+i.to_f64()*52.0,y+6.0,48.0,48.0)
+    }
+    let read=node(db,"browse-read")
+    let title=if item==native.nil() { "Back to Inbox" } else if value(item,"progress")>0.005 { "Continue" } else { "Read" }
+    native.identify(read,"browse-read",title)
+    native.set(read,c"setTag:",native.num(if item==native.nil() { 131 } else { 133 }))
+    let _=native.msg_two(read,native.Apple.sel(c"setTitle:forState:"),native.string(title),native.nil())
+    native.set(native.get(read,c"titleLabel"),c"setFont:",measured_font("Inter-Medium",reader_scaled_pt(16.0,22.0)))
+    let _=native.msg_two(read,native.Apple.sel(c"setTitleColor:forState:"),native.color(p.ground),native.nil())
+    native.fill(read,p.ink,23.0)
+    place(read,22.0,y+7.0,if item==native.nil() { w-44.0 } else { std.f64.min(134.0,w-204.0) },46.0)
+}
+
+pub fn browse_page(root:native.Obj,slot:u64,item:native.Obj,p:native.Palette,w:f64,h:f64) needs { native.Apple,Library } {
+    let db=store(root)
+    let title=node(db,"browse.title$slot")
+    let source=node(db,"browse.source$slot")
+    let body=node(db,"browse.body$slot")
+    let tap=node(db,"browse.tap$slot")
+    let end=item==native.nil()
+    let face=native.text(node(db,"reader.face"))
+    let x=std.f64.max(std.f64.max(16.0,value(db,"reader.margin")),(w-value(db,"reader.width"))/2.0)
+    let width=w-2.0*x
+    let type=native.typography(reader_size(db),reader_leading(db),true)
+    let size=std.f64.min(48.0,type.title)
+    let y=if end { h*0.32 } else { 16.0 }
+    let headline=if !end { native.text(node(item,"title")) }
+        else if native.get(node(db,"browse.order"),c"count").bits()>0 { "You’re caught up." }
+        else if value(db,"browse.laterOnly")==1.0 { "No bookmarks yet" } else { "Nothing to browse yet" }
+    text(title,native.string(headline))
+    native.set(title,c"setFont:",reader_face_font(face,true,false,size))
+    native.set(title,c"setTextColor:",native.color(p.ink))
+    native.set(title,c"setNumberOfLines:",native.num(if h<350.0 { 1 } else if size>36.0 { 2 } else { 3 }))
+    native.set(title,c"setLineBreakMode:",native.num(4))
+    let height=native.Apple.fit(title,native.Apple.sel(c"sizeThatFits:"),native.Size { w:width,h:h }).h
+    place(title,x,y,width,height)
+    y+=height+8.0
+    hidden(source,end)
+    hidden(tap,end)
+    forget(db,"browse.ticket$slot")
+    text(body,native.string(""))
+    if end { return }
+    place(tap,0.0,0.0,w,h)
+    let site=native.text(node(item,"source"))
+    let mins=length(value(item,"minutes").to_u64())
+    let who=if site.is_empty() { native.text(node(item,"author")) } else { site }
+    text(source,native.string(if who.is_empty() { mins } else if mins.is_empty() { who } else { "$who  ·  $mins" }))
+    let meta=reader_scaled_pt(13.0,24.0)
+    style(source,"Inter-Regular",meta,p.muted)
+    place(source,x,y,width,meta*1.5)
+    y+=meta*1.5+20.0
+    place(body,x,y,width,std.f64.max(0.0,h-y-16.0))
+    let job=native.make(c"NSMutableDictionary")
+    let token=native.make(c"NSObject")
+    native.put(job,"ticket",token)
+    native.put(db,"browse.ticket$slot",token)
+    native.put(job,"root",root)
+    native.put(job,"id",node(item,"id"))
+    native.put(job,"directory",node(db,"directory"))
+    save(job,"slot",slot.to_f64())
+    save(job,"reader.font",type.size)
+    save(job,"line",type.size*type.line_height)
+    save(job,"reader.ink",p.ink.to_f64())
+    native.put(job,"reader.face",native.string(face))
+    Library.opening(job)
+}
+
+@c_fn("ink_browse_load")
+pub fn browse_load(move job:native.Obj) {
+    provide { native.Apple,Services } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let id=native.text(node(job,"id"))
+        let dir=directory(job)
+        if reader_valid_id(id) && (try books.library.load("$dir/library",books.book.BookId.new(id))) is .Ok(book) && book.id.value==id {
+            let input=reader_book(book)
+            input.excerpt=.None
+            let opening=markup.build_excerpt(input)
+            let result=native.make(c"NSMutableAttributedString")
+            for i in 0u64..opening.paragraphs.len() {
+                reader_reference_text(job,i,opening.paragraphs[i])
+                if i>0 { native.set(native.get(result,c"mutableString"),c"appendString:",native.string("\n")) }
+                native.set(result,c"appendAttributedString:",node(job,"reader.part$i"))
+            }
+            let count=native.get(result,c"length").bits()
+            if count>0 {
+                let paragraph=native.make(c"NSMutableParagraphStyle")
+                for sel in [c"setMinimumLineHeight:",c"setMaximumLineHeight:"] { let _=native.Apple.scalar(paragraph,native.Apple.sel(sel),value(job,"line")) }
+                let _=native.Apple.scalar(paragraph,native.Apple.sel(c"setParagraphSpacing:"),value(job,"reader.font")*0.85)
+                reader_attribute(result,"NSParagraphStyle",paragraph,markup.Utf16Range { location:0,length:count })
+                native.put(job,"opening",result)
+            }
+        }
+        native.post(job,ReaderEvents.browse_ready())
+    }
+}
+
+@c_fn("ink_browse_ready")
+pub fn browse_ready(move job:native.Obj) {
+    provide { native.Apple } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let db=store(node(job,"root"))
+        let slot=value(job,"slot").to_u64()
+        if node(db,"browse.ticket$slot")!=node(job,"ticket") { return }
+        let body=node(db,"browse.body$slot")
+        if node(job,"opening")==native.nil() {
+            style(body,"Inter-Regular",reader_scaled_pt(15.0,24.0),value(job,"reader.ink").to_u64())
+            text(body,native.string("No opening available."))
+        } else { native.set(body,c"setAttributedText:",node(job,"opening")) }
+        let r=frame_of(body)
+        let fit=native.Apple.fit(body,native.Apple.sel(c"sizeThatFits:"),native.Size { w:r.w,h:r.h })
+        place(body,r.x,r.y,r.w,std.f64.min(r.h,fit.h))
+    }
+}
