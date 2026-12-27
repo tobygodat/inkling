@@ -106,14 +106,14 @@ pub fn reader_render(dir:str, book:books.book.Book, mins:u64, phone:bool) -> mar
 }
 
 pub fn reader_marks(lib:books.library.Library,id:books.book.BookId,doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.Obj,
-    all:[books.highlights.Highlight]) needs { native.Apple } {
+    all:[books.highlights.Highlight],places:[books.highlights.Placed]) needs { native.Apple } {
     save(job,"reader.marks",all.len.to_f64())
     for i in 0u64..all.len {
         let h=all[i]
         native.put(job,"reader.identity$i",native.string(reader_identity(h)))
         native.put(job,"reader.quote$i",native.string(h.words))
         let moved=lib.moved_chapter(id,h.chapter)
-        if reader_mark(doc,idx,h,moved) is .Some(r) {
+        if reader_mark(doc,idx,books.highlights.placed(places,h),moved) is .Some(r) {
             save(job,"reader.mark$i",r.location.to_f64())
             save(job,"reader.length$i",r.length.to_f64())
         }
@@ -158,20 +158,29 @@ pub fn reader_prepare(job:native.Obj) -> bool needs { native.Apple,std.sys.Fs,st
     reader_pictures(doc,idx,job,storage)
     reader_plates(doc,idx,job,storage)
     if native.get(storage,c"length").bits()!=idx.utf16_length() { return false }
+    let traced=Tracer.of(dir,id)
     if node(job,"ask.passage")!=native.nil() {
         let raw=native.text(node(job,"ask.passage"))
         if (try std.json.decode<core.conversation.Citation>(raw)) is .Ok(c) {
-            if reader_citation(book,doc,idx,c,lib.moved_chapter(id,c.chapter.to_u64())) is .Some(r) {
-                save(job,"reader.cited",r.location.to_f64())
+            let cited=reader_citation(book,doc,idx,c,lib.moved_chapter(id,c.chapter.to_u64()))
+            if cited is .None {
+                let was=books.highlights.Highlight {chapter:c.chapter.to_u64(),start:c.start,end:c.end,words:c.words.clone(),made:0}
+                if traced.old() is .Some(old) && old.chapters.len()==1 && was.chapter==0 && core.review.valid(old.chapters[0].text,c.start,c.end)
+                    && old.chapters[0].text[c.start..c.end]==c.words { was.words="" }
+                if traced.follow(was,book) is .Some(h) { cited=reader_mark(doc,idx,h,.None) }
             }
+            if cited is .Some(r) { save(job,"reader.cited",r.location.to_f64()) }
         }
     }
     let all=lib.highlights(id)
-    reader_marks(lib,id,doc,idx,job,all.view_of())
+    for h in all {
+        if reader_mark(doc,idx,books.highlights.placed(traced.places.view_of(),h),lib.moved_chapter(id,h.chapter)) is .None { let _=traced.follow(h,book) }
+    }
+    reader_marks(lib,id,doc,idx,job,all.view_of(),traced.places.view_of())
     native.put(job,"reader.highlight",native.color(p.highlight))
     native.put(job,"reader.code",native.color(p.segment))
     reader_highlight_ink(job,storage,true)
-    reader_imports(job,book,lib,doc,idx)
+    reader_imports(job,book,lib,doc,idx,mut traced)
     native.put(job,"reader.text",storage)
     if book.format==.Article {
         reader_tables(job,doc,idx)

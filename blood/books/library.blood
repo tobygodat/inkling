@@ -9,6 +9,8 @@
 ///   `asked` once that site has been asked for what the article lacks.
 /// - `covers/<id>.<ext>`: the cover image an EPUB names.
 /// - `highlights/<id>.json`: the passages the reader highlighted (`books.highlights`).
+/// - `before/<id>.json`: an article as it was before its page was read again (`Library.reread`).
+/// - `places/<id>.json`: written once that was done or refused, with where its highlights are now.
 ///
 /// Every write goes to a temporary file first and is renamed into place, the parsed book last.
 namespace books.library
@@ -713,6 +715,76 @@ pub fn Library.moved_chapter(lib: Library, id: books.book.BookId, chapter: u64) 
     } else {
         .None
     }
+}
+
+/// What came of reading an article's page again.
+@derive(Eq, Show, std.Json)
+pub struct Places {
+    pub places: Vec<books.highlights.Placed> = []
+    /// Why the article was left as it is, or empty.
+    pub kept: str = ""
+}
+
+priv fn places_path(dir: str, id: books.book.BookId) -> str { std.path.join(std.path.join(dir, "places"), "${id.value}.json") }
+priv fn before_path(dir: str, id: books.book.BookId) -> str { std.path.join(std.path.join(dir, "before"), "${id.value}.json") }
+
+/// Articles whose page is kept here and hasn't been read again, the one opened last first.
+pub fn Library.to_reread(lib: Library) -> Vec<books.book.BookId> needs { std.sys.Fs } {
+    let found: Vec<Entry> = []
+    for e in lib.entries {
+        if e.format == .Article && !path_exists(places_path(lib.dir, e.id)) && is_file(original_path(lib.dir, e.id, .Article)) { found.push(e.clone()) }
+    }
+    found.sort_by(|a: Entry, b: Entry| -> Ordering { if a.opened > b.opened { .Less } else if a.opened < b.opened { .Greater } else { .Equal } })
+    let out: Vec<books.book.BookId> = []
+    for e in found { out.push(e.id.clone()) }
+    out
+}
+
+/// The article as it was before its page was read again, if that changed its text.
+pub fn load_before(dir: str, id: books.book.BookId) -> Option<books.book.Book> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(before_path(dir, id)) ?? return .None
+    .Some(books.book.Book.from_json_bytes(bytes.view_of()) ?? return .None)
+}
+
+pub fn load_places(dir: str, id: books.book.BookId) -> Vec<books.highlights.Placed> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(places_path(dir, id)) ?? return []
+    (std.json.decode<Places>(raw) ?? return []).places
+}
+
+pub fn save_places(dir: str, id: books.book.BookId, places: Places) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "places"))?
+    write_atomic(places_path(dir, id), std.bytes.of_str(std.json.encode(places)).view_of())?
+}
+
+/// Gives an article the text and pictures now read from its page. The old text is on disk before
+/// the new one takes its place, and the places come last: without them it is all done again.
+pub fn Library.reread(mut lib: Library, book: books.book.Book, images: [books.epub.ImageData], position: books.book.Position, places: Places)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(lib.dir, books.import.image_dir(book.id))
+    if images.len > 0 { std.sys.Fs.make_dir_all(folder)? }
+    let was = load(lib.dir, book.id)?
+    if was != book {
+        if !path_exists(before_path(lib.dir, book.id)) {
+            std.sys.Fs.make_dir_all(std.path.join(lib.dir, "before"))?
+            write_atomic(before_path(lib.dir, book.id), std.sys.Fs.read(book_path(lib.dir, book.id))?.view_of())?
+        }
+    }
+    for img in images { write_atomic(std.path.join(folder, img.name), img.bytes.view_of())? }
+    if was != book {
+        store_book(lib.dir, book)?
+        if find_entry_index(lib, book.id) is .Some(at) {
+            let old = lib.entries[at].clone()
+            let e = old.clone()
+            // It isn't a new place, so its time stays and no other device moves.
+            e.position = still_finished(old.position, old.chapters, position, book.chapters.len())
+            e.words = Prepared.of(book).words
+            if e != old {
+                lib.entries[at] = e
+                try { save_index(mut lib)? } catch { std.sys.IoError { kind, path } => { lib.entries[at] = old; fail std.sys.IoError { kind, path } } }
+            }
+        }
+    }
+    save_places(lib.dir, book.id, places)?
 }
 
 /// Stores an already parsed book and records it, as an import of its file would.
