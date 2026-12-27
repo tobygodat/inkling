@@ -1,0 +1,47 @@
+namespace html
+
+@derive(std.Json)
+pub struct Formula { text:str,tex:str,block:bool }
+
+fn math_source(d:Dom,i:u64,depth:u64) -> Option<str> {
+    if depth>20 { return .None }
+    let tag=d.nodes[i].tag
+    if tag=="#text" {
+        let s=d.nodes[i].data.trim()
+        if s.len()>256 || s.contains("\\") || s.contains("{") || s.contains("}") || s.contains("&") { return .None }
+        return .Some(s.replace("∑","\\sum ").replace("∏","\\prod ").replace("∞","\\infty ").replace("−","-").replace("×","\\times ").replace("⋅","\\cdot "))
+    }
+    let parts:Vec<str>=[]
+    let j=d.nodes[i].first
+    let bytes=0u64
+    while j!=0 {
+        let t=math_source(d,j,depth+1) ?? return .None
+        if !t.is_empty() {
+            bytes+=t.len()
+            if bytes>2048 || parts.len()>=128 { return .None }
+            parts.push(move t)
+        }
+        j=d.nodes[j].next
+    }
+    if parts.len()==2 {
+        let a=parts[0]
+        let b=parts[1]
+        match tag {
+            "mfrac" => return .Some("\\frac{$a}{$b}")
+            "mroot" => return .Some("\\sqrt[$b]{$a}")
+            "msup" | "mover" => return .Some("{$a}^{$b}")
+            "msub" | "munder" => return .Some("{$a}_{$b}")
+            _ => {}
+        }
+    }
+    if parts.len()==3 && one(tag,"msubsup munderover") { return .Some("${parts[0]}_{${parts[1]}}^{${parts[2]}}") }
+    let contents=std.text.join(parts,"")
+    match tag {
+        "math" | "semantics" | "mrow" | "mstyle" | "mi" | "mo" | "mn" | "mtd" => .Some(contents)
+        "mtext" => .Some("\\text{$contents}")
+        "msqrt" => .Some("\\sqrt{$contents}")
+        "mtr" => .Some(std.text.join(parts,"&"))
+        "mtable" => .Some("\\begin{matrix}${std.text.join(parts,"\\\\")}\\end{matrix}")
+        _ => .None
+    }
+}

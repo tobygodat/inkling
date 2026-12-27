@@ -257,6 +257,29 @@ priv fn block_links(m:native.Obj,block:native.Obj) -> native.Obj needs { native.
     links
 }
 
+/// A label paints no background behind a picture, so a highlighted formula carries its own.
+priv fn tinted(plain:native.Obj,color:native.Obj) -> native.Obj needs { native.Apple } {
+    let source=native.get(native.get(plain,c"image"),c"CGImage")
+    let w=native.Apple.pixel_width(source)
+    let h=native.Apple.pixel_height(source)
+    let space=native.Apple.device_rgb()
+    defer native.Apple.dispose(space)
+    let ctx=native.Apple.mask(native.nil(),w,h,8,w*4,space,1)
+    if ctx==native.nil() { return plain }
+    defer native.Apple.dispose(ctx)
+    let all=native.frame(0.0,0.0,w.to_f64(),h.to_f64())
+    native.Apple.fill_color(ctx,native.get(color,c"CGColor"))
+    native.Apple.fill_rect(ctx,all)
+    native.Apple.paint(ctx,all,source)
+    let cg=native.Apple.painted(ctx)
+    if cg==native.nil() { return plain }
+    defer native.Apple.dispose(cg)
+    let out=native.make(c"NSTextAttachment")
+    native.set(out,c"setImage:",native.send(native.Apple.cls(c"UIImage"),c"imageWithCGImage:",cg))
+    let _=native.Apple.rect(out,native.Apple.sel(c"setBounds:"),native.Apple.bounds(plain,native.Apple.sel(c"bounds")))
+    out
+}
+
 /// Puts the chapter's links and highlights on the cells that hold their words.
 priv fn dress_table(m:native.Obj,block:native.Obj) needs { native.Apple } {
     save(block,"dressed",1.0)
@@ -273,11 +296,16 @@ priv fn dress_table(m:native.Obj,block:native.Obj) needs { native.Apple } {
         native.set(looks,c"addObject:",look)
         spans.push(r)
     }
-    let links=block_links(m,block)
-    for i in 0u64..native.get(links,c"count").bits() {
-        let link=native.send(links,c"objectAtIndex:",native.num(i))
-        native.set(looks,c"addObject:",link)
-        spans.push(markup.Utf16Range {location:value(link,"at").to_u64(),length:value(link,"length").to_u64()})
+    if node(block,"image")!=native.nil() {
+        native.set(node(block,"view"),c"setBackgroundColor:",if spans.is_empty() { native.nil() } else { node(m,"reader.highlight") })
+        return
+    }
+    for list in [block_links(m,block),node(block,"formulas")] {
+        for i in 0u64..native.get(list,c"count").bits() {
+            let look=native.send(list,c"objectAtIndex:",native.num(i))
+            native.set(looks,c"addObject:",look)
+            spans.push(markup.Utf16Range {location:value(look,"at").to_u64(),length:value(look,"length").to_u64()})
+        }
     }
     let places:Vec<u64>=if spans.is_empty() { [] } else { block_words(m,block) }
     for i in 0u64..native.get(cells,c"count").bits() {
@@ -303,6 +331,11 @@ priv fn dress_table(m:native.Obj,block:native.Obj) needs { native.Apple } {
             let look=native.send(looks,c"objectAtIndex:",native.num(j))
             for key in ["NSBackgroundColor","NSLink","NSColor","NSUnderlineStyle","NSUnderlineColor"] {
                 reader_attribute(words,key,node(look,key),r)
+            }
+            if node(look,"NSAttachment")!=native.nil() {
+                let _=native.msg_three(words,native.Apple.sel(c"replaceCharactersInRange:withString:"),native.num(r.location),native.num(r.length),native.string("\u{fffc}${std.text.repeat("\u{2060}",r.length-1)}"))
+                let marked=native.msg_three(words,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("NSBackgroundColor"),native.num(r.location),native.nil())!=native.nil()
+                reader_attribute(words,"NSAttachment",if marked { tinted(node(look,"NSAttachment"),node(m,"reader.highlight")) } else { node(look,"NSAttachment") },markup.Utf16Range {location:r.location,length:1})
             }
         }
     }
@@ -359,6 +392,12 @@ fn cell_view(m:native.Obj,view:native.Obj) -> bool needs { native.Apple } {
     active==view
 }
 
+/// Whether the open cell's table draws formulas, whose words a plain copy would miss.
+fn cell_draws(m:native.Obj) -> bool needs { native.Apple } {
+    let .Some((block,_))=active_cell(m) else { return false }
+    node(block,"formulas")!=native.nil()
+}
+
 /// The chapter words selected in the open cell.
 fn cell_selection(m:native.Obj,selected:Option<native.Range>) -> Option<native.Range> needs { native.Apple } {
     let .Some((block,view))=active_cell(m) else { return .None }
@@ -369,7 +408,39 @@ fn cell_selection(m:native.Obj,selected:Option<native.Range>) -> Option<native.R
     let from=value(c,"from").to_u64()
     if from+here.len()>places.len() { return .None }
     let .Some(span)=carry(here.view_of(),places[from..from+here.len()],markup.Utf16Range {location:r.location,length:r.length}) else { return .None }
-    .Some(native.Range {location:span.location,length:span.length})
+    let lo=span.location
+    let hi=span.end()
+    let formulas=node(block,"formulas")
+    for i in 0u64..native.get(formulas,c"count").bits() {
+        let f=native.send(formulas,c"objectAtIndex:",native.num(i))
+        let at=value(f,"at").to_u64()
+        let end=at+value(f,"length").to_u64()
+        if at<span.end() && end>span.location { lo=std.num.min(lo,at); hi=std.num.max(hi,end) }
+    }
+    .Some(native.Range {location:lo,length:hi-lo})
+}
+
+fn table_at(m:native.Obj,r:markup.Utf16Range) -> Option<native.Obj> needs { native.Apple } {
+    for i in 0u64..value(m,"reader.blocks").to_u64() {
+        let block=node(m,"reader.block$i")
+        if r.location<value(block,"end").to_u64() && r.end()>value(block,"begin").to_u64() { return .Some(block) }
+    }
+    .None
+}
+
+/// Cells are set smaller than the page, so their formulas are too.
+fn cell_formula(block:native.Obj,r:markup.Utf16Range,picture:native.Obj) needs { native.Apple } {
+    let list=node(block,"formulas")
+    if list==native.nil() { list=native.make(c"NSMutableArray"); native.put(block,"formulas",list) }
+    let small=native.make(c"NSTextAttachment")
+    native.set(small,c"setImage:",native.get(picture,c"image"))
+    let b=native.Apple.bounds(picture,native.Apple.sel(c"bounds"))
+    let _=native.Apple.rect(small,native.Apple.sel(c"setBounds:"),native.frame(0.0,b.y*0.78,b.w*0.78,b.h*0.78))
+    let look=native.make(c"NSMutableDictionary")
+    native.put(look,"NSAttachment",small)
+    save(look,"at",r.location.to_f64())
+    save(look,"length",r.length.to_f64())
+    native.set(list,c"addObject:",look)
 }
 
 /// On the page a table is one letter and blank padding, so a selection that reaches it takes all of it.
@@ -413,7 +484,26 @@ fn table_place(m:native.Obj,at:u64) -> Option<(u64,f64)> needs { native.Apple } 
     .None
 }
 
+/// A formula too wide for the page scrolls sideways at full size.
+priv fn formula_view(root:native.Obj,m:native.Obj,block:native.Obj) -> native.Obj needs { native.Apple } {
+    let scroll=native.make(c"UIScrollView")
+    let height=value(block,"height")
+    let width=value(block,"width")
+    place(scroll,0.0,0.0,value(block,"column"),height)
+    native.set(scroll,c"setContentInsetAdjustmentBehavior:",native.num(2))
+    native.set(scroll,c"setDirectionalLockEnabled:",native.num(1))
+    native.Apple.size(scroll,native.Apple.sel(c"setContentSize:"),native.Size {w:width,h:height})
+    let image=native.make(c"UIImageView")
+    native.set(image,c"setImage:",node(block,"image"))
+    place(image,0.0,0.0,width,height)
+    native.add(scroll,image)
+    native.put(block,"view",scroll)
+    dress_table(m,block)
+    scroll
+}
+
 pub fn table_view(root:native.Obj,m:native.Obj,block:native.Obj) -> native.Obj needs { native.Apple } {
+    if node(block,"image")!=native.nil() { return formula_view(root,m,block) }
     if value(block,"dressed")==0.0 { dress_table(m,block) }
     let scroll=native.make(c"UIScrollView")
     let height=value(block,"height")
