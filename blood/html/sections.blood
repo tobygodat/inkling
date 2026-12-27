@@ -50,7 +50,7 @@ fn keep_sections(mut d: Dom, body: u64) needs { std.sys.Random } fails { std.sys
     for a in select(d,"d-article,dt-article") {
         if last != 0 && above(d,last,a) { continue }
         last = a
-        for i in descendants(d,a) { if names(d.nodes[i]).contains("comment") { keep(mut d,i) } }
+        for i in descendants(d,a) { if names(d.nodes[i]).contains("comment") || (since(d,6) && d.nodes[i].tag == "div" && kept(d.nodes[d.nodes[i].parent])) { keep(mut d,i) } }
     }
     let left = d.nodes.len()*4
     let known = ids(d)?
@@ -118,7 +118,7 @@ fn introduced(d: Dom, i: u64) -> bool {
 }
 
 /// Where the page puts each node, and the lines it has under its title.
-struct Around { place: Vec<u64> = [], lead: Vec<u64> = [] }
+struct Around { place: Vec<u64> = [], lead: Vec<u64> = [], art: u64 = 0 }
 
 fn around(d: Dom, body: u64, title: str) -> Around {
     let out = Around {}
@@ -129,6 +129,7 @@ fn around(d: Dom, body: u64, title: str) -> Around {
     for i in order { if d.nodes[i].tag == "h1" { tops.push(i) } }
     let from = for i in tops { if similar(title,text(d,i)) { break out.place[i] } } else { if tops.len() == 1 { out.place[tops[0]] } else { 0 } }
     if from == 0 { return move out }
+    if since(d,6) { out.art = hero(d,order,from) }
     let past: u64 = 0
     let size: u64 = 0
     for k in from..std.num.min(order.len(),from+2000) {
@@ -164,6 +165,57 @@ fn openings(d: Dom, a: Around, chosen: Vec<u64>) -> Vec<u64> {
     }
     for i in a.lead { if a.place[i] < first && !whole.contains(normalized(text(d,i))) { out.push(i) } }
     move out
+}
+
+/// The large picture a page opens with, beside its title.
+priv fn hero(d: Dom, order: Vec<u64>, title: u64) -> u64 {
+    for k in std.num.max(title,200)-200..std.num.min(order.len(),title+600) {
+        let i = order[k]
+        if d.nodes[i].tag == "p" && k > title && length_to(d,i,200) >= 200 { return 0 }
+        if d.nodes[i].tag != "img" || !usable_image(d.nodes[i]) || attr(d.nodes[i],"src").starts_with("data:") { continue }
+        let width = std.num.parse_u64(attr(d.nodes[i],"width")) ?? 0
+        let around = names(d.nodes[i])
+        let whole = i
+        let p = d.nodes[i].parent
+        let other = false
+        for step in 0..6 {
+            if p == 0 || one(d.nodes[p].tag,"article main body") { break }
+            if one(d.nodes[p].tag,"a button nav aside footer form li table video") { other = true }
+            if step < 4 && (d.nodes[p].tag == "picture" || (d.nodes[p].tag == "figure" && pictures(d,p) == 1)) { whole = p }
+            around.push(" ")
+            around.push(names(d.nodes[p]))
+            p = d.nodes[p].parent
+        }
+        if other || contains_any(around,"author avatar logo icon profile byline video player related share promo sponsor advert badge") { continue }
+        let named = contains_any(around,"hero cover lede banner featured")
+        if (width >= 480 && k > title) || (named && (width == 0 || width >= 480)) { return whole }
+    }
+    0
+}
+priv fn pictures(d: Dom, root: u64) -> u64 {
+    let n: u64 = 0
+    for i in descendants(d,root) { if d.nodes[i].tag == "img" { n += 1 } }
+    n
+}
+/// The file an address ends in, whichever server or size it comes from.
+priv fn file_of(n: Node) -> str {
+    let s = attr(n,"src").split("?")[0].clone()
+    let parts = s.split("/")
+    parts[parts.len()-1].clone()
+}
+/// The page's opening picture, unless `chosen` has it or something before it.
+fn cover(d: Dom, a: Around, chosen: Vec<u64>) -> u64 {
+    if a.art == 0 { return 0 }
+    let file = if d.nodes[a.art].tag == "img" { file_of(d.nodes[a.art]) } else { for i in descendants(d,a.art) { if d.nodes[i].tag == "img" { break file_of(d.nodes[i]) } } else { "" } }
+    for c in chosen {
+        if c == a.art || above(d,c,a.art) { return 0 }
+        for i in descendants(d,c) {
+            if d.nodes[i].tag != "img" { continue }
+            let other = file_of(d.nodes[i])
+            if !other.is_empty() && (file.ends_with(other) || other.ends_with(file)) { return 0 }
+        }
+    }
+    a.art
 }
 
 /// The appendix, notes and thanks after `best`, which score too little beside a long article.

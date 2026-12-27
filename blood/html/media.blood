@@ -65,6 +65,45 @@ fn drop_twins(mut d: Dom) {
         }
     }
 }
+/// Whether a class shows the node only on a wide screen, as in "hidden md:block".
+priv fn wide_only(n: Node) -> bool {
+    hides(n,"hidden") && hides(n,"sm:block md:block lg:block xl:block sm:flex md:flex lg:flex xl:flex sm:grid md:grid lg:grid xl:grid @sm:block @md:block @lg:block")
+}
+priv fn beside(d: Dom, i: u64, back: bool) -> u64 {
+    let j = if back { d.nodes[i].prev } else { d.nodes[i].next }
+    while j != 0 && (d.nodes[j].tag == "#comment" || (d.nodes[j].tag == "#text" && blank(d,j))) { j = if back { d.nodes[j].prev } else { d.nodes[j].next } }
+    j
+}
+/// Keeps one of each picture a page gives several times over: the light one of a light and a dark,
+/// and the phone's of a figure drawn again for wide screens.
+fn drop_copies(mut d: Dom) {
+    for i in select(d,"img[class],picture[class],svg[class]") {
+        if d.nodes[i].parent == 0 || !hides(d.nodes[i],"dark:block dark:inline dark:inline-block dark:flex") || !hides(d.nodes[i],"hidden") { continue }
+        for near in [beside(d,i,true),beside(d,i,false)] {
+            if near != 0 && one(d.nodes[near].tag,"img picture svg") && hides(d.nodes[near],"light:block light:inline dark:hidden") { detach(mut d,i); break }
+        }
+    }
+    let seen: u64 = 0
+    for i in select(d,"figure[class],div[class],picture[class]") {
+        if d.nodes[i].parent == 0 || !wide_only(d.nodes[i]) { continue }
+        seen += 1
+        if seen > 1024 { break }
+        if (d.nodes[i].tag != "picture" && !any_inside(d,i,"img picture")) { continue }
+        for near in [beside(d,i,true),beside(d,i,false)] {
+            if near != 0 && hides(d.nodes[near],"sm:hidden md:hidden lg:hidden xl:hidden @sm:hidden @md:hidden @lg:hidden") && (d.nodes[near].tag == "picture" || any_inside(d,near,"img picture")) && (blank(d,i) || normalized(text(d,i)) == normalized(text(d,near))) { detach(mut d,i); break }
+        }
+    }
+}
+/// Takes out class names that say how a box is drawn and that Readability reads as "this is hidden".
+fn plain_names(mut d: Dom) {
+    for i in 1..d.nodes.len() {
+        let class = attr(d.nodes[i],"class")
+        if !class.contains("overflow") && !class.contains(":hidden") { continue }
+        let out: Vec<str> = []
+        for name in std.text.split_whitespace(class) { if !name.contains("overflow-") && !name.ends_with(":hidden") { out.push(name.clone()) } }
+        set(mut d.nodes[i],"class",std.text.join(out," "))
+    }
+}
 fn lazy(mut d: Dom, i: u64) fails { Limit } {
     let src = attr(d.nodes[i],"src")
     if src.starts_with("data:image/svg+xml;base64,") { return }

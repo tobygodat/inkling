@@ -426,3 +426,43 @@ test "a pull quote lifted from inside a sentence goes, and a callout is marked" 
         assert !s.contains("Ann Quill") && s.contains("Mind the step") && select(a.dom,"blockquote[data-callout]").len() == 1
     }
 }
+priv fn sources(page: str, importer: u64) -> str needs { std.sys.Random } fails { std.sys.IoError, Limit } {
+    let a = article_as(page,"https://example.org/",importer)?
+    let out = ""
+    for i in select(a.dom,"img") { out.push(attr(a.dom.nodes[i],"src").replace("https://example.org","")) }
+    move out
+}
+test "a chart given for light, dark, phone and wide screens is kept once, and a clipped box isn't hidden" {
+    provide { std.sys.Host } {
+        let p = "<p>The harbour keeps a record of every tide, and the record goes back two hundred years, longer than any other on this coast.</p>"
+        let page = "<body><main><article>${p}${p}<div class='relative overflow-hidden'><picture><img src='/first.png'></picture></div>${p}<div><figure class='flex md:hidden'><img class='hidden light:block' src='/phone.png'><img class='hidden dark:block' src='/phone-dark.png'><figcaption>High water by year</figcaption></figure><figure class='hidden md:block'><img class='hidden light:block' src='/wide.png'><img class='hidden dark:block' src='/wide-dark.png'><figcaption>High water by year</figcaption></figure></div>${p}<div><figure class='md:hidden'><img src='/a.png'><figcaption>North wall</figcaption></figure><figure class='hidden md:block'><img src='/b.png'><figcaption>South wall</figcaption></figure></div>${p}</article></main></body>"
+        assert sources(page,0)? == "/first.png/phone.png/a.png/b.png"
+        assert !sources(page,5)?.contains("/first.png") && sources(page,5)?.contains("/wide-dark.png")
+    }
+}
+priv fn opened(top: str, more: str) -> str {
+    let p = "<p>The harbour keeps a record of every tide, and the record goes back two hundred years, longer than any other on this coast.</p>"
+    "<head><title>Two hundred years of tides</title></head><body><main><article><header><h1>Two hundred years of tides</h1>${top}</header><div class=content>${p}${p}${more}${p}${p}</div></article></main></body>"
+}
+test "a page's opening picture is kept, once, and a writer's portrait isn't" {
+    provide { std.sys.Host } {
+        let hero = "<div class=page-cover><img width=1600 alt='Two hundred years of tides' src='/art/harbour.jpg'></div>"
+        for (top,more,want) in [(hero.clone(),"",1u64),(hero.clone(),"<img src='https://cdn.example.org/s640/harbour.jpg'>",1),("<div class=author-card><img width=600 src='/ann.jpg'></div>","",0),("<a href='/other'><img width=1600 src='/other.jpg'></a>","",0)] {
+            let a = article(opened(top,more),"https://example.org/")?
+            assert select(a.dom,"img").len() == want
+        }
+        let a = article(opened(hero,""),"https://example.org/")?
+        assert attr(a.dom.nodes[select(a.dom,"img")[0]],"alt").is_empty()
+        assert select(article_as(opened(hero,""),"https://example.org/",5)?.dom,"img").is_empty()
+    }
+}
+test "an invited comment that is mostly links is kept whole" {
+    provide { std.sys.Host } {
+        let p = "<p>The harbour keeps a record of every tide, and the record goes back two hundred years, longer than any other on this coast.</p>"
+        let page = "<body><d-article>${p}${p}${p}${p}${p}<div class=comment><h3>Replication</h3><div><p>I read <a href=/a>the first ten years of the log</a> and <a href=/b>the last ten years of the log</a>.</p></div></div></d-article></body>"
+        let a = article(page,"https://example.org/")?
+        assert text(a.dom,a.root).contains("I read the first ten years")
+        let b = article_as(page,"https://example.org/",5)?
+        assert !text(b.dom,b.root).contains("I read the first ten years")
+    }
+}
