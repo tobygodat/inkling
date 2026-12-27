@@ -100,6 +100,8 @@ DRAW = b"""const g=document.querySelector("canvas").getContext("2d");
 for(let i=0;i<9;i++){g.fillStyle=`hsl(${i*40} 70% 50%)`;g.fillRect(i*60,20,50,40+i*35)}"""
 
 
+SVG = b"""document.querySelector("#chart").innerHTML="<svg width=600 height=300>"+
+[1,2,3,4,5].map(i=>`<rect x=${i*90} y=${300-i*50} width=70 height=${i*50} fill="hsl(${i*60} 70% 50%)"/>`).join("")+"</svg>" """
 LIBRARY = "https://cdn.jsdelivr.net/npm/draw@1"
 BULK = [f"https://example.invalid/{i}.bin" for i in range(7)]
 
@@ -107,7 +109,8 @@ BULK = [f"https://example.invalid/{i}.bin" for i in range(7)]
 def recover(folder, device, bundle):
     """The app killed twice, the web process killed twice, and a page whose script can't be reached."""
     def sim(op, *args, **kwargs):
-        return run("xcrun", "simctl", op, device, *args, **kwargs)
+        fresh = ["--terminate-running-process"] if op == "launch" else []
+        return run("xcrun", "simctl", op, *fresh, device, *args, **kwargs)
 
     def until(test, seconds=20):
         end = time.monotonic() + seconds
@@ -212,14 +215,23 @@ def recover(folder, device, bundle):
 
     (folder / "chart.html").write_text(CHART)
     fetches = ",".join(f"fetch('{b.rsplit('/', 1)[1]}')" for b in BULK)
-    for count, saved in ((5, True), (7, False)):
-        home, plates = fresh(f"bulk{count}", {
+    for count, size, saved in ((5, 4_000_000, True), (7, 4_000_000, False), (1, 6_000_000, True), (1, 7_000_000, False)):
+        home, plates = fresh(f"bulk{count}-{size}", {
             "https://example.invalid/chart.js": f"Promise.allSettled([{fetches}]);".encode() + DRAW,
-            **{b: bytes(4_000_000) for b in BULK[:count]}})
+            **{b: bytes(size) for b in BULK[:count]}})
         launch(home)
         until(lambda: not (plates / "pending").exists())
         assert (plates / "1.jpg").exists() == saved, "A page past its allowance was drawn"
         sim("terminate", bundle)
+
+    (folder / "chart.html").write_text(CHART.replace("<canvas width=600 height=400></canvas>", '<div id="chart"></div>')
+                                       .replace("https://example.invalid/chart.js", "https://d3js.org/d3.v7.min.js"))
+    home, plates = fresh("drawing", {"https://d3js.org/d3.v7.min.js": SVG})
+    launch(home)
+    until(lambda: not (plates / "pending").exists())
+    assert (plates / "1.jpg").exists(), "A chart drawn as SVG was missed"
+    sim("terminate", bundle)
+    (folder / "chart.html").write_text(CHART)
 
     home, plates = fresh("away", {"away": True})
     launch(home)
@@ -240,7 +252,8 @@ def recover(folder, device, bundle):
 
 def capture(folder, device, bundle):
     def sim(op, *args, **kwargs):
-        return run("xcrun", "simctl", op, device, *args, **kwargs)
+        fresh = ["--terminate-running-process"] if op == "launch" else []
+        return run("xcrun", "simctl", op, *fresh, device, *args, **kwargs)
     app = Path(sim("get_app_container", bundle, "app", capture_output=True, text=True).stdout.strip())
     info = plistlib.loads((app / "Info.plist").read_bytes())
     assert bundle.startswith("org.inkling-test.") and info["InklingSnapshots"]
