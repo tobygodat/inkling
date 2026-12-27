@@ -189,7 +189,7 @@ final class FoundationJourney: XCTestCase {
         XCTAssertTrue(editor.wait(for: \.isHittable, toEqual: true, timeout: 5))
     }
 
-    @MainActor func testCommandIMarksASelection() {
+    @MainActor func testCommandKLinksASelection() {
         let app = demo()
         defer { app.terminate() }
         app.buttons["tab-writing"].tap()
@@ -202,9 +202,9 @@ final class FoundationJourney: XCTestCase {
         word.doubleTap()
         XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Ask'")).firstMatch.waitForExistence(timeout: 5))
         let plain = (editor.value as? String ?? "").count
-        editor.typeKey("i", modifierFlags: .command)
-        capture("draft-italic")
-        XCTAssertEqual((editor.value as? String ?? "").count, plain + 2)
+        editor.typeKey("k", modifierFlags: .command)
+        capture("draft-link")
+        XCTAssertEqual((editor.value as? String ?? "").count, plain + 4)
     }
 
     @MainActor func testAskFromMenus() {
