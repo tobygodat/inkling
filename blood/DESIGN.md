@@ -1,0 +1,26 @@
+# How the iPhone app looks and moves
+
+What is true of every screen today. Change it when you find something better, and change it everywhere.
+
+**The idea.** You open the app where you stopped reading. The first thing on a list is your page: its title and the lines you left, set exactly as the reader sets them. Opening it leaves those lines where they are and brings the page in around them; going back does the reverse. Everything else stays quiet so that this can be noticed.
+
+| | |
+|---|---|
+| Your words and theirs | Source Serif 4: titles, excerpts, pages. A page follows the chosen face |
+| The app's words | Inter: bars, labels, times, settings |
+| Accent | One, violet by default (`native.navigation`); a theme brings its own. It marks what is yours or chosen: the tab you are on, time left, progress, links, Done |
+| Wash | The accent thinned into the paper (`native.wash`): behind the chosen tab, the profile photo's plate, a pressed row |
+| Edges | 24 pt on both sides (`ROW_SIDE`), the reader's own margin |
+| Rows | No lines between them; room does that. One hairline, under the passage |
+
+**Bar** (`app/bars.blood`). A 44 pt button on the left edge, the title beside it from 64 pt in Inter SemiBold 17, and actions on the right. No glass behind single buttons. The photo becomes Back when a page opens and the rest keeps its place. Build every bar with `bar_button`, `bar_title` and `bar_room`.
+
+**Rows** (`app/phone_rows.blood`, measured in `list_metrics.blood`). Title in serif 19, one small line in Inter 13, the picture on the right. An article shows its picture if it brought one, 76 by 60. A book always shows a cover, 48 by 72; without one of its own its title is set on cloth, in a color that stays the same for that title. A note shows an excerpt and its day. Use `row_plan` and `row_draw` for any list.
+
+**Passage** (`app/passage.blood`). The last thing opened that is neither new nor finished, on an unfiltered Inbox or Library. The end of the sentence before yours stays on its line, muted.
+
+**Movement.** Things already on screen stay where they are, or travel to their new place. A page that is not the passage slides in from the right with the list a third behind it. A pressed row dips and takes the wash; the passage takes only the wash. Under Reduce Motion all of it becomes a short crossfade. The springs are the `INKLINGMOTION_` constants in `native/design.blood`.
+
+**Large text.** Above 25 pt body text, pictures leave the rows, titles wrap freely and the small line breaks in two.
+
+The Mac shares the colors but not yet the rest.

@@ -126,7 +126,7 @@ priv fn row_free(db:native.Obj,cell:native.Obj) -> bool needs { native.Apple } {
     if cell==native.nil() || value(db,"tab")==2.0 || value(db,"reduced")!=0.0 { return false }
     for slot in 0u64..value(db,"cells").to_u64() {
         if node(db,"cell$slot")!=cell { continue }
-        for key in ["cell$slot","asset$slot","settings.side$slot","motion.item$slot","bound$slot","profile.reveal","swipe.plate"] { forget(db,key) }
+        for key in ["cell$slot","asset$slot","row.iconAsset$slot","motion.item$slot","bound$slot","profile.reveal","swipe.plate"] { forget(db,key) }
         native.set(cell,c"setUserInteractionEnabled:",native.nil())
         native.set(cell,c"setAccessibilityElementsHidden:",native.num(1))
         native.put(db,"swipe.leaving",cell)
@@ -319,79 +319,75 @@ pub fn hide_undo(root: native.Obj) needs { native.Apple } {
     for key in ["profile.undo","profile.undoTime","profile.undoName","profile.undoWord"] { forget(db,key) }
 }
 
-/// Archive uses the same site plate and two lines as a compact list item.
+/// A piece in Archive or under its source, on the iPhone: the same row as in the list it came from.
+pub fn archive_height(f: Form,label: native.Obj,item: native.Obj) -> f64 needs { native.Apple } {
+    if !native.phone() { return 64.0 }
+    row_plan(label,item,f.w,native.scaled_size(17.0),value(f.db,"settings.density") > 0.0,false).h
+}
+priv fn archive_row(f: Form,item: native.Obj,h: f64) needs { native.Apple } {
+    let size = native.scaled_size(17.0)
+    let roomy = value(f.db,"settings.density") > 0.0
+    let parts = native.make(c"NSMutableDictionary")
+    native.Apple.associate(f.doc,native.Apple.sel(c"inkParts"),parts,1)
+    row_mount(parts,f.doc,"")
+    let said = row_draw(parts,"",item,row_plan(native.make(c"UILabel"),item,f.w,size,roomy,false),size,f.p,roomy,false,restoring(f.db,item))
+    let name = native.text(node(item,"title"))
+    let open = f.action("","item-$name",757,0.0)
+    native.identify(open,"item-$name",name)
+    native.Apple.associate(open,native.Apple.sel(c"inkValue"),node(item,"id"),1)
+    place(open,0.0,0.0,f.w,h)
+    native.set(open,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+    native.Apple.associate(open,native.Apple.sel(c"inkArchive"),item,1)
+    press_events(f.root,open)
+    hold(f.root,open)
+    spoken_row(f.root,open,item,said,false)
+    swipe_actions(f.root,open)
+}
+
 /// Its action is contextual so the whole title remains available for opening.
 pub fn archive_entry(f: Form,item: native.Obj,h: f64) needs { native.Apple } {
-    let phone = native.phone()
+    if native.phone() { archive_row(f,item,h); return }
     let name = native.text(node(item,"title"))
     let path = native.text(node(item,"picture"))
-    let side = if phone { 42.0 } else { 32.0 }
-    let left = if phone { 20.0 } else { 16.0 }
-    let x = if phone { ITEM_TEXT_X } else { left+side+10.0 }
+    let side = 32.0f64
+    let left = 16.0f64
+    let x = left+side+10.0
     let size = side
     let asset = if !path.is_empty() { native.thumbnail(path,side,mut size) } else { native.nil() }
-    let tall = phone && value(f.db,"size") > 25.0
-    let rise = if tall { 16.0 } else { (h-side)/2.0 }
+    let rise = (h-side)/2.0
     let plate = box(f.db,f.doc,"profile.archivePlate")
     place(plate,left,rise,side,side)
-    let busy = restoring(f.db,item)
-    native.fill(plate,if asset != native.nil() && !busy { 0xffffff } else { f.p.segment },side*2.0/7.0)
+    native.fill(plate,if asset != native.nil() { 0xffffff } else { f.p.segment },side*2.0/7.0)
     outline(plate,f.p.hairline,0.5)
     let icon = image(f.db,f.doc,"profile.archivedIcon","archivebox",true)
     if asset != native.nil() { native.set(icon,c"setImage:",asset) } else { size = side*0.5 }
     place(icon,left+(side-size)/2.0,rise+(side-size)/2.0,size,size)
-    if busy { hidden(icon,true); picture_busy(plate,true,f.p) }
     let title = f.words(name,0.0,26.0,false)
-    style(title,"SourceSerif4-Semibold",if phone { native.scaled_size(19.0) } else { 16.5 },f.p.ink)
+    style(title,"SourceSerif4-Semibold",16.5,f.p.ink)
     let source = native.text(node(item,"source"))
     let time = length(value(item,"minutes").to_u64())
-    let summary = if source.is_empty() { time.clone() } else if time.is_empty() { source.clone() } else if tall { "$source\n$time" } else { "$source · $time" }
-    let subtitle = f.words(summary,0.0,20.0,true)
-    let sizeText = native.scaled_size(17.0)
-    let single = phone_row_height(sizeText)
-    let stack = item_text(single,sizeText,.Compact)
-    let more = if phone { source_wrap(subtitle,node(item,"source"),f.w-24.0,sizeText) } else { 0.0 }
-    text(subtitle,native.string(summary))
-    stack.title += h-single-more
-    stack.subtitle += h-single-more
-    stack.small += more
-    style(subtitle,"Inter-Regular",if phone { native.scaled_size(12.5) } else { 13.0 },f.p.muted)
+    let subtitle = f.words(if source.is_empty() { time } else if time.is_empty() { source } else { "$source · $time" },0.0,20.0,true)
+    style(subtitle,"Inter-Regular",13.0,f.p.muted)
     let _ = native.get(subtitle,c"sizeToFit")
     let width = std.f64.min(bounds(subtitle).w+2.0,f.w-x-44.0)
-    if phone {
-        native.set(title,c"setNumberOfLines:",native.num(if sizeText > 25.0 { 0 } else { 2 }))
-        place(title,x,stack.top,f.w-x-left,stack.title)
-        place(subtitle,x,stack.subtitle,width,stack.small)
-    } else {
-        baseline(title,x,28.0,f.w-x-left,26.0)
-        baseline(subtitle,x,50.0,width,20.0)
-    }
+    baseline(title,x,28.0,f.w-x-left,26.0)
+    baseline(subtitle,x,50.0,width,20.0)
     if value(item,"progress") >= 0.98 {
         let tick = image(f.db,f.doc,"profile.finished","checkmark",true)
-        native.set(tick,if phone { c"setTintColor:" } else { c"setContentTintColor:" },native.color(native.progress(f.p)))
-        place(tick,x+width+6.0,if phone { stack.subtitle+stack.small/2.0-7.0 } else { 38.0 },13.0,14.0)
+        native.set(tick,c"setContentTintColor:",native.color(native.progress(f.p)))
+        place(tick,x+width+6.0,38.0,13.0,14.0)
     }
     let rule = box(f.db,f.doc,"profile.archiveRule")
-    if !phone { native.Apple.associate(f.doc,native.Apple.sel(c"inkArchiveRule"),rule,1) }
+    native.Apple.associate(f.doc,native.Apple.sel(c"inkArchiveRule"),rule,1)
     native.fill(rule,f.p.hairline,0.0)
     place(rule,x,h-1.0,f.w-x-left,1.0)
     let open = f.action("","item-$name",757,0.0)
     native.identify(open,"item-$name",name)
     native.Apple.associate(open,native.Apple.sel(c"inkValue"),node(item,"id"),1)
     place(open,0.0,0.0,f.w,h)
-    if phone {
-        native.set(open,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
-        native.Apple.associate(open,native.Apple.sel(c"inkArchive"),item,1)
-        press_events(f.root,open)
-        hold(f.root,open)
-        for v in [title,subtitle] { quiet(v) }
-        spoken_row(f.root,open,item,spoken_words([name,summary,if busy { "Restoring images and notes" } else { "" },if value(item,"progress") >= 0.98 { "Finished" } else { "" }]),false)
-        swipe_actions(f.root,open)
-    } else {
-        native.set(native.get(open,c"layer"),c"setBackgroundColor:",native.get(native.get(native.Apple.cls(c"NSColor"),c"clearColor"),c"CGColor"))
-        let menu = native.make(c"NSMenu")
-        command(menu,f.root,"Bring Back","",642,false)
-        native.Apple.associate(native.send(menu,c"itemAtIndex:",native.nil()),native.Apple.sel(c"inkValue"),node(item,"id"),1)
-        native.set(open,c"setMenu:",menu)
-    }
+    native.set(native.get(open,c"layer"),c"setBackgroundColor:",native.get(native.get(native.Apple.cls(c"NSColor"),c"clearColor"),c"CGColor"))
+    let menu = native.make(c"NSMenu")
+    command(menu,f.root,"Bring Back","",642,false)
+    native.Apple.associate(native.send(menu,c"itemAtIndex:",native.nil()),native.Apple.sel(c"inkValue"),node(item,"id"),1)
+    native.set(open,c"setMenu:",menu)
 }

@@ -40,12 +40,13 @@ pub fn index_rows(db: native.Obj, tab: u64) needs { native.Apple } {
         }
         native.set(visible,c"addObject:",native.number(i.to_f64()))
     }
+    passage_first(db,tab,visible)
     remember_cells(db,tab,native.get(visible,c"count").bits())
     native.put(db,"visible",visible)
     save(db,"dirty",0.0)
 }
 
-pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { native.Apple } {
+pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { Library,native.Apple } {
     let db = store(root)
     let tab = value(db,"tab").to_u64()
     if mount {
@@ -109,9 +110,10 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
     let kept = !mount && value(db,"dirty") == 2.0
     let reset = mount || value(db,"dirty") != 0.0
     if reset { index_rows(db,tab) }
+    if native.phone() { passage_prepare(root,l.list,start,p) }
     let n = native.get(node(db,"visible"),c"count").bits()
-    let pitch = if tab == 2 { std.f64.max(88.0,l.size*(if native.phone() && l.size > 25.0 { 5.0 } else { 4.0 })+18.0) } else if native.phone() && tab == 1 { std.f64.max(79.0,l.row) } else { l.row }
-    let h = std.f64.max(pitch*n.to_f64(),height)
+    let pitch = if tab == 2 && !native.phone() { std.f64.max(88.0,l.size*4.0+18.0) } else { l.row }
+    let h = std.f64.max(pitch*n.to_f64()+value(db,"passage.height"),height)
     // Read before the page below it changes height, as the Mac counts from the foot.
     let seen = if !kept { 0.0 } else if native.phone() { native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h }
         else { bounds(node(db,"doc")).h-bounds(scroll).h-bounds(native.get(scroll,c"contentView")).y }
@@ -174,12 +176,12 @@ priv fn warm_ahead(root: native.Obj,db: native.Obj,first: u64,capacity: u64) nee
         let index = if up { if first <= k { break }; first-1-k } else { first+capacity+k }
         if index >= count { break }
         let i = native.get(native.send(visible,c"objectAtIndex:",native.num(index)),c"unsignedLongLongValue").bits()
-        let path = node(entry(db,tab,i),"picture")
+        let path = row_art(entry(db,tab,i))
         if path != native.nil() { native.set(paths,c"addObject:",path) }
     }
     if node(db,"list.warmer") == native.nil() {
         for i in 0u64..capacity {
-            let path = node(entry(db,1-tab,i),"picture")
+            let path = row_art(entry(db,1-tab,i))
             if path != native.nil() { native.set(paths,c"addObject:",path) }
         }
         let queue = native.make(c"NSOperationQueue")
@@ -198,7 +200,7 @@ pub fn warm_rows(paths: native.Obj) needs { native.Apple } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         let size = 0.0
-        let _ = native.thumbnail(native.text(native.send(paths,c"objectAtIndex:",native.num(i))),42.0,mut size)
+        let _ = native.thumbnail(native.text(native.send(paths,c"objectAtIndex:",native.num(i))),ART_W,mut size)
     }
 }
 
@@ -268,6 +270,7 @@ pub fn render_rows(root: native.Obj,force: bool) needs { native.Apple } {
     let size = value(db,"fontSize")
     let p = home_palette(store(root))
     let active = !native.phone() && native.yes(native.get(root,c"window"),c"isKeyWindow")
+    let measure = native.nil()
     for k in 0u64..pool {
         let index = first+k
         let slot = index%pool
@@ -280,18 +283,18 @@ pub fn render_rows(root: native.Obj,force: bool) needs { native.Apple } {
         }
         if cell == native.nil() {
             cell = box(db,doc,"cell$slot")
-            if !native.phone() { let _ = box(db,cell,"settings.selection$slot") }
-            let _ = label(db,cell,"name$slot","")
-            let _ = label(db,cell,"meta$slot","")
-            let _ = label(db,cell,"fraction$slot","")
-            if native.phone() { mount_ring(db,cell,slot) }
-            let _ = box(db,cell,"settings.plate$slot")
-            let _ = label(db,cell,"initial$slot","")
-            let _ = image(db,cell,"thumb$slot","book",true)
-            let _ = label(db,cell,"settings.excerpt$slot","")
-            // The row reads them out as one, as it opens as one.
-            for key in ["name","meta","fraction","initial","settings.excerpt"] { quiet(node(db,"$key$slot")) }
-            for key in ["rule","track","mark"] { let _ = box(db,cell,"$key$slot") }
+            if native.phone() { row_mount(db,cell,"$slot"); let _ = box(db,cell,"rule$slot") }
+            else {
+                let _ = box(db,cell,"settings.selection$slot")
+                for key in ["name","meta","fraction"] { let _ = label(db,cell,"$key$slot","") }
+                let _ = box(db,cell,"settings.plate$slot")
+                let _ = label(db,cell,"initial$slot","")
+                let _ = image(db,cell,"thumb$slot","book",true)
+                let _ = label(db,cell,"settings.excerpt$slot","")
+                // The row reads them out as one, as it opens as one.
+                for key in ["name","meta","fraction","initial","settings.excerpt"] { quiet(node(db,"$key$slot")) }
+                for key in ["track","mark"] { let _ = box(db,cell,"$key$slot") }
+            }
             let row = native.button(cell,native.frame(0.0,0.0,1.0,1.0),"",p.ground,p.ink,"Inter-Medium",14.0)
             if !native.phone() { let _=native.msg_two(root,native.Apple.sel(c"trackRow:plate:"),row,node(db,"settings.selection$slot")) }
             native.put(db,"row$slot",row)
@@ -313,28 +316,42 @@ pub fn render_rows(root: native.Obj,force: bool) needs { native.Apple } {
         native.identify(row,if tab == 2 { "doc-$name" } else { "item-$name" },name)
         place(row,0.0,0.0,r.w,pitch)
         writer_row(root,row,item,slot,r.w,pitch,p)
-        if !native.phone() && tab!=2 {
+        if native.phone() {
+            native.set(row,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+            native.fill(cell,p.ground,0.0)
+            let roomy = value(db,"settings.density") > 0.0
+            if index == 0 && value(db,"passage.height") > 0.0 {
+                row_hide(db,"$slot")
+                passage_draw(db,cell,slot,r.w,pitch,p)
+                spoken_row(root,row,item,spoken_words(["Continue reading",name,native.text(node(item,"author")),time_left(item)]),false)
+                continue
+            }
+            let passage = node(db,"passage")
+            if passage != native.nil() && native.get(passage,c"superview") == cell { hidden(passage,true); hidden(node(db,"passage.stand"),true) }
+            hidden(node(db,"rule$slot"),true)
+            if measure == native.nil() { measure = native.make(c"UILabel") }
+            let plan = if index*7 < native.get(node(db,"settings.rowPlans"),c"count").bits() && bottoms != native.nil() { row_kept(db,index) } else { row_plan(measure,item,r.w,size,roomy,tab == 2) }
+            spoken_row(root,row,item,row_draw(db,"$slot",item,plan,size,p,roomy,tab == 2,restoring(db,item)),tab == 2)
+            continue
+        }
+        if tab!=2 {
             let menu = native.make(c"NSMenu")
             command(menu,root,if value(item,"archived")!=0.0 { "Bring Back" } else { "Archive" },"",642,false)
             native.Apple.associate(native.send(menu,c"itemAtIndex:",native.nil()),native.Apple.sel(c"inkValue"),node(item,"id"),1)
             native.set(native.send(menu,c"itemAtIndex:",native.nil()),c"setImage:",reader_mac_symbol(if value(item,"archived")!=0.0 { "arrow.uturn.backward" } else { "archivebox" },14.0,0.0))
             native.set(row,c"setMenu:",menu)
         }
-        let clear = native.get(native.platform(c"NSColor",c"UIColor"),c"clearColor")
-        if native.phone() { native.set(row,c"setBackgroundColor:",clear) }
-        else { native.set(native.get(row,c"layer"),c"setBackgroundColor:",native.get(clear,c"CGColor")) }
+        native.set(native.get(row,c"layer"),c"setBackgroundColor:",native.get(native.get(native.Apple.cls(c"NSColor"),c"clearColor"),c"CGColor"))
         let selected = value(db,"selection") == i.to_f64()
-        native.fill(cell,if native.phone() { p.ground } else { p.surface },0.0)
-        if !native.phone() {
-            let plate = node(db,"settings.selection$slot")
-            let open = selected && value(db,"page")==1.0
-            mac_selection(row,open)
-            place(plate,8.0,0.0,r.w-16.0,pitch-2.0)
-            native.fill(plate,row_fill(p,open,active),10.0)
-        }
+        native.fill(cell,p.surface,0.0)
+        let choice = node(db,"settings.selection$slot")
+        let open = selected && value(db,"page")==1.0
+        mac_selection(row,open)
+        place(choice,8.0,0.0,r.w-16.0,pitch-2.0)
+        native.fill(choice,row_fill(p,open,active),10.0)
         let roomy = value(db,"settings.density") > 0.0
-        let side = if native.phone() || tab!=1 { 42.0 } else { 36.0 }
-        let x = if tab == 2 { if native.phone() { 20.0 } else { 18.0 } } else if native.phone() { ITEM_TEXT_X } else { side+32.0 }
+        let side = if tab!=1 { 42.0 } else { 36.0 }
+        let x = if tab == 2 { 18.0 } else { side+32.0 }
         let thumb = node(db,"thumb$slot")
         let path = node(item,"picture")
         let article = value(item,"settings.article") == 1.0
@@ -349,9 +366,8 @@ pub fn render_rows(root: native.Obj,force: bool) needs { native.Apple } {
         }
         let letter = node(db,"initial$slot")
         let missing = tab != 2 && native.get(thumb,c"image") == native.nil()
-        let busy = restoring(db,item)
-        hidden(thumb,tab == 2 || missing || busy)
-        hidden(letter,!missing || busy)
+        hidden(thumb,tab == 2 || missing)
+        hidden(letter,!missing)
         let plate = node(db,"settings.plate$slot")
         hidden(plate,tab == 2)
         let pw = if article { side } else { side-2.0 }
@@ -360,158 +376,77 @@ pub fn render_rows(root: native.Obj,force: bool) needs { native.Apple } {
         let cx = x-12.0-side/2.0
         let cy = if roomy || size > 25.0 { 16.0+ph/2.0 } else { pitch/2.0 }
         place(plate,cx-pw/2.0,cy-ph/2.0,pw,ph)
-        native.fill(plate,if article && !missing && !busy { 0xffffff } else { p.segment },radius)
+        native.fill(plate,if article && !missing { 0xffffff } else { p.segment },radius)
         outline(plate,p.hairline,0.5)
-        if native.phone() { picture_busy(plate,busy,p) }
         if missing {
             let source = node(item,"source")
             let from = if article && native.get(source,c"length").bits() > 0 { source } else { node(item,"title") }
             text(letter,native.string(first_letter(native.text(from))))
             style(letter,"SourceSerif4-Semibold",side*0.45,p.ink)
-            native.set(letter,if native.phone() { c"setTextAlignment:" } else { c"setAlignment:" },native.num(1))
-            if native.phone() { place(letter,cx-pw/2.0,cy-ph/2.0,pw,ph) }
-            else { baseline(letter,cx-pw/2.0,cy+side*0.15,pw,ph) }
+            native.set(letter,c"setAlignment:",native.num(1))
+            baseline(letter,cx-pw/2.0,cy+side*0.15,pw,ph)
         }
         let art = value(db,"settings.art$slot")
         let tw = if article { art } else { pw }
         let th = if article { art } else { ph }
         place(thumb,cx-tw/2.0,cy-th/2.0,tw,th)
-        if native.phone() { native.set(thumb,c"setContentMode:",native.num(if article { 1 } else { 2 })) }
         let _ = native.Apple.scalar(native.get(thumb,c"layer"),native.Apple.sel(c"setCornerRadius:"),if tw == pw { radius } else { 0.0 })
         let title = node(db,"name$slot")
         hidden(title,false)
         text(title,node(item,"title"))
-        style(title,"SourceSerif4-Semibold",if native.phone() { native.scaled_size(19.0) } else if roomy { 18.0 } else { 16.0 },p.ink)
+        style(title,"SourceSerif4-Semibold",if roomy { 18.0 } else { 16.0 },p.ink)
         let meta_h = if size > 25.0 { size*2.5 } else { size*1.25 }
         let excerpt = node(db,"settings.excerpt$slot")
         let extra = if roomy && native.get(node(item,"excerpt"),c"length").bits() > 0 { size*1.45 } else { 0.0 }
-        let phone_item = native.phone() && tab != 2
-        let stack = item_text(nominal,size,if extra > 0.0 { .Excerpt } else if roomy { .Comfortable } else { .Compact })
-        if phone_item {
-            let more = source_wrap(node(db,"meta$slot"),node(item,"source"),r.w,size)
-            stack.title += pitch-nominal-more
-            stack.subtitle += pitch-nominal-more
-            meta_h = stack.small+more
-            extra = stack.excerpt
-        }
         hidden(excerpt,extra == 0.0)
-        let title_h = if phone_item { stack.title } else { pitch-meta_h-18.0-extra }
+        let title_h = pitch-meta_h-18.0-extra
         if extra > 0.0 {
             text(excerpt,node(item,"excerpt"))
             style(excerpt,"Inter-Regular",size*0.86,p.muted)
-            if phone_item {
-                style(excerpt,"Inter-Regular",native.scaled_size(15.0),p.muted)
-                place(excerpt,x,stack.top+title_h+4.0,r.w-x-20.0,extra-4.0)
-            } else { place(excerpt,x,7.0+title_h,r.w-x-18.0,extra) }
+            place(excerpt,x,7.0+title_h,r.w-x-18.0,extra)
         }
-        let meta_y = if phone_item { stack.subtitle } else { (if native.phone() { 8.0 } else { 9.0 })+title_h+extra }
-        if native.phone() { native.set(title,c"setNumberOfLines:",native.num(if size > 25.0 { 0 } else if roomy { 3 } else { 2 })) }
-        place(title,x,if phone_item { stack.top } else if !native.phone() && !roomy { 10.0 } else { 9.0 },r.w-x-(if phone_item { 20.0 } else { 16.0 }),title_h)
+        let meta_y = 9.0+title_h+extra
+        place(title,x,if roomy { 9.0 } else { 10.0 },r.w-x-16.0,title_h)
         let meta = node(db,"meta$slot")
         let source = native.text(node(item,if tab == 2 { "writer.day" } else { "source" }))
         if source.is_empty() && native.text(node(item,"kind")) == "PDF" && value(item,"minutes") > 0.0 { source = "PDF" }
-        let mins = value(item,"minutes").to_u64()
         let progress = value(item,"progress")
-        let time = length(mins)
-        if native.phone() && tab == 0 && progress > 0.005 && progress < 0.98 && mins > 0 {
-            let left = mins.to_f64()*(1.0-progress)
-            time = "${std.f64.ceil(left).to_u64()} min left"
-        }
+        let time = length(value(item,"minutes").to_u64())
         if time.is_empty() { time = if tab == 2 { native.text(node(item,"excerpt")) } else { native.text(node(item,"kind")) } }
         text(meta,native.string(if source.is_empty() { time } else if size > 25.0 { "$source\n$time" } else { "$source · $time" }))
-        style(meta,"Inter-Regular",if phone_item { native.scaled_size(12.5) } else if native.phone() { size*13.0/17.0 } else { 12.5 },p.muted)
-        if native.phone() { native.set(meta,c"setNumberOfLines:",native.num(if size > 25.0 { 0 } else { 1 })) }
+        style(meta,"Inter-Regular",12.5,p.muted)
         place(meta,x,meta_y,r.w-x-60.0,meta_h)
         let fraction = node(db,"fraction$slot")
         let finished = progress >= 0.98
         let underway = progress > 0.005 && !finished
-        hidden(fraction,!finished && !(native.phone() && underway))
+        hidden(fraction,!finished)
         let after = r.w-46.0
-        if phone_item && size > 25.0 {
-            place(meta,x,meta_y,r.w-x-20.0,meta_h)
-            // The mark stands beside the time, on the last line.
-            if underway || finished { after = std.f64.max(r.w-110.0,x+reader_measure_label(time,"Inter-Regular",native.scaled_size(12.5),r.w,1).w+8.0) }
-        }
         if size <= 25.0 {
             let _ = native.get(meta,c"sizeToFit")
-            after = std.f64.min(r.w-(if phone_item && underway { 20.0+15.0+size*2.1 } else { 60.0 }),x+bounds(meta).w+(if phone_item { 8.0 } else { 6.0 }))
-            place(meta,x,meta_y,if phone_item && (underway || finished) { after-x-8.0 } else if phone_item { r.w-x-20.0 } else { r.w-x-60.0 },meta_h)
-            if phone_item { native.set(meta,c"setLineBreakMode:",native.num(5)) }
+            after = std.f64.min(r.w-60.0,x+bounds(meta).w+6.0)
+            place(meta,x,meta_y,r.w-x-60.0,meta_h)
         }
-        if native.phone() {
-            let ring = node(db,"ring$slot")
-            hidden(ring,!underway)
-            if underway {
-                place(ring,after,meta_y+(if size > 25.0 { meta_h-stack.small*0.25 } else { meta_h/2.0 })-5.5,11.0,11.0)
-                let tx = native.Apple.cls(c"CATransaction")
-                let _ = native.get(tx,c"begin")
-                native.set(tx,c"setDisableActions:",native.num(1))
-                native.set(node(db,"circle$slot"),c"setStrokeColor:",native.get(native.color(p.hairline),c"CGColor"))
-                let arc = node(db,"arc$slot")
-                native.set(arc,c"setStrokeColor:",native.get(native.color(native.progress(p)),c"CGColor"))
-                let _ = native.Apple.scalar(arc,native.Apple.sel(c"setStrokeEnd:"),progress)
-                let _ = native.get(tx,c"commit")
-            }
+        if finished {
+            text(fraction,native.string("✓"))
+            style(fraction,"Inter-Medium",13.0,native.progress(p))
+            let mark_h = std.f64.min(meta_h,size*1.25)
+            place(fraction,after,meta_y+meta_h-mark_h,if size > 25.0 { 86.0 } else { 44.0 },mark_h)
         }
-        if finished || (native.phone() && underway) {
-            let percent = (progress*100.0+0.5).to_u64()
-            text(fraction,native.string(if finished { "✓" } else { "$percent%" }))
-            style(fraction,"Inter-Medium",if phone_item { native.scaled_size(12.5) } else { 13.0 },native.progress(p))
-            let mark_h = if phone_item && size > 25.0 { stack.small/2.0 } else { std.f64.min(meta_h,size*1.25) }
-            place(fraction,after+(if finished { 0.0 } else { 15.0 }),meta_y+meta_h-mark_h,if size > 25.0 { 86.0 } else { 44.0 },mark_h)
-        }
-        native.set(meta,if native.phone() { c"setNumberOfLines:" } else { c"setMaximumNumberOfLines:" },native.num(if tab == 2 { 2 } else if native.phone() && size > 25.0 { 0 } else { 1 }))
+        native.set(meta,c"setMaximumNumberOfLines:",native.num(if tab == 2 { 2 } else { 1 }))
         if tab == 2 { writer_labels(db,item,slot,r.w,pitch,size,p) }
-        if native.phone() {
-            let spoken: Vec<str> = [if name.is_empty() { "Untitled" } else { name.clone() }]
-            if tab == 2 { for key in ["writer.day","excerpt"] { spoken.push(native.text(node(item,key))) } }
-            else {
-                if extra > 0.0 { spoken.push(native.text(node(item,"excerpt"))) }
-                spoken.push(source.clone())
-                spoken.push(time.clone())
-                if busy { spoken.push("Restoring images and notes") }
-                if finished { spoken.push("Finished") } else if underway { spoken.push("${(progress*100.0+0.5).to_u64()} percent read") }
-            }
-            spoken_row(root,row,item,spoken_words(spoken),tab == 2)
-        }
-        let rule = node(db,"rule$slot")
-        hidden(rule,!native.phone())
-        native.fill(rule,p.hairline,0.0)
-        place(rule,x,pitch-1.0,r.w-x-(if native.phone() { 20.0 } else { 10.0 }),1.0)
         for key in ["mark","track"] {
             let bar = node(db,"$key$slot")
-            hidden(bar,native.phone() || !underway)
+            hidden(bar,!underway)
             native.fill(bar,if key == "mark" { native.progress(p) } else { p.hairline },1.5)
             place(bar,after,meta_y+size*0.43-1.0,if key == "mark" { std.f64.max(3.0,26.0*progress) } else { 26.0 },3.0)
         }
-        if !native.phone() {
-            // One stop for VoiceOver, with everything the row shows.
-            let about = "$name, ${native.text(native.get(meta,c"stringValue"))}"
-            if tab == 2 { about.push(", ${native.text(native.get(fraction,c"stringValue"))}") }
-            else if finished { about.push(", Finished") } else if underway { about.push(", ${(progress*100.0+0.5).to_u64()} percent read") }
-            native.set(row,c"setAccessibilityLabel:",native.string(about))
-            native.set(row,c"setAccessibilitySelected:",native.num(if selected && value(db,"page")==1.0 { 1 } else { 0 }))
-            for key in ["name","meta","fraction","initial","thumb","settings.excerpt"] { native.set(node(db,"$key$slot"),c"setAccessibilityHidden:",native.num(1)) }
-        }
-
-    }
-}
-
-/// The same two layers stay with the cell. Disable implicit stroke
-/// animations on rebinding so one item's position never grows into another's.
-priv fn mount_ring(db: native.Obj, cell: native.Obj, slot: u64) needs { native.Apple } {
-    let ring = box(db,cell,"ring$slot")
-    let path = native.Apple.rect(native.Apple.cls(c"UIBezierPath"),native.Apple.sel(c"bezierPathWithOvalInRect:"),native.frame(0.0,0.0,11.0,11.0))
-    for key in ["circle","arc"] {
-        let layer = native.make(c"CAShapeLayer")
-        let _ = native.Apple.rect(layer,native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,11.0,11.0))
-        native.set(layer,c"setPath:",native.get(path,c"CGPath"))
-        native.set(layer,c"setFillColor:",native.nil())
-        native.set(layer,c"setLineCap:",native.string("round"))
-        let _ = native.Apple.scalar(layer,native.Apple.sel(c"setLineWidth:"),1.5)
-        let _ = native.msg_two(layer,native.Apple.sel(c"setValue:forKeyPath:"),native.number(-1.5707963267948966),native.string("transform.rotation.z"))
-        native.set(native.get(ring,c"layer"),c"addSublayer:",layer)
-        native.put(db,"$key$slot",layer)
+        // One stop for VoiceOver, with everything the row shows.
+        let about = "$name, ${native.text(native.get(meta,c"stringValue"))}"
+        if tab == 2 { about.push(", ${native.text(native.get(fraction,c"stringValue"))}") }
+        else if finished { about.push(", Finished") } else if underway { about.push(", ${(progress*100.0+0.5).to_u64()} percent read") }
+        native.set(row,c"setAccessibilityLabel:",native.string(about))
+        native.set(row,c"setAccessibilitySelected:",native.num(if open { 1 } else { 0 }))
+        for key in ["name","meta","fraction","initial","thumb","settings.excerpt"] { native.set(node(db,"$key$slot"),c"setAccessibilityHidden:",native.num(1)) }
     }
 }
 
@@ -520,6 +455,7 @@ pub fn open_row(root: native.Obj, tag: u64) needs { Library, native.Apple } {
     let sliding = native.phone() && value(db,"slide") == 1.0
     if tag == 20 {
         if !sliding && !slide_ready(db) { save(db, "folded", 0.0) }
+        passage_back(root)
         go(root, 0.0)
         return
     }
@@ -544,6 +480,8 @@ pub fn open_row(root: native.Obj, tag: u64) needs { Library, native.Apple } {
             return
         }
         if browsing(db) { forget(db,"browse.order"); forget(db,"browse.catalog") }
+        save(db,"reveal",0.0)
+        passage_open(root,entry(db,value(db,"tab").to_u64(),index))
         open_phone_page(root)
     }
 }
