@@ -74,6 +74,8 @@ pub struct DiagramFallbacks {
     linked: Vec<str> = []
     bytes: Vec<Vec<u8>> = []
     maths: Vec<str> = []
+    /// Addresses of the pictures kept from the page itself, in the order they were numbered.
+    embedded: Vec<str> = []
 }
 
 pub fn parse_article_with_fallbacks(
@@ -82,7 +84,7 @@ pub fn parse_article_with_fallbacks(
     fetch_images: bool,
     mut rejected: DiagramFallbacks,
 ) -> books.import.Parsed needs { host.Hash, std.sys.Random, books.import.ImageFetcher } fails { books.import.ImportError } {
-    parse_stored(raw_url,html_str,fetch_images,1u64,|_u: str| -> Option<str> { .None },mut rejected)?
+    parse_stored(raw_url,html_str,fetch_images,1u64,|_u: str| -> Option<str> { .None },mut rejected,false)?
 }
 
 /// Parses a page whose pictures are partly stored already, as `books.epub.page_with` does.
@@ -93,13 +95,14 @@ fn parse_stored(
     first: u64,
     kept: |str| -> Option<str>,
     mut rejected: DiagramFallbacks,
+    older: bool,
 ) -> books.import.Parsed needs { host.Hash, std.sys.Random, books.import.ImageFetcher } fails { books.import.ImportError } {
     let url = books.import.canonical_url(raw_url)
     if !is_full_web_url(url) {
         fail books.import.ImportError.BadArticle { why: "“$url” isn’t a full web address" }
     }
     let art = try {
-        html.article(html_str, url)?
+        html.article_as(html_str, url, older)?
     } catch {
         html.Limit { .. } | std.sys.IoError { .. } => {
             fail books.import.ImportError.BadArticle { why: "Inkling found no article in it" }
@@ -117,11 +120,11 @@ fn parse_stored(
             if !fetch_images { return .None }
             let embedded=img_url.starts_with("data:")
             let bytes = (if embedded { embedded_image(img_url) } else { books.import.ImageFetcher.fetch(img_url) }) ?? []
-            if books.epub.image_extension(bytes) is .Some(ext) { return .Some((ext,move bytes)) }
-            let keep=bytes.len()<=remaining && bytes.len()<=1048576
+            if books.epub.image_extension(bytes) is .Some(ext) { if embedded { rejected.embedded.push(img_url.clone()) }; return .Some((ext,move bytes)) }
+            let keep=bytes.len()<=remaining && bytes.len()<=html.MAX_DIAGRAM
             if keep {
                 remaining-=bytes.len()
-                if html.static_diagram(bytes) is .Some(svg) { return .Some(("svg",std.bytes.of_str(svg.xml))) }
+                if html.static_diagram(bytes) is .Some(svg) { if embedded { rejected.embedded.push(img_url.clone()) }; return .Some(("svg",std.bytes.of_str(svg.xml))) }
             }
             let end=std.num.min(1024u64,bytes.len())
             if !embedded && rejected.linked.len()<128 && (svg_path(img_url) || std.bytes.find(bytes,0,end,"<svg")!=end) {

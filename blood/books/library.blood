@@ -719,9 +719,15 @@ pub fn Library.moved_chapter(lib: Library, id: books.book.BookId, chapter: u64) 
     }
 }
 
+/// Counts the importers that found more in a web page than the one before. An article is read again
+/// when a newer one arrives, whether or not the last could do anything with it.
+pub const IMPORTER: u64 = 2
+
 /// What came of reading an article's page again.
 @derive(Eq, Show, std.Json)
 pub struct Places {
+    /// The `IMPORTER` that last read the page.
+    pub importer: u64 = 0
     pub places: Vec<books.highlights.Placed> = []
     /// Why the article was left as it is, or empty.
     pub kept: str = ""
@@ -752,11 +758,16 @@ pub fn step(steps: [Step], p: books.book.Position, back: bool) -> books.book.Pos
 priv fn places_path(dir: str, id: books.book.BookId) -> str { std.path.join(std.path.join(dir, "places"), "${id.value}.json") }
 priv fn before_path(dir: str, id: books.book.BookId) -> str { std.path.join(std.path.join(dir, "before"), "${id.value}.json") }
 
-/// Articles whose page is kept here and hasn't been read again, the one opened last first.
+/// Whether this importer has read an article's page, or been refused it.
+pub fn settled(dir: str, id: books.book.BookId) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.read_text(places_path(dir, id)) ?? "").starts_with("{\"importer\":$IMPORTER,")
+}
+
+/// Articles whose page is kept here and this importer hasn't read, the one opened last first.
 pub fn Library.to_reread(lib: Library) -> Vec<books.book.BookId> needs { std.sys.Fs } {
     let found: Vec<Entry> = []
     for e in lib.entries {
-        if e.format == .Article && !path_exists(places_path(lib.dir, e.id)) && is_file(original_path(lib.dir, e.id, .Article)) { found.push(e.clone()) }
+        if e.format == .Article && !settled(lib.dir, e.id) && is_file(original_path(lib.dir, e.id, .Article)) { found.push(e.clone()) }
     }
     found.sort_by(|a: Entry, b: Entry| -> Ordering { if a.opened > b.opened { .Less } else if a.opened < b.opened { .Greater } else { .Equal } })
     let out: Vec<books.book.BookId> = []
@@ -767,15 +778,16 @@ pub fn Library.to_reread(lib: Library) -> Vec<books.book.BookId> needs { std.sys
 /// Whether an article came from another device without its page, and nothing has settled it since.
 pub fn Library.lacks_page(lib: Library, id: books.book.BookId) -> bool needs { std.sys.Fs } {
     let .Some(e) = lib.entry(id) else { return false }
-    e.format == .Article && !e.newsletter && !path_exists(places_path(lib.dir, id)) && !path_exists(original_path(lib.dir, id, .Article))
+    e.format == .Article && !e.newsletter && !settled(lib.dir, id) && !path_exists(original_path(lib.dir, id, .Article))
 }
 
-/// One more time its site sent no page that could be used. Returns how many that makes.
+/// One more time its site sent no page this importer could use. Returns how many that makes.
 pub fn page_missed(dir: str, id: books.book.BookId) -> u64 needs { std.sys.Fs } {
     let path = std.path.join(std.path.join(dir, "places"), "${id.value}.missed")
-    let n = (std.num.parse_u64(std.sys.Fs.read_text(path) ?? "0") ?? 0) + 1
+    let was = (std.sys.Fs.read_text(path) ?? "").split(" ")
+    let n = (if was.len() == 2 && was[1] == "$IMPORTER" { std.num.parse_u64(was[0]) ?? 0 } else { 0 }) + 1
     std.sys.Fs.make_dir_all(std.path.join(dir, "places")) ?? {}
-    write_atomic(path, std.bytes.of_str("$n").view_of()) ?? {}
+    write_atomic(path, std.bytes.of_str("$n $IMPORTER").view_of()) ?? {}
     n
 }
 
@@ -814,8 +826,22 @@ priv fn unsent_path(dir: str, id: books.book.BookId) -> str { std.path.join(std.
 pub fn load_unsent(dir: str, id: books.book.BookId) -> Option<Vec<books.highlights.Highlight>> needs { std.sys.Fs } {
     let path = unsent_path(dir, id)
     if !(std.sys.Fs.exists(path) ?? return .None) { return .Some([]) }
-    let bytes = std.sys.Fs.read(path) ?? return .None
-    .Some((books.highlights.decode_file_bytes(bytes.view_of()) ?? return .None).highlights)
+    let raw = std.sys.Fs.read_text(path) ?? return .None
+    let all = (books.highlights.decode_file_bytes(std.bytes.of_str(raw).view_of()) ?? return .None).highlights
+    if !raw.starts_with("{\"text\":") { return .Some(all) }
+    // The text was about to change when these were written.
+    let both = std.json.decode<Unsent>(raw) ?? return .None
+    .Some(if both.text == text_key(load(dir, id) ?? return .None) { both.next } else { both.highlights })
+}
+
+/// `highlights` with their places in one text of the article, and `next` with those in the text
+/// that is taking its place, so that one write serves on either side of the change.
+@derive(std.Json)
+priv struct Unsent { text: str, highlights: Vec<books.highlights.Highlight>, next: Vec<books.highlights.Highlight> }
+priv fn text_key(book: books.book.Book) -> str {
+    let key: u64 = 14695981039346656037
+    for c in book.chapters { for b in std.bytes.of_str(c.text) { key = (key ^ b.to_u64()).wrapping_mul(1099511628211) } }
+    "$key"
 }
 
 pub fn save_unsent(dir: str, id: books.book.BookId, all: Vec<books.highlights.Highlight>) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -849,7 +875,7 @@ pub fn save_places(dir: str, id: books.book.BookId, places: Places) needs { std.
 
 /// Gives an article the text and pictures now read from its page. The old text is on disk before
 /// the new one takes its place, and the places come last: without them it is all done again.
-pub fn Library.reread(mut lib: Library, book: books.book.Book, images: [books.epub.ImageData], position: books.book.Position, places: Places)
+pub fn Library.reread(mut lib: Library, book: books.book.Book, images: [books.epub.ImageData], position: books.book.Position, places: Places, unsent: Option<Vec<books.highlights.Highlight>>)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let folder = std.path.join(lib.dir, books.import.image_dir(book.id))
     if images.len > 0 { std.sys.Fs.make_dir_all(folder)? }
@@ -865,8 +891,16 @@ pub fn Library.reread(mut lib: Library, book: books.book.Book, images: [books.ep
         // Tells a place still in the old text's terms from one he has moved to since.
         if find_entry_index(lib, book.id) is .Some(at) {
             std.sys.Fs.make_dir_all(std.path.join(lib.dir, "places"))?
-            write_atomic(began_path(lib.dir, book.id), std.bytes.of_str(place_key(lib.entries[at].position)).view_of())?
+            write_atomic(began_path(lib.dir, book.id), std.bytes.of_str("${place_key(lib.entries[at].position)}\n${place_key(position)}\n${text_key(book)}").view_of())?
         }
+        if unsent is .Some(next) {
+            let highlights = load_unsent(lib.dir, book.id) ?? []
+            if !highlights.is_empty() {
+                write_atomic(unsent_path(lib.dir, book.id), std.bytes.of_str(std.json.encode(Unsent { text: text_key(book), highlights, next: next.clone() })).view_of())?
+            }
+        }
+        // They are for the text that goes.
+        remove_file_if_exists(places_path(lib.dir, book.id))
         store_book(lib.dir, book)?
     } else { forget_before(lib.dir, book.id)? }
     if rebuilt(lib.dir, book.id) {
@@ -883,6 +917,7 @@ pub fn Library.reread(mut lib: Library, book: books.book.Book, images: [books.ep
         }
     }
     save_places(lib.dir, book.id, places)?
+    if unsent is .Some(next) && !next.is_empty() { save_unsent(lib.dir, book.id, next)? }
     remove_file_if_exists(began_path(lib.dir, book.id))
 }
 
@@ -891,7 +926,18 @@ priv fn place_key(p: books.book.Position) -> str { "${p.chapter} ${p.fraction}" 
 
 /// Whether `p` is still where he was when the article's text began to change.
 pub fn unmoved(dir: str, id: books.book.BookId, p: books.book.Position) -> bool needs { std.sys.Fs } {
-    (std.sys.Fs.read_text(began_path(dir, id)) ?? "") == place_key(p)
+    (std.sys.Fs.read_text(began_path(dir, id)) ?? "").split("\n")[0] == place_key(p)
+}
+/// Where that place is in `now`, the text the article has. Nothing when a build that didn't write
+/// it down was cut short.
+pub fn began_for(dir: str, now: books.book.Book, p: books.book.Position) -> Option<books.book.Position> needs { std.sys.Fs } {
+    let lines = (std.sys.Fs.read_text(began_path(dir, now.id)) ?? "").split("\n")
+    if lines.len() != 3 { return .None }
+    // Cut short even before the text changed, so he is still where he was.
+    if lines[2] != text_key(now) { return .Some(p) }
+    let part = lines[1].split(" ")
+    if part.len() != 2 { return .None }
+    .Some(books.book.Position { chapter: std.num.parse_u64(part[0]) ?? return .None, fraction: (std.num.parse_f64(part[1]) ?? return .None).to_f32() })
 }
 
 /// Drops the copy of the old text when the article still has that very text.

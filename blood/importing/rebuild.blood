@@ -397,9 +397,17 @@ priv fn within(text:str,w:Word,maths:[str]) -> bool {
     false
 }
 
+/// What the site changed in `page` since `book` was saved, or nothing. A page that reads differently
+/// only because this importer finds more in it is told by reading it as the older one did.
+pub fn Rebuilt.site_edited(r:Rebuilt,book:books.book.Book,page:str,names:[str]) -> Option<str> needs { host.Hash,std.sys.Random } {
+    let why=r.edited() ?? return .None
+    match rebuild_as(book,page,names,true) { .Ok(before) => if before.edited() is .None { .None } else { .Some(why) }, .Err(_) => .Some(why) }
+}
+
 /// Reads `book` again from `page`, the HTML kept with it, without asking any site for anything.
 /// `names` are the files its pictures are in. When it can't all be followed, the reason why not.
-pub fn rebuild_article(book:books.book.Book,page:str,names:[str]) -> Result<Rebuilt,str> needs { host.Hash,std.sys.Random } {
+pub fn rebuild_article(book:books.book.Book,page:str,names:[str]) -> Result<Rebuilt,str> needs { host.Hash,std.sys.Random } { rebuild_as(book,page,names,false) }
+priv fn rebuild_as(book:books.book.Book,page:str,names:[str],older:bool) -> Result<Rebuilt,str> needs { host.Hash,std.sys.Random } {
     let source=book.source.clone() ?? return .Err("it has no source")
     if book.chapters.len()!=1 { return .Err("it is not one chapter") }
     let folder="${books.import.image_dir(book.id)}/"
@@ -408,7 +416,8 @@ pub fn rebuild_article(book:books.book.Book,page:str,names:[str]) -> Result<Rebu
     let urls:Vec<str>=[]
     // Once to learn where each picture goes, then again with those that are stored.
     let maths:Vec<str>=[]
-    let draft=reread(source.url,page,first,mut maths,|url:str| -> Option<str> {
+    let embedded:Vec<str>=[]
+    let draft=reread(source.url,page,first,older,mut maths,mut embedded,|url:str| -> Option<str> {
         if url.starts_with("data:") { return .None }
         urls.push(url.clone())
         .Some("${folder}u${urls.len()-1}.x")
@@ -416,11 +425,11 @@ pub fn rebuild_article(book:books.book.Book,page:str,names:[str]) -> Result<Rebu
     if draft.book.chapters.len()!=1 { return .Err("its page is not one chapter") }
     let trial=Following.of(book,draft.book)
     let stored:Map<str,str>=Map.new()
-    match pictures(trial,folder,urls.view_of()) {
+    match pictures(trial,folder,urls.view_of(),draft.images.view_of(),embedded.view_of()) {
         .Ok(found) => { for (url,path) in found { stored.insert(url.clone(),path.clone()) } }
         .Err(why) => return .Err(why)
     }
-    let parsed=reread(source.url,page,first,mut maths,|url:str| -> Option<str> { stored.lookup(url) }) ?? return .Err("its page can’t be read")
+    let parsed=reread(source.url,page,first,older,mut maths,mut embedded,|url:str| -> Option<str> { stored.lookup(url) }) ?? return .Err("its page can’t be read")
     let after=book.clone()
     after.chapters=parsed.book.chapters.clone()
     after.chapters[0].title=book.chapters[0].title.clone()
@@ -432,10 +441,10 @@ pub fn rebuild_article(book:books.book.Book,page:str,names:[str]) -> Result<Rebu
     .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.Some(text)})
 }
 
-priv fn reread(url:str,page:str,first:u64,mut maths:Vec<str>,kept:|str| -> Option<str>) -> Option<books.import.Parsed> needs { host.Hash,std.sys.Random } {
+priv fn reread(url:str,page:str,first:u64,older:bool,mut maths:Vec<str>,mut embedded:Vec<str>,kept:|str| -> Option<str>) -> Option<books.import.Parsed> needs { host.Hash,std.sys.Random } {
     provide { books.import.NoImages } {
         let rejected=DiagramFallbacks {}
-        if (try parse_stored(url,page,true,first,kept,mut rejected)) is .Ok(parsed) { maths=rejected.maths.clone(); .Some(parsed) } else { .None }
+        if (try parse_stored(url,page,true,first,kept,mut rejected,older)) is .Ok(parsed) { maths=rejected.maths.clone(); embedded=rejected.embedded.clone(); .Some(parsed) } else { .None }
     }
 }
 
@@ -445,8 +454,9 @@ priv fn notes(text:str) -> u64 {
     n
 }
 
-/// Which stored file each address of the page is, told by the words around the picture.
-priv fn pictures(f:Following,folder:str,urls:[str]) -> Result<Vec<(str,str)>,str> {
+/// Which stored file each address of the page is, told by the words around the picture. The
+/// first of `fresh` are the pictures in the page itself, whose addresses are `embedded`.
+priv fn pictures(f:Following,folder:str,urls:[str],fresh:[books.epub.ImageData],embedded:[str]) -> Result<Vec<(str,str)>,str> {
     let out:Vec<(str,str)>=[]
     let taken:Vec<bool>=[]
     for _ in f.new.pictures { taken.push(false) }
@@ -457,21 +467,44 @@ priv fn pictures(f:Following,folder:str,urls:[str]) -> Result<Vec<(str,str)>,str
         let (lo,hi)=around(f,old[i].location)
         let end=i
         while end<old.len && old[end].location<=old[i].location || end<old.len && around(f,old[end].location)==(lo,hi) { end+=1 }
+        let linked:Vec<u64>=[]
         let here:Vec<u64>=[]
+        let drawn=0u64
         for k in 0..f.new.pictures.len() {
             let p=f.new.pictures[k]
-            if p.location>=lo && p.location<hi && p.source.starts_with("${folder}u") && !taken[k] { here.push(k) }
+            if p.location<lo || p.location>=hi || taken[k] { continue }
+            if p.source.starts_with("${folder}u") { linked.push(k); here.push(k); continue }
+            for i in 0..embedded.len { if p.source=="$folder${fresh[i].name}" { here.push(k); if p.source.ends_with(".svg") { drawn+=1 }; break } }
         }
+        let alike=here.len()==end-i
         for n in i..end {
-            let pick:Option<u64>=if here.len()==end-i { .Some(here[n-i]) } else {
+            if alike && !f.new.pictures[here[n-i]].source.starts_with("${folder}u") { alike=ending(f.new.pictures[here[n-i]].source)==ending(old[n].source) }
+        }
+        // An importer that drew none of the page's own diagrams stored only the linked ones.
+        let plain=linked.len()==end-i
+        let sketches=0u64
+        for n in i..end { if old[n].source.ends_with(".svg") { sketches+=1 } }
+        if drawn>0 && sketches>0 { plain=false }
+        // With more of the page's own diagrams than before, they are all drawn again into new files.
+        let again=!alike && !plain && sketches>0 && sketches<=drawn && linked.len()+sketches==end-i
+        let photo=0u64
+        for n in i..end {
+            if again && old[n].source.ends_with(".svg") { continue }
+            photo+=1
+            let pick:Option<u64>=if alike { .Some(here[n-i]) } else if again { .Some(linked[photo-1]) } else if plain { .Some(linked[n-i]) } else {
                 let same:Vec<u64>=[]
                 for k in here { if f.new.pictures[k].caption==old[n].caption && !old[n].caption.is_empty() && !taken[k] { same.push(k) } }
                 if same.len()==1 { .Some(same[0]) } else { .None }
             }
             let k=pick ?? return .Err("a picture has no certain place")
             taken[k]=true
-            let name=f.new.pictures[k].source[folder.len()+1..].clone()
-            let url=urls[std.num.parse_u64(name.split(".")[0]) ?? return .Err("a picture has no address")].clone()
+            let name=f.new.pictures[k].source[folder.len()..].clone()
+            let url=if name.starts_with("u") { urls[std.num.parse_u64(name[1..].clone().split(".")[0]) ?? return .Err("a picture has no address")].clone() } else {
+                let at=0u64
+                while at<embedded.len && fresh[at].name!=name { at+=1 }
+                if at==embedded.len { return .Err("a picture has no address") }
+                embedded[at].clone()
+            }
             for (u,path) in out { if u==url && path!=old[n].source { return .Err("one picture is stored twice") } }
             out.push((url,old[n].source.clone()))
         }
@@ -479,6 +512,8 @@ priv fn pictures(f:Following,folder:str,urls:[str]) -> Result<Vec<(str,str)>,str
     }
     .Ok(out)
 }
+
+priv fn ending(path:str) -> str { let parts=path.split("."); parts[parts.len()-1].clone() }
 
 /// The part of the new text that lies between the words on either side of `at` in the old.
 priv fn around(f:Following,at:u64) -> (u64,u64) {
@@ -496,10 +531,58 @@ priv fn shore(body:str) -> str {
     for i in 0u64..9 { calm.push("<p>Paragraph $i says that the water moved quietly over the sand while people watched from the wall above the harbor. It was the ${i*7+3}rd time that year.</p>") }
     "<html><head><title>Tide</title></head><body><article><h1>Tide</h1>$calm$body$calm</article></body></html>"
 }
+priv fn tide_mark(r:u64) -> str { "<svg width=200 height=100 viewBox='0 0 200 100'><rect width=180 height=80 fill='red'/><circle cx=50 cy=50 r='$r'/></svg>" }
 priv fn still_matches(before:str,after:str) -> Option<bool> needs { host.Hash,std.sys.Random } {
-    let old=provide { books.import.NoImages } { parse_article(SHORE,shore(before),false) ?? return .None }
+    let rejected=DiagramFallbacks {}
+    let old=provide { books.import.NoImages } { parse_stored(SHORE,shore(before),false,1u64,|_u:str| -> Option<str> { .None },mut rejected,true) ?? return .None }
     let done=match rebuild_article(old.book,shore(after),[]) { .Ok(r) => r, .Err(_) => return .None }
-    .Some(done.edited() is .None)
+    .Some(done.site_edited(old.book,shore(after),[]) is .None)
+}
+test "what only this importer finds in a page is not taken for the site's edit" {
+    provide { std.sys.Random.Fixed,host.PureHash } {
+        let note=""
+        for i in 0u64..12 { note.push("<p>Note $i tells the reader how the keeper of the harbor wall counted every boat that came in that night.</p>") }
+        let kept="<p>The tide rose by 10 meters before the boats came back to the harbor.</p><aside class='callout'>$note</aside><table class='ltx_guessed_headers'><tr><th>Parameter</th><th>Value</th></tr><tr><td>depth</td><td>4096</td></tr><tr><td>width</td><td>32</td></tr></table>"
+        let old=provide { books.import.NoImages } { parse_stored(SHORE,shore(kept),false,1u64,|_u:str| -> Option<str> { .None },mut DiagramFallbacks {},true)? }
+        assert !old.book.chapters[0].text.contains("Note 3 tells")
+        let .Ok(done)=rebuild_article(old.book,shore(kept),[]) else { assert false; return }
+        assert done.book.chapters[0].text.contains("Note 3 tells") && done.book.chapters[0].text.contains("Parameter")
+        assert done.edited() is .Some(_) && done.site_edited(old.book,shore(kept),[]) is .None
+        // Beside all of that, one word of his paragraphs still counts.
+        for (was,now) in [("rose by 10","rose by 12"),("tide rose","tide never rose"),(" to the harbor.","."),("boats came","ships came")] {
+            assert still_matches(kept,kept.replace(was,now))==.Some(false)
+        }
+        let long=""
+        for i in 0u64..12 { long.push("<p>Number $i is a new paragraph the site wrote after he had saved the page, with news he never read.</p>") }
+        assert still_matches(kept,"$kept$long")==.Some(false)
+    }
+}
+test "a page read again keeps the pictures that were in it" {
+    provide { std.sys.Random.Fixed,host.PureHash,books.import.NoImages } {
+        let page=shore("<p>The keeper wrote about it <a href='#later'>further down</a> the page.</p><figure>${tide_mark(20)}<figcaption>Low tide.</figcaption></figure><p>Then the water came in over the flats.</p><figure>${tide_mark(30)}</figure><h2 id='later'>Later</h2><p>By noon it was gone.</p>")
+        let bare=shore("<p>The keeper wrote about it <a href='#later'>further down</a> the page.</p><figure><figcaption>Low tide.</figcaption></figure><p>Then the water came in over the flats.</p><h2 id='later'>Later</h2><p>By noon it was gone.</p>")
+        let old=parse_article(SHORE,bare,false)?
+        let .Ok(one)=rebuild_article(old.book,page,[]) else { assert false; return }
+        assert one.book.chapters[0].text.contains("](#0:") && one.images.len()==2 && one.images[0].name=="1.svg" && one.images[1].name=="2.svg"
+        let .Ok(two)=rebuild_article(one.book,page,["1.svg","2.svg","99.png"]) else { assert false; return }
+        assert two.book==one.book && two.text is .None && two.images.is_empty()
+        // A diagram only the newer importer draws gets a new file, and the others keep theirs.
+        let more=page.replace("<p>Then the water","<p>Then the water rose.</p>${tide_mark(40)}<p>Then the water")
+        let .Ok(three)=rebuild_article(one.book,more,["1.svg","2.svg"]) else { assert false; return }
+        assert three.images.len()==1 && three.images[0].name=="3.svg"
+        for name in ["1.svg","2.svg","3.svg"] { assert three.book.chapters[0].text.contains("/$name") }
+        // Which of these it had before can't be told, so both are drawn, and the photographs stay.
+        let row="<p><img src='https://shore.example/a.png'></p>${tide_mark(20)}<p><img src='https://shore.example/b.png'></p>"
+        let four=parse_article(SHORE,shore("<p>Low.</p><p>High.</p>"),false)?
+        let text=four.book.chapters[0].text
+        let folder=books.import.image_dir(four.book.id)
+        four.book.chapters[0].text=text.replace("High.","High.\n\n![]($folder/1.png)\n\n![]($folder/3.svg)\n\n![]($folder/2.png)")
+        let .Ok(five)=rebuild_article(four.book,shore("<p>Low.</p><p>High.</p>$row${tide_mark(50)}"),["1.png","2.png","3.svg"]) else { assert false; return }
+        let now=five.book.chapters[0].text
+        let last=0u64
+        for name in ["1.png","4.svg","2.png","5.svg"] { let at=now.find("/$name")?; assert at>last; last=at }
+        assert five.images.len()==2
+    }
 }
 test "a page its site edited since is told from one that only reads better now" {
     provide { std.sys.Random.Fixed,host.PureHash } {
