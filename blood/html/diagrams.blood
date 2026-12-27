@@ -1,0 +1,200 @@
+namespace html
+
+pub struct Diagram { xml: str, width: f64, height: f64 }
+
+priv fn pixels(s: str) -> f64 {
+    std.num.parse_f64(if s.ends_with("px") { s[..s.len()-2] } else { s }) ?? 0.0
+}
+
+priv fn dimensions(n: Node) -> Option<(f64,f64)> {
+    let w = pixels(attr(n,"width"))
+    let h = pixels(attr(n,"height"))
+    if w == 0.0 || h == 0.0 {
+        let box = std.text.split_whitespace(attr(n,"viewBox").replace(","," "))
+        if box.len() != 4 { return .None }
+        w = pixels(box[2])
+        h = pixels(box[3])
+    }
+    if w>=1.0 && h>=1.0 && w<=32768.0 && h<=32768.0 && w<=64.0*h && h<=64.0*w { .Some((w,h)) } else { .None }
+}
+
+fn presentation(key: str) -> bool {
+    one(key,"color fill stroke stroke-width stroke-linecap stroke-linejoin stroke-miterlimit fill-rule fill-opacity stroke-opacity opacity stop-color stop-opacity font-size font-weight font-style text-anchor letter-spacing display visibility stroke-dasharray stroke-dashoffset dominant-baseline clip-rule clip-path marker-start marker-mid marker-end marker filter mask transform vector-effect")
+}
+
+priv fn shape(d: Dom, i: u64, styles: Paints, mut vars: Node) -> Option<Node> {
+    let n = d.nodes[i]
+    let clean = Node { tag:n.tag.clone(), ns:"svg" }
+    for a in n.attrs {
+        if one(a.key,"x y width height rx ry x1 x2 y1 y2 cx cy r fx fy dx dy d points viewBox preserveAspectRatio gradientUnits gradientTransform spreadMethod offset id markerWidth markerHeight markerUnits refX refY orient clipPathUnits xml:space") || presentation(a.key) {
+            if a.value.len()>131072 { return .None }
+            set(mut clean,a.key,a.value)
+        } else if one(a.key,"href xlink:href") {
+            if has(clean,"href") && attr(clean,"href")!=a.value { return .None }
+            set(mut clean,"href",a.value)
+        }
+    }
+    if !paint_shape(mut clean,d,i,styles,mut vars) { return .None }
+    .Some(move clean)
+}
+
+priv fn diagram(d: Dom, root: u64, styles: Paints) -> Option<Diagram> {
+    if d.nodes[root].attrs.len()>64 { return .None }
+    let (width,height) = dimensions(d.nodes[root]) ?? return .None
+    let out = Dom { nodes:[Node { tag:"div" }] }
+    let local=Node {tag:"vars"}
+    let ancestors:Vec<u64>=[]
+    let p=d.nodes[root].parent
+    while p!=0 && ancestors.len()<32 { ancestors.push(p); p=d.nodes[p].parent }
+    while !ancestors.is_empty() {
+        let j=ancestors.pop() ?? return .None
+        let unused=Node {tag:"ancestor"}
+        let _=paint_shape(mut unused,d,j,styles,mut local)
+    }
+    let svg = shape(d,root,styles,mut local) ?? return .None
+    let stack:Vec<Node>=[move local]
+    set(mut svg,"width","$width")
+    set(mut svg,"height","$height")
+    set(mut svg,"xmlns","http://www.w3.org/2000/svg")
+    let parent = add(mut out,0,move svg,0) ?? return .None
+    let i = d.nodes[root].first
+    let depth = 1u64
+    let chars = 0u64
+    let shapes = 0u64
+    let stops = 0u64
+    while i != 0 {
+        let n = d.nodes[i]
+        if n.tag=="#text" && one(out.nodes[parent].tag,"text tspan") {
+            chars += n.data.len()
+            if chars>16384 { return .None }
+            let _ = add(mut out,parent,Node {tag:"#text",data:n.data.clone()},0) ?? return .None
+        } else if n.ns=="svg" && one(n.tag,"g path rect circle ellipse line polygon polyline text tspan defs linearGradient radialGradient stop use symbol marker clipPath") {
+            shapes += 1
+            if n.tag=="stop" { stops+=1 }
+            if shapes>4096 || depth>32 || n.attrs.len()>64 || stops>128 { return .None }
+            let vars=stack[depth-1].clone()
+            let child=shape(d,i,styles,mut vars) ?? return .None
+            let k = add(mut out,parent,move child,0) ?? return .None
+            if n.first!=0 {
+                stack.push(move vars)
+                parent=k
+                depth+=1
+                i=n.first
+                continue
+            }
+        } else if !one(n.tag,"#text #comment title desc metadata style script") { return .None }
+        while i!=root && d.nodes[i].next==0 {
+            i=d.nodes[i].parent
+            parent=out.nodes[parent].parent
+            let _=stack.pop() ?? return .None
+            depth-=1
+        }
+        if i==root { break }
+        i=d.nodes[i].next
+    }
+    if !bounded_diagram(out) { return .None }
+    let xml = inner(out,0).replace("&nbsp;","&#160;")
+    if xml.len()>1048576 { return .None }
+    for i in 0..xml.len() {
+        let b=xml.byte(i)
+        if b<32 && b!='\t' && b!='\n' && b!='\r' { return .None }
+    }
+    .Some(Diagram {xml,width,height})
+}
+
+pub fn static_diagram(bytes: [u8]) -> Option<Diagram> {
+    let end=std.num.min(1024u64,bytes.len())
+    if bytes.len()>1048576 || std.bytes.find(bytes,0,end,"<svg")==end { return .None }
+    let tags=0u64
+    for b in bytes {
+        if b=='<' { tags+=1 }
+        if tags>10000 { return .None }
+    }
+    let s=std.bytes.to_str(bytes) ?? return .None
+    if s.contains("<!") && lower(s).contains("<!doctype") { return .None }
+    let d=parse(s) ?? return .None
+    let root=select(d,"svg").get(0) ?? return .None
+    if d.nodes[d.nodes[root].parent].tag!="body" { return .None }
+    diagram(d,root,diagram_styles(d))
+}
+
+fn diagram_order(d:Dom) -> std.Map<u64,u64> {
+    let order:std.Map<u64,u64>=std.Map.new()
+    let index=0u64
+    for i in select(d,"svg") {
+        if ancestor(d,i,"svg,template,noscript",MAX_CLIMB) { continue }
+        order.insert(i,index)
+        index+=1
+    }
+    move order
+}
+
+fn inline_diagrams(mut d: Dom, body: u64, styles: Paints, order:std.Map<u64,u64>, mut rejected:Vec<u64>) {
+    let budget=4194304u64
+    let count=0u64
+    for i in descendants(d,body) {
+        if d.nodes[i].tag!="svg" || d.nodes[d.nodes[i].parent].ns!="" { continue }
+        let index=order.get_cloned(i) ?? continue
+        let (w,h)=dimensions(d.nodes[i]) ?? (96.0,96.0)
+        if std.f64.max(w,h)<96.0 && attr(d.nodes[i],"role")!="img" { continue }
+        if count>=128 { break }
+        count+=1
+        let .Some(svg)=diagram(d,i,styles) else { rejected.push(index); continue }
+        if svg.xml.len()>budget { rejected.push(index); continue }
+        budget-=svg.xml.len()
+        let label=attr(d.nodes[i],"aria-label")
+        if label.is_empty() {
+            for j in descendants(d,i) {
+                if d.nodes[j].tag=="title" { label=tidy(text(d,j)); break }
+            }
+        }
+        clear_children(mut d,i)
+        d.nodes[i].tag="img"
+        d.nodes[i].ns=""
+        d.nodes[i].attrs.clear()
+        set(mut d.nodes[i],"src","data:image/svg+xml;base64,${std.enc.base64_str(svg.xml,.Standard)}")
+        if std.text.char_count(label)>2 { set(mut d.nodes[i],"alt",label) }
+    }
+}
+
+test "diagram limits also apply to vector files read back from a library" {
+    let box="<svg width='600' height='90'>"
+    let path="<path d='M0 0H5V5Z'/>"
+    for unsafe in [
+        "<!DOCTYPE svg>$box$path</svg>",
+        "<svg viewBox='0 0 1 100000'>$path</svg>",
+        "$box${std.text.repeat("<g>",36)}$path${std.text.repeat("</g>",36)}</svg>",
+        "$box${std.text.repeat(path,4097)}</svg>",
+        "$box<use href='#recursive' id='recursive'/></svg>",
+        "$box<image href='file:///etc/passwd'/></svg>",
+    ] { assert static_diagram(unsafe) is .None }
+    assert static_diagram("$box<path d='M0 0H5V5Z' fill='url(https://external.example)'/><animate attributeName='href'/></svg>") is .None
+}
+
+test "plots preserve glyph references and markers, and fall back as a whole" {
+    let chart=r##"<svg width="500" height="280" xmlns:xlink="http://www.w3.org/1999/xlink"><defs>
+      <path id="tick" d="M0 0v8"/><symbol id="font-1" viewBox="0 0 5 9"><path d="M1 2L3 0V9"/></symbol>
+      <clipPath id="axes"><rect x="10" y="10" width="450" height="200"/></clipPath></defs>
+      <g clip-path="url(#axes)"><path d="M0 45L490 70" stroke="blue"/></g>
+      <use xlink:href="#tick" x="60" y="210"/><use href="#font-1" x="60" y="225" width="10" height="18"/></svg>"##
+    let .Some(plot)=static_diagram(chart) else { assert false; return }
+    for kept in ["#tick","#font-1","<symbol","<clipPath","url(#axes)"] { assert plot.xml.contains(kept) }
+    let arrow=r##"<svg viewBox="0 0 300 100"><defs><marker id="head" markerWidth="7" markerHeight="6" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z"/></marker></defs>
+    <path d="M20 50L260 50" stroke="black" style="stroke-dasharray:5 3;marker-end:url(#head)"/><text x="20" y="24" dominant-baseline="middle">Current</text></svg>"##
+    let .Some(result)=static_diagram(arrow) else { assert false; return }
+    for kept in ["markerWidth","refX","marker-end","url(#head)","stroke-dasharray","dominant-baseline"] { assert result.xml.contains(kept) }
+    let .Some(again)=static_diagram(result.xml) else { assert false; return }
+    assert again.xml==result.xml
+    let copies=std.text.repeat("<use href='#bar'/>",100)
+    for unsupported in [
+        "<foreignObject><div>Important label</div></foreignObject>",
+        "<image href='file:///private'/>","<g filter='url(#effect)'/>","<rect mask='url(#mask)'/>",
+        "<use href='other.svg#shape'/>","<use href='#not-here'/>","<path fill='var(--missing)'/>",
+        "<path stroke='invalid'/>","<path d='M0 0L500000 0' stroke-dasharray='.1 .1'/>",
+        "<path d='M0 0L1e39 0'/>","<style>.x{mask:url(#bad)}</style><g class='x'/>",
+        "<g id='a'><use href='#b'/></g><g id='b'><use href='#a'/></g>",
+        "<defs><path id='bar' d='M0 0V30'/><g id='set'>$copies</g></defs>${std.text.repeat("<use href='#set'/>",100)}",
+    ] {
+        assert static_diagram("<svg width='400' height='200'><rect width='20' height='20'/>$unsupported</svg>") is .None
+    }
+}

@@ -3,6 +3,11 @@
 /// Markdown, fetching inline pictures, lead artwork, and site icons through `ImageFetcher`.
 namespace importing
 
+pub fn diagram(bytes: [u8]) -> Option<(str,f64,f64)> {
+    let svg = html.static_diagram(bytes) ?? return .None
+    .Some((svg.xml,svg.width,svg.height))
+}
+
 priv fn encode_html_text(s: str) -> str {
     s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 }
@@ -31,7 +36,7 @@ priv fn embedded_image(url: str) -> Option<Vec<u8>> {
     let comma = url.find(",") ?? return .None
     if comma > 64 { return .None }
     match std.text.lower(url[..comma]) {
-        "data:image/png;base64" | "data:image/jpeg;base64" | "data:image/gif;base64" | "data:image/webp;base64" => {}
+        "data:image/png;base64" | "data:image/jpeg;base64" | "data:image/gif;base64" | "data:image/webp;base64" | "data:image/svg+xml;base64" => {}
         _ => return .None
     }
     let data = url[comma+1..]
@@ -50,6 +55,22 @@ pub fn parse_article(
     html_str: str,
     fetch_images: bool,
 ) -> books.import.Parsed needs { host.Hash, std.sys.Random, books.import.ImageFetcher } fails { books.import.ImportError } {
+    let rejected=DiagramFallbacks {}
+    parse_article_with_fallbacks(raw_url,html_str,fetch_images,mut rejected)?
+}
+
+pub struct DiagramFallbacks {
+    inline: Vec<u64> = []
+    linked: Vec<str> = []
+    bytes: Vec<Vec<u8>> = []
+}
+
+pub fn parse_article_with_fallbacks(
+    raw_url: str,
+    html_str: str,
+    fetch_images: bool,
+    mut rejected: DiagramFallbacks,
+) -> books.import.Parsed needs { host.Hash, std.sys.Random, books.import.ImageFetcher } fails { books.import.ImportError } {
     let url = books.import.canonical_url(raw_url)
     if !is_full_web_url(url) {
         fail books.import.ImportError.BadArticle { why: "“$url” isn’t a full web address" }
@@ -66,14 +87,25 @@ pub fn parse_article(
     let body_html = html.inner(art.dom, art.root)
     let src = "<h1>${encode_html_text(title)}</h1>$body_html"
     let dir = books.import.image_dir(id)
+    let remaining = 8388608u64
+    rejected=DiagramFallbacks {inline:art.rejected_diagrams}
     let page = try {
-        books.epub.page(src, "$dir/", |img_url: str| -> Option<Vec<u8>> {
-            if fetch_images {
-                if img_url.starts_with("data:") { return embedded_image(img_url) }
-                books.import.ImageFetcher.fetch(img_url)
-            } else {
-                .None
+        books.epub.page(src, "$dir/", |img_url: str| -> Option<(str,Vec<u8>)> {
+            if !fetch_images { return .None }
+            let embedded=img_url.starts_with("data:")
+            let bytes = (if embedded { embedded_image(img_url) } else { books.import.ImageFetcher.fetch(img_url) }) ?? []
+            if books.epub.image_extension(bytes) is .Some(ext) { return .Some((ext,move bytes)) }
+            let keep=bytes.len()<=remaining && bytes.len()<=1048576
+            if keep {
+                remaining-=bytes.len()
+                if html.static_diagram(bytes) is .Some(svg) { return .Some(("svg",std.bytes.of_str(svg.xml))) }
             }
+            let end=std.num.min(1024u64,bytes.len())
+            if !embedded && rejected.linked.len()<128 && (svg_path(img_url) || std.bytes.find(bytes,0,end,"<svg")!=end) {
+                rejected.linked.push(img_url.clone())
+                rejected.bytes.push(if keep { move bytes } else { [] })
+            }
+            .None
         })?
     } catch {
         books.epub.EpubError { message } => fail books.import.ImportError.BadArticle { why: message }
@@ -133,6 +165,12 @@ pub fn parse_article(
         source: .Some(source),
     }
     books.import.Parsed { book, images: page.images, lead, icon }
+}
+
+priv fn svg_path(url:str) -> bool {
+    let end=std.num.min(url.find("?") ?? url.len(),url.find("#") ?? url.len())
+    let path=std.text.lower(url[..end].clone())
+    path.ends_with(".svg")
 }
 
 /// Candidate lead image and site icon URLs extracted from a page's `<head>`.

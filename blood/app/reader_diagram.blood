@@ -1,0 +1,82 @@
+namespace app
+
+pub fn read_diagram(url:native.Obj) -> Option<(native.Obj,f64,f64)> needs { native.Apple } {
+    let file=native.msg_two(native.Apple.cls(c"NSFileHandle"),native.Apple.sel(c"fileHandleForReadingFromURL:error:"),url,native.nil())
+    if file==native.nil() { return .None }
+    defer native.set(file,c"closeAndReturnError:",native.nil())
+    let data=native.msg_two(file,native.Apple.sel(c"readDataUpToLength:error:"),native.num(1048577),native.nil())
+    let (xml,w,h)=importing.diagram(native.bytes(data)) ?? return .None
+    .Some((native.data(xml),w,h))
+}
+
+priv fn diagram_pixels(svg:native.Obj,box:native.Rect,clip:native.Rect,scale:f64) -> native.Obj needs { native.Apple } {
+    let w=std.f64.floor(clip.w*scale+0.5)
+    let h=std.f64.floor(clip.h*scale+0.5)
+    if !(w>=1.0 && h>=1.0 && w<=4096.0 && h<=4096.0 && w*h<=4194304.0) { return native.nil() }
+    let xml=native.bytes(svg)
+    let options=native.Apple.svg_options()
+    defer native.Apple.svg_finish(options)
+    if std.bytes.find(xml,0,xml.len(),"<text")!=xml.len() {
+        let root=native.text(native.get(native.bundle(),c"resourcePath"))
+        for file in ["Inter-Regular","Inter-SemiBold"] {
+            let font=native.send(native.Apple.cls(c"NSData"),c"dataWithContentsOfFile:",native.string("$root/fonts/$file.ttf"))
+            if font!=native.nil() { native.Apple.svg_font(options,native.bytes(font)) }
+        }
+        native.Apple.svg_family(options,c"Inter")
+    }
+    let tree=0u64
+    if native.Apple.svg_parse(xml,options,mut tree)!=0 { return native.nil() }
+    defer native.Apple.svg_destroy(tree)
+    let size=native.Apple.svg_size(tree)
+    let transform=native.SvgTransform {
+        a:(scale*box.w/size.w.to_f64()).to_f32(),b:0.0,c:0.0,d:(scale*box.h/size.h.to_f64()).to_f32(),
+        e:(-scale*clip.x).to_f32(),f:(-scale*clip.y).to_f32()
+    }
+    let space=native.Apple.device_rgb()
+    defer native.Apple.dispose(space)
+    let ctx=native.Apple.mask(native.nil(),w.to_u64(),h.to_u64(),8,w.to_u64()*4,space,1)
+    if ctx==native.nil() { return native.nil() }
+    defer native.Apple.dispose(ctx)
+    native.Apple.gray_fill(ctx,1.0,1.0)
+    native.Apple.fill_rect(ctx,native.frame(0.0,0.0,w,h))
+    native.Apple.svg_draw(tree,transform,w.to_u32(),h.to_u32(),native.Apple.pixels(ctx))
+    native.Apple.painted(ctx)
+}
+
+pub fn diagram_thumbnail(svg:native.Obj,size:native.Size) -> native.Obj needs { native.Apple } {
+    let box=native.frame(0.0,0.0,size.w,size.h)
+    let cg=diagram_pixels(svg,box,box,if native.phone() { 3.0 } else { 2.0 })
+    if cg==native.nil() { return native.nil() }
+    defer native.Apple.dispose(cg)
+    native.reader_bitmap(cg,size)
+}
+
+pub fn diagram_tiles(image:native.Obj,svg:native.Obj) -> native.Obj needs { native.Apple } {
+    let layer=native.make(c"InkDiagramTiles")
+    native.Apple.associate(layer,native.Apple.sel(c"inkDiagram"),svg,1)
+    native.set(layer,c"setLevelsOfDetailBias:",native.num(3))
+    native.Apple.size(layer,native.Apple.sel(c"setTileSize:"),native.Size { w:768.0,h:768.0 })
+    let _=native.Apple.scalar(layer,native.Apple.sel(c"setContentsScale:"),3.0)
+    native.set(native.get(image,c"layer"),c"addSublayer:",layer)
+    layer
+}
+
+@c_fn("ink_diagram_tile")
+pub fn diagram_tile(move layer:native.Obj,move cmd:native.Obj,move ctx:native.Obj) {
+    provide { native.Apple,native.Graphics } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        let svg=native.Apple.associated(layer,native.Apple.sel(c"inkDiagram"))
+        if svg==native.nil() { return }
+        let clip=native.Apple.svg_clip(ctx)
+        let box=native.Apple.bounds(layer,native.Apple.sel(c"bounds"))
+        let cg=diagram_pixels(svg,box,clip,std.f64.abs(native.Apple.svg_transform(ctx).a))
+        if cg==native.nil() { return }
+        defer native.Apple.dispose(cg)
+        native.Graphics.save_state(ctx)
+        native.Graphics.translate(ctx,clip.x,clip.y+clip.h)
+        native.Graphics.scale(ctx,1.0,-1.0)
+        native.Apple.paint(ctx,native.frame(0.0,0.0,clip.w,clip.h),cg)
+        native.Graphics.restore_state(ctx)
+    }
+}
