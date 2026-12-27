@@ -47,6 +47,14 @@ fn strip(mut d: Dom, body: u64, title: str, strip_unlikely: bool) fails { Limit 
     }
 }
 fn clean_attrs(mut n: Node) {
+    let alignment=""
+    if one(n.tag,"td th tr thead tbody tfoot") {
+        alignment=lower(attr(n,"align"))
+        for decl in attr(n,"style").split(";") {
+            let i=decl.find(":") ?? continue
+            if lower(decl[..i].trim())=="text-align" { alignment=lower(decl[i+1..].trim()) }
+        }
+    }
     let old = std.mem.take(mut n.attrs)
     for a in move old {
         if one(a.key,"data-readability-table data-readability-score") { continue }
@@ -58,6 +66,7 @@ fn clean_attrs(mut n: Node) {
             if !keep.is_empty() { n.attrs.push(Attr { key: "class", value: std.text.join(keep," ") }) }
         } else if n.ns == "svg" || !one(a.key,"align background bgcolor border cellpadding cellspacing frame hspace rules style valign vspace") && !(one(n.tag,"table th td hr pre") && one(a.key,"width height")) { n.attrs.push(move a) }
     }
+    if one(alignment,"left center right start end") { set(mut n,"align",alignment) }
 }
 priv fn readable_math(mut d: Dom, i: u64,mut formulas:Vec<Formula>) fails { Limit } {
     let source = attr(d.nodes[i],"alttext")
@@ -89,6 +98,7 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
     if url.len() > 8192 || origin(url).is_empty() { fail Limit { at: 0 } }
     let base = url.split("#")[0].clone()
     let d = parse_for_article(input)?
+    let order=diagram_order(d)
     let images = head_images(d,base)
     stream(mut d)?
     validate_shape(d)?
@@ -105,6 +115,7 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
     let a = Article { dom: move d, images: move images, root: body }
     let title = metadata(mut a,base,term)
     d = std.mem.replace(mut a.dom,Dom {})
+    let paints=diagram_styles(d)
     fallback_images(mut d)?
     replace_breaks(mut d)
     for i in descendants(d,body) {
@@ -138,6 +149,7 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
         if longest >= 500 { break }
     }
     d = move winner
+    inline_diagrams(mut d,body,paints,order,mut a.rejected_diagrams)
     fix_links(mut d,body)?
     collapse_nested(mut d,body)
     if trimmed(text(d,body)).is_empty() && select(d,"body img").is_empty() { fail Limit { at: body } }

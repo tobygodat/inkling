@@ -2,7 +2,7 @@ namespace app
 
 priv fn math_image(tex:str,block:bool,size:f64,width:f64,ink:native.Obj,mut budget:u64) -> native.Obj needs { native.Apple } {
     let empty=native.nil()
-    let list=native.send(native.Apple.cls(c"MTMathListBuilder"),c"buildFromString:",native.string(tex.replace("\\nicefrac","\\frac").replace("\\text{\\times}","\\times ").replace("\\text{\\,}","\\,")))
+    let list=native.send(native.Apple.cls(c"MTMathListBuilder"),c"buildFromString:",native.string(tex.replace("\\nicefrac","\\frac").replace("\\lvert","|").replace("\\rvert","|").replace("\\text{\\times}","\\times ").replace("\\text{\\,}","\\,")))
     if list==empty { return empty }
     let manager=native.get(native.Apple.cls(c"MTFontManager"),c"fontManager")
     let font=native.Apple.font(manager,native.Apple.sel(c"fontWithName:size:"),native.string("latinmodern-math"),size)
@@ -14,6 +14,8 @@ priv fn math_image(tex:str,block:bool,size:f64,width:f64,ink:native.Obj,mut budg
     let down=native.Apple.d(line,native.Apple.sel(c"descent"))
     if !(w>0.0 && w<=4096.0 && up>=0.0 && down>=0.0 && up+down>0.0 && up+down<=600.0) { return empty }
     let factor=std.f64.min(1.0,(width-8.0)/(w+4.0))
+    let wide=w<=2400.0 && factor<(if block { 0.8 } else { 0.62 })
+    if wide { factor=1.0 }
     if factor<0.62 { return empty }
     let x=std.f64.ceil((w+4.0)*factor*3.0).to_u64()
     let y=std.f64.ceil((up+down+4.0)*factor*3.0).to_u64()
@@ -36,6 +38,14 @@ priv fn math_image(tex:str,block:bool,size:f64,width:f64,ink:native.Obj,mut budg
     defer native.Apple.dispose(cg)
     let image=native.send(native.Apple.cls(c"UIImage"),c"imageWithCGImage:",cg)
     if image==empty { return empty }
+    if wide {
+        let strip=native.make(c"NSMutableDictionary")
+        native.put(strip,"image",image)
+        save(strip,"width",x.to_f64()/3.0)
+        save(strip,"height",y.to_f64()/3.0)
+        save(strip,"column",width)
+        return strip
+    }
     let attachment=native.make(c"NSTextAttachment")
     native.set(attachment,c"setImage:",image)
     native.set(attachment,c"setAccessibilityLabel:",native.string(tex))
@@ -71,42 +81,101 @@ priv fn math_replace(job:native.Obj,span:markup.Utf16Range,attachment:native.Obj
     save(job,"reader.math",(n+1).to_f64())
 }
 
-fn reader_math(job:native.Obj,doc:markup.RenderedDoc,idx:markup.Utf16Index,path:str,p:native.Palette) needs { native.Apple,std.sys.Fs } {
-    if native.Apple.voiceover()!=0 || doc.text.len()>2097152 || (std.sys.Fs.stat(path) ?? return).len>262144 { return }
+/// Typesets the saved formulas while the chapter itself is being laid out.
+fn prepare_math(job:native.Obj) needs { native.Apple,std.sys.Fs,ReaderEvents } {
+    let id=native.text(node(job,"reader.id"))
+    if !reader_valid_id(id) || native.Apple.voiceover()!=0 { return }
+    let path="${native.text(node(job,"reader.dir"))}/${books.import.image_dir(books.book.BookId.new(id))}/math.json"
+    if (std.sys.Fs.stat(path) ?? return).len>262144 { return }
+    let task=native.Apple.auto(native.get(job,c"mutableCopy"))
+    native.put(task,"path",native.string(path))
+    let group=native.Apple.group()
+    native.put(job,"reader.mathGroup",group)
+    native.put(job,"reader.formulas",task)
+    native.Apple.submit(group,native.Apple.background(25,0),native.Apple.retain(task),ReaderEvents.formulas())
+    native.Apple.dispose_group(group)
+}
+
+@c_fn("ink_reader_formulas")
+pub fn draw_formulas(move task:native.Obj) {
+    provide { Services,native.Apple } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(task)
+        formula_images(task,native.text(node(task,"path")))
+    }
+}
+
+priv fn formula_images(job:native.Obj,path:str) needs { native.Apple,std.sys.Fs } {
     let formulas=importing.equations(std.sys.Fs.read(path) ?? return)
+    let ink=native.color(value(job,"reader.ink").to_u64())
     let size=value(job,"reader.size")
     let width=value(job,"reader.column")
-    let ink=native.color(p.ink)
-    let from=0u64
     let budget=4194304u64
     let bytes=32768u64
     let images=native.make(c"NSMutableDictionary")
+    let items=native.make(c"NSMutableArray")
     let began=native.Apple.media_time()
     for f in formulas.view_of() {
         let (s,tex,block)=f
         if s.is_empty() || tex.is_empty() || tex.len()>1024 || s.len()>2048 || tex.contains("color") { continue }
         if tex.len()>bytes || native.Apple.media_time()-began>0.5 { break }
         bytes-=tex.len()
-        let key_text=s.replace("...","…")
-        let at=doc.text.find_from(key_text,from) ?? continue
-        from=at+key_text.len()
-        let start=idx.to_utf16(doc.text,at)
-        let span=markup.Utf16Range {location:start,length:idx.to_utf16(doc.text,from)-start}
-        let marked=for i in 0u64..value(job,"reader.total").to_u64() {
-            let a=value(job,"reader.mark$i").to_u64()
-            let b=a+value(job,"reader.length$i").to_u64()
-            if a<span.end() && b>start && (a>start || b<span.end()) { break true }
-        } else { false }
-        if marked { continue }
         let key="$block:$tex"
         let picture=node(images,key)
         if picture==native.nil() {
             picture=math_image(tex,block,size,width,ink,mut budget)
-            if picture==native.nil() { continue }
-            native.put(images,key,picture)
+            if picture!=native.nil() { native.put(images,key,picture) }
         }
-        math_replace(job,span,picture,block)
+        let item=native.make(c"NSMutableDictionary")
+        native.put(item,"words",native.string(s.replace("...","…")))
+        if picture!=native.nil() { native.put(item,"picture",picture) }
+        save(item,"block",if block { 1.0 } else { 0.0 })
+        native.set(items,c"addObject:",item)
     }
+    native.put(job,"items",items)
+}
+
+fn reader_math(job:native.Obj,doc:markup.RenderedDoc,idx:markup.Utf16Index) needs { native.Apple } {
+    let group=node(job,"reader.mathGroup")
+    if group==native.nil() || doc.text.len()>2097152 || native.Apple.join(group,std.u64.MAX)!=0 { return }
+    let items=node(node(job,"reader.formulas"),"items")
+    let from=0u64
+    for i in 0u64..native.get(items,c"count").bits() {
+        let item=native.send(items,c"objectAtIndex:",native.num(i))
+        let words=native.text(node(item,"words"))
+        let at=doc.text.find_from(words,from) ?? continue
+        from=at+words.len()
+        let picture=node(item,"picture")
+        if picture==native.nil() { continue }
+        let start=idx.to_utf16(doc.text,at)
+        let span=markup.Utf16Range {location:start,length:idx.to_utf16(doc.text,from)-start}
+        let marked=for j in 0u64..value(job,"reader.marks").to_u64() {
+            let a=value(job,"reader.mark$j").to_u64()
+            let b=a+value(job,"reader.length$j").to_u64()
+            if a<span.end() && b>start && (a>start || b<span.end()) { break true }
+        } else { false }
+        if marked { continue }
+        let wide=native.send(picture,c"isKindOfClass:",native.Apple.cls(c"NSDictionary")).bits()&1!=0
+        if table_at(job,span) is .Some(block) {
+            if !wide { cell_formula(block,span,picture) }
+            continue
+        }
+        if wide {
+            // The same formula can stand in two places, and each needs a view of its own.
+            let block=native.Apple.auto(native.get(picture,c"mutableCopy"))
+            reader_block(job,span,block,value(block,"column"),value(block,"height"))
+            continue
+        }
+        math_replace(job,span,picture,value(item,"block")==1.0)
+    }
+}
+
+/// Tables and formulas are drawn over their words, so a selection that reaches one takes all of it.
+fn source_span(m:native.Obj,r:native.Range) -> Option<native.Range> needs { native.Apple } {
+    let table=table_span(m,r)
+    let formula=math_selection(m,table ?? r)
+    if formula is .Some(_) { formula } else { table }
 }
 
 fn math_selection(m:native.Obj,selection:native.Range) -> Option<native.Range> needs { native.Apple } {

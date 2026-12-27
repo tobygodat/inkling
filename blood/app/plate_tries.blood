@@ -1,0 +1,161 @@
+namespace app
+
+/// What is known about a page's captures so far, kept beside its stills. A start is counted before
+/// the web view exists, so one that takes the app down with it is still counted at the next launch.
+@derive(std.Json)
+pub struct PlateTries {
+    started:u64=0
+    stills:u64=0
+    waits:u64=0
+    after:u64=0
+    missed:bool=false
+    redo:bool=false
+}
+
+/// `Left` is the app going away, `More` a pass that ran out of time but saved something,
+/// `Died` a web process that was killed, and `Done` a page with nothing left to draw.
+@derive(Copy,Eq) pub enum PlateEnd { Left, More, Died, Done }
+@derive(Copy,Eq) pub enum PlateStart { Go, Later, Never }
+
+pub fn plate_tries(path:str) -> PlateTries needs { std.sys.Fs } {
+    std.json.decode<PlateTries>(std.sys.Fs.read_text("$path/attempts") ?? return PlateTries {}) ?? PlateTries {}
+}
+
+priv fn keep_tries(path:str,tries:PlateTries) -> bool needs { std.sys.Fs } {
+    books.library.write_atomic("$path/attempts",std.bytes.of_str(std.json.encode(tries)).view_of()) ?? return false
+    true
+}
+
+pub fn plate_start(path:str,stills:u64,now:u64) -> PlateStart needs { std.sys.Fs } {
+    let t=plate_tries(path)
+    // A clock set back must not hold a page forever.
+    if t.after>now && t.after<=now+86400 { return .Later }
+    if stills>t.stills { t.started=0; t.stills=stills }
+    if t.started>=2 { return .Never }
+    t.started+=1
+    if keep_tries(path,t) { .Go } else { .Later }
+}
+
+/// Whether the page is finished with. Otherwise it stays queued.
+pub fn plate_end(path:str,end:PlateEnd,missed:bool,answered:bool,now:u64) -> bool needs { std.sys.Fs } {
+    let t=plate_tries(path)
+    t.missed=t.missed || missed
+    match end {
+        .Left => { if t.started>0 { t.started-=1 } }
+        .More => {}
+        .Died => {
+            if t.started>=2 { return true }
+            t.after=now+600
+        }
+        .Done => {
+            // A site that answered is asked again fewer times than one no request ever reached.
+            if !t.missed || t.waits>=(if answered { 4u64 } else { 12u64 }) { return true }
+            let wait=300u64
+            for _ in 0u64..t.waits { wait=std.num.min(wait*4,86400u64) }
+            t.after=now+wait
+            t.waits+=1
+            t.started=0
+            t.missed=false
+            t.redo=true
+        }
+    }
+    !keep_tries(path,t) && (end==.Died || end==.Done)
+}
+
+/// Stills drawn without all of a page's scripts give way to the first one drawn with them, and not before.
+pub fn plate_replace(path:str) needs { std.sys.Fs } {
+    let files=std.sys.Fs.list(path) ?? return
+    for file in files {
+        if file.name.ends_with(".jpg") || file.name.ends_with(".json") { std.sys.Fs.remove("$path/${file.name}") ?? continue }
+    }
+    let t=plate_tries(path)
+    t.redo=false
+    t.stills=0
+    let _=keep_tries(path,t)
+}
+
+/// Whether a failed request says nothing about the file: it never arrived, rather than being refused.
+pub fn plate_unreached(error:host.HttpError) -> bool {
+    match error {
+        .Failed { message } => message!=host.TOO_LARGE
+        _ => true
+    }
+}
+
+pub fn plate_unready(status:u16) -> bool { status==408 || status==429 || status>=500 }
+
+test "a capture that takes the app down stops after two starts that saved nothing new" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("p")?
+        assert plate_start("p",0,1000)==.Go
+        assert plate_start("p",0,1000)==.Go
+        assert plate_start("p",0,1000)==.Never
+        // A still saved before the second crash earns two more.
+        assert plate_start("p",1,1000)==.Go
+        assert plate_start("p",1,1000)==.Go
+        assert plate_start("p",1,1000)==.Never
+    }
+}
+
+test "leaving the app is not a failed start, and a killed web process waits before its last one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("p")?
+        for _ in 0u64..5 {
+            assert plate_start("p",0,1000)==.Go
+            assert !plate_end("p",.Left,false,false,1000)
+        }
+        assert plate_start("p",0,1000)==.Go
+        assert !plate_end("p",.Died,false,true,1000)
+        assert plate_start("p",0,1599)==.Later
+        assert plate_start("p",0,1600)==.Go
+        assert plate_end("p",.Died,false,true,1600)
+    }
+}
+
+test "a page that couldn't load is kept for later tries, spaced out and capped" {
+    provide { std.sys.MemFs } {
+        for answered in [true,false] {
+            let path=if answered { "a" } else { "b" }
+            std.sys.Fs.make_dir_all(path)?
+            let now=1000u64
+            let gaps:Vec<u64>=[]
+            loop {
+                assert plate_start(path,0,now)==.Go
+                if plate_end(path,.Done,true,answered,now) { break }
+                assert plate_start(path,0,now)==.Later
+                let next=plate_tries(path).after
+                gaps.push(next-now)
+                now=next
+            }
+            assert gaps.len()==(if answered { 4u64 } else { 12u64 })
+            assert gaps[0]==300 && gaps[3]==19200 && gaps[gaps.len()-1]<=86400
+        }
+        // Everything arrived and nothing was drawn: that is an answer.
+        std.sys.Fs.make_dir_all("c")?
+        assert plate_start("c",0,1000)==.Go && plate_end("c",.Done,false,true,1000)
+        // A clock put back a year doesn't hold the page.
+        assert plate_start("b",0,1)==.Go
+    }
+}
+
+test "stills from a half-loaded page stay until a later pass draws one, across interruptions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("p")?
+        assert plate_start("p",0,1000)==.Go
+        assert !plate_end("p",.More,true,true,1000)
+        for name in ["1.jpg","1.json","2.jpg","2.json","pending"] { std.sys.write_text("p/$name","x")? }
+        assert plate_start("p",2,1000)==.Go
+        assert !plate_end("p",.Done,false,true,1000)
+        assert plate_tries("p").redo && std.sys.Fs.exists("p/2.jpg")?
+        assert plate_start("p",2,9000)==.Go
+        plate_replace("p")
+        assert !std.sys.Fs.exists("p/2.jpg")? && !std.sys.Fs.exists("p/1.json")? && std.sys.Fs.exists("p/pending")?
+        assert !plate_tries("p").redo && plate_end("p",.Done,false,true,9000)
+    }
+}
+
+test "only a file that never arrived is worth asking for again" {
+    assert plate_unreached(.Offline) && plate_unreached(.TimedOut) && plate_unreached(.Failed { message:"A server with the specified hostname could not be found." })
+    assert !plate_unreached(.Failed { message:host.TOO_LARGE })
+    assert plate_unready(503) && plate_unready(429) && !plate_unready(404) && !plate_unready(200)
+}

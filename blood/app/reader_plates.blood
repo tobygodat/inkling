@@ -1,0 +1,177 @@
+namespace app
+
+pub fn reader_plates_ready(root:native.Obj,id:native.Obj) needs { native.Apple,Library } {
+    let db=store(root)
+    if value(db,"tab")==2.0 || native.text(node(node(db,"reader.item"),"id"))!=native.text(id) { return }
+    let view=node(db,"reader")
+    if value(db,"target")!=1.0 && value(db,"page")!=1.0 { reader_drop(db,"reader.key"); return }
+    if value(db,"page")!=1.0 || value(db,"asking")!=0.0 || native.text_range(view,c"selectedRange").length!=0 || native.get(view,c"isDragging").bits()!=0 || native.get(view,c"isDecelerating").bits()!=0 {
+        native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerPlates:"),id,0.5)
+        return
+    }
+    reader_scrolled(root)
+    reader_drop(db,"reader.key")
+    refresh(root,false)
+}
+
+priv fn plate_match(text:str,words:str) -> Option<u64> {
+    if words.len()<12 { return .None }
+    for limit in [70u64,38,18] {
+        let prefix=words.clone()
+        if prefix.len()>limit {
+            let i=limit
+            while i>0 && (words.byte(i)&192)==128 { i-=1 }
+            prefix=words[..i].clone()
+        }
+        if prefix.contains("'") && !text.contains(prefix) { prefix=prefix.replace("'","’") }
+        let at=text.find(prefix) ?? continue
+        if (try text.find_from(prefix,at+prefix.len())) is .Err(_) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn plate_break(text:str,before:str,after:str) -> Option<u64> {
+    if plate_match(text,before) is .Some(at) {
+        let end=text.find_from("\n",at) ?? return .None
+        if end>0 { return .Some(end) }
+    }
+    let next=plate_match(text,after) ?? return .None
+    let end=text[..next].rfind("\n") ?? return .None
+    if end==0 { .None } else { .Some(end) }
+}
+
+test "chart placement finds the adjacent paragraph without changing any reader offsets" {
+    let a="It turns around a central ☀️ point."
+    let b="The second example is different."
+    let text="$a\n$b\n$a\n"
+    assert plate_break(text,a,b)==.Some(a.len())
+    assert plate_break(text,b,"")==.Some(a.len()+1+b.len())
+    assert plate_break(text,a,"") is .None
+    assert plate_break("It’s interesting to compare.\nMore","It's interesting to compare.","")==.Some("It’s interesting to compare.".len())
+}
+
+pub fn reader_plates(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.Obj,storage:native.Obj)
+    needs { native.Apple,std.sys.Fs } {
+    if !native.phone() || value(job,"reader.article")==0.0 { return }
+    let dir=native.text(node(job,"reader.dir"))
+    let folder="plates/${native.text(node(job,"reader.id"))}"
+    let files=std.sys.Fs.list("$dir/$folder") ?? return
+    let names=native.make(c"NSMutableSet")
+    for f in files {
+        if f.kind==.File { native.set(names,c"addObject:",native.string(f.name)) }
+    }
+    if native.send(names,c"containsObject:",native.string("original.pdf")).bits()!=0 {
+        native.put(job,"reader.original",native.file("$dir/$folder/original.pdf"))
+    }
+    let plates=native.make(c"NSMutableArray")
+    let column=value(job,"reader.column")
+    let cache=node(node(job,"reader.known"),"cache")
+    let last=0u64
+    let offset=0.0f64
+    for i in 1u64..129 {
+        if native.send(names,c"containsObject:",native.string("$i.json")).bits()==0 { continue }
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        let raw=std.sys.Fs.read_text("$dir/$folder/$i.json") ?? continue
+        let info=std.json.decode<PlateRect>(raw) ?? continue
+        let end=plate_break(doc.text,info.before,info.after) ?? continue
+        let at=idx.to_utf16(doc.text,end)
+        if at==0 || at<last { continue }
+        let picture=reader_picture(dir,"$folder/$i.jpg",cache,column)
+        if picture==native.nil() { continue }
+        let range=native.Apple.range_for(native.get(storage,c"string"),native.Apple.sel(c"paragraphRangeForRange:"),native.Range { location:at-1,length:1 })
+        let style=native.msg_three(storage,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("NSParagraphStyle"),native.num(at-1),native.nil())
+        if style==native.nil() { continue }
+        let paragraph=native.Apple.auto(native.get(style,c"mutableCopy"))
+        let attachment=native.make(c"InkReaderAttachment")
+        native.Apple.associate(attachment,native.Apple.sel(c"readerPicture"),picture,1)
+        if node(job,"reader.source")!=native.nil() { native.put(picture,"plate.live",node(job,"reader.source")) }
+        let item=native.make(c"NSMutableDictionary")
+        native.put(item,"attachment",attachment)
+        if last!=at { offset=0.0 }
+        save(item,"at",at.to_f64())
+        save(item,"offset",offset)
+        let h=value(picture,"reader.h")
+        let caption=if !info.caption.is_empty() && !doc.text.contains(info.caption) { info.caption.clone() } else { "" }
+        if !caption.is_empty() {
+            native.put(item,"caption",native.string(caption))
+            save(item,"caption.h",std.f64.ceil(caption.len().to_f64()/std.f64.max(12.0,column/9.0))*21.0+8.0)
+        }
+        let space=h+value(item,"caption.h")+28.0
+        let _=native.Apple.scalar(paragraph,native.Apple.sel(c"setParagraphSpacing:"),native.Apple.d(style,native.Apple.sel(c"paragraphSpacing"))+space)
+        reader_attribute(storage,"NSParagraphStyle",paragraph,markup.Utf16Range { location:range.location,length:range.length })
+        last=at
+        offset+=space
+        native.set(plates,c"addObject:",item)
+    }
+    native.put(job,"reader.plates",plates)
+}
+
+priv fn remove_plate(item:native.Obj) needs { native.Apple } {
+    for key in ["image","label"] {
+        let _=native.get(node(item,key),c"removeFromSuperview")
+        reader_drop(item,key)
+    }
+}
+
+pub fn reader_place_plates(db:native.Obj,clear:bool) needs { native.Apple } {
+    let m=node(db,"reader.model")
+    let plates=node(m,"reader.plates")
+    if plates==native.nil() { return }
+    let view=node(db,"reader")
+    let visible=bounds(view)
+    let anchor=value(m,"reader.anchor")
+    let column=value(m,"reader.column")
+    for i in 0u64..native.get(plates,c"count").bits() {
+        let item=native.send(plates,c"objectAtIndex:",native.num(i))
+        let at=value(item,"at")
+        if clear || std.f64.abs(at-anchor)>4000.0 {
+            if node(item,"image")!=native.nil() { remove_plate(item) }
+            continue
+        }
+        let line=reader_top(native.get(view,c"textLayoutManager"),at.to_u64()-1,1.0)
+        let y=line+value(db,"reader.insetTop")+14.0+value(item,"offset")
+        let attachment=node(item,"attachment")
+        let picture=native.Apple.associated(attachment,native.Apple.sel(c"readerPicture"))
+        let w=value(picture,"reader.w")
+        let h=value(picture,"reader.h")
+        if y+h+value(item,"caption.h")<visible.y-150.0 || y>visible.y+visible.h+150.0 {
+            if node(item,"image")!=native.nil() { remove_plate(item) }
+            continue
+        }
+        let image=node(item,"image")
+        if image==native.nil() {
+            image=native.make(c"UIImageView")
+            native.set(image,c"setImage:",reader_decode(attachment))
+            native.set(image,c"setIsAccessibilityElement:",native.num(1))
+            native.identify(image,"chart.$i","Saved chart. Tap to zoom.")
+            native.add(view,image)
+            native.put(item,"image",image)
+            if node(item,"caption")!=native.nil() {
+                let label=native.make(c"UILabel")
+                native.set(label,c"setFont:",reader_face_font(native.text(node(m,"reader.face")),false,false,15.0))
+                native.set(label,c"setNumberOfLines:",native.nil())
+                native.set(label,c"setText:",node(item,"caption"))
+                native.add(view,label)
+                native.put(item,"label",label)
+            }
+        }
+        place(image,(visible.w-w)/2.0,y,w,h)
+        if node(item,"label")!=native.nil() {
+            native.set(node(item,"label"),c"setTextColor:",native.color(value(m,"reader.ink").to_u64()))
+            place(node(item,"label"),(visible.w-column)/2.0,y+h,column,value(item,"caption.h"))
+        }
+    }
+}
+
+pub fn plate_tapped(db:native.Obj,point:native.Size) -> native.Obj needs { native.Apple } {
+    let plates=node(node(db,"reader.model"),"reader.plates")
+    for i in 0u64..native.get(plates,c"count").bits() {
+        let item=native.send(plates,c"objectAtIndex:",native.num(i))
+        let image=node(item,"image")
+        if image==native.nil() { continue }
+        let rect=frame_of(image)
+        if point.w>=rect.x && point.w<=rect.x+rect.w && point.h>=rect.y && point.h<=rect.y+rect.h { return node(item,"attachment") }
+    }
+    native.nil()
+}

@@ -5,7 +5,7 @@ pub extern service ReaderMenuEvents {
 }
 
 pub fn reader_register(cls:native.Obj) -> bool needs { native.Apple,ReaderEvents,ReaderMenuEvents,VoiceSessionEvents,VoicePlaybackEvents,BookAudioEvents } {
-    for selector in [c"readerActivityItem:",c"readerCheckpoint:",c"readerBackground:",c"readerActive:",c"readerSpoke:",c"readerStop:",c"readerTouched:",c"readerSample:",c"readerFrame:",c"readerPick:",c"readerSlice:",c"readerArrived:",c"readerOpened:",c"readerScroll:",c"readerTap:",c"readerPan:",c"scrollViewWillBeginDragging:",c"readerSweep:",c"readerResumeSweep:",c"readerWash:",c"readerWashEnd:",c"readerClock:"] {
+    for selector in [c"readerActivityItem:",c"readerCheckpoint:",c"readerBackground:",c"readerActive:",c"readerPlates:",c"readerSpoke:",c"readerStop:",c"readerTouched:",c"readerSample:",c"readerFrame:",c"readerPick:",c"readerSlice:",c"readerArrived:",c"readerOpened:",c"readerScroll:",c"readerTap:",c"readerPan:",c"scrollViewWillBeginDragging:",c"readerSweep:",c"readerResumeSweep:",c"readerWash:",c"readerWashEnd:",c"readerClock:"] {
         if !native.method(cls,selector,ReaderEvents.event(),c"v@:@") { return false }
     }
     if !reader_voice_methods(cls) { return false }
@@ -126,15 +126,17 @@ priv fn reader_build_edit_menu(root:native.Obj,view:native.Obj,r_in:native.Range
     -> native.Obj needs { native.Apple,ReaderEvents } {
     let db=store(root)
     let writing=view==node(db,"writer.editor") && value(db,"tab")==2.0 && value(db,"review.active")==0.0
-    if !writing && (view!=node(db,"reader") || value(db,"tab")==2.0) {
+    let cell=!writing && cell_view(node(db,"reader.model"),view)
+    if !writing && ((view!=node(db,"reader") && !cell) || value(db,"tab")==2.0) {
         return native.send(native.Apple.cls(c"UIMenu"),c"menuWithChildren:",actions)
     }
     let r=if r_in.length>0 { r_in } else { native.text_range(view,c"selectedRange") }
+    if cell { r=cell_selection(node(db,"reader.model"),.Some(r)) ?? native.Range { location:0,length:0 } }
     if !writing && r.length==0 { return native.nil() }
     let m=node(db,"reader.model")
-    let formula:Option<native.Range> =if writing { .None } else { math_selection(m,r) }
-    if formula is .Some(full) { r=full }
-    let boxed=if range_obj!=native.nil() && r_in.length>0 && formula is .None {
+    let source:Option<native.Range> =if writing { .None } else if cell { if cell_draws(m) { .Some(r) } else { .None } } else { source_span(m,r) }
+    if source is .Some(whole) { r=whole }
+    let boxed=if range_obj!=native.nil() && r_in.length>0 && !cell && source is .None {
         range_obj
     } else {
         native.msg_two(native.Apple.cls(c"NSValue"),native.Apple.sel(c"valueWithRange:"),native.num(r.location),native.num(r.length))
@@ -155,11 +157,9 @@ priv fn reader_build_edit_menu(root:native.Obj,view:native.Obj,r_in:native.Range
         native.set(action,c"setImage:",native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string(["highlighter","lightbulb","text.bubble","headphones"][i].clone())))
         native.set(menu,c"addObject:",action)
     }
-    if formula is .Some(span) {
-        let text=native.get(node(m,"reader.text"),c"string")
-        let words=native.Apple.substring(text,native.Apple.sel(c"substringWithRange:"),span)
-        let copy=reader_copy_menu("Copy",native.text(words))
-        native.set(menu,c"addObjectsFromArray:",native.get(copy,c"children"))
+    if source is .Some(whole) {
+        let words=native.Apple.substring(native.get(node(m,"reader.text"),c"string"),native.Apple.sel(c"substringWithRange:"),whole)
+        native.set(menu,c"addObjectsFromArray:",native.get(reader_copy_menu("Copy",native.text(words)),c"children"))
     } else { native.set(menu,c"addObjectsFromArray:",actions) }
     native.send(native.Apple.cls(c"UIMenu"),c"menuWithChildren:",menu)
 }
@@ -259,6 +259,7 @@ pub fn reader_select(move a:native.Obj) {
             if i==1 { dispatch(root,513) }
         }
         native.set(view,c"setSelectedTextRange:",native.nil())
+        let _=close_cell(node(db,"reader.model"))
     }
 }
 @c_fn("ink_reader_context")
@@ -311,7 +312,7 @@ pub fn reader_simultaneous(move root:native.Obj,move cmd:native.Obj,move gesture
 /// Page and active preview links share navigation. Other editors on the
 /// same window delegate retain their system handling.
 priv fn reader_links(db:native.Obj,view:native.Obj) -> bool needs { native.Apple } {
-    if view==node(db,"reader") { return true }
+    if view==node(db,"reader") || cell_view(node(db,"reader.model"),view) { return true }
     let token=native.Apple.associated(view,native.Apple.sel(c"readerPreview"))
     token!=native.nil() && token==node(node(db,"reader.reference"),"reader.token")
 }
@@ -329,7 +330,7 @@ pub fn reader_item(move root:native.Obj,move cmd:native.Obj,move view:native.Obj
         native.Apple.associate(action,native.Apple.sel(c"readerRoot"),root,1)
         native.Apple.associate(action,native.Apple.sel(c"readerTicket"),node(store(root),"reader.ticket"),1)
         native.Apple.associate(action,native.Apple.sel(c"readerLink"),url,1)
-        if view==node(store(root),"reader") {
+        if view==node(store(root),"reader") || cell_view(node(store(root),"reader.model"),view) {
             let at=native.text_range(item,c"range")
             let words=native.msg_two(native.get(native.get(view,c"textStorage"),c"string"),native.Apple.sel(c"substringWithRange:"),native.num(at.location),native.num(at.length))
             native.Apple.associate(action,native.Apple.sel(c"readerWords"),words,1)
@@ -346,7 +347,7 @@ pub fn reader_click(move root:native.Obj,move cmd:native.Obj,move view:native.Ob
     }
 }
 
-priv fn reader_offset_at(view:native.Obj,point:native.Size) -> Option<u64> needs { native.Apple } {
+fn reader_offset_at(view:native.Obj,point:native.Size) -> Option<u64> needs { native.Apple } {
     let pos=native.Apple.at(view,native.Apple.sel(c"closestPositionToPoint:"),point)
     if pos==native.nil() { return .None }
     .Some(native.msg_two(view,native.Apple.sel(c"offsetFromPosition:toPosition:"),native.get(view,c"beginningOfDocument"),pos).bits())
@@ -366,9 +367,14 @@ pub fn reader_tap(root:native.Obj,sender:native.Obj) needs { native.Apple,Librar
     let db=store(root)
     let view=node(db,"reader")
     if value(db,"tab")==2.0 || native.text_range(view,c"selectedRange").length>0 { return }
+    let held=native.send(sender,c"isKindOfClass:",native.Apple.cls(c"UILongPressGestureRecognizer")).bits()&1!=0
+    if held && native.get(sender,c"state").bits()!=1 { return }
     reader_wash_hurry(root)
     reader_interact(db)
     let point=native.Apple.point(sender,native.Apple.sel(c"locationInView:"),view)
+    let chart=if held { native.nil() } else { plate_tapped(db,point) }
+    if chart!=native.nil() { show_figure(root,chart); return }
+    if table_tap(root,node(db,"reader.model"),view,point,held) || held || close_cell(node(db,"reader.model")) { return }
     if reader_offset_at(view,point) is .Some(offset) {
         let storage=native.get(view,c"textStorage")
         let len=native.get(storage,c"length").bits()
@@ -432,6 +438,7 @@ pub fn reader_action(root:native.Obj,tag:u64) needs { native.Apple,Library } {
     let db=store(root)
     let item=node(db,"reader.item")
     let i=value(item,"chapter").to_u64()
+    if tag==252 && native.phone() { show_original(root); return }
     if tag==251 && native.phone() {
         let source=native.text(node(node(db,"reader.model"),"reader.source"))
         let .Some(link)=sources.SharedArticle.parse(source) else { return }
@@ -487,7 +494,7 @@ pub fn reader_action(root:native.Obj,tag:u64) needs { native.Apple,Library } {
     refresh(root,false)
 }
 
-priv fn reader_letter(view:native.Obj,i:u64) -> Option<native.Rect> needs { native.Apple } {
+fn reader_letter(view:native.Obj,i:u64) -> Option<native.Rect> needs { native.Apple } {
     let a=native.msg_two(view,native.Apple.sel(c"positionFromPosition:offset:"),native.get(view,c"beginningOfDocument"),native.num(i))
     if a==native.nil() { return .None }
     let b=native.msg_two(view,native.Apple.sel(c"positionFromPosition:offset:"),a,native.num(1))
@@ -525,10 +532,12 @@ pub fn reader_event(move root:native.Obj,move cmd:native.Obj,move sender:native.
         defer native.Apple.pop(pool)
         if cmd==native.Apple.sel(c"readerSample:") || cmd==native.Apple.sel(c"readerFrame:") { reader_probe(store(root),sender,cmd==native.Apple.sel(c"readerFrame:")) }
         else if cmd==native.Apple.sel(c"readerActivityItem:") { reader_activity_item(root,sender) }
+        else if cmd==native.Apple.sel(c"readerPlates:") { reader_plates_ready(root,sender) }
         else if cmd==native.Apple.sel(c"readerCheckpoint:") { let _=Library.reader_change(store(root),215); remember(store(root)) }
         else if cmd==native.Apple.sel(c"readerBackground:") || cmd==native.Apple.sel(c"readerActive:") {
             let active=cmd==native.Apple.sel(c"readerActive:")
             save(store(root),"reader.paused",if active { 0.0 } else { 1.0 })
+            plate_active(root,active)
             reader_track(root)
             voice_lifecycle(root,native.text(native.get(sender,c"name")))
         }

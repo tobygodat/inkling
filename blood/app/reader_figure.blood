@@ -1,13 +1,50 @@
 namespace app
 
 pub fn register_figure() -> bool needs { native.Apple,ReaderEvents } {
+    let tile=native.subclass(c"CATiledLayer",c"InkDiagramTiles")
+    if !native.method(tile,c"drawInContext:",ReaderEvents.diagram_tile(),c"v@:^v") { return false }
+    native.Apple.register(tile)
     let cls=native.subclass(c"UIViewController",c"InkReaderFigure")
     if !native.method(cls,c"viewDidLayoutSubviews",ReaderEvents.figure_layout(),c"v@:")
         || !native.method(cls,c"viewForZoomingInScrollView:",ReaderEvents.figure_image(),c"@@:@")
         || !native.method(cls,c"scrollViewDidZoom:",ReaderEvents.figure_event(),c"v@:@")
+        || !native.method(cls,c"openLive:",ReaderEvents.figure_event(),c"v@:@")
         || !native.method(cls,c"closeFigure:",ReaderEvents.figure_event(),c"v@:@") { return false }
     native.Apple.register(cls)
     true
+}
+
+pub fn show_original(root:native.Obj) needs { native.Apple } {
+    let parent=native.get(root,c"nextResponder")
+    let file=node(node(store(root),"reader.model"),"reader.original")
+    if file==native.nil() || native.get(parent,c"presentedViewController")!=native.nil() { return }
+    let doc=native.Apple.auto(native.send(native.get(native.Apple.cls(c"PDFDocument"),c"alloc"),c"initWithURL:",file))
+    if doc==native.nil() { return }
+    let vc=native.make(c"InkReaderFigure")
+    let page=native.get(vc,c"view")
+    let db=native.make(c"NSMutableDictionary")
+    native.Apple.associate(vc,native.Apple.sel(c"inkStore"),db,1)
+    let paper=surfaces(root).paper
+    native.set(page,c"setBackgroundColor:",native.color(paper.ground))
+    let pdf=native.make(c"PDFView")
+    native.put(db,"document",doc)
+    native.set(pdf,c"setDisplaysPageBreaks:",native.nil())
+    native.set(pdf,c"enablePageShadows:",native.nil())
+    native.add(page,pdf)
+    native.put(db,"original",pdf)
+    let title=native.make(c"UILabel")
+    native.set(title,c"setFont:",native.font("Inter-Medium",16.0))
+    native.set(title,c"setText:",native.string("Saved original"))
+    native.set(title,c"setTextColor:",native.color(paper.ink))
+    native.add(page,title)
+    native.put(db,"title",title)
+    let done=native.button(page,native.frame(0.0,0.0,76.0,48.0),"Done",paper.ground,paper.ink,"Inter-Medium",17.0)
+    native.identify(done,"original.close","Done")
+    native.action(done,vc,c"closeFigure:")
+    native.put(db,"done",done)
+    native.set(vc,c"setModalPresentationStyle:",native.num(5))
+    native.set(vc,c"setModalTransitionStyle:",native.num(2))
+    native.sheet(parent,vc)
 }
 
 pub fn show_figure(root:native.Obj,attachment:native.Obj) needs { native.Apple,ReaderEvents } {
@@ -36,10 +73,20 @@ pub fn show_figure(root:native.Obj,attachment:native.Obj) needs { native.Apple,R
     native.put(db,"scroll",scroll)
     native.put(db,"image",image)
     native.put(db,"done",done)
+    if node(picture,"plate.live")!=native.nil() {
+        let live=native.button(page,native.frame(0.0,0.0,176.0,48.0),"Open live page ↗",paper.ground,paper.ink,"Inter-Medium",16.0)
+        native.identify(live,"figure.live","Open live page in browser")
+        native.action(live,vc,c"openLive:")
+        native.put(db,"live",live)
+        native.put(db,"url",node(picture,"plate.live"))
+    }
     save(db,"aspect",value(picture,"reader.w")/value(picture,"reader.h"))
     native.set(vc,c"setModalPresentationStyle:",native.num(5))
     native.set(vc,c"setModalTransitionStyle:",native.num(2))
+    let svg=node(picture,"reader.svg")
+    if svg!=native.nil() { native.put(db,"tiles",diagram_tiles(image,svg)) }
     native.sheet(parent,vc)
+    if svg!=native.nil() { return }
     let job=native.make(c"NSMutableDictionary")
     native.put(job,"view",image)
     native.put(job,"file",node(picture,"reader.file"))
@@ -85,6 +132,11 @@ pub fn figure_event(move vc:native.Obj,move cmd:native.Obj,move sender:native.Ob
     provide { native.Apple } {
         if cmd==native.Apple.sel(c"closeFigure:") {
             native.Apple.dismiss(vc,native.Apple.sel(c"dismissViewControllerAnimated:completion:"),true,native.nil())
+        } else if cmd==native.Apple.sel(c"openLive:") {
+            let url=native.text(node(store(vc),"url"))
+            if !isolated() && sources.SharedArticle.parse(url) is .Some(link) && link.url.starts_with("https://") {
+                let _=native.msg_three(native.get(native.Apple.cls(c"UIApplication"),c"sharedApplication"),native.Apple.sel(c"openURL:options:completionHandler:"),native.url(link.url),native.make(c"NSDictionary"),native.nil())
+            }
         } else { center_figure(sender) }
     }
 }
@@ -98,8 +150,28 @@ pub fn figure_layout(move vc:native.Obj,move cmd:native.Obj) {
         let width=bounds(page).w-safe.y-safe.h
         let height=bounds(page).h-safe.x-safe.w-48.0
         let scroll=node(db,"scroll")
-        if width<=0.0 || height<=0.0 || scroll==native.nil() { return }
+        if width<=0.0 || height<=0.0 { return }
         place(node(db,"done"),safe.y+width-84.0,safe.x,76.0,48.0)
+        if node(db,"original")!=native.nil() {
+            let pdf=node(db,"original")
+            place(node(db,"title"),safe.y+20.0,safe.x,width-112.0,48.0)
+            let resize=bounds(pdf).w!=width || bounds(pdf).h!=height
+            place(pdf,safe.y,safe.x+48.0,width,height)
+            if resize {
+                let first=native.get(pdf,c"document")==native.nil()
+                if first { native.set(pdf,c"setDocument:",node(db,"document")) }
+                native.set(pdf,c"setAutoScales:",native.num(1))
+                if first {
+                    let sheet=native.send(node(db,"document"),c"pageAtIndex:",native.nil())
+                    let box=native.Apple.text_box(sheet,native.Apple.sel(c"boundsForBox:"),native.nil())
+                    let dest=native.Apple.auto(native.Apple.from_cg(native.get(native.Apple.cls(c"PDFDestination"),c"alloc"),native.Apple.sel(c"initWithPage:atPoint:"),sheet,native.Size { w:box.x,h:box.y+box.h }))
+                    native.Apple.later(pdf,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"goToDestination:"),dest,0.0)
+                }
+            }
+            return
+        }
+        if scroll==native.nil() { return }
+        if node(db,"live")!=native.nil() { place(node(db,"live"),safe.y+6.0,safe.x,176.0,48.0) }
         let resize=bounds(scroll).w!=width || bounds(scroll).h!=height
         place(scroll,safe.y,safe.x+48.0,width,height)
         if !resize { return }
@@ -108,6 +180,11 @@ pub fn figure_layout(move vc:native.Obj,move cmd:native.Obj) {
         let w=std.f64.min(width,height*aspect)
         let h=w/aspect
         place(node(db,"image"),0.0,0.0,w,h)
+        let tiles=node(db,"tiles")
+        if tiles!=native.nil() {
+            let _=native.Apple.rect(tiles,native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,w,h))
+            let _=native.get(tiles,c"setNeedsDisplay")
+        }
         native.Apple.size(scroll,native.Apple.sel(c"setContentSize:"),native.Size { w,h })
         center_figure(scroll)
     }

@@ -1,0 +1,240 @@
+namespace app
+
+@derive(std.Json)
+pub struct PlateRect {
+    before:str,after:str,caption:str
+    x:f64,y:f64,w:f64,h:f64,viewport:f64
+}
+
+priv fn plate_block(run:native.Obj,callback:std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>) -> native.Obj needs { native.Apple } {
+    native.Apple.auto(native.Apple.pair_block(native.Apple.retain(run),callback))
+}
+
+@c_fn("ink_plate_rules")
+pub fn plate_rules(move run:native.Obj,move rules:native.Obj,move error:native.Obj) {
+    provide { native.Apple,PlateKit,PlateEvents,std.sys.Host } {
+        defer native.Apple.release(run)
+        let db=store(run)
+        if value(db,"closed")!=0.0 { return }
+        if rules==native.nil() || error!=native.nil() { plate_close(run,.Done); return }
+        let cfg=native.make(c"WKWebViewConfiguration")
+        native.set(cfg,c"setWebsiteDataStore:",native.get(native.Apple.cls(c"WKWebsiteDataStore"),c"nonPersistentDataStore"))
+        if value(db,"static")!=0.0 { native.set(native.get(cfg,c"defaultWebpagePreferences"),c"setAllowsContentJavaScript:",native.nil()) }
+        native.set(native.get(cfg,c"preferences"),c"setJavaScriptCanOpenWindowsAutomatically:",native.nil())
+        native.set(cfg,c"setAllowsAirPlayForMediaPlayback:",native.nil())
+        let _=native.msg_two(cfg,native.Apple.sel(c"setURLSchemeHandler:forURLScheme:"),run,native.string("plate"))
+        let content=native.get(cfg,c"userContentController")
+        native.set(content,c"addContentRuleList:",rules)
+        let lock=r#"for(const name of ['RTCPeerConnection','webkitRTCPeerConnection','WebTransport','WebSocket','EventSource','Worker','SharedWorker','RTCDataChannel','Notification'])try{Object.defineProperty(window,name,{value:undefined,configurable:false,writable:false})}catch{}"#
+        let guard=native.Apple.auto(native.msg_three(native.get(native.Apple.cls(c"WKUserScript"),c"alloc"),native.Apple.sel(c"initWithSource:injectionTime:forMainFrameOnly:"),native.string(lock),native.nil(),native.nil()))
+        native.set(content,c"addUserScript:",guard)
+        let web=native.Apple.auto(PlateKit.web(native.get(native.Apple.cls(c"WKWebView"),c"alloc"),native.Apple.sel(c"initWithFrame:configuration:"),native.frame(0.0,0.0,430.0,1000.0),cfg))
+        native.set(web,c"setOverrideUserInterfaceStyle:",native.num(1))
+        native.set(web,c"setUserInteractionEnabled:",native.nil())
+        native.set(web,c"setAccessibilityElementsHidden:",native.num(1))
+        native.set(web,c"setNavigationDelegate:",run)
+        native.set(native.get(web,c"scrollView"),c"setContentInsetAdjustmentBehavior:",native.num(2))
+        let window=native.get(node(db,"root"),c"window")
+        let _=native.msg_two(window,native.Apple.sel(c"insertSubview:atIndex:"),web,native.nil())
+        native.put(db,"web",web)
+        let url=native.url(native.text(node(db,"address")))
+        if url==native.nil() { plate_close(run,.Done); return }
+        native.set(web,c"loadRequest:",native.send(native.Apple.cls(c"NSURLRequest"),c"requestWithURL:",url))
+    }
+}
+
+@c_fn("ink_plate_loaded")
+pub fn plate_loaded(move run:native.Obj,move cmd:native.Obj,move web:native.Obj,move nav:native.Obj) {
+    provide { native.Apple } { plate_later(run,"index",0.6) }
+}
+
+/// The web process was killed, most likely for its memory.
+@c_fn("ink_plate_died")
+pub fn plate_died(move run:native.Obj,move cmd:native.Obj,move web:native.Obj) {
+    provide { native.Apple,PlateEvents,std.sys.Host } {
+        plate_close(run,if value(store(run),"fresh")!=0.0 { .More } else { .Died })
+    }
+}
+
+priv fn plate_broke(run:native.Obj,error:native.Obj) needs { native.Apple,PlateEvents,std.sys.Fs,std.sys.Clock } {
+    let died=native.text(native.get(error,c"domain"))=="WKErrorDomain" && native.get(error,c"code").bits()==2
+    plate_close(run,if !died { .Done } else if value(store(run),"fresh")!=0.0 { .More } else { .Died })
+}
+
+@c_fn("ink_plate_step")
+pub fn plate_step(move run:native.Obj,move cmd:native.Obj,move step:native.Obj) {
+    provide { native.Apple,PlateEvents,std.sys.Host } {
+        let db=store(run)
+        if value(db,"closed")!=0.0 { return }
+        let stage=native.text(step)
+        let web=node(db,"web")
+        if stage=="timeout" {
+            // What a pass saved is skipped by the next, so a slow phone finishes a long page and a stuck one stops.
+            plate_close(run,if value(db,"fresh")!=0.0 { .More } else { .Done })
+            return
+        }
+        if stage=="snap" {
+            let cfg=node(db,"snapshot")
+            let _=native.msg_two(web,native.Apple.sel(c"takeSnapshotWithConfiguration:completionHandler:"),cfg,plate_block(run,PlateEvents.snapshot()))
+            return
+        }
+        let i=value(db,"next").to_u64()
+        while i<128 && native.send(node(db,"kept"),c"containsObject:",native.string("${i+1}")).bits()!=0 { i+=1 }
+        save(db,"next",i.to_f64())
+        if value(db,"saved")>=16777216.0 || value(db,"pixels")>=150000000.0 { plate_close(run,.Done); return }
+        if stage=="original" {
+            let size=native.Apple.dimensions(native.get(web,c"scrollView"),native.Apple.sel(c"contentSize"))
+            if value(db,"saved")==0.0 || value(db,"posters")!=0.0 || size.h*size.w>65000000.0 || size.h>145000.0 || size.w>1200.0 { plate_close(run,.Done); return }
+            let cfg=native.make(c"WKPDFConfiguration")
+            let _=native.Apple.rect(cfg,native.Apple.sel(c"setRect:"),native.frame(0.0,0.0,size.w,size.h))
+            let _=native.msg_two(web,native.Apple.sel(c"createPDFWithConfiguration:completionHandler:"),cfg,plate_block(run,PlateEvents.pdf()))
+            return
+        }
+        let script=if stage=="index" { node(db,"script") } else if i>=value(db,"count").to_u64() { native.string("plateAt(-1)") } else { native.string("plateAt($i)") }
+        let world=native.get(native.Apple.cls(c"WKContentWorld"),c"defaultClientWorld")
+        let _=native.msg_four(web,native.Apple.sel(c"evaluateJavaScript:inFrame:inContentWorld:completionHandler:"),script,native.nil(),world,plate_block(run,PlateEvents.found()))
+    }
+}
+
+priv fn plate_bounds(r:PlateRect) -> Option<native.Rect> {
+    if !(r.viewport>=200.0 && r.viewport<=4096.0 && r.w>32.0 && r.h>24.0 && r.x>=0.0 && r.y>=0.0 && r.x+r.w<=r.viewport+1.0) { return .None }
+    let scale=430.0/r.viewport
+    if (r.y+r.h)*scale>1001.0 { return .None }
+    .Some(native.frame(r.x*scale,r.y*scale,r.w*scale,r.h*scale))
+}
+
+@c_fn("ink_plate_found")
+pub fn plate_found(move run:native.Obj,move output:native.Obj,move error:native.Obj) {
+    provide { native.Apple,PlateEvents,std.sys.Host } {
+        defer native.Apple.release(run)
+        let db=store(run)
+        if value(db,"closed")!=0.0 { return }
+        if output==native.nil() || error!=native.nil() { plate_broke(run,error); return }
+        let result=native.text(output)
+        if node(db,"count")==native.nil() {
+            let count=std.num.parse_u64(result) ?? 0
+            save(db,"count",std.num.min(count,128u64).to_f64())
+            plate_later(run,"next",0.15)
+            return
+        }
+        if result=="end" { plate_later(run,"original",0.0); return }
+        save(db,"next",value(db,"next")+1.0)
+        let r=std.json.decode<PlateRect>(result) ?? { plate_later(run,"next",0.0); return }
+        let rect=plate_bounds(r) ?? { plate_later(run,"next",0.0); return }
+        let cfg=native.make(c"WKSnapshotConfiguration")
+        let w=std.f64.min(380.0,std.f64.min(rect.w*2.0,440.0*rect.w/rect.h))
+        native.set(cfg,c"setSnapshotWidth:",native.number(w))
+        let _=native.Apple.rect(cfg,native.Apple.sel(c"setRect:"),rect)
+        native.put(db,"snapshot",cfg)
+        native.put(db,"info",output)
+        plate_later(run,"snap",0.085)
+    }
+}
+
+@c_fn("ink_plate_snapshot")
+pub fn plate_snapshot(move run:native.Obj,move image:native.Obj,move error:native.Obj) {
+    provide { native.Apple,PlateEvents,std.sys.Host } {
+        defer native.Apple.release(run)
+        let db=store(run)
+        if value(db,"closed")!=0.0 { return }
+        let cg=native.get(image,c"CGImage")
+        if cg==native.nil() { plate_later(run,"next",0.0); return }
+        let pixels=native.Apple.pixel_width(cg)*native.Apple.pixel_height(cg)
+        if pixels>2200000 || pixels==0 { plate_later(run,"next",0.0); return }
+        save(db,"pixels",value(db,"pixels")+pixels.to_f64())
+        let job=native.make(c"NSMutableDictionary")
+        for key in ["path","info","next","saved","redo"] { native.put(job,key,node(db,key)) }
+        native.put(job,"run",run)
+        native.put(job,"image",image)
+        native.Apple.post(native.Apple.background(17,0),native.Apple.retain(job),PlateEvents.write())
+    }
+}
+
+@c_fn("ink_plate_write")
+pub fn plate_write(move job:native.Obj) {
+    provide { native.Apple,PlateEvents,std.sys.Host } {
+        let p=native.pool()
+        defer native.Apple.pop(p)
+        defer native.Apple.release(job)
+        defer native.post(job,PlateEvents.written())
+        let path=native.text(node(job,"path"))
+        let i=value(job,"next").to_u64()
+        let cg=native.get(node(job,"image"),c"CGImage")
+        if !plate_drawn(cg) { return }
+        let data=native.encode_jpeg(cg)
+        let n=native.get(data,c"length").bits()
+        if n==0 || n.to_f64()+value(job,"saved")>16777216.0 { return }
+        if value(job,"redo")!=0.0 { plate_replace(path) }
+        books.library.write_atomic("$path/$i.jpg",native.bytes(data).view_of()) ?? return
+        books.library.write_atomic("$path/$i.json",std.bytes.of_str(native.text(node(job,"info"))).view_of()) ?? return
+        save(job,"bytes",n.to_f64())
+    }
+}
+
+priv fn plate_drawn(image:native.Obj) -> bool needs { native.Apple } {
+    let space=native.Apple.device_rgb()
+    defer native.Apple.dispose(space)
+    let context=native.Apple.mask(native.nil(),64,64,8,256,space,8198)
+    if context==native.nil() { return false }
+    defer native.Apple.dispose(context)
+    native.Apple.paint(context,native.frame(0.0,0.0,64.0,64.0),image)
+    let pixels=[0u8;16384]
+    let _=native.Apple.sql_copy(mut pixels,native.Apple.pixels(context),16384)
+    let distinct=0u64
+    for i in 1u64..4096 {
+        for c in 0u64..3 {
+            if std.f64.abs(pixels[4*i+c].to_f64()-pixels[c].to_f64())>12.0 { distinct+=1; break }
+        }
+        if distinct>=48 { return true }
+    }
+    false
+}
+
+test "snapshot rectangles stay inside the viewport even on a desktop-width page" {
+    let box=PlateRect { before:"",after:"",caption:"",viewport:980.0,x:100.0,y:10.0,w:780.0,h:320.0 }
+    let .Some(rect)=plate_bounds(box) else { assert false; return }
+    assert rect.w<430.0 && rect.x>0.0
+    box.y=2200.0
+    assert plate_bounds(box) is .None
+    box.y=0.0
+    box.w=900.0
+    assert plate_bounds(box) is .None
+    box.w=15.0
+    assert plate_bounds(box) is .None
+}
+
+@c_fn("ink_plate_written")
+pub fn plate_written(move job:native.Obj) {
+    provide { native.Apple } {
+        defer native.Apple.release(job)
+        let run=node(job,"run")
+        let db=store(run)
+        if value(db,"closed")!=0.0 { return }
+        save(db,"saved",value(db,"saved")+value(job,"bytes"))
+        if value(job,"bytes")>0.0 { save(db,"fresh",1.0); save(db,"redo",0.0) }
+        plate_later(run,"next",0.0)
+    }
+}
+
+@c_fn("ink_plate_pdf")
+pub fn plate_pdf(move run:native.Obj,move data:native.Obj,move error:native.Obj) {
+    provide { native.Apple,PlateEvents,std.sys.Host } {
+        defer native.Apple.release(run)
+        let db=store(run)
+        if value(db,"closed")!=0.0 { return }
+        if data!=native.nil() && native.get(data,c"length").bits()<=12582912 {
+            let path=native.text(node(db,"path"))
+            let doc=native.Apple.auto(native.send(native.get(native.Apple.cls(c"PDFDocument"),c"alloc"),c"initWithData:",data))
+            for i in 0u64..native.get(doc,c"pageCount").bits() {
+                let page=native.send(doc,c"pageAtIndex:",native.num(i))
+                let links=native.Apple.auto(native.get(native.get(page,c"annotations"),c"copy"))
+                for j in 0u64..native.get(links,c"count").bits() { native.set(page,c"removeAnnotation:",native.send(links,c"objectAtIndex:",native.num(j))) }
+            }
+            let clean=native.get(doc,c"dataRepresentation")
+            if native.get(clean,c"length").bits()<=12582912 {
+                let _=native.msg_two(clean,native.Apple.sel(c"writeToFile:atomically:"),native.string("$path/original.pdf"),native.num(1))
+            }
+        }
+        if error!=native.nil() { plate_broke(run,error) } else { plate_close(run,.Done) }
+    }
+}

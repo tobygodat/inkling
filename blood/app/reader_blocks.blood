@@ -1,0 +1,97 @@
+namespace app
+
+/// A still saved beside a row stands under the whole table, which has no gap to hold it.
+priv fn stills_below(job:native.Obj,range:markup.Utf16Range) -> f64 needs { native.Apple } {
+    let plates=node(job,"reader.plates")
+    let room=0.0f64
+    for i in 0u64..native.get(plates,c"count").bits() {
+        let item=native.send(plates,c"objectAtIndex:",native.num(i))
+        let at=value(item,"at").to_u64()
+        if at<=range.location || at>range.end() { continue }
+        save(item,"at",range.end().to_f64())
+        save(item,"offset",room)
+        let picture=native.Apple.associated(node(item,"attachment"),native.Apple.sel(c"readerPicture"))
+        room+=value(picture,"reader.h")+value(item,"caption.h")+28.0
+    }
+    room
+}
+
+fn reader_block(job:native.Obj,range:markup.Utf16Range,block:native.Obj,width:f64,height:f64) needs { native.Apple } {
+    if range.length<2 || width<1.0 || height<1.0 || height>12000.0 { return }
+    for i in 0u64..value(job,"reader.marks").to_u64() {
+        let start=value(job,"reader.mark$i").to_u64()
+        let end=start+value(job,"reader.length$i").to_u64()
+        if start<range.end() && end>range.location && (start<range.location || end>range.end()) { return }
+    }
+    let display=node(job,"reader.display")
+    if display==native.nil() {
+        display=native.Apple.auto(native.get(node(job,"reader.text"),c"mutableCopy"))
+        native.put(job,"reader.display",display)
+    }
+    let attachment=native.make(c"InkReaderAttachment")
+    native.Apple.associate(attachment,native.Apple.sel(c"readerBlock"),block,1)
+    let _=native.Apple.rect(attachment,native.Apple.sel(c"setBounds:"),native.frame(0.0,0.0,width,height))
+    let span=native.Range {location:range.location,length:range.length}
+    let words=native.get(display,c"string")
+    let br=native.Apple.sel(c"characterAtIndex:")
+    let before=range.location>0 && native.msg_one(words,br,native.num(range.location-1)).bits()!=10
+    let after=range.end()<native.get(words,c"length").bits() && native.msg_one(words,br,native.num(range.end())).bits()!=10
+    let head=if before { "\n" } else { "" }
+    let tail=if after { "\n" } else { "" }
+    if range.length<1+head.len()+tail.len() { return }
+    let padding=std.text.repeat("\u{2060}",range.length-1-head.len()-tail.len())
+    let text="$head\u{fffc}$padding$tail"
+    let replacement=native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSMutableAttributedString"),c"alloc"),c"initWithString:",native.string(text)))
+    let para=native.make(c"NSMutableParagraphStyle")
+    let _=native.Apple.scalar(para,native.Apple.sel(c"setParagraphSpacing:"),16.0+stills_below(job,range))
+    reader_attribute(replacement,"NSParagraphStyle",para,markup.Utf16Range {location:0,length:range.length})
+    reader_attribute(replacement,"NSAttachment",attachment,markup.Utf16Range {location:head.len(),length:1})
+    let _=native.Apple.replace(display,native.Apple.sel(c"replaceCharactersInRange:withAttributedString:"),span,replacement)
+    let n=value(job,"reader.blocks").to_u64()
+    save(block,"begin",range.location.to_f64())
+    save(block,"at",(range.location+head.len()).to_f64())
+    save(block,"end",range.end().to_f64())
+    native.put(job,"reader.block$n",block)
+    save(job,"reader.blocks",(n+1).to_f64())
+}
+
+fn clear_blocks(m:native.Obj) needs { native.Apple } {
+    for i in 0u64..value(m,"reader.blocks").to_u64() {
+        let _=native.get(node(node(m,"reader.block$i"),"view"),c"removeFromSuperview")
+    }
+}
+
+fn reader_blocks(root:native.Obj,view:native.Obj,m:native.Obj,at:u64) needs { native.Apple } {
+    let count=value(m,"reader.blocks").to_u64()
+    if count==0 || value(m,"reader.placing")!=0.0 { return }
+    save(m,"reader.placing",1.0)
+    defer save(m,"reader.placing",0.0)
+    let visible=bounds(view)
+    let inset=native.Apple.bounds(view,native.Apple.sel(c"textContainerInset"))
+    let spare=12u64
+    for i in 0u64..count {
+        let block=node(m,"reader.block$i")
+        let item=node(block,"view")
+        let offset=value(block,"at").to_u64()
+        if offset>at+2400 || value(block,"end").to_u64()+1000<at {
+            if item!=native.nil() {
+                let _=native.get(item,c"removeFromSuperview")
+                reader_drop(block,"view")
+            }
+            continue
+        }
+        let rect=reader_letter(view,offset) ?? continue
+        if rect.y+rect.h<visible.y-900.0 || rect.y>visible.y+visible.h+900.0 { continue }
+        let shown=rect.y+rect.h>visible.y-60.0 && rect.y<visible.y+visible.h+60.0
+        if item==native.nil() {
+            if !shown && spare==0 { continue }
+            item=table_view(root,m,block)
+            native.put(block,"view",item)
+            native.add(view,item)
+        }
+        let made=value(block,"made").to_u64()
+        fill_table(block,if shown { 384 } else { spare })
+        spare-=std.num.min(spare,value(block,"made").to_u64()-made)
+        place(item,inset.y,rect.y,value(block,"column"),value(block,"height"))
+    }
+}
