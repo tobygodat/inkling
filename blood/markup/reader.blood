@@ -797,6 +797,7 @@ pub fn RenderedDoc.range_of_from(doc: RenderedDoc, passage: Passage, moved: Opti
         return .Some(ByteRange { start: at, end: at + wlen })
     }
     let before_lim: u64 = if from + wlen <= text_len { from + wlen } else { text_len }
+    while !doc.text.is_char_boundary(before_lim) { before_lim += 1 }
     let before: Option<u64> = rfind_opt(doc.text[0..before_lim].clone(), passage.words)
     let chosen: Option<u64> = match (before, after) {
         (.Some(b), .Some(a)) => {
@@ -813,9 +814,37 @@ pub fn RenderedDoc.range_of_from(doc: RenderedDoc, passage: Passage, moved: Opti
     let wb: [u8] = passage.words
     if find_renumbered(tb, wb, from) is .Some(found) { return .Some(found) }
     if find_renumbered(tb, wb, 0u64) is .Some(found) { return .Some(found) }
-    // The bytes it was made at are other words once its chapter moved.
-    if moved is .Some(_) { .None } else { made }
+    // The bytes it was made at may be other words now. Drawn there, a highlight made over them
+    // would replace this one.
+    if (moved is .None) && (made is .Some(mr)) && same_letters(tb, mr, wb) { made } else { .None }
 }
+
+/// Whether a passage still reads the same, whatever stands between its letters.
+priv fn same_letters(tb: [u8], r: ByteRange, words: [u8]) -> bool {
+    let i = r.start
+    let j: u64 = 0
+    let any = false
+    loop {
+        while i < r.end && i < tb.len && aside(tb, i) > 0 { i += aside(tb, i) }
+        while j < words.len && aside(words, j) > 0 { j += aside(words, j) }
+        let done = i >= r.end || i >= tb.len
+        if done || j >= words.len { return any && done && j >= words.len }
+        if tb[i] != words[j] { return false }
+        any = true
+        i += 1
+        j += 1
+    }
+}
+/// The bytes of a mark or space at `i`, or 0 where a letter or digit is.
+priv fn aside(s: [u8], i: u64) -> u64 {
+    let b = s[i]
+    if b < 0x80 { return if b >= 48 && b <= 57 || (b | 32) >= 97 && (b | 32) <= 122 { 0 } else { 1 } }
+    if b == 0xc2 && i + 1 < s.len { return 2 }
+    if b == 0xe2 && i + 2 < s.len && (s[i + 1] == 0x80 || s[i + 1] == 0x81) { return 3 }
+    if b == 0xef && i + 2 < s.len && s[i + 1] == 0xbb && s[i + 2] == 0xbf { return 3 }
+    0
+}
+
 
 /// Where a highlighted `passage` is drawn in UTF-8 bytes of `doc.text`.
 pub fn RenderedDoc.range_of(doc: RenderedDoc, passage: Passage) -> Option<ByteRange> {
@@ -922,7 +951,7 @@ pub fn RenderedDoc.range_of_utf16_from(doc: RenderedDoc, idx: Utf16Index, passag
         let location = idx.to_utf16(tb, found.start)
         return .Some(Utf16Range { location, length: idx.to_utf16(tb, found.end) - location })
     }
-    if moved is .Some(_) { .None } else { made }
+    if (moved is .None) && (made is .Some(mr)) && same_letters(tb, ByteRange { start: idx.to_utf8(tb, mr.location), end: idx.to_utf8(tb, mr.location + mr.length) }, wb) { made } else { .None }
 }
 
 /// Exact UTF-16 `Rendered.range(of:)` matching `Rendered.swift`.
@@ -1860,5 +1889,15 @@ pub fn build_excerpt(book: BookInput) -> ReaderExcerpt {
         title: book.title.clone(),
         author: book.author.clone(),
         paragraphs: prose,
+    }
+}
+
+test "a highlight looked up by its words may end its search inside a wide character" {
+    let doc=render_book(BookInput {id:"b",title:"T",author:.None,excerpt:.None,kind:.Book,
+        chapters:[ChapterInput {title:.None,label:"One",text:"One two — — — three four five six"}]},.None,.IOS,{ _ => false })
+    let at=doc.text.find("—")?
+    for from in at-4..at+12 {
+        if !doc.text.is_char_boundary(from) { continue }
+        assert doc.range_of_from(Passage {chapter:0,start:900,end:903,words:"two",made:1},.Some(from)) is .Some(r) && doc.text[r.start..r.end]=="two"
     }
 }

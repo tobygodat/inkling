@@ -36,6 +36,8 @@ pub fn queue_plates(dir:str,url:str,hints:PlateHints,plots:bool) needs { std.sys
 
 pub extern service PlateEvents {
     @c_symbol("ink_plate_scan") fn scan() -> std.ffi.CFn<fn(move native.Obj) -> ()>;
+    @c_symbol("ink_plates_opened") fn opened() -> std.ffi.CFn<fn(move native.Obj) -> ()>;
+    @c_symbol("ink_plates_queued") fn queued() -> std.ffi.CFn<fn(move native.Obj) -> ()>;
     @c_symbol("ink_plate_begin") fn begin() -> std.ffi.CFn<fn(move native.Obj) -> ()>;
     @c_symbol("ink_plate_rules") fn rules() -> std.ffi.CFn<fn(move native.Obj,move native.Obj,move native.Obj) -> ()>;
     @c_symbol("ink_plate_step") fn step() -> std.ffi.CFn<fn(move native.Obj,move native.Obj,move native.Obj) -> ()>;
@@ -91,8 +93,15 @@ priv fn plate_prepare(dir:str,job:native.Obj) needs { std.sys.Fs,std.sys.Clock,s
         let id=books.import.article_id(url)
         let origin=plate_host(url) ?? continue
         if id.value!=f.name || !(std.sys.Fs.exists(books.library.book_path(dir,id)) ?? false) { continue }
+        if std.sys.Fs.exists("$path/again/finished") ?? false {
+            lock_index()
+            defer unlock_index()
+            if plate_settle(path) { native.put(job,"settled",native.string(f.name)) }
+            continue
+        }
+        let out=if std.sys.Fs.exists("$path/again") ?? false { "$path/again" } else { path.clone() }
         let stills=0u64
-        let held=std.sys.Fs.list(path) ?? continue
+        let held=std.sys.Fs.list(out) ?? continue
         for file in held { if file.name.ends_with(".json") { stills+=1 } }
         match plate_start(path,stills,plate_now()) {
             .Go => {}
@@ -133,7 +142,8 @@ priv fn plate_prepare(dir:str,job:native.Obj) needs { std.sys.Fs,std.sys.Clock,s
         native.put(job,"id",native.string(f.name))
         native.put(job,"path",native.string(path))
         let kept=native.make(c"NSMutableSet")
-        let files=std.sys.Fs.list(path) ?? continue
+        native.put(job,"stills",native.string(out))
+        let files=std.sys.Fs.list(out) ?? continue
         let saved=0u64
         let redo=plate_tries(path).redo
         save(job,"redo",if redo { 1.0 } else { 0.0 })
@@ -141,8 +151,8 @@ priv fn plate_prepare(dir:str,job:native.Obj) needs { std.sys.Fs,std.sys.Clock,s
             if redo { break }
             if !file.name.ends_with(".jpg") { continue }
             let index=file.name[..file.name.len()-4].clone()
-            if !(std.sys.Fs.exists("$path/$index.json") ?? false) { continue }
-            let attributes=native.msg_two(native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager"),native.Apple.sel(c"attributesOfItemAtPath:error:"),native.string("$path/${file.name}"),native.nil())
+            if !(std.sys.Fs.exists("$out/$index.json") ?? false) { continue }
+            let attributes=native.msg_two(native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager"),native.Apple.sel(c"attributesOfItemAtPath:error:"),native.string("$out/${file.name}"),native.nil())
             saved+=value(attributes,"NSFileSize").to_u64()
             native.set(kept,c"addObject:",native.string(index))
         }
@@ -192,6 +202,7 @@ pub fn plate_begin(move job:native.Obj) {
             }
             return
         }
+        if node(job,"settled")!=native.nil() { plate_shown(node(db,"root"),node(job,"settled")) }
         if node(job,"html")==native.nil() { plate_close(run,.Left); return }
         reader_drop(job,"run")
         native.set(db,c"addEntriesFromDictionary:",job)
@@ -216,8 +227,14 @@ pub fn plate_later(run:native.Obj,step:str,delay:f64) needs { native.Apple } {
 
 pub fn plate_now() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns/1_000_000_000,0).to_u64() }
 
-priv fn plate_forget(path:str) needs { std.sys.Fs } {
+priv fn plate_shown(root:native.Obj,id:native.Obj) needs { native.Apple } {
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerPlates:"),id,0.0)
+}
+
+pub fn plate_forget(path:str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree("$path/again") ?? {}
     std.sys.Fs.remove_tree("$path/resources") ?? {}
+    books.library.write_atomic("$path/done",std.bytes.of_str("1").view_of()) ?? {}
     for file in ["pending","diagrams","attempts"] { std.sys.Fs.remove("$path/$file") ?? continue }
 }
 
@@ -250,17 +267,19 @@ pub fn plate_close(run:native.Obj,end:PlateEnd) needs { native.Apple,PlateEvents
         return
     }
     let manager=native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager")
+    let again=native.text(node(db,"stills"))!=path
     let finished=plate_end(path,end,value(db,"missed")!=0.0,value(db,"answered")!=0.0,plate_now())
-    if finished {
+    // What was drawn again takes its place on the next scan, away from the page being read.
+    if finished && again { books.library.write_atomic("$path/again/finished",std.bytes.of_str("1").view_of()) ?? {} }
+    else if finished {
+        books.library.write_atomic("$path/done",std.bytes.of_str("1").view_of()) ?? {}
         for file in ["pending","resources","diagrams","attempts"] {
             let _=native.msg_two(manager,native.Apple.sel(c"removeItemAtPath:error:"),native.string("$path/$file"),native.nil())
         }
     }
     if end==.Left { return }
-    if end!=.More && value(db,"saved")!=0.0 {
-        native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerPlates:"),node(db,"id"),0.0)
-    }
-    if finished && native.send(manager,c"fileExistsAtPath:",native.string("$path/pending")).bits()!=0 { return }
+    if end!=.More && value(db,"saved")!=0.0 && !again { plate_shown(root,node(db,"id")) }
+    if finished && !again && native.send(manager,c"fileExistsAtPath:",native.string("$path/pending")).bits()!=0 { return }
     reader_drop(state,"plate.again")
     plate_active(root,true)
 }

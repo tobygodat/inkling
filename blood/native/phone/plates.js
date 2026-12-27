@@ -1,7 +1,9 @@
 (() => {
     const clean = s => (s || "").replace(/\s+/g, " ").trim()
+    // A live chart keeps its controls. A still leaves out the ones that no longer work.
+    const live = globalThis.inkLive
     const label = document.createElement("style")
-    label.textContent = `
+    label.textContent = live ? "html {scroll-behavior:auto!important}" : `
         input, button, select, video, .play_pause_button, .slider_container,
         [role=slider], .modebar, [aria-modal=true] {visibility:hidden!important}
         .tsne-group .material-icons {display:none!important}
@@ -44,6 +46,7 @@
             } else if (url.hostname === "datawrapper.dwcdn.net") {
                 url.pathname = url.pathname.replace(/\/?$/, "/full.png")
             } else continue
+            if (live) { frame.dataset.inkPlot = ""; continue }
             const img = new Image()
             img.dataset.inkPlot = ""
             img.src = "plate:" + url.href.slice(6)
@@ -87,7 +90,7 @@
             if (shift) node.style.cssText += `;position:relative;left:${shift / zoom}px`
         }
     }
-    const all = [...document.querySelectorAll("p, h2, h3, canvas, .drawer_container, .plotly-graph-div, .js-plotly-plot, .tsne-group, img, svg, figure > div[role=group][aria-label]")].filter(n => !n.matches("img,svg") || diagrams.has(n) || drawn.has(n) || n.matches("img[data-ink-plot]"))
+    const all = [...document.querySelectorAll("p, h2, h3, canvas, .drawer_container, .plotly-graph-div, .js-plotly-plot, .tsne-group, img, svg, iframe[data-ink-plot], figure > div[role=group][aria-label]")].filter(n => !n.matches("img,svg") || diagrams.has(n) || drawn.has(n) || n.matches("img[data-ink-plot]"))
     const boxes = []
     for (let [position, node] of all.entries()) {
         if (boxes.length === 128) break
@@ -120,6 +123,39 @@
         }
         boxes.push({node, before:text(-1), after:text(1), caption})
     }
+    let chosen = -1
+    globalThis.plateAgain = () => {
+        const n = boxes[chosen]?.node
+        if (!n?.isConnected) return ""
+        const r = n.getBoundingClientRect()
+        if (r.top < 0 || r.bottom > innerHeight || r.left < 0 || r.right > innerWidth) n.scrollIntoView({block:"center", inline:"center", behavior:"instant"})
+        const at = plateAt(chosen)
+        return at && JSON.stringify({...JSON.parse(at), whole:reach(n)})
+    }
+    // A chart with the sliders and buttons that belong to it, which often sit just outside its own box.
+    const reach = node => {
+        const r = node.getBoundingClientRect(), box = {left:r.left, top:r.top, right:r.right, bottom:r.bottom}
+        const prose = [...document.querySelectorAll("p,h1,h2,h3,li")].filter(n => !node.contains(n) && clean(n.textContent).length >= 40).map(n => n.getBoundingClientRect())
+        const over = Math.max(r.top - 90, ...prose.filter(p => p.height && p.bottom <= r.top + 4).map(p => p.bottom))
+        const under = Math.min(r.bottom + 140, ...prose.filter(p => p.height && p.top >= r.bottom - 4).map(p => p.top))
+        for (const n of document.querySelectorAll("input,select,button,[role=slider],[role=button],.slider_container")) {
+            const c = n.getBoundingClientRect(), style = getComputedStyle(n)
+            if (c.width < 12 || c.height < 6 || style.visibility === "hidden" || style.opacity === "0") continue
+            if (c.top < over || c.bottom > under || c.right < r.left || c.left > r.right || c.left < 0 || c.right > innerWidth) continue
+            box.left = Math.min(box.left, c.left)
+            box.top = Math.min(box.top, c.top - 6)
+            box.right = Math.max(box.right, c.right)
+            box.bottom = Math.max(box.bottom, c.bottom + 6)
+        }
+        return {x:box.left, y:box.top, w:box.right - box.left, h:box.bottom - box.top}
+    }
+    // The still's own place in the page, or the nearest chart beside the same paragraphs.
+    globalThis.plateFind = (index, before, after) => {
+        const same = i => (before && boxes[i].before === before) + (after && boxes[i].after === after)
+        const near = boxes.map((b, i) => i).filter(same)
+        chosen = near.sort((a, b) => same(b) - same(a) || Math.abs(a - index) - Math.abs(b - index))[0] ?? -1
+        return chosen < 0 ? "" : plateAgain()
+    }
     let display
     globalThis.plateAt = i => {
         display?.remove()
@@ -127,7 +163,7 @@
         if (!box) return "end"
         const {node,before,after,caption} = box
         if (node.matches("img") && !node.naturalWidth) return ""
-        node.scrollIntoView({block:"center", inline:"center", behavior:"instant"})
+        if (!live) node.scrollIntoView({block:"center", inline:"center", behavior:"instant"})
         let r = extent(node)
         if (diagrams.has(node)) {
             const aspect = node.matches("img") ? node.naturalWidth / node.naturalHeight : node.viewBox.baseVal.width / node.viewBox.baseVal.height
@@ -146,6 +182,10 @@
         const x = Math.max(0,r.left)
         const y = Math.max(0,r.top)
         return JSON.stringify({before,after,caption,x,y,w:Math.min(innerWidth,r.right)-x,h:Math.min(innerHeight,r.bottom)-y,viewport:innerWidth})
+    }
+    globalThis.plateHide = i => {
+        if (boxes[i]) boxes[i].node.style.cssText += ";visibility:hidden!important"
+        return plateAt(i)
     }
     return String(boxes.length)
 })()
