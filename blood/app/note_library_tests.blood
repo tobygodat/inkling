@@ -1,0 +1,85 @@
+namespace app
+
+priv fn library_count(folder: NoteRoot) -> u64 needs { native.Apple } {
+    if note_walk(folder) is .Some(walk) { walk.files.len() } else { 999 }
+}
+priv fn library_row(index: str,path: str) -> NoteRow needs { native.Apple } {
+    note_at(index,path) ?? NoteRow { id: "",file: NoteFile { path: "",identity: "",stamp: "",folder: false } }
+}
+
+test "a note is named by its first line, and its excerpt doesn't repeat it" {
+    assert note_title_name("  A/B: c  ") == "A B c"
+    assert note_title_name("..hidden") == "hidden"
+    assert note_title_name("") == "Untitled"
+    assert note_title_name("${"é".repeat(60)}").len() <= 80
+    assert note_excerpt("Essay","# Essay\n\nIt **begins**.") == "It begins."
+    assert note_excerpt("Essay","It begins.\nThen more.") == "It begins."
+    assert note_excerpt("Essay","---\na: b\n---\n# Essay\nBody") == "Body"
+}
+
+test "drafts move into the folder once, with their ids, dates and texts, and sync forgets them" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-library")?
+        defer { let _ = try temp.close() }
+        let dir = native.text(native.get(native.file(temp.path()),c"path"))
+        let index = "$dir/index.sqlite"
+        std.sys.Fs.make_dir_all("$dir/Writing")?
+        let folder = NoteRoot { path: "$dir/Writing",identity: note_root("$dir/Writing") ?? "" }
+        let docs = core.documents.Documents.new(dir)
+        docs.restore("1","# Dusk\n\nA river.",std.time.Timestamp { ns: 1700000000000000000 })?
+        docs.write("2","# Dusk\n\nAnother river.")?
+        docs.write("3","")?
+        // Same words as the first.
+        docs.write("4","# Dusk\n\nA river.")?
+        std.sys.write_text("$dir/sync.json",r#"{"device":"phone-1","documents":{"1":{"version":2,"hash":"x"}}}"#)?
+        // Stopped after the first file was written, before the index knew it.
+        assert note_create(folder,"Dusk.md",false,"# Dusk\n\nA river.")
+        assert note_list(index,folder).is_some()
+        assert note_adopt_all(dir,index,folder) == 0
+        assert docs.list().is_empty()
+        for (id,body) in [("1","# Dusk\n\nA river."),("2","# Dusk\n\nAnother river."),("3",""),("4","# Dusk\n\nA river.")] {
+            assert note_lookup(index,id) is .Some(row) && note_read(folder,row.file.path) == .Some(body.clone())
+            assert core.files.read("$dir/drafts-moved/$id.md")? == body
+        }
+        assert library_count(folder) == 4
+        assert core.files.read("$dir/sync.json")?.contains("phone-1") && !core.files.read("$dir/sync.json")?.contains("hash")
+        // One that came back, the same and then changed.
+        docs.write("2","# Dusk\n\nAnother river.")?
+        assert note_adopt_all(dir,index,folder) == 0 && library_count(folder) == 4
+        docs.write("2","# Dusk\n\nAnother sea.")?
+        assert note_adopt_all(dir,index,folder) == 0 && library_count(folder) == 5
+        assert note_lookup(index,"2") is .Some(row) && note_read(folder,row.file.path) == .Some("# Dusk\n\nAnother river.")
+    }
+}
+
+test "a deleted folder comes back whole, where it was or beside what took its name" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-library")?
+        defer { let _ = try temp.close() }
+        let dir = native.text(native.get(native.file(temp.path()),c"path"))
+        let index = "$dir/index.sqlite"
+        for part in ["Writing","Trash"] { std.sys.Fs.make_dir_all("$dir/$part")? }
+        let folder = NoteRoot { path: "$dir/Writing",identity: note_root("$dir/Writing") ?? "" }
+        assert note_create(folder,"Essays",true,"") && note_create(folder,"Essays/Old",true,"")
+        assert note_create(folder,"Essays/A.md",false,"First") && note_create(folder,"Essays/Old/B.md",false,"Second")
+        assert note_create(folder,"C.md",false,"Third")
+        assert note_list(index,folder).is_some() && note_catch_up(index,folder,100) == .Some(0)
+        assert note_entries(index,"","",.Name).len() == 2 && note_entries(index,"","second",.Name)[0].title == "B"
+        let essays = library_row(index,"Essays")
+        let b = library_row(index,"Essays/Old/B.md")
+        assert note_folders(index,"Essays").is_empty()
+        assert note_delete(index,folder,essays.id,"$dir/Trash")
+        assert library_count(folder) == 1
+        let deleted = note_deleted(index)
+        assert deleted.len() == 1 && deleted[0].id == essays.id && deleted[0].count == 3
+        assert note_create(folder,"Essays",true,"") && note_list(index,folder).is_some()
+        assert note_undelete(index,folder,essays.id) == .Some("Essays 2")
+        assert note_read(folder,"Essays 2/A.md") == .Some("First") && note_read(folder,"Essays 2/Old/B.md") == .Some("Second")
+        assert note_lookup(index,b.id) is .Some(row) && row.file.path == "Essays 2/Old/B.md"
+        assert note_deleted(index).is_empty()
+        // Its folder is gone, so it comes back at the top.
+        assert note_delete(index,folder,b.id,"$dir/Trash")
+        assert note_delete(index,folder,essays.id,"$dir/Trash")
+        assert note_undelete(index,folder,b.id) == .Some("B.md")
+    }
+}

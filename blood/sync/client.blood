@@ -113,6 +113,8 @@ pub struct SyncClient {
     /// client for the next one passes it on. It is never written down.
     pub access: Option<Access> = .None
     pub headless: bool
+    /// Off once the drafts are in the writing folder, which syncs by itself.
+    pub with_documents: bool = true
 }
 
 pub fn SyncClient.open(data_dir: str, device_kind: str) -> SyncClient needs { std.sys.Env, std.sys.Fs, host.Random } {
@@ -268,11 +270,11 @@ pub fn SyncClient.fetch(mut c: SyncClient) -> PendingSync needs { Transport, hos
     let sign_in = signed_in(c)?
     let kept_access = sign_in.access is .Some(_)
     let to_settle = c.settled.clone()
-    let ran = try run(mut sign_in, mut c.state, c.data_dir, to_settle.view_of())
+    let ran = try run(mut sign_in, mut c.state, c.data_dir, to_settle.view_of(), c.with_documents)
     if ran is .Err(Error.SignedOut) {
         access_refused(mut c, kept_access)?
         sign_in = signed_in(c)?
-        ran = try run(mut sign_in, mut c.state, c.data_dir, to_settle.view_of())
+        ran = try run(mut sign_in, mut c.state, c.data_dir, to_settle.view_of(), c.with_documents)
         if ran is .Err(Error.SignedOut) { access_refused(mut c, false)? }
     }
     c.access = sign_in.access.clone()
@@ -294,6 +296,15 @@ pub fn SyncClient.fetch(mut c: SyncClient) -> PendingSync needs { Transport, hos
     // one after it would sign the device out.
     save_rotated(sign_in)
     PendingSync { inner: .Some((sign_in, synced)) }
+}
+
+/// The server's API with this sign-in, for the writing folder's sync.
+pub fn SyncClient.api(mut c: SyncClient) -> Api needs { Transport, host.Secrets, std.sys.Clock } fails { ClientError } {
+    let sign_in = signed_in(c)?
+    let token = try { sign_in.token()? } catch { e => fail map_sync_error(e) }
+    c.access = sign_in.access.clone()
+    save_rotated(sign_in)
+    Api.new(sign_in.server, token)
 }
 
 priv layer PageDisk(data_dir: str, held: Set<str>, open: Option<str>): Disk needs { std.sys.Fs } {

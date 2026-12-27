@@ -1,0 +1,232 @@
+/// The writing folder as a list: what is in one folder, what a search finds, and what was deleted.
+namespace app
+
+pub struct NoteEntry {
+    id: str, path: str, folder: bool
+    /// A note's name without ".md".
+    title: str
+    excerpt: str
+    /// When it was last edited or, in Recently Deleted, deleted. In milliseconds.
+    at: u64
+    /// What a folder holds, folders in it included.
+    count: u64
+}
+
+@derive(Copy,Eq,Show)
+pub enum NoteOrder { Name, Edited }
+
+pub fn note_stem(path: str) -> str {
+    let name = std.path.file_name(path) ?? path.clone()
+    if std.text.lower(name).ends_with(".md") { name[..name.len()-3].clone() } else { name }
+}
+
+/// The first line that doesn't only repeat the note's name.
+pub fn note_excerpt(title: str,body: str) -> str {
+    let text = body.replace("\r\n","\n")
+    if text.starts_with("---\n") && (try text.find_from("\n---\n",3)) is .Ok(close) { text = text[close+5..].clone() }
+    if note_title_name(core.documents.title(text)) == title { return draft_excerpt(text) }
+    for line in std.text.split_views(text,"\n") {
+        let words = line_words(line.to_owned())
+        if !words.is_empty() { return clean_excerpt(words) }
+    }
+    ""
+}
+
+/// A name for a note from its first line, as `nameFor` in server/src/notes/names.ts makes it, without ".md".
+pub fn note_title_name(title: str) -> str {
+    let out = ""
+    let space = false
+    for c in title.chars() {
+        let part = ""
+        std.text.push_char(mut part,c)
+        if part == "/" || part == "\\" || part == ":" || part == " " || part == "\t" || part.byte(0) < 32 || part.byte(0) == 127 { space = true; continue }
+        if out.is_empty() && part == "." { continue }
+        if out.len()+part.len()+1 > 80 { break }
+        if space && !out.is_empty() { out.push(" ") }
+        space = false
+        out.push(part)
+    }
+    if out.is_empty() { "Untitled" } else { out }
+}
+
+priv const NOTE_ENTRY: str = r#"SELECT n.id,n.path,n.folder,
+    CAST(substr(n.stamp,instr(n.stamp,':')+1) AS INTEGER)*1000,
+    CASE WHEN n.folder THEN (SELECT count(*) FROM notes c WHERE c.gone=0 AND c.parent=n.path) ELSE 0 END,
+    CASE WHEN n.folder THEN '' ELSE coalesce((SELECT substr(body,1,2000) FROM note_fts WHERE rowid=n.pk),'') END
+    FROM notes n WHERE "#
+
+priv fn note_entry_rows(index: str,clause: str,args: [str]) -> Vec<NoteEntry> needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let stmt = agent_query(conn,"$NOTE_ENTRY$clause",args)?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    let out: Vec<NoteEntry> = []
+    while note_step(stmt)? {
+        let path = note_column(stmt,1)?
+        let folder = note_column(stmt,2)? == "1"
+        let title = if folder { std.path.file_name(path) ?? path.clone() } else { note_stem(path) }
+        let excerpt = if folder { "" } else { note_excerpt(title,note_column(stmt,5)?) }
+        out.push(NoteEntry { id: note_column(stmt,0)?,path,folder,title,excerpt,at: note_number(note_column(stmt,3)?),count: note_number(note_column(stmt,4)?) })
+    }
+    out
+}
+
+/// What is in `parent`, folders first. With a query, what matches it anywhere, names before texts.
+pub fn note_entries(index: str,parent: str,query: str,order: NoteOrder) -> Vec<NoteEntry> needs { native.Apple } {
+    let needle = books.narration.unicode.to_lowercase(query.trim())
+    if needle.is_empty() {
+        let by = if order == .Name { "n.name,n.path" } else { "CASE WHEN n.folder THEN n.name END,4 DESC,n.name" }
+        return note_entry_rows(index,"n.gone=0 AND n.parent=? ORDER BY n.folder DESC,$by",[parent.clone()]) ?? []
+    }
+    if needle.contains("\0") || needle.len() > 4096 { return [] }
+    let phrase = "\"${needle.replace("\"","\"\"")}\"*"
+    note_entry_rows(index,r#"n.gone=0 AND (instr(n.name,?1)>0 OR (n.pending=0 AND (instr(n.preview,?1)>0 OR
+        n.pk IN (SELECT rowid FROM note_fts WHERE note_fts MATCH ?2))))
+        ORDER BY (instr(n.name,?1)>0) DESC,n.folder DESC,4 DESC,n.name LIMIT 200"#,[needle,phrase]) ?? []
+}
+
+/// Every folder, for choosing where something goes. Without `moving` and what is in it.
+pub fn note_folders(index: str,moving: str) -> Vec<NoteRow> needs { native.Apple } {
+    let rows = note_select(index,"folder=1 AND ?1=?1 ORDER BY lower(path)",[moving.clone()]) ?? []
+    let out: Vec<NoteRow> = []
+    for row in rows {
+        if !moving.is_empty() && (row.file.path == moving || row.file.path.starts_with("$moving/")) { continue }
+        out.push(row.clone())
+    }
+    out
+}
+
+priv fn note_now() -> u64 needs { std.sys.Clock } { (std.num.max(0i64,std.sys.Clock.wall().ns)/1000000).to_u64() }
+
+/// Deletes a note, or a folder with all that is in it. Every text stays in the history, so that
+/// `note_undelete` can bring it back. Returns false if something had to stay: a folder that holds other
+/// files stays with them.
+pub fn note_delete(index: str,folder: NoteRoot,id: str,trash: str) -> bool needs { native.Apple,std.sys.Clock } {
+    let row = note_lookup(index,id) ?? return false
+    let rows: Vec<NoteRow> = [row.clone()]
+    if row.file.folder {
+        rows = note_select(index,"(path=?1 OR instr(path,?1||'/')=1) ORDER BY path DESC",[row.file.path.clone()]) ?? return false
+    }
+    let at = note_now()
+    let all = true
+    for r in rows {
+        let file = note_stat(folder,r.file.path) ?? { all = false; continue }
+        if file.identity != r.file.identity || note_intent(index,r.id).is_some() { all = false; continue }
+        if !file.folder {
+            let body = note_read(folder,file.path) ?? { all = false; continue }
+            if !note_preserve(index,r.id,body) { all = false; continue }
+        }
+        let gone = if trash.is_empty() { note_trash(folder,file) } else { note_to_trash(folder,file,trash) }
+        if !gone || !(note_forget(index,r.id,id,at) ?? false) { all = false }
+    }
+    all
+}
+
+/// What was deleted here or on another device, newest first, a deleted folder as one.
+pub fn note_deleted(index: str) -> Vec<NoteEntry> needs { native.Apple } {
+    let none: Vec<str> = []
+    let rows = note_entry_rows(index,r#"n.gone=1 AND (n.trash='' OR n.trash=n.id OR NOT EXISTS(SELECT 1 FROM notes g WHERE g.id=n.trash AND g.gone=1))
+        AND (n.folder=1 OR EXISTS(SELECT 1 FROM history h WHERE h.id=n.id AND h.bytes>0))
+        AND n.trashed_at>(unixepoch()-7776000)*1000 ORDER BY n.trashed_at DESC,n.path LIMIT 500"#,none) ?? return []
+    let conn = note_open(index) ?? return rows
+    defer { let _ = native.Apple.sql_close(conn) }
+    let out: Vec<NoteEntry> = []
+    for row in rows {
+        let (at,inside) = note_deleted_facts(conn,row.id) ?? continue
+        let body = if row.folder { "" } else { note_last(conn,row.id) ?? "" }
+        out.push(NoteEntry { at,count: inside,excerpt: note_excerpt(row.title,body),..row.clone() })
+    }
+    out
+}
+priv fn note_deleted_facts(conn: u64,id: str) -> (u64,u64) needs { native.Apple } fails { NoteError } {
+    let get = agent_query(conn,"SELECT trashed_at,(SELECT count(*) FROM notes c WHERE c.gone=1 AND c.trash=?1 AND c.id<>?1) FROM notes WHERE id=?1",[id.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    if !note_step(get)? { fail NoteError {} }
+    (note_number(note_column(get,0)?),note_number(note_column(get,1)?))
+}
+priv fn note_last(conn: u64,id: str) -> str needs { native.Apple } fails { NoteError } {
+    let get = agent_query(conn,"SELECT body FROM history WHERE id=? ORDER BY seq DESC LIMIT 1",[id.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    if note_step(get)? { note_column(get,0)? } else { "" }
+}
+
+/// Brings back what `note_deleted` lists, where it was, or at the top if its folder is gone too.
+/// Returns where it is now.
+pub fn note_undelete(index: str,folder: NoteRoot,id: str) -> Option<str> needs { native.Apple } {
+    let rows = note_gone_rows(index,id) ?? return .None
+    if rows.is_empty() { return .None }
+    let top = rows[0].file.path.clone()
+    let parent = note_above(top)
+    if !parent.is_empty() && !(note_stat(folder,parent) is .Some(above) && above.folder) { parent = "" }
+    let place = note_free(folder,parent,std.path.file_name(top) ?? return .None,rows[0].file.folder)?
+    for row in rows {
+        let old = row.file.path
+        let path = if old == top { place.clone() } else if old.starts_with("$top/") { "$place${old[top.len()..]}" } else { continue }
+        let body = ""
+        if row.file.folder { if !note_create_folder(folder,path) { return .None } }
+        else {
+            let conn = note_open(index) ?? return .None
+            body = note_last(conn,row.id) ?? ""
+            let _ = native.Apple.sql_close(conn)
+            if !note_create(folder,path,false,body) { return .None }
+        }
+        let file = note_stat(folder,path)?
+        if !(note_restore_row(index,row.id,file) ?? false) { return .None }
+        if !file.folder && !note_record(index,NoteRow { id: row.id.clone(),file },body) { return .None }
+    }
+    .Some(place)
+}
+priv fn note_gone_rows(index: str,id: str) -> Vec<NoteRow> needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let stmt = agent_query(conn,"SELECT id,path,identity,stamp,folder FROM notes WHERE gone=1 AND (id=?1 OR trash=?1) ORDER BY id<>?1,path",[id.clone()])?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    let rows: Vec<NoteRow> = []
+    while note_step(stmt)? {
+        rows.push(NoteRow { id: note_column(stmt,0)?,file: NoteFile { path: note_column(stmt,1)?,identity: note_column(stmt,2)?,
+            stamp: note_column(stmt,3)?,folder: note_column(stmt,4)? == "1" } })
+    }
+    rows
+}
+
+/// Puts one of the app's drafts into the folder, named by its first line. It keeps its id, which is its id on
+/// the server too, and its date. Done again after being stopped partway, it finds what it had done.
+pub fn note_adopt(index: str,folder: NoteRoot,id: str,body: str,saved_at: u64) -> bool needs { native.Apple } {
+    if note_lookup(index,id) is .Some(row) {
+        if note_read(folder,row.file.path) == .Some(body.clone()) { return true }
+        return note_put_beside(index,folder,row.file.path,body,"",.Some(saved_at))
+    }
+    let name = "${note_title_name(core.documents.title(body))}.md"
+    let path = name.clone()
+    let half = note_read(folder,name) == .Some(body.clone()) && !(note_at(index,name) is .Some(row) && note_is_draft(index,row.id))
+    if !half {
+        path = note_free(folder,"",name,false) ?? return false
+        if !note_write_new(folder,note_staging_dir(folder) ?? return false,path,body,.Some(saved_at)) || !note_settle_disk(folder) { return false }
+    }
+    let file = note_stat(folder,path) ?? return false
+    if !(note_restore_row(index,id,file) ?? false) || !(note_change(index,"UPDATE notes SET draft=1 WHERE id=?",id) ?? false) { return false }
+    note_record(index,NoteRow { id: id.clone(),file },body)
+}
+priv fn note_is_draft(index: str,id: str) -> bool needs { native.Apple } {
+    !(note_select(index,"id=? AND draft=1",[id.clone()]) ?? []).is_empty()
+}
+
+/// Moves the drafts in `dir` into the folder. The files they were stay in "drafts-moved", and sync forgets
+/// them, so that it doesn't take them for deleted. Returns how many couldn't be moved.
+pub fn note_adopt_all(dir: str,index: str,folder: NoteRoot) -> u64 needs { native.Apple,std.sys.Fs } {
+    let docs = core.documents.Documents.new(dir)
+    let kept = "$dir/drafts-moved"
+    let left = 0u64
+    let list = docs.list()
+    if list.is_empty() { return 0 }
+    std.sys.Fs.make_dir_all(kept) ?? return list.len()
+    sync.forget_documents(dir) ?? return list.len()
+    for doc in list {
+        let from = docs.path(doc.id) ?? { left += 1; continue }
+        let body = docs.read(doc.id) ?? { left += 1; continue }
+        let at = (std.num.max(0i64,doc.changed.ns)/1000000).to_u64()
+        if !note_adopt(index,folder,doc.id,body,at) { left += 1; continue }
+        std.sys.Fs.rename(from,"$kept/${doc.id}.md") ?? { left += 1; continue }
+    }
+    left
+}
