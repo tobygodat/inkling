@@ -1,0 +1,126 @@
+namespace app
+
+priv fn math_image(tex:str,block:bool,size:f64,width:f64,ink:native.Obj,mut budget:u64) -> native.Obj needs { native.Apple } {
+    let empty=native.nil()
+    let list=native.send(native.Apple.cls(c"MTMathListBuilder"),c"buildFromString:",native.string(tex.replace("\\nicefrac","\\frac").replace("\\text{\\times}","\\times ").replace("\\text{\\,}","\\,")))
+    if list==empty { return empty }
+    let manager=native.get(native.Apple.cls(c"MTFontManager"),c"fontManager")
+    let font=native.Apple.font(manager,native.Apple.sel(c"fontWithName:size:"),native.string("latinmodern-math"),size)
+    if font==empty { return empty }
+    let line=native.msg_three(native.Apple.cls(c"MTTypesetter"),native.Apple.sel(c"createLineForMathList:font:style:"),list,font,native.num(if block { 0 } else { 1 }))
+    if line==empty { return empty }
+    let w=native.Apple.d(line,native.Apple.sel(c"width"))
+    let up=native.Apple.d(line,native.Apple.sel(c"ascent"))
+    let down=native.Apple.d(line,native.Apple.sel(c"descent"))
+    if !(w>0.0 && w<=4096.0 && up>=0.0 && down>=0.0 && up+down>0.0 && up+down<=600.0) { return empty }
+    let factor=std.f64.min(1.0,(width-8.0)/(w+4.0))
+    if factor<0.62 { return empty }
+    let x=std.f64.ceil((w+4.0)*factor*3.0).to_u64()
+    let y=std.f64.ceil((up+down+4.0)*factor*3.0).to_u64()
+    if x*y>budget { return empty }
+    budget-=x*y
+    let space=native.Apple.device_rgb()
+    defer native.Apple.dispose(space)
+    let ctx=native.Apple.mask(empty,x,y,8,x*4,space,1)
+    if ctx==empty { return empty }
+    defer native.Apple.dispose(ctx)
+    native.Apple.scale(ctx,3.0*factor,3.0*factor)
+    native.Apple.translate(ctx,2.0,down+2.0)
+    native.Apple.begin_math(ctx)
+    defer native.Apple.end_math()
+    native.set(line,c"setTextColor:",ink)
+    let draw=native.Message {receiver:line,selector:native.Apple.sel(c"draw:"),a:ctx,b:empty,c:empty,d:empty,count:1}
+    let _=native.guarded(mut draw) ?? return empty
+    let cg=native.Apple.painted(ctx)
+    if cg==empty { return empty }
+    defer native.Apple.dispose(cg)
+    let image=native.send(native.Apple.cls(c"UIImage"),c"imageWithCGImage:",cg)
+    if image==empty { return empty }
+    let attachment=native.make(c"NSTextAttachment")
+    native.set(attachment,c"setImage:",image)
+    native.set(attachment,c"setAccessibilityLabel:",native.string(tex))
+    let _=native.Apple.rect(attachment,native.Apple.sel(c"setBounds:"),native.frame(0.0,-(down+2.0)*factor,x.to_f64()/3.0,y.to_f64()/3.0))
+    attachment
+}
+
+priv fn math_replace(job:native.Obj,span:markup.Utf16Range,attachment:native.Obj,block:bool) needs { native.Apple } {
+    let source=node(job,"reader.text")
+    let display=node(job,"reader.display")
+    if display==native.nil() {
+        display=native.Apple.auto(native.get(source,c"mutableCopy"))
+        native.put(job,"reader.display",display)
+    }
+    let sel=native.Apple.sel(c"attribute:atIndex:effectiveRange:")
+    let original=native.msg_three(source,sel,native.string("NSParagraphStyle"),native.num(span.location),native.nil())
+    let para=native.Apple.auto(native.get(original,c"mutableCopy"))
+    let _=native.Apple.scalar(para,native.Apple.sel(c"setMaximumLineHeight:"),0.0)
+    let words=native.get(display,c"string")
+    let range=native.Range {location:span.location,length:span.length}
+    let line=native.Apple.range_for(words,native.Apple.sel(c"paragraphRangeForRange:"),range)
+    if block && line.location==span.location && line.length<=span.length+1 { native.set(para,c"setAlignment:",native.num(1)) }
+    let text="\u{fffc}${std.text.repeat("\u{2060}",span.length-1)}"
+    let replacement=native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSMutableAttributedString"),c"alloc"),c"initWithString:",native.string(text)))
+    let attrs=native.msg_two(source,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),native.num(span.location),native.nil())
+    let _=native.msg_three(replacement,native.Apple.sel(c"addAttributes:range:"),attrs,native.num(0),native.num(span.length))
+    reader_attribute(replacement,"NSAttachment",attachment,markup.Utf16Range {location:0,length:1})
+    let _=native.Apple.replace(display,native.Apple.sel(c"replaceCharactersInRange:withAttributedString:"),range,replacement)
+    reader_attribute(display,"NSParagraphStyle",para,markup.Utf16Range {location:line.location,length:line.length})
+    let n=value(job,"reader.math").to_u64()
+    save(job,"reader.eq$n",span.location.to_f64())
+    save(job,"reader.eqEnd$n",span.end().to_f64())
+    save(job,"reader.math",(n+1).to_f64())
+}
+
+fn reader_math(job:native.Obj,doc:markup.RenderedDoc,idx:markup.Utf16Index,path:str,p:native.Palette) needs { native.Apple,std.sys.Fs } {
+    if native.Apple.voiceover()!=0 || doc.text.len()>2097152 || (std.sys.Fs.stat(path) ?? return).len>262144 { return }
+    let formulas=importing.equations(std.sys.Fs.read(path) ?? return)
+    let size=value(job,"reader.size")
+    let width=value(job,"reader.column")
+    let ink=native.color(p.ink)
+    let from=0u64
+    let budget=4194304u64
+    let bytes=32768u64
+    let images=native.make(c"NSMutableDictionary")
+    let began=native.Apple.media_time()
+    for f in formulas.view_of() {
+        let (s,tex,block)=f
+        if s.is_empty() || tex.is_empty() || tex.len()>1024 || s.len()>2048 || tex.contains("color") { continue }
+        if tex.len()>bytes || native.Apple.media_time()-began>0.5 { break }
+        bytes-=tex.len()
+        let key_text=s.replace("...","…")
+        let at=doc.text.find_from(key_text,from) ?? continue
+        from=at+key_text.len()
+        let start=idx.to_utf16(doc.text,at)
+        let span=markup.Utf16Range {location:start,length:idx.to_utf16(doc.text,from)-start}
+        let marked=for i in 0u64..value(job,"reader.total").to_u64() {
+            let a=value(job,"reader.mark$i").to_u64()
+            let b=a+value(job,"reader.length$i").to_u64()
+            if a<span.end() && b>start && (a>start || b<span.end()) { break true }
+        } else { false }
+        if marked { continue }
+        let key="$block:$tex"
+        let picture=node(images,key)
+        if picture==native.nil() {
+            picture=math_image(tex,block,size,width,ink,mut budget)
+            if picture==native.nil() { continue }
+            native.put(images,key,picture)
+        }
+        math_replace(job,span,picture,block)
+    }
+}
+
+fn math_selection(m:native.Obj,selection:native.Range) -> Option<native.Range> needs { native.Apple } {
+    let a=selection.location
+    let b=selection.location+selection.length
+    let found=false
+    for i in 0u64..value(m,"reader.math").to_u64() {
+        let start=value(m,"reader.eq$i").to_u64()
+        let end=value(m,"reader.eqEnd$i").to_u64()
+        if start<b && end>a {
+            a=std.num.min(a,start)
+            b=std.num.max(b,end)
+            found=true
+        }
+    }
+    if found { .Some(native.Range {location:a,length:b-a}) } else { .None }
+}

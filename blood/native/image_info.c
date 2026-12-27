@@ -78,6 +78,8 @@ extern void NSAccessibilityPostNotificationWithUserInfo(void *element, CFStringR
 static void *workspace(void) { return ((void *(*)(Class, SEL))objc_msgSend)(objc_getClass("NSWorkspace"), sel_registerName("sharedWorkspace")); }
 static int shows(const char *what) { return ((BOOL (*)(void *, SEL))objc_msgSend)(workspace(), sel_registerName(what)); }
 int ink_voiceover(void) { return shows("isVoiceOverEnabled"); }
+void ink_begin_math(void *context) { (void)context; }
+void ink_end_math(void) {}
 static void *app(void) { return ((void *(*)(Class, SEL))objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication")); }
 /* VoiceOver looks again at what is there, and goes to a view if one is given. */
 void ink_focus(void *view) {
@@ -110,6 +112,9 @@ extern const unsigned int UIAccessibilityLayoutChangedNotification;
 extern const unsigned int UIAccessibilityAnnouncementNotification;
 extern const unsigned long long UIAccessibilityTraitTabBar;
 int ink_voiceover(void) { return UIAccessibilityIsVoiceOverRunning(); }
+extern void UIGraphicsPushContext(void *context), UIGraphicsPopContext(void);
+void ink_begin_math(void *context) { UIGraphicsPushContext(context); }
+void ink_end_math(void) { UIGraphicsPopContext(); }
 void ink_screen_changed(void) { UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, 0); }
 void ink_focus(void *view) { UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, view); }
 unsigned long long ink_tab_bar_trait(void) { return UIAccessibilityTraitTabBar; }
