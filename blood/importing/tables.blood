@@ -1,0 +1,91 @@
+namespace importing
+
+@derive(std.Json)
+pub struct TableCell {
+    row:u64
+    column:u64
+    rows:u64
+    columns:u64
+    header:bool
+    align:u64
+    text:str
+}
+
+@derive(std.Json)
+pub struct Grid { rows:u64,columns:u64,cells:Vec<TableCell> }
+
+priv fn horizontal(d:html.Dom,cell:u64) -> u64 {
+    let i=cell
+    while i!=0 && d.nodes[i].tag!="table" {
+        match html.attr(d.nodes[i],"align") {
+            "left" | "start" => return 0
+            "center" => return 1
+            "right" | "end" => return 2
+            _ => i=d.nodes[i].parent
+        }
+    }
+    0
+}
+
+priv fn span(n:html.Node,key:str) -> u64 {
+    std.num.max(1u64,std.num.parse_u64(html.attr(n,key).trim()) ?? 1)
+}
+
+priv fn grid(d:html.Dom,table:u64) -> Option<Grid> {
+    let rows:Vec<u64>=[]
+    for i in html.descendants(d,table) {
+        if d.nodes[i].tag!="tr" { continue }
+        let parent=d.nodes[i].parent
+        if parent==table || d.nodes[parent].parent==table { rows.push(i) }
+        if rows.len()>128 { return .None }
+    }
+    if rows.len()<2 { return .None }
+    let g=Grid {rows:rows.len(),columns:0,cells:[]}
+    let occupied:Vec<u64>=[]
+    for _ in 0..40 { occupied.push(0) }
+    for row in 0..rows.len() {
+        let column=0u64
+        let r=rows[row]
+        let head=d.nodes[d.nodes[r].parent].tag=="thead"
+        let i=d.nodes[r].first
+        while i!=0 {
+            let cell=i
+            let n=d.nodes[i]
+            i=n.next
+            if n.tag!="td" && n.tag!="th" { continue }
+            while column<occupied.len() && occupied[column]>row { column+=1 }
+            let width=span(n,"colspan")
+            if width>occupied.len()-column || g.cells.len()>=384 { return .None }
+            let height=if html.attr(n,"rowspan")=="0" { rows.len()-row } else { std.num.min(rows.len()-row,span(n,"rowspan")) }
+            for j in column..column+width {
+                if occupied[j]>row { return .None }
+                occupied[j]=row+height
+            }
+            let text=books.epub.collapse(html.text(d,cell))
+            if text.len()>4096 { return .None }
+            g.cells.push(TableCell {row,column,rows:height,columns:width,header:head || n.tag=="th",align:horizontal(d,cell),text})
+            column+=width
+            g.columns=std.num.max(g.columns,column)
+        }
+    }
+    if g.columns<2 || g.cells.len()<4 { return .None }
+    .Some(g)
+}
+
+fn save_tables(a:html.Article,mut images:Vec<books.epub.ImageData>) {
+    let grids:Vec<Grid>=[]
+    let cells=0u64
+    for i in html.descendants(a.dom,a.root) {
+        if a.dom.nodes[i].tag!="table" { continue }
+        let parent=a.dom.nodes[i].parent
+        while parent!=0 && a.dom.nodes[parent].tag!="table" { parent=a.dom.nodes[parent].parent }
+        if parent!=0 { continue }
+        let t=grid(a.dom,i) ?? continue
+        cells+=t.cells.len()
+        if cells>8192 || grids.len()>=96 { break }
+        grids.push(move t)
+    }
+    if grids.is_empty() { return }
+    let json=std.json.encode(grids)
+    if json.len()<=1048576 { images.push(books.epub.ImageData { name:"tables.json",bytes:std.bytes.of_str(json) }) }
+}
