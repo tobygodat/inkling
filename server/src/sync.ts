@@ -13,6 +13,7 @@ import type { Env, Owner } from "./env";
 import { followFeed, listFeeds, unfollowFeed } from "./feeds";
 import { listBookHighlights, listHighlights, upsertHighlights } from "./highlights";
 import { BOOK_ID, COVER_NAME, DOCUMENT_ID, FEED_ID, IMAGE_NAME, INCOMING_ID, MAX_FILE_BYTES, Refused, json, readJson, whole } from "./http";
+import { serveNotes } from "./notes";
 import { connectReadwise, disconnectReadwise, readwiseStatus } from "./readwise";
 import { saveFromSync, settleIncoming } from "./save";
 import { decideSender, incomingFile, listSenders } from "./senders";
@@ -89,6 +90,8 @@ export async function serveSync(request: Request, env: Env, ctx: OAuthResourceCo
 
     if (method === "PUT") return putDocument(request, env, m[1]);
   }
+
+  if (pathname.startsWith("/v1/notes")) return serveNotes(request, env);
 
   if ((m = at(/^\/v1\/inbox\/([^/]+)\/file$/u)) && method === "GET") return getFile(env, `inbox/${m[1]}`);
 

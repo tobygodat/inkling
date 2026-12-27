@@ -70,10 +70,25 @@ pub fn run(
     mut state: DocState,
     data_dir: str,
     settled: [Settled],
+    with_documents: bool = true,
 ) -> Synced needs { Transport, host.Hash, std.sys.Random, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs, std.sys.Clock } fails { Error } {
     let tok = sign_in.token()?
     let api = Api.new(sign_in.server, tok)
     let unsettled = library_settle(api, settled)?
+    let documents = if with_documents { documents_run(api, mut state, data_dir)? } else { DocOutcome {} }
+    let rw_bytes = api.send(Method.Get, "/v1/readwise", Body.None)?
+    let readwise = try {
+        parse_readwise_connected(rw_bytes.view_of())?
+    } catch {
+        std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
+    }
+    let library = library_sync(api, std.path.join(data_dir, "library"))?
+    library.without(unsettled.view_of())
+    Synced { documents, library, unsettled, readwise }
+}
+
+/// The documents' part of `run`.
+priv fn documents_run(api: Api, mut state: DocState, data_dir: str) -> DocOutcome needs { Transport, host.Hash, std.sys.Fs, std.sys.Clock } fails { Error } {
     let folder = core.documents.Documents.new(data_dir)
     let locals: Vec<LocalDoc> = []
     let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(folder.dir) ?? []
@@ -105,15 +120,19 @@ pub fn run(
     // A failure here only costs the copy: `apply` saves it again.
     let _ = try save_state(data_dir, state)
     done?
-    let rw_bytes = api.send(Method.Get, "/v1/readwise", Body.None)?
-    let readwise = try {
-        parse_readwise_connected(rw_bytes.view_of())?
-    } catch {
-        std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
-    }
-    let library = library_sync(api, std.path.join(data_dir, "library"))?
-    library.without(unsettled.view_of())
-    Synced { documents, library, unsettled, readwise }
+    documents
+}
+
+/// For drafts that go into the writing folder: a document it still knew would look deleted here once its
+/// file is gone, and be deleted everywhere. Nothing may be syncing meanwhile.
+pub fn forget_documents(data_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(data_dir, "sync.json")
+    if !std.sys.Fs.exists(path)? { return }
+    let bytes = std.sys.Fs.read(path)?
+    // One that can't be read is taken for empty by `load_state` too.
+    let state = DocState.from_json_bytes(bytes.view_of()) ?? return
+    state.documents = Map.new()
+    save_state(data_dir, state)?
 }
 
 priv fn parse_readwise_connected(bytes: [u8]) -> bool fails { std.json.Bad } {

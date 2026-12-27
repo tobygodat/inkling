@@ -1,5 +1,10 @@
 namespace app
 
+/// Saving a note's text, so that nothing written to the file meanwhile is lost.
+///
+/// Every save is in `intents` before the file changes. One that was stopped partway is finished by the next
+/// save or sweep: `ID` while the file is replaced, `kept:ID` for a text that still has to go to disk, and
+/// `retired:ID:…` for the file that was replaced, which an editor may still be writing to.
 @derive(Copy,Eq,Show)
 pub enum NoteSave { Saved, Conflict, Failed }
 
@@ -16,11 +21,6 @@ priv fn note_stage_path(index: str, folder: NoteRoot) -> Option<str> needs { nat
     .Some("$dir/Inkling-swap-${note_uuid()}")
 }
 
-pub fn note_conflicted(index: str,id: str,path: str,change: DraftChange) -> bool needs { native.Apple } {
-    if note_intent(index,id).is_some() { return note_keep_typing(index,id,change.body) }
-    note_begin(index,NoteIntent { id: id.clone(),path: path.clone(),stage: "",base: change.base.clone(),body: change.body.clone() })
-}
-
 priv fn note_retire(index: str, intent: NoteIntent) -> bool needs { native.Apple } {
     let late = NoteIntent {
         id: "retired:${intent.id}:${note_uuid()}", path: intent.path.clone(), stage: intent.stage.clone(),
@@ -29,8 +29,9 @@ priv fn note_retire(index: str, intent: NoteIntent) -> bool needs { native.Apple
     note_begin(index,late) && note_finish(index,intent.id)
 }
 
+/// Finishes what was stopped partway. Returns whether something still waits, as for a folder that is away.
 pub fn note_sweep(index: str,folder: NoteRoot) -> bool needs { native.Apple } {
-    let pending = false
+    if note_root(folder.path) != .Some(folder.identity.clone()) { return !note_intents(index).is_empty() }
     for intent in note_intents(index) {
         if intent.id.starts_with("move:") {
             let id = intent.id[5..].clone()
@@ -39,19 +40,100 @@ pub fn note_sweep(index: str,folder: NoteRoot) -> bool needs { native.Apple } {
             if row.file.identity == file.identity { let _ = note_finish(index,intent.id) }
             continue
         }
-        if !intent.id.starts_with("retired:") { pending = true; continue }
+        if !intent.id.contains(":") { let _ = note_reopen(index,folder,intent); continue }
+        if intent.id.starts_with("kept:") { let _ = note_deliver(index,folder,intent); continue }
         let parts = std.text.split_views(intent.id,":")
         if parts.len() != 3 { continue }
         let id = parts[1].to_owned()
         let .Some(bytes) = note_displaced(intent.stage) else { continue }
-        if bytes != intent.base {
-            if !note_preserve(index,id,bytes) { continue }
-            if !note_begin(index,NoteIntent { id,path: intent.path.clone(),stage: "",base: intent.base.clone(),body: bytes.clone() }) { continue }
-            pending = true
-        }
+        if bytes != intent.base &&
+            (!note_preserve(index,id,bytes) || note_write(index,folder,id,intent.path,intent.base,bytes,false) != .Saved) { continue }
         if note_discard_stage(intent.stage,bytes) { let _ = note_finish(index,intent.id) }
     }
-    pending
+    !note_intents(index).is_empty()
+}
+
+/// Takes up a save that was stopped while it replaced the file.
+priv fn note_reopen(index: str,folder: NoteRoot,intent: NoteIntent) -> bool needs { native.Apple } {
+    if !note_preserve(index,intent.id,intent.body) { return false }
+    if !intent.stage.is_empty() && note_displaced(intent.stage) is .Some(staged) {
+        if staged != intent.base && staged != intent.body {
+            if !note_preserve(index,intent.id,staged) ||
+                note_write(index,folder,intent.id,intent.path,intent.base,staged,false) != .Saved { return false }
+        }
+        if !note_discard_stage(intent.stage,staged) { return false }
+    }
+    if !note_rename_intent(index,intent.id) { return false }
+    note_deliver(index,folder,NoteIntent { id: "kept:${intent.id}",..intent.clone() })
+}
+
+priv fn note_deliver(index: str,folder: NoteRoot,intent: NoteIntent) -> bool needs { native.Apple } {
+    let id = intent.id[5..].clone()
+    if note_intent(index,id).is_some() { return false }
+    note_write(index,folder,id,intent.path,intent.base,intent.body,true) == .Saved && note_finish(index,intent.id)
+}
+
+/// Saves `body`, written on top of `base`. While the folder is away, the text waits in the index.
+pub fn note_put(index: str,folder: NoteRoot,id: str,path: str,base: str,body: str) -> NoteSave needs { native.Apple } {
+    let kept = "kept:$id"
+    if note_root(folder.path) != .Some(folder.identity.clone()) {
+        let waits = if note_intent(index,kept).is_some() { note_keep_typing(index,kept,body) }
+            else { note_begin(index,NoteIntent { id: kept,path: path.clone(),stage: "",base: base.clone(),body: body.clone() }) }
+        return if waits { .Saved } else { .Failed }
+    }
+    if note_intent(index,id) is .Some(stopped) && !note_reopen(index,folder,stopped) { return .Failed }
+    if note_intent(index,kept) is .Some(waiting) && !note_deliver(index,folder,waiting) { return .Failed }
+    note_write(index,folder,id,path,base,body,true)
+}
+
+priv fn note_known_path(row: Option<NoteRow>,path: str) -> str {
+    if row is .Some(known) { known.file.path.clone() } else { path.clone() }
+}
+
+/// `ours` is the writer's own text. It keeps the note where the same lines changed in the file too, and
+/// what was in the file goes beside it. Any other text goes beside the note itself.
+priv fn note_write(index: str,folder: NoteRoot,id: str,path: str,base: str,body: str,ours: bool) -> NoteSave needs { native.Apple } {
+    for turn in 0..4 {
+        let row = note_lookup(index,id)
+        let at = note_known_path(row,path)
+        let .Some(file) = note_stat(folder,at) else {
+            // Perhaps only moved, and not seen yet.
+            if turn == 0 && row.is_some() && note_list(index,folder).is_some() { continue }
+            if note_absent(folder,at) || row.is_none() { return note_bring_back(index,folder,id,at,body) }
+            return .Failed
+        }
+        // Another file has the name now.
+        if row.is_none() { return note_bring_back(index,folder,id,at,body) }
+        let current = note_read(folder,at) ?? return .Failed
+        if current == body { return if note_preserve(index,id,body) { .Saved } else { .Failed } }
+        let next = if current == base { body.clone() } else if sync.merge(base,body,current) is .Some(merged) && merged.len() <= NOTE_LIMIT { merged }
+            else if ours {
+                if !note_put_beside(index,folder,at,current,"",.None) { return .Failed }
+                body.clone()
+            } else { return if note_put_beside(index,folder,at,body,"",.None) { .Saved } else { .Failed } }
+        if next == current { return if note_preserve(index,id,body) { .Saved } else { .Failed } }
+        let saved = note_exchange(index,folder,id,file,DraftChange { id: "note:$id",base: current,body: next },.None)
+        // Saved, or the folder can't be written to. Otherwise the file changed in between, and it goes round again.
+        if saved != .Conflict { return saved }
+        if note_intent(index,id) is .Some(stopped) { return if note_reopen(index,folder,stopped) { .Saved } else { .Failed } }
+    }
+    .Failed
+}
+
+/// The note was deleted while it was being written. The words stay.
+priv fn note_bring_back(index: str,folder: NoteRoot,id: str,path: str,body: str) -> NoteSave needs { native.Apple } {
+    let parent = note_above(path)
+    let above = ""
+    for part in std.text.split_views(parent,"/") {
+        if part.is_empty() { continue }
+        above = note_child(above,part.to_owned())
+        if note_stat(folder,above).is_none() && !note_create_folder(folder,above) { parent = ""; break }
+    }
+    let free = note_free(folder,parent,std.path.file_name(path) ?? return .Failed,false) ?? return .Failed
+    if !note_create(folder,free,false,body) { return .Failed }
+    let file = note_stat(folder,free) ?? return .Failed
+    if !(note_restore_row(index,id,file) ?? false) { return .Failed }
+    if note_record(index,NoteRow { id: id.clone(),file },body) { .Saved } else { .Failed }
 }
 
 pub fn note_complete(index: str,folder: NoteRoot,intent: NoteIntent) -> NoteSave needs { native.Apple } {
@@ -65,37 +147,18 @@ pub fn note_complete(index: str,folder: NoteRoot,intent: NoteIntent) -> NoteSave
 }
 
 pub fn note_commit(db: native.Obj,change: DraftChange) -> NoteSave needs { native.Apple } {
-    let index = note_database(db)
-    let folder = note_local(db)
-    let id = native.text(node(node(db,"writer.item"),"note"))
-    if !note_enabled(db) || id.is_empty() || change.id != "note:$id" || change.body.len() > 8388608 { return .Failed }
-    if note_intent(index,id).is_some() {
-        return if note_keep_typing(index,id,change.body) { .Conflict } else { .Failed }
-    }
-    let .Some(row) = note_lookup(index,id) else {
-        let path = native.text(node(node(db,"writer.item"),"path"))
-        return if note_conflicted(index,id,path,change) { .Conflict } else { .Failed }
-    }
-    let path = row.file.path
-    let file = note_stat(folder,path)
-    let current = note_read(folder,path)
-    if current == .Some(change.body.clone()) {
-        return if note_preserve(index,id,change.body) { .Saved } else { .Failed }
-    }
-    if current != .Some(change.base.clone()) || file.is_none() {
-        if !note_conflicted(index,id,path,change) { return .Failed }
-        if current is .Some(body) { let _ = note_preserve(index,id,body) }
-        return .Conflict
-    }
-    note_exchange(index,folder,id,file ?? return .Failed,change)
+    let item = node(db,"writer.item")
+    let id = native.text(node(item,"note"))
+    if !note_enabled(db) || id.is_empty() || change.id != "note:$id" || change.body.len() > NOTE_LIMIT { return .Failed }
+    note_put(note_database(db),note_local(db),id,native.text(node(item,"path")),change.base,change.body)
 }
 
-priv fn note_exchange(index: str,folder: NoteRoot,id: str,file: NoteFile,change: DraftChange) -> NoteSave needs { native.Apple } {
+priv fn note_exchange(index: str,folder: NoteRoot,id: str,file: NoteFile,change: DraftChange,saved_at: Option<u64> = .None) -> NoteSave needs { native.Apple } {
     let path = file.path
     let stage = note_stage_path(index,folder) ?? return .Failed
     let intent = NoteIntent { id: id.clone(),path: path.clone(),stage,base: change.base.clone(),body: change.body.clone() }
     if !note_preserve(index,id,change.base) || !note_begin(index,intent) { return .Failed }
-    if !note_swap(folder,file,change.body,intent.stage) {
+    if !note_swap(folder,file,change.body,intent.stage,saved_at) {
         let observed = note_read(folder,path)
         if observed != .Some(change.base.clone()) { return .Conflict }
         if note_displaced(intent.stage) is .Some(staged) {
@@ -119,11 +182,7 @@ pub fn note_background(job: native.Obj,mut gate: WriterGate,epoch: u64,rev: u64,
             gate.committed_disk = active.body.clone()
             .Saved { key: active.id,forked: false }
         },
-        .Failed => .Failed { reason: "check folder access and free space" },
-        .Conflict => {
-            save(job,"notes.conflict",1.0)
-            .Failed { reason: "changed outside Inkling" }
-        },
+        _ => .Failed { reason: "check folder access and free space" },
     }
 }
 
@@ -147,13 +206,13 @@ pub fn note_arm_sweep(root: native.Obj,delay: f64) needs { native.Apple } {
     native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"notesSweep:"),node(db,"notes.db"),delay)
 }
 
-pub fn note_sweep_now(root: native.Obj,token: native.Obj) needs { native.Apple } {
+pub fn note_sweep_now(root: native.Obj,token: native.Obj) needs { native.Apple,Library } {
     let db = store(root)
     if node(db,"notes.db") != token { return }
     save(db,"notes.sweeping",0.0)
     lock_index()
     let pending = note_sweep(note_database(db),note_local(db))
     unlock_index()
+    if note_selected(db) { note_refresh(root) }
     save(db,"notes.recover",if pending { 1.0 } else { 0.0 })
-    hidden(node(db,"notes.recoverButton"),!pending || !note_browsing(db))
 }
