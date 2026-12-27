@@ -15,17 +15,18 @@ fn diagram_styles(d: Dom) -> Paints {
             let start=rule.find("{") ?? continue
             if start>256 || rule.len()>8192 { continue }
             let name=rule[..start].trim()
-            if !name.starts_with(".") && !name.starts_with("#") && name!=":root" { continue }
+            let tag=name.split("[")[0].split(".")[0].clone()
+            if !name.starts_with(".") && !name.starts_with("#") && name!=":root" && d.nodes[i].ns!="svg" && !one(tag,"text tspan line g rect circle path ellipse polygon polyline svg") && !name.starts_with("svg ") { continue }
             let attrs:Vec<Attr>=[]
             for decl in rule[start+1..].clone().split(";") {
                 let k=decl.find(":") ?? continue
                 let key=decl[..k].trim()
                 let v=decl[k+1..].trim()
-                if key.len()>64 || v.len()>128 { continue }
+                if key.len()>64 { continue }
                 if name==":root" {
-                    if key.starts_with("--") && styles.vars.attrs.len()<256 { set(mut styles.vars,key,v) }
-                } else if key.starts_with("--") || one(key,"fill stroke stroke-width stroke-linejoin stroke-linecap fill-opacity stroke-opacity font-size font-weight text-anchor") {
-                    attrs.push(Attr {key:key.clone(),value:v.clone()})
+                    if key.starts_with("--") && styles.vars.attrs.len()<256 && v.len()<=128 { set(mut styles.vars,key,v) }
+                } else if key.starts_with("--") || (presentation(key) && (d.nodes[i].ns=="svg" || !one(key,"display color font-style visibility letter-spacing transform"))) {
+                    attrs.push(Attr {key:key.clone(),value:if v.len()<=128 { v.clone() } else { "" }})
                 }
             }
             if !attrs.is_empty() {
@@ -62,6 +63,17 @@ priv fn channel(s:str,i:u64) -> Option<u64> {
 
 priv fn paint_value(s:str,vars:Node,root:Node) -> Option<str> {
     let v=color(s,vars,root)
+    if v.starts_with("calc(") && v.ends_with("))") {
+        let split=v.find("px / var(--") ?? return .None
+        let comma=v.find(",") ?? return .None
+        if split<5 || comma<split+11 { return .None }
+        let size=std.num.parse_f64(v[5..split]) ?? return .None
+        let key=v[split+9..comma]
+        let scale=if has(vars,key) { attr(vars,key) } else if has(root,key) { attr(root,key) } else { v[comma+1..v.len()-2].trim().clone() }
+        let ratio=std.num.parse_f64(scale) ?? return .None
+        if !(ratio>=0.01 && ratio<=100.0 && size>=0.1 && size<=256.0) { return .None }
+        return .Some("${size/ratio}px")
+    }
     if !v.starts_with("color-mix(in srgb,") || !v.ends_with(")") { return .Some(v) }
     let parts=v[..v.len()-1].clone().split(",")
     if parts.len()!=3 { return .None }
@@ -71,6 +83,12 @@ priv fn paint_value(s:str,vars:Node,root:Node) -> Option<str> {
     if pct>100 { return .None }
     let a=lower(color(first[0],vars,root))
     let b=lower(color(parts[2],vars,root))
+    if b=="transparent" {
+        let r=channel(a,1) ?? return .None
+        let g=channel(a,3) ?? return .None
+        let blue=channel(a,5) ?? return .None
+        return .Some("rgba($r,$g,$blue,${pct.to_f64()/100.0})")
+    }
     let hex="0123456789abcdef"
     let out="#"
     for i in [1u64,3,5] {
@@ -83,19 +101,29 @@ priv fn paint_value(s:str,vars:Node,root:Node) -> Option<str> {
     .Some(out)
 }
 
-fn paint_shape(mut result:Node,d:Dom,i:u64,styles:Paints,mut vars:Node) {
-    if styles.rules.is_empty() { return }
-    let values=Node {tag:"paint"}
+fn paint_shape(mut result:Node,d:Dom,i:u64,styles:Paints,mut vars:Node) -> bool {
     for rule in styles.rules.view_of() {
         if !hit(d,i,rule.matches) { continue }
         for a in rule.attrs.view_of() {
             if a.key.starts_with("--") {
                 if vars.attrs.len()<32 { set(mut vars,a.key,a.value) }
-            } else { set(mut values,a.key,a.value) }
+            } else { set(mut result,a.key,a.value) }
         }
     }
-    for a in values.attrs.view_of() {
-        let value=paint_value(a.value,vars,styles.vars) ?? continue
-        if !value.is_empty() { presentation(mut result,a.key,value) }
+    let inline=attr(d.nodes[i],"style")
+    if inline.len()>8192 { return false }
+    for part in inline.split(";") {
+        let k=part.find(":") ?? continue
+        let key=part[..k].trim()
+        let v=part[k+1..].trim()
+        if key.starts_with("--") && key.len()<=64 && v.len()<=128 && vars.attrs.len()<32 { set(mut vars,key,v) }
+        else if presentation(key) { set(mut result,key,v) }
     }
+    for a in mut result.attrs {
+        if !presentation(a.key) { continue }
+        let v=paint_value(a.value,vars,styles.vars) ?? return false
+        if v.is_empty() || v.len()>256 || v.contains("\\") || v.contains(":") || v.contains(";") || v.contains("var(") { return false }
+        a.value=move v
+    }
+    true
 }
