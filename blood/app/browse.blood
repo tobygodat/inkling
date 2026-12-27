@@ -1,0 +1,250 @@
+namespace app
+
+pub fn browsing(db:native.Obj) -> bool needs { native.Apple } {
+    node(db,"browse.order")!=native.nil() && value(db,"tab")==0.0 && value(db,"pin")==0.0
+}
+
+pub fn browse_has(set:native.Obj,key:native.Obj) -> bool needs { native.Apple } {
+    key!=native.nil() && native.send(set,c"containsObject:",key).bits()!=0
+}
+
+priv fn browse_toggle(set:native.Obj,key:native.Obj,preference:str) needs { native.Apple } {
+    native.set(set,if browse_has(set,key) { c"removeObject:" } else { c"addObject:" },key)
+    native.put(native.preferences(),preference,native.get(set,c"allObjects"))
+}
+
+priv fn browse_rank(item:native.Obj,less:native.Obj) -> u64 needs { native.Apple } {
+    let progress=value(item,"progress")
+    let rank=if progress<=0.005 { 0u64 } else if progress<0.98 { 2u64 } else { 4u64 }
+    rank+if browse_has(less,node(item,"source")) { 1 } else { 0 }
+}
+
+priv fn browse_order(items:native.Obj,less:native.Obj,later:native.Obj) -> native.Obj needs { native.Apple } {
+    let groups=native.make(c"NSMutableArray")
+    for _ in 0u64..6 { native.set(groups,c"addObject:",native.make(c"NSMutableArray")) }
+    for i in 0u64..native.get(items,c"count").bits() {
+        let item=native.send(items,c"objectAtIndex:",native.num(i))
+        if value(item,"settings.article")==0.0 || value(item,"archived")!=0.0 { continue }
+        if later!=native.nil() && !browse_has(later,node(item,"id")) { continue }
+        let group=native.send(groups,c"objectAtIndex:",native.num(browse_rank(item,less)))
+        native.set(group,c"addObject:",item)
+    }
+    let result=native.make(c"NSMutableArray")
+    for i in 0u64..6 { native.set(result,c"addObjectsFromArray:",native.send(groups,c"objectAtIndex:",native.num(i))) }
+    result
+}
+
+priv fn browse_at(db:native.Obj,index:u64) -> native.Obj needs { native.Apple } {
+    let order=node(db,"browse.order")
+    if index>=native.get(order,c"count").bits() { return native.nil() }
+    native.send(order,c"objectAtIndex:",native.num(index))
+}
+
+priv fn browse_place(db:native.Obj) -> str needs { native.Apple } {
+    if value(db,"browse.laterOnly")==1.0 { "inkling.browse.laterPlace" } else { "inkling.browse.place" }
+}
+
+priv fn browse_start(db:native.Obj) needs { native.Apple } {
+    let later=if value(db,"browse.laterOnly")==1.0 { node(db,"browse.later") } else { native.nil() }
+    let all=node(db,"sources.all")
+    let order=browse_order(all,node(db,"browse.less"),later)
+    native.put(db,"browse.order",order)
+    native.put(db,"browse.catalog",all)
+    let anchor=node(native.preferences(),browse_place(db))
+    let index=0u64
+    if anchor!=native.nil() {
+        for i in 0u64..native.get(order,c"count").bits() {
+            let item=browse_at(db,i)
+            if native.send(node(item,"id"),c"isEqual:",anchor).bits()==0 { continue }
+            if browse_rank(item,node(db,"browse.less"))==0 { index=i }
+            else {
+                native.set(order,c"removeObjectAtIndex:",native.num(i))
+                let _=native.msg_two(order,native.Apple.sel(c"insertObject:atIndex:"),item,native.nil())
+            }
+            break
+        }
+    }
+    save(db,"browse.index",index.to_f64())
+    forget(db,"browse.layout")
+}
+
+pub fn browse_refresh(db:native.Obj) needs { native.Apple } {
+    let all=node(db,"sources.all")
+    if all==node(db,"browse.catalog") { return }
+    let fresh=native.make(c"NSMutableDictionary")
+    for i in 0u64..native.get(all,c"count").bits() {
+        let item=native.send(all,c"objectAtIndex:",native.num(i))
+        if value(item,"archived")==0.0 { let _=native.msg_two(fresh,native.Apple.sel(c"setObject:forKey:"),item,node(item,"id")) }
+    }
+    let index=value(db,"browse.index").to_u64()
+    let kept=native.make(c"NSMutableArray")
+    for i in 0u64..native.get(node(db,"browse.order"),c"count").bits() {
+        if i==index { save(db,"browse.index",native.get(kept,c"count").bits().to_f64()) }
+        let item=native.send(fresh,c"objectForKey:",node(browse_at(db,i),"id"))
+        if item!=native.nil() { native.set(kept,c"addObject:",item) }
+    }
+    native.put(db,"browse.order",kept)
+    native.put(db,"browse.catalog",all)
+    forget(db,"browse.layout")
+}
+
+pub fn browse_nav(db:native.Obj,item:native.Obj) needs { native.Apple } {
+    let later=value(db,"browse.laterOnly")==1.0
+    let right=node(db,if later { "browse.allButton" } else { "browse.laterButton" })
+    if node(db,"navState")==right { return }
+    native.put(db,"navState",right)
+    save(db,"reader.navChapters",0.0)
+    native.set(item,c"setLeftBarButtonItems:",native.nil())
+    native.set(item,c"setRightBarButtonItems:",native.nil())
+    native.set(item,c"setLeftBarButtonItem:",node(db,"browse.back"))
+    native.set(item,c"setRightBarButtonItem:",right)
+    native.set(item,c"setTitleView:",native.nil())
+    native.set(item,c"setTitle:",native.string(if later { "Read later" } else { "Browse" }))
+}
+
+pub fn browse_action(root:native.Obj,tag:u64) needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db=store(root)
+    if tag==130 {
+        if value(db,"tab")!=0.0 || value(db,"pin")!=0.0 || value(db,"page")!=0.0 { return }
+        close_reveal(db,false)
+        save(db,"showOptions",0.0)
+        let _=native.get(node(db,"search"),c"resignFirstResponder")
+        for key in ["less","later"] {
+            let set=native.make(c"NSMutableSet")
+            let raw=native.send(native.preferences(),c"stringArrayForKey:",native.string("inkling.browse.$key"))
+            if raw!=native.nil() { native.set(set,c"addObjectsFromArray:",raw) }
+            native.put(db,"browse.$key",set)
+        }
+        if node(db,"browse.back")==native.nil() { browse_mount(root) }
+        save(db,"browse.laterOnly",0.0)
+        browse_start(db)
+        refresh(root,false)
+        return
+    }
+    if !browsing(db) || value(db,"page")!=0.0 || value(db,"target")!=0.0 { return }
+    if tag==131 {
+        for key in ["order","catalog","layout","less","later"] { forget(db,"browse.$key") }
+        refresh(root,false)
+        return
+    }
+    if tag==132 {
+        save(db,"browse.laterOnly",1.0-value(db,"browse.laterOnly"))
+        browse_start(db)
+        refresh(root,false)
+        return
+    }
+    let index=value(db,"browse.index").to_u64()
+    let item=browse_at(db,index)
+    if item==native.nil() { return }
+    let id=node(item,"id")
+    if tag==133 {
+        remember(db)
+        open_phone_page(root)
+    } else if tag==134 {
+        browse_toggle(node(db,"browse.later"),id,"inkling.browse.later")
+        if value(db,"browse.laterOnly")==1.0 {
+            native.set(node(db,"browse.order"),c"removeObjectAtIndex:",native.num(index))
+            forget(db,"browse.layout")
+        }
+        browse_screen(root,surfaces(root).paper)
+    } else if tag==135 {
+        native.put(db,"profile.item",id)
+        profile_event(root,641)
+    } else if tag==136 {
+        let source=node(item,"source")
+        if native.get(source,c"length").bits()==0 { return }
+        let less=node(db,"browse.less")
+        browse_toggle(less,source,"inkling.browse.less")
+        let order=node(db,"browse.order")
+        let tail=native.msg_two(order,native.Apple.sel(c"subarrayWithRange:"),native.num(index+1),native.num(native.get(order,c"count").bits()-index-1))
+        let ranked=browse_order(tail,less,native.nil())
+        let _=native.msg_two(order,native.Apple.sel(c"removeObjectsInRange:"),native.num(index+1),native.num(native.get(tail,c"count").bits()))
+        native.set(order,c"addObjectsFromArray:",ranked)
+        forget(db,"browse.layout")
+        browse_screen(root,surfaces(root).paper)
+    }
+}
+
+pub fn browse_current(db:native.Obj) -> native.Obj needs { native.Apple } {
+    browse_at(db,value(db,"browse.index").to_u64())
+}
+
+pub fn browse_scroll(root:native.Obj) needs { native.Apple,Library } {
+    let db=store(root)
+    if !browsing(db) || value(db,"browse.sizing")!=0.0 { return }
+    let r=bounds(node(db,"browse.scroll"))
+    if r.h<=0.0 { return }
+    let count=native.get(node(db,"browse.order"),c"count").bits()
+    let index=std.f64.min(count.to_f64(),std.f64.max(0.0,std.f64.floor(r.y/r.h+0.5)))
+    if index==value(db,"browse.index") { return }
+    save(db,"browse.index",index)
+    browse_screen(root,surfaces(root).paper)
+}
+
+pub fn browse_screen(root:native.Obj,p:native.Palette) needs { native.Apple,Library } {
+    let db=store(root)
+    let pane=node(db,"browse.pane")
+    if pane==native.nil() { return }
+    let active=browsing(db)
+    hidden(pane,!active)
+    hidden(node(db,"rows"),active)
+    if !active { return }
+    native.set(node(db,"list"),c"bringSubviewToFront:",pane)
+    browse_refresh(db)
+    let scroll=node(db,"browse.scroll")
+    let r=bounds(node(db,"list"))
+    let h=std.f64.max(1.0,r.h-64.0)
+    let key="${reader_key(reader_metrics(db,r.w),p)} $h ${value(db,"reader.margin")} ${value(db,"reader.width")}"
+    let count=native.get(node(db,"browse.order"),c"count").bits()
+    let index=std.num.min(count,value(db,"browse.index").to_u64())
+    let changed=native.text(node(db,"browse.layout"))!=key
+    if changed {
+        save(db,"browse.sizing",1.0)
+        defer save(db,"browse.sizing",0.0)
+        save(db,"browse.index",index.to_f64())
+        native.put(db,"browse.layout",native.string(key))
+        native.fill(pane,p.ground,0.0)
+        place(pane,0.0,0.0,r.w,r.h)
+        place(scroll,0.0,0.0,r.w,h)
+        native.Apple.size(scroll,native.Apple.sel(c"setContentSize:"),native.Size { w:r.w,h:(count+1).to_f64()*h })
+        native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:index.to_f64()*h })
+    }
+    let current=browse_at(db,index)
+    if current!=native.nil() { native.put(native.preferences(),browse_place(db),node(current,"id")) }
+    else { forget(native.preferences(),browse_place(db)) }
+    for slot in 0u64..3 {
+        let page=node(db,"browse.page$slot")
+        let i=if slot==index%3 { index } else if slot==(index+1)%3 { index+1 } else if index>0 { index-1 } else { count+1 }
+        hidden(page,i>count)
+        if i>count { continue }
+        native.set(page,c"setAccessibilityElementsHidden:",native.num(if i==index { 0 } else { 1 }))
+        if !changed && value(db,"browse.slot$slot")==i.to_f64()+1.0 { continue }
+        save(db,"browse.slot$slot",i.to_f64()+1.0)
+        place(page,0.0,h*i.to_f64(),r.w,h)
+        browse_page(root,slot,browse_at(db,i),p,r.w,h)
+    }
+    browse_controls(db,current,p,r.w,h)
+}
+
+test "Browse orders unread first, defers a source within each group and keeps Later separate" {
+    provide { native.Apple } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        let all=native.make(c"NSMutableArray")
+        let less=native.send(native.Apple.cls(c"NSSet"),c"setWithObject:",native.string("A"))
+        for (name,fraction) in [("A",0.5f64),("B",1.0),("A",0.0),("C",0.0),("D",0.3),("E",0.0),("F",0.0)] {
+            let item=native.make(c"NSMutableDictionary")
+            native.put(item,"source",native.string(name))
+            native.put(item,"id",native.string(name))
+            save(item,"progress",fraction)
+            if name!="E" { save(item,"settings.article",1.0) }
+            if name=="F" { save(item,"archived",1.0) }
+            native.set(all,c"addObject:",item)
+        }
+        let order=browse_order(all,less,native.nil())
+        assert native.get(order,c"count").bits()==5
+        let names=native.send(order,c"valueForKey:",native.string("id"))
+        assert native.text(native.send(names,c"componentsJoinedByString:",native.string("")))=="CADAB"
+        assert native.get(browse_order(all,less,less),c"count").bits()==2
+    }
+}
