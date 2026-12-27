@@ -1,8 +1,13 @@
 namespace app
 
 pub struct EmptyState {
-    title: str, icon: str, detail: str = "", action: str = "", tag: u64 = 0, id: str = "", draft: bool = false,
+    title: str, icon: str, detail: str = "", action: str = "", tag: u64 = 0, id: str = "",
 }
+
+/// A page's title starts this far down its list.
+priv const EMPTY_TOP: f64 = 8.0
+/// An empty part of a page is set smaller than a whole one.
+priv const EMPTY_GROUP: f64 = 150.0
 
 pub fn no_results(query: str) -> EmptyState {
     EmptyState { title:"No Results for “$query”",icon:"magnifyingglass",detail:"Check the spelling or try a new search." }
@@ -20,7 +25,7 @@ priv fn nothing_found(db:native.Obj,query:str) -> EmptyState needs { native.Appl
 pub fn empty_section(db:native.Obj) -> EmptyState needs { native.Apple } {
     let tab = value(db,"tab").to_u64()
     // The Mac says it in an alert.
-    if native.phone() && node(db,"issue")!=native.nil() { return EmptyState { title:native.text(node(db,"issue")),icon:"exclamationmark.circle" } }
+    if native.phone() && node(db,"issue")!=native.nil() { return EmptyState { title:native.text(node(db,"issue")),icon:"exclamationmark.circle",detail:"Nothing was deleted. Your articles and books are still on this iPhone, so keep Inkling installed.",action:"Try Again",tag:182,id:"open-library" } }
     if tab==2 && native.get(node(db,"items2"),c"count").bits()==0 {
         let query = native.text(native.get(node(db,"search"),if native.phone() { c"text" } else { c"stringValue" }))
         if note_phone_lost(db) {
@@ -29,9 +34,9 @@ pub fn empty_section(db:native.Obj) -> EmptyState needs { native.Apple } {
         if note_phone(db) && !query.is_empty() { return nothing_found(db,query) }
         if note_phone(db) && value(db,"notes.bin")==1.0 { return EmptyState { title:"Nothing deleted",icon:"trash",detail:"Deleted notes and folders stay here for 90 days." } }
         if note_phone(db) && node(db,"notes.place")!=native.nil() {
-            return EmptyState { title:"This folder is empty",icon:"folder",detail:"Start a note here, or move one in from another folder.",action:"New Document",tag:400,id:"start-document",draft:true }
+            return EmptyState { title:"This folder is empty",icon:"folder",detail:"Start a note here, or move one in from another folder.",action:"New Document",tag:400,id:"start-document" }
         }
-        return EmptyState { title:"Nothing written yet",icon:"pencil.line",detail:"Start a new page. Your drafts save automatically as plain Markdown.",action:"New Document",tag:400,id:"start-document",draft:true }
+        return EmptyState { title:"Nothing written yet",icon:"pencil.line",detail:"Start a new page. Your drafts save automatically as plain Markdown.",action:"New Document",tag:400,id:"start-document" }
     }
     let query = native.text(native.get(node(db,"search"),if native.phone() { c"text" } else { c"stringValue" }))
     if !query.is_empty() { return nothing_found(db,query) }
@@ -86,29 +91,23 @@ priv fn empty_label(v:native.Obj,title:str,width:f64) -> f64 needs { native.Appl
 /// The card belongs to the scrolling document, so it participates in the same
 /// page slide, pull to refresh and keyboard avoidance as populated rows.
 pub fn empty_layout(root:native.Obj,views:native.Obj,r:native.Rect,p:native.Palette,state:EmptyState) -> f64 needs { native.Apple } {
-    let phone = native.phone()
+    if native.phone() { return empty_page(root,views,r,p,state) }
     let card = node(views,"card")
     let title = node(views,"title")
     let detail = node(views,"detail")
     let icon = node(views,"icon")
-    let w = std.f64.max(1.0,std.f64.min(r.w-(if phone { 66.0 } else { 44.0 }),420.0))
+    let w = std.f64.max(1.0,std.f64.min(r.w-44.0,420.0))
     let x = (r.w-w)/2.0
-    let large = phone && state.draft
-    let size = if phone { native.scaled_size(if large { 19.0 } else { 15.0 }) } else { 14.0 }
-    style(title,"Inter-SemiBold",if phone { native.scaled_size(19.0) } else { 18.0 },p.ink)
-    style(detail,"Inter-Regular",size,p.muted)
+    style(title,"Inter-SemiBold",18.0,p.ink)
+    style(detail,"Inter-Regular",14.0,p.muted)
     let th = empty_label(title,state.title,w)
     let dh = empty_label(detail,state.detail,w)
-    let symbol = if phone {
-        let cfg = native.Apple.symbol_weight(native.Apple.cls(c"UIImageSymbolConfiguration"),native.Apple.sel(c"configurationWithPointSize:weight:"),if large { 32.0 } else { 36.0 },if large { 5 } else { 3 })
-        native.msg_two(native.Apple.cls(c"UIImage"),native.Apple.sel(c"systemImageNamed:withConfiguration:"),native.string(state.icon),cfg)
-    } else { reader_mac_symbol(state.icon,36.0,-0.4) }
+    let symbol = reader_mac_symbol(state.icon,36.0,-0.4)
     native.set(icon,c"setImage:",symbol)
-    native.set(icon,if phone { c"setTintColor:" } else { c"setContentTintColor:" },native.color(p.muted))
-    if phone { native.set(icon,c"setContentMode:",native.num(4)) }
+    native.set(icon,c"setContentTintColor:",native.color(p.muted))
     let button = node(views,"button")
-    let bh = if phone { std.f64.max(48.0,native.scaled_size(15.0)*1.25+16.0) } else { 34.0 }
-    let gap = if phone { 30.0f64 } else { 18.0 }
+    let bh = 34.0f64
+    let gap = 18.0f64
     let height = 61.0+th+(if dh==0.0 { 0.0 } else { 4.0+dh })+(if state.action.is_empty() { 0.0 } else { gap+bh })
     let total = std.f64.max(r.h,height+16.0)
     place(card,r.x,r.y,r.w,total)
@@ -126,13 +125,51 @@ pub fn empty_layout(root:native.Obj,views:native.Obj,r:native.Rect,p:native.Pale
         native.set(button,c"setTag:",native.num(state.tag))
         caption(button,state.action,p.surface)
         native.identify(button,if state.id.is_empty() { state.action } else { state.id },state.action)
-        if !phone { mac_caption(button,state.action,"Inter-SemiBold",15.0,p.surface) }
+        mac_caption(button,state.action,"Inter-SemiBold",15.0,p.surface)
         let _ = native.get(button,c"sizeToFit")
         let bw = std.f64.min(w,bounds(button).w+40.0)
         place(button,(r.w-bw)/2.0,y+height-bh,bw,bh)
         native.fill(button,native.act(p),bh/2.0)
     }
     hidden(button,state.action.is_empty())
+    total
+}
+
+/// On the iPhone an empty page begins where a page's words begin: a title on the margin, what to do
+/// about it, and one button at the left.
+priv fn empty_page(root:native.Obj,views:native.Obj,r:native.Rect,p:native.Palette,state:EmptyState) -> f64 needs { native.Apple } {
+    let card = node(views,"card")
+    let title = node(views,"title")
+    let detail = node(views,"detail")
+    let button = node(views,"button")
+    let small = r.h<=EMPTY_GROUP
+    let w = std.f64.max(1.0,std.f64.min(r.w-2.0*ROW_SIDE,480.0))
+    hidden(node(views,"icon"),true)
+    for v in [title,detail] { native.set(v,c"setTextAlignment:",native.num(4)) }
+    style(title,"SourceSerif4-Semibold",native.scaled_size(if small { 19.0 } else { 28.0 }),p.ink)
+    let pt = native.scaled_size(if small { 15.0 } else { 17.0 })
+    style(detail,"Inter-Regular",pt,p.muted)
+    let th = empty_label(title,state.title,w)
+    let dh = empty_label(detail,state.detail,w)
+    let y = EMPTY_TOP
+    place(title,ROW_SIDE,y,w,th)
+    y += th
+    if dh>0.0 { place(detail,ROW_SIDE,y+10.0,w,dh); y += 10.0+dh }
+    if !state.action.is_empty() {
+        if button==native.nil() {
+            button = native.button(card,native.frame(0.0,0.0,1.0,1.0),"",p.ink,p.surface,"Inter-SemiBold",15.0)
+            press_events(root,button)
+            native.action(button,root,c"act:")
+            native.put(views,"button",button)
+        }
+        native.set(button,c"setTag:",native.num(state.tag))
+        y += 24.0
+        let _ = browse_main(button,if state.id.is_empty() { state.action } else { state.id },state.action,p,y)
+        y += 46.0
+    }
+    hidden(button,state.action.is_empty())
+    let total = std.f64.max(r.h,y+24.0)
+    place(card,r.x,r.y,r.w,total)
     total
 }
 
@@ -143,7 +180,8 @@ pub fn list_empty(root:native.Obj,db:native.Obj,p:native.Palette,w:f64,h:f64) ->
         native.put(db,"emptyViews",views)
     }
     hidden(node(views,"card"),false)
-    empty_layout(root,views,native.frame(0.0,0.0,w,h),p,empty_section(db))
+    let y = if native.phone() { PAGE_TOP-EMPTY_TOP-value(db,"start") } else { 0.0 }
+    empty_layout(root,views,native.frame(0.0,y,w,h-y),p,empty_section(db))
 }
 
 /// Archive, highlights and sources keep their search fields alive while the
@@ -157,6 +195,8 @@ pub fn empty_group(f:Form,group:native.Obj,start:f64,key:str,symbol:str) needs {
     save(views,"width",f.w)
     save(views,"height",value(f.db,"form.viewport"))
     save(views,"dark",if native.dark(f.p) { 1.0 } else { 0.0 })
+    save(views,"ink",f.p.ink.to_f64())
+    save(views,"muted",f.p.muted.to_f64())
     empty_matches(group,"",native.get(group,c"count").bits()==0)
 }
 
@@ -173,8 +213,14 @@ pub fn empty_matches(group:native.Obj,query:str,empty:bool) needs { native.Apple
             if key=="archive" { no_results(query) } else { EmptyState { title:"No Results for “$query”",icon:"magnifyingglass" } }
         } else if key=="archive" {
             EmptyState { title:"Nothing archived",icon:"archivebox",detail:"Swipe a row, or choose Done at the end of an article, and it moves here." }
-        } else { EmptyState { title:"No highlights yet",icon:"bookmark" } }
+        } else { EmptyState { title:"No highlights yet",icon:"bookmark",detail:"Select words on any page and choose Highlight. They’re kept here with a way back to the page." } }
     let y = value(views,"start")
+    // With nothing above them, every empty page begins at one height.
+    if native.phone() && y<=12.0 { y = 7.0 }
     let height = if key=="notebooks" { 150.0 } else { value(views,"height")-y }
-    let _ = empty_layout(native.nil(),views,native.frame(0.0,y,value(views,"width"),height),if value(views,"dark")==1.0 { native.DARK } else { native.LIGHT },state)
+    let p = if value(views,"dark")==1.0 { native.DARK } else { native.LIGHT }
+    // A theme's page has its own ink.
+    p.ink = value(views,"ink").to_u64()
+    p.muted = value(views,"muted").to_u64()
+    let _ = empty_layout(native.nil(),views,native.frame(if native.phone() { -FORM_IN } else { 0.0 },y,value(views,"width"),height),p,state)
 }

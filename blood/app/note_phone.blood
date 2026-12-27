@@ -109,7 +109,7 @@ pub fn note_phone_rows(db: native.Obj,query: str) -> bool needs { native.Apple }
     native.put(db,"items2",items)
     let bin = note_bin_open(db)
     let lost = !note_phone_opens(db)
-    if lost && value(db,"notes.lost") == 0.0 && native.get(drafts,c"count").bits() > 0 { issue(db,"Couldn’t open your writing folder. Nothing in it was deleted.") }
+    if lost && value(db,"notes.lost") == 0.0 && native.get(drafts,c"count").bits() > 0 { issue(db,"Couldn’t open your writing folder. Nothing in it was deleted. Close Inkling and open it again.") }
     save(db,"notes.lost",if lost { 1.0 } else { 0.0 })
     let rows = if bin { note_deleted(index) } else { note_entries(index,here,words,if value(db,"notes.byDate") == 1.0 { .Edited } else { .Name }) }
     let folders = 0u64
@@ -401,7 +401,7 @@ pub fn note_phone_action(root: native.Obj,tag: u64) needs { native.Apple,Library
         let at = if id.is_empty() { "" } else { (note_lookup(index,id) ?? return).file.path }
         let rule = agent_rule(index,at) ?? return
         let choice = ["read","only","ask","allow","parent"][tag-149]
-        if !(agent_set(index,rule,choice) ?? false) { issue(db,"Couldn’t change what agents may do. Try again.") }
+        if !(agent_set(index,rule,choice) ?? false) { unsaved(db,"Couldn’t change what agents may do. They can do what they could before.") }
         native.put(db,"notes.policy",native.string(agent_scalar(index,"SELECT policy FROM agent_state") ?? ""))
         note_after(root)
         return
@@ -431,22 +431,22 @@ pub struct NoteChange { tag: u64, id: str, to: str, name: str, here: str, trash:
 
 /// Returns what to tell the writer, or "" if it went well.
 pub fn note_phone_change(index: str,folder: NoteRoot,c: NoteChange) -> str needs { native.Apple } {
-    if c.name.contains("/") || c.name.contains(":") { return "A name can’t have a slash or colon." }
-    if c.name.starts_with(".") { return "A name can’t start with a full stop." }
+    if c.name.contains("/") || c.name.contains(":") { return "A name can’t have a slash or a colon. Nothing was changed. Try another name." }
+    if c.name.starts_with(".") { return "A name can’t start with a full stop. Nothing was changed. Try another name." }
     if c.tag == 160 {
         if c.name.is_empty() { return "" }
-        let path = note_free(folder,c.here,c.name,true) ?? return "Couldn’t make this folder."
-        if !note_create_folder(folder,path) { return "Couldn’t make this folder. Try another name." }
-        let file = note_stat(folder,path) ?? return "Couldn’t make this folder."
-        return if note_add(index,file).is_some() || note_at(index,path).is_some() { "" } else { "Couldn’t make this folder." }
+        let path = note_free(folder,c.here,c.name,true) ?? return "Couldn’t make this folder. Your notes haven’t changed. Try again."
+        if !note_create_folder(folder,path) { return "Couldn’t make this folder. Your notes haven’t changed. Try another name." }
+        let file = note_stat(folder,path) ?? return "Couldn’t make this folder. Your notes haven’t changed. Try again."
+        return if note_add(index,file).is_some() || note_at(index,path).is_some() { "" } else { "Couldn’t make this folder. Your notes haven’t changed. Try again." }
     }
-    if c.tag == 154 { return if note_undelete(index,folder,c.id).is_some() { "" } else { "Couldn’t put this back." } }
-    let row = note_lookup(index,c.id) ?? return "This item is no longer there."
+    if c.tag == 154 { return if note_undelete(index,folder,c.id).is_some() { "" } else { "Couldn’t put this back. It’s still in Recently Deleted. Try again." } }
+    let row = note_lookup(index,c.id) ?? return "This isn’t here any more. It may have been moved or deleted on another device."
     if c.tag == 147 {
-        return if note_delete(index,folder,c.id,c.trash) { "" } else { "Some of this couldn’t be deleted, so it’s still here." }
+        return if note_delete(index,folder,c.id,c.trash) { "" } else { "Couldn’t delete all of this. What’s left is still here. Try again." }
     }
     let _ = note_sweep(index,folder)
-    let file = note_stat(folder,row.file.path) ?? return "This item is no longer there."
+    let file = note_stat(folder,row.file.path) ?? return "This isn’t here any more. It may have been moved or deleted on another device."
     let old = std.path.file_name(file.path) ?? return ""
     let parent = note_above(file.path)
     let name = old.clone()
@@ -456,12 +456,12 @@ pub fn note_phone_change(index: str,folder: NoteRoot,c: NoteChange) -> str needs
         if name == old { return "" }
     } else {
         parent = ""
-        if !c.to.is_empty() { parent = (note_lookup(index,c.to) ?? return "That folder is no longer there.").file.path }
+        if !c.to.is_empty() { parent = (note_lookup(index,c.to) ?? return "That folder isn’t here any more. The note is where it was. Choose another folder.").file.path }
     }
     // A change of capitals only is the same name to the disk.
     let same = std.text.lower(name) == std.text.lower(old) && parent == note_above(file.path)
-    let dest = if same { note_child(parent,name) } else { note_free(folder,parent,name,file.folder) ?? return "Couldn’t move this item." }
-    if note_move_saved(index,folder,c.id,file,dest) { "" } else { "Couldn’t move this item. Try another name." }
+    let dest = if same { note_child(parent,name) } else { note_free(folder,parent,name,file.folder) ?? return "Couldn’t move this. It’s where it was. Try again." }
+    if note_move_saved(index,folder,c.id,file,dest) { "" } else { "Couldn’t move this. It’s where it was, under the same name. Try another name." }
 }
 
 /// New, delete and undo on the Writing page, for notes. Returns whether that did it.
@@ -481,7 +481,7 @@ pub fn note_phone_writer(root: native.Obj,tag: u64) -> bool needs { native.Apple
             if made.is_none() { made = note_at(index,path) }
         }
         unlock_index()
-        let .Some(row) = made else { issue(db,"Couldn’t make this note. Check free space."); return true }
+        let .Some(row) = made else { unsaved(db,"Couldn’t start this note. Your other notes haven’t changed."); return true }
         text(node(db,"search"),native.string(""))
         save(db,"searching",0.0)
         save(db,"notes.stale",1.0)
@@ -497,7 +497,7 @@ pub fn note_phone_writer(root: native.Obj,tag: u64) -> bool needs { native.Apple
         lock_index()
         let back = note_undelete(index,folder,gone)
         unlock_index()
-        if back.is_none() { issue(db,"Couldn’t put this back.") }
+        if back.is_none() { unsaved(db,"Couldn’t put this back. It’s still in Recently Deleted.") }
         note_after(root)
         return true
     }
@@ -508,7 +508,7 @@ pub fn note_phone_writer(root: native.Obj,tag: u64) -> bool needs { native.Apple
     lock_index()
     let done = note_delete(index,folder,id,native.text(node(db,"notes.trash")))
     unlock_index()
-    if done { native.put(db,"writer.deleted",item) } else { issue(db,"Some of this couldn’t be deleted, so it’s still here.") }
+    if done { native.put(db,"writer.deleted",item) } else { issue(db,"Couldn’t delete all of this. What’s left is still here. Try again.") }
     if native.text(node(node(db,"notes.item"),"note")) == id { forget(db,"notes.item"); forget(db,"writer.id") }
     note_after(root)
     true

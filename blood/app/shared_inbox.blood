@@ -26,7 +26,7 @@ pub struct SharedPass {
 /// Each file is a receipt for an outstanding save. A failed fetch, parse,
 /// index write or routing update must leave the original receipt intact.
 pub fn receive_pending(dir: str,queue: sources.SharedArticleQueue) -> SharedPass needs { IndexGuard,Pages,ArticleEvents,std.sys.Clock,std.sys.Random,sources.Cancellation,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } fails { sources.SourceFailure } {
-    let error = sources.SourceFailure { message: "Your shared links couldn’t be opened." }
+    let error = sources.SourceFailure { message: "Couldn’t open your shared links. They’re still waiting. Open Inkling again to retry." }
     let links = queue.pending() ?? fail error
     let _ = sources.SourceCatalog.load(dir)?
     let pass = SharedPass {}
@@ -35,7 +35,7 @@ pub fn receive_pending(dir: str,queue: sources.SharedArticleQueue) -> SharedPass
         ArticleEvents.downloading(link.url)
         let reason = ""
         let .Some(saved) = save_link("$dir/library",link.url,mut reason) else {
-            pass.failures.push((link.url.clone(),if reason.is_empty() { "Couldn’t download this article." } else { reason.clone() }))
+            pass.failures.push((link.url.clone(),if reason.is_empty() { "Couldn’t save this page. Try again." } else { reason.clone() }))
             continue
         }
         if saved.added { route_import(dir,.Share,saved.id)? }
@@ -56,7 +56,7 @@ pub fn receive(job: native.Obj) needs { IndexGuard,Pages,ArticleEvents,native.Ap
     let queue = sources.SharedArticleQueue.new("$path/PendingArticles")
     if native.text(node(job,"sources.op")) == "discard" {
         let .Some(link) = sources.SharedArticle.parse(native.text(node(job,"sources.url"))) else { return }
-        queue.remove(link) ?? fail sources.SourceFailure { message: "Your shared links couldn’t be opened." }
+        queue.remove(link) ?? fail sources.SourceFailure { message: "Couldn’t open your shared links. They’re still waiting. Open Inkling again to retry." }
         return
     }
     let pass = receive_pending(directory(job),queue)?
@@ -113,13 +113,14 @@ pub fn share_status(root: native.Obj,mount: bool,l: Layout,p: native.Palette) ->
     let site = native.text(native.get(native.url(native.text(address)),c"host"))
     let name = if site.is_empty() { "shared link" } else { site }
     let tall = l.size > 25.0
-    let width = l.list-24.0
+    // Its words stand on the lists' margin.
+    let width = l.list-2.0*ROW_SIDE+32.0
     let spin = node(db,"sources.spinner")
     hidden(spin,!busy)
     place(spin,6.0,9.0,32.0,32.0)
     let _ = native.get(spin,if busy { c"startAnimating" } else { c"stopAnimating" })
     let title = node(db,"sources.queueTitle")
-    let heading = if busy { "Downloading from $name…" } else if count == 1 { "Article still queued" } else { "$count articles still queued" }
+    let heading = if busy { "Downloading from $name…" } else if count == 1 { "One shared link isn’t saved yet" } else { "$count shared links aren’t saved yet" }
     text(title,native.string(heading))
     native.identify(title,if busy { "share-importing" } else { "share-queued" },heading)
     style(title,if busy { "Inter-Regular" } else { "SourceSerif4-Semibold" },native.scaled_size(if busy { 15.0 } else { 18.0 }),if busy { p.muted } else { p.ink })
@@ -128,16 +129,16 @@ pub fn share_status(root: native.Obj,mount: bool,l: Layout,p: native.Palette) ->
     place(title,if busy { 44.0 } else { 16.0 },if busy { 0.0 } else { 6.0 },width-60.0,th)
     let label = node(db,"sources.reasonLabel")
     hidden(label,busy)
-    text(label,native.string("$name · ${native.text(node(db,"sources.reason"))}"))
+    text(label,native.string("$name. ${native.text(node(db,"sources.reason"))} The link is kept until it saves."))
     native.set(label,c"setNumberOfLines:",native.num(if tall { 4 } else { 0 }))
     style(label,"Inter-Regular",native.scaled_size(15.0),p.muted)
     let lh = std.f64.max(44.0,words_height(label,width-32.0))
     place(label,16.0,6.0+th,width-32.0,lh)
     let foot = th+lh+8.0
     let h = if busy { th } else if tall { foot+148.0 } else { foot+50.0 }
-    place(panel,12.0,value(db,"start")+8.0,width,h)
-    native.fill(panel,if busy { p.ground } else { p.segment },16.0)
-    let w = (width-16.0)/3.0
+    place(panel,ROW_SIDE-16.0,value(db,"start")+8.0,width,h)
+    native.fill(panel,p.ground,0.0)
+    let x = 16.0f64
     for i in 0u64..3 {
         let b = node(db,["share-retry","share-failure","share-remove"][i])
         hidden(b,busy)
@@ -146,11 +147,14 @@ pub fn share_status(root: native.Obj,mount: bool,l: Layout,p: native.Palette) ->
             let _ = native.msg_two(b,native.Apple.sel(c"setTitle:forState:"),native.string(retry),native.nil())
             native.identify(b,"share-retry",retry)
         }
-        if tall { place(b,8.0,foot+48.0*i.to_f64(),width-16.0,44.0) }
-        else { place(b,8.0+w*i.to_f64(),foot,w,44.0) }
         button_type(b,if tall { 32.0 } else { 18.0 })
-        tint(b,p,false)
-        native.fill(b,p.segment,0.0)
+        shade(b,p,i==0)
+        native.fill(b,p.ground,0.0)
+        native.set(b,c"setContentHorizontalAlignment:",native.num(1))
+        let _ = native.get(b,c"sizeToFit")
+        let w = std.f64.max(44.0,bounds(b).w)
+        if tall { place(b,16.0,foot+48.0*i.to_f64(),width-32.0,44.0) }
+        else { place(b,x,foot,w,44.0); x += w+20.0 }
     }
     h+16.0
 }
