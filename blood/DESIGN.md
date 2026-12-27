@@ -35,6 +35,8 @@ What is true of every screen today. Change it when you find something better, an
 
 **Movement.** Things already on screen stay where they are, or travel to their new place. A page that is not the passage slides in from the right with the list a third behind it, and so do a folder of notes, Browse and Discover. A swipe to the right goes back from any of them. A pressed row dips and takes the wash; the passage takes only the wash. Under Reduce Motion all of it becomes a short crossfade. The springs are the `INKLINGMOTION_` constants in `native/design.blood`.
 
+**Touch** (`Feel` in `app/phone_actions.blood`). Six taps, each with one meaning. A choice that moved one step ticks: a day, a size, a font, a theme, a tab under the finger. A page opening is a light knock, another tab a firmer one, and a swiped row knocks where letting go will act. Something kept or put away is a soft press, once it has really happened: a highlight, a saved link, an archived piece, a finished review. A failure is a warning, with the message that explains it. Everything else is silent: going back, scrolling, typing, a choice that was already chosen, and whatever happens by itself. Switches, menus and text selection have the system's own.
+
 **Large text.** Above 25 pt body text, pictures leave the rows, titles wrap freely and the small line breaks in two.
 
 The Mac shares the colors but not yet the rest.

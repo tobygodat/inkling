@@ -1,32 +1,59 @@
 namespace app
 
+/// What a tap says. Each has one meaning, and what the system taps for (switches, menus, text) isn't tapped again.
+@derive(Copy,Eq,Show)
+pub enum Feel {
+    /// A choice moved one step: a tab under the finger, a day, a size, a font, a theme.
+    Step,
+    /// A page opened.
+    Page,
+    /// Another tab.
+    Tab,
+    /// Let go now and it acts.
+    Catch,
+    /// Something of his was put away or kept.
+    Kept,
+    /// It didn't happen, and a message says why.
+    Refused,
+}
+/// The generator a tap comes from, and how hard: a light knock, a soft press, a tick or a warning.
+priv fn feel_kind(feel:Feel) -> (u64,f64) {
+    match feel {
+        .Step => (0,0.0),
+        .Page => (1,0.45),
+        .Tab => (1,0.65),
+        .Catch => (1,0.6),
+        .Kept => (2,0.9),
+        .Refused => (3,0.0),
+    }
+}
 /// The Taptic Engine takes a moment to wake. Keep one generator of each kind
 /// and wake it as the finger lands, so the tap is felt with the change.
-priv fn feeler(knock:bool) -> native.Obj needs { native.Apple } {
+priv fn feeler(kind:u64) -> native.Obj needs { native.Apple } {
     let host = native.Apple.cls(c"InkShell")
-    let key = native.Apple.sel(if knock { c"inkKnock" } else { c"inkTick" })
+    let key = native.Apple.sel([c"inkTick",c"inkKnock",c"inkPress",c"inkWarn"][kind])
     let kept = native.Apple.associated(host,key)
     if kept!=native.nil() { return kept }
-    let made = if knock {
-        native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIImpactFeedbackGenerator"),c"alloc"),c"initWithStyle:",native.nil()))
-    } else { native.make(c"UISelectionFeedbackGenerator") }
+    let made = if kind==1 || kind==2 {
+        native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIImpactFeedbackGenerator"),c"alloc"),c"initWithStyle:",native.num(if kind==2 { 3 } else { 0 })))
+    } else if kind==3 { native.make(c"UINotificationFeedbackGenerator") } else { native.make(c"UISelectionFeedbackGenerator") }
     native.Apple.associate(host,key,made,1)
     made
 }
 pub fn haptics_ready() needs { native.Apple } {
     if !native.phone() || !enabled("inkling.tabHaptics") { return }
-    for knock in [true,false] { let _ = native.get(feeler(knock),c"prepare") }
+    for kind in 0u64..3 { let _ = native.get(feeler(kind),c"prepare") }
 }
-pub fn impact(amount:f64) needs { native.Apple } {
+pub fn feel(what:Feel) needs { native.Apple } {
     if !native.phone() || !enabled("inkling.tabHaptics") { return }
-    let _ = native.Apple.scalar(feeler(true),native.Apple.sel(c"impactOccurredWithIntensity:"),amount)
-}
-pub fn tick_feel() needs { native.Apple } {
-    if !native.phone() || !enabled("inkling.tabHaptics") { return }
-    let v = feeler(false)
-    let _ = native.get(v,c"selectionChanged")
-    // Ready for the next step of the same drag.
-    let _ = native.get(v,c"prepare")
+    let (kind,amount) = feel_kind(what)
+    let v = feeler(kind)
+    if kind==0 {
+        let _ = native.get(v,c"selectionChanged")
+        // Ready for the next step of the same drag.
+        let _ = native.get(v,c"prepare")
+    } else if kind==3 { native.set(v,c"notificationOccurred:",native.num(1)) }
+    else { let _ = native.Apple.scalar(v,native.Apple.sel(c"impactOccurredWithIntensity:"),amount) }
 }
 
 /// Holding a control opens its menu, as a held tab, row or pin does in every iPhone app.
