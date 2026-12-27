@@ -149,3 +149,6 @@ export const READABLE = `(NOT EXISTS (SELECT 1 FROM notes WHERE notes.id = docum
     SELECT id, reading, parent, 0 FROM notes WHERE notes.id = documents.id
     UNION ALL SELECT n.id, n.reading, n.parent, up.depth + 1 FROM up JOIN notes n ON n.id = up.parent WHERE up.id <> ''
   ) SELECT reading FROM up WHERE reading IS NOT NULL ORDER BY depth LIMIT 1), 0) = 1)`;
+
+/** What an agent hears when there is writing, but none it may read. */
+export const CLOSED = "The writer hasn’t opened a folder to agents. They can allow reading in Inkling, in the folder’s agent settings.";

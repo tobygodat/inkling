@@ -7,7 +7,7 @@ import { z } from "zod";
 import allTools from "../../mcp/tools.json";
 import type { Env, Owner } from "./env";
 import { json, parseBody } from "./http";
-import { READABLE } from "./notes/documents";
+import { CLOSED, READABLE } from "./notes/documents";
 
 /** Kept the same as `VERSIONS` in mcp/src/lib.rs. */
 export const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -252,8 +252,6 @@ async function searchLibrary(env: Env, args: ToolArguments): Promise<ToolResult>
   return text(JSON.stringify(hits, null, 2));
 }
 
-const CLOSED = "The writer hasn’t opened a folder to agents. They can allow reading in Inkling, in the folder’s agent settings.";
-
 /** The document saved last, as `read_draft` on the Mac gives the document open last. */
 async function readDraft(env: Env): Promise<ToolResult> {
   const draft = await env.DB.prepare(`SELECT text FROM documents WHERE deleted = 0 AND ${READABLE} ORDER BY saved_at DESC LIMIT 1`).first<{ text: string }>();
@@ -263,7 +261,7 @@ async function readDraft(env: Env): Promise<ToolResult> {
   return (await env.DB.prepare("SELECT 1 FROM documents WHERE deleted = 0").first()) ? problem(CLOSED) : text("The draft is empty.");
 }
 
-/** A document's title: its first line with text, without a heading's `#`s, as `documents::title`. */
+/** A document's title: its first line with text, without a heading's `#`s. */
 function titleOf(head: string): string {
   const trimmed = head.trimStart();
 
