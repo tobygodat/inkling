@@ -178,9 +178,13 @@ class MacTrial(unittest.TestCase):
         build = patch.object(trial, "build", self.cached_build)
         build.start()
         self.addCleanup(build.stop)
+        # This Mac may have the beta updater itself, for its real home. It has a test of its own.
+        beta = patch.object(trial, "updater")
+        beta.start()
+        self.addCleanup(beta.stop)
 
     def cached_build(self, stage, signer):
-        for item in ("Inkling.app", "inkling-mcp"):
+        for item in trial.PARTS:
             trial.run("ditto", self.cache / item, stage / item)
 
     def edit(self):
@@ -348,6 +352,184 @@ class MacTrial(unittest.TestCase):
         self.t.back(True)
         self.intact(self.before)
         self.assertIn(changed, [trial.stores(p) for p in self.t.support.glob("Inkling Trial Archive */recovery-*/after")])
+
+    def newer(self):
+        """A prepared update to a later build, and a library in which it read an article again."""
+        folder = self.home / "prepared"
+        folder.mkdir()
+        for name in trial.PARTS:
+            trial.run("ditto", self.cache / name, folder / name)
+        app = folder / "Inkling.app"
+        trial.run("plutil", "-replace", "CFBundleVersion", "-string", "20990101.0000", app / "Contents/Info.plist")
+        trial.run("codesign", "--force", "--options", "runtime", "--timestamp=none", "--sign", "-", app)
+        (folder / "build.json").write_text(json.dumps({"commit": "0" * 40, "build": "20990101.0000", "files": {
+            name: trial.inventory_of(folder / name) for name in trial.PARTS}}))
+        return folder
+
+    def reread(self):
+        shelf = self.library / "library"
+        key = "b" * 64
+        row = {"id": key, "title": "An article", "format": "Article", "added": 5, "chapters": 1,
+               "position": {"chapter": 0, "fraction": 0.5}, "position_at": 9, "words": 6}
+        old = {"id": key, "title": "An article", "author": None, "format": "Article", "parser": 3,
+               "chapters": [{"title": None, "text": "One two three four five six"}]}
+        new = dict(old, chapters=[{"title": None, "text": "One two three four five six\n\nx = 1 and more words"}])
+        index = json.loads((shelf / "library.json").read_text())
+        index["books"].append(row)
+        (shelf / "library.json").write_text(json.dumps(index))
+        mark = {"chapter": 0, "start": 29, "end": 34, "words": "x = 1", "made": 7}
+        for part, value in {"books": new, "before": old, "highlights": {"highlights": [dict(mark, start=4, end=7, words="two")]},
+                            "unsent": {"highlights": [mark]}, "places": {"importer": 2, "places": [], "kept": "", "steps": [
+                                {"old": 0, "new": 0}, {"old": 27, "new": 27}, {"old": 28, "new": 50}]}}.items():
+            (shelf / part).mkdir(exist_ok=True)
+            (shelf / part / f"{key}.json").write_text(json.dumps(value))
+        (shelf / f"places/{key}.pictures").write_text("6")
+        return shelf, key, old
+
+    def wait(self, *places):
+        """Leaves places in `places.log`, as an app killed before the index took them in does."""
+        log = bytearray(64 * 256)
+        chapters = {e["id"]: e.get("chapters", 0) for e in trial.bring.index(self.library)["books"]}
+        for slot, (key, fraction, at) in enumerate(places):
+            line = f"{key} {chapters[key]} 0 {fraction} {at}".encode()
+            total = 14695981039346656037
+            for byte in line:
+                total = (total ^ byte) * 1099511628211 % 2**64
+            line += f" {total}\n".encode()
+            log[slot * 512:slot * 512 + len(line)] = line
+        (self.library / "library/places.log").write_bytes(log)
+
+    def test_a_place_still_waiting_reaches_the_older_app(self):
+        self.t.switch()
+        rows = lambda: {e["id"]: e for e in trial.bring.index(self.library)["books"]}
+        # No article was read again.
+        self.t.install_update(self.newer())
+        self.wait(("demo", 0.25, 11))
+        self.t.undo()
+        self.assertEqual((rows()["demo"]["position"]["fraction"], rows()["demo"]["position_at"]), (0.25, 11))
+        self.assertFalse(any((self.library / "library/places.log").read_bytes()[::256]))
+        # One was, and he read on in its newer text. The other place is older than the index has.
+        self.t.install_update(self.home / "prepared")
+        shelf, key, old = self.reread()
+        self.wait((key, 0.75, 12), ("demo", 0.5, 10))
+        changed = trial.stores(self.t.support)
+        self.t.undo()
+        self.assertEqual(json.loads((shelf / f"books/{key}.json").read_text()), old)
+        self.assertEqual(rows()[key]["position_at"], 12)
+        self.assertGreater(rows()[key]["position"]["fraction"], 0.98)
+        self.assertEqual((rows()["demo"]["position"]["fraction"], rows()["demo"]["position_at"]), (0.25, 11))
+        self.assertFalse(any((shelf / "places.log").read_bytes()[::256]))
+        self.assertIn(changed, [trial.stores(p) for p in self.t.support.glob("Inkling Update Archive */undo-*/after")])
+        self.t.back(False)
+        trial.verify_mcp(self.swift / "inkling-mcp", self.library, {"demo": 0, key: 0}, {"documents/demo.md": ""})
+
+    def put_back(self, shelf, key, old, changed):
+        self.assertEqual(json.loads((shelf / f"books/{key}.json").read_text()), old)
+        self.assertFalse((shelf / f"before/{key}.json").exists() or any((shelf / "places").glob(f"{key}.*")))
+        self.assertIn("x = 1", (shelf / f"unsent/{key}.json").read_text())
+        row = trial.bring.index(self.library)["books"][-1]
+        self.assertAlmostEqual(row["position"]["fraction"], 25 / 28, places=4)
+        kept = trial.stores(self.t.support)["Inkling"]
+        for name, item in changed["Inkling"].items():
+            if key not in name and name != "library/library.json" or name.startswith("library/highlights/"):
+                self.assertEqual(kept[name], item)
+
+    def test_update_check_undo(self):
+        self.t.switch()
+        previous = trial.inventory(self.t.app)
+        folder = self.newer()
+        kept = trial.inventory(self.t.active)
+        initial = trial.inventory(self.home)
+        self.t.update_preflight(folder)
+        self.assertEqual(initial, trial.inventory(self.home))
+        self.t.install_update(folder)
+        self.assertEqual(self.before, trial.stores(self.t.update / "before"))
+        self.assertEqual(trial.inspect(self.t.app, "-")[0]["CFBundleVersion"], "20990101.0000")
+        with self.assertRaisesRegex(ValueError, "Run undo first|isn't the one"):
+            self.t.update_preflight(folder)
+        self.edit()
+        shelf, key, old = self.reread()
+        changed = trial.stores(self.t.support)
+        initial = trial.inventory(self.home)
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            self.t.compare()
+        self.assertEqual(initial, trial.inventory(self.home))
+        for line in ("Books and articles: 1 before, 0 missing, 1 new", "Drafts: 1 before, 0 missing, 1 edited", "read again: 1 changed"):
+            self.assertIn(line, log.getvalue())
+        self.t.undo()
+        self.assertEqual(previous, trial.inventory(self.t.app))
+        self.assertEqual(kept, trial.inventory(self.t.active))
+        self.put_back(shelf, key, old, changed)
+        after = next(self.t.support.glob("Inkling Update Archive */undo-*/after"))
+        self.assertEqual(changed, trial.stores(after))
+        self.t.back(False)
+        self.assertEqual(self.original, trial.inventory(self.t.app))
+
+    def test_back_to_the_original_from_an_update(self):
+        self.t.switch()
+        self.t.install_update(self.newer())
+        changed = self.edit()
+        shelf, key, old = self.reread()
+        changed = trial.stores(self.t.support)
+        self.t.back(False)
+        self.assertEqual(self.original, trial.inventory(self.t.app))
+        self.put_back(shelf, key, old, changed)
+        trial.verify_mcp(self.swift / "inkling-mcp", self.library, {"demo": 0, key: 0}, {"documents/demo.md": ""})
+
+    def test_undo_restores_the_backup_on_request(self):
+        self.t.switch()
+        previous = trial.inventory(self.t.app)
+        self.t.install_update(self.newer())
+        changed = self.edit()
+        self.t.undo(True)
+        self.assertEqual(previous, trial.inventory(self.t.app))
+        self.assertEqual(self.before, trial.stores(self.t.support))
+        self.assertEqual(changed, trial.stores(next(self.t.support.glob("Inkling Update Archive */recovery-*/after"))))
+
+    def test_update_and_undo_cut_at_each_swap(self):
+        self.t.switch()
+        previous = trial.inventory(self.t.app)
+        folder = self.newer()
+        swap = trial.swap
+        for early in (True, False):
+            def cut(a, b):
+                if not early:
+                    swap(a, b)
+                raise KeyboardInterrupt
+
+            with self.subTest(early=early):
+                with patch.object(trial, "swap", cut), self.assertRaises(KeyboardInterrupt):
+                    self.t.install_update(folder)
+                self.t.undo()
+                self.assertEqual(previous, trial.inventory(self.t.app))
+                self.assertEqual(self.before, trial.stores(self.t.support))
+        self.t.install_update(folder)
+        shelf, key, old = self.reread()
+        changed = trial.stores(self.t.support)
+        for at in (1, 2, 3):
+            calls = 0
+
+            def cut(a, b):
+                nonlocal calls
+                calls += 1
+                if at % 2:
+                    swap(a, b)
+                raise KeyboardInterrupt
+
+            with patch.object(trial, "swap", cut), self.assertRaises(KeyboardInterrupt):
+                self.t.undo()
+            self.assertEqual(trial.bring.index(self.library)["books"][-1]["id"], key)
+        self.t.undo()
+        self.assertEqual(previous, trial.inventory(self.t.app))
+        self.put_back(shelf, key, old, changed)
+
+    def test_changed_update_is_refused(self):
+        self.t.switch()
+        folder = self.newer()
+        (folder / "older").write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "changed or is incomplete"):
+            self.t.install_update(folder)
+        self.assertFalse(self.t.update.exists())
 
     def test_running_app(self):
         sleeper = self.home / "Inkling"
