@@ -1,0 +1,142 @@
+/// The iPhone's search. The bar's title turns into the field, so the list under it stands still.
+namespace app
+
+pub fn search_open(db: native.Obj) -> bool needs { native.Apple } {
+    native.phone() && value(db,"searching") != 0.0 && value(db,"target") == 0.0 && value(db,"pin") == 0.0
+}
+
+pub fn search_mount(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let field = node(db,"search")
+    let room = bar_room()
+    place(field,0.0,0.0,600.0,44.0)
+    native.set(field,c"setAutoresizingMask:",native.num(2))
+    native.add(room,field)
+    native.put(db,"search.room",room)
+    native.put(db,"search.back",bar_button(root,"close-search","Close search","chevron.backward",41))
+    native.put(db,"search.clear",bar_button(root,"clear-draft-search","Clear search","xmark.circle.fill",406))
+    native.set(field,c"setBorderStyle:",native.nil())
+    native.set(field,c"setClearButtonMode:",native.nil())
+    native.set(field,c"setAutocapitalizationType:",native.nil())
+    native.set(field,c"setAutocorrectionType:",native.num(1))
+    native.set(field,c"setReturnKeyType:",native.num(6))
+}
+
+pub fn search_nav(db: native.Obj,item: native.Obj) needs { native.Apple } {
+    let room = node(db,"search.room")
+    if node(db,"navState") == room { return }
+    native.put(db,"navState",room)
+    save(db,"reader.navChapters",0.0)
+    save(db,"reader.navOriginal",0.0)
+    native.set(item,c"setTitle:",native.string(""))
+    native.set(item,c"setLeftBarButtonItems:",native.nil())
+    native.set(item,c"setRightBarButtonItems:",native.nil())
+    native.set(item,c"setLeftBarButtonItem:",node(db,"search.back"))
+    native.set(item,c"setRightBarButtonItem:",node(db,"search.clear"))
+    native.set(item,c"setTitleView:",room)
+}
+
+/// Draws the field in the bar title's place and type size.
+pub fn search_bar(db: native.Obj,p: native.Palette) needs { native.Apple } {
+    let field = node(db,"search")
+    // A page over the list has a bar of its own. The words are there again when it goes.
+    let on = value(db,"searching") != 0.0
+    hidden(field,!on)
+    if !on { return }
+    native.identify(field,"list-search","Search")
+    native.prompt(field,"Search ${["Inbox","Library","Writing"][std.num.min(2u64,value(db,"tab").to_u64())]}",p)
+    style(field,"Inter-Regular",bar_size(),p.ink)
+    native.set(field,c"setTintColor:",native.color(native.navigation(p)))
+    native.set(field,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+    let clear = native.get(node(db,"search.clear"),c"customView")
+    hidden(clear,native.get(native.get(field,c"text"),c"length").bits() == 0)
+    native.set(clear,c"setTintColor:",native.color(p.muted))
+}
+
+/// Opens search with the keyboard, or puts the whole list back.
+pub fn search_change(root: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    let _ = filter_action(db,41)
+    refresh(root,false)
+    nav_items(db,bar_page(db))
+    native.fade(node(db,"nav.bar"),0.18)
+    if value(db,"searching") != 0.0 { let _ = native.get(node(db,"search"),c"becomeFirstResponder") }
+}
+
+pub fn search_clear(root: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    text(node(db,"search"),native.string(""))
+    save(db,"dirty",1.0)
+    refresh(root,false)
+    let _ = native.get(node(db,"search"),c"becomeFirstResponder")
+}
+
+/// How many of the other reading list's items have these words, and which list it is.
+pub fn search_elsewhere(db: native.Obj,query: str) -> (u64,u64) needs { native.Apple } {
+    let tab = value(db,"tab").to_u64()
+    let needle = native.string(core.words.trim(query))
+    if native.get(needle,c"length").bits() == 0 { return (0,0) }
+    for other in 0u64..2 {
+        if other == tab { continue }
+        let items = node(db,"items$other")
+        let found = 0u64
+        for i in 0u64..native.get(items,c"count").bits() {
+            let item = native.send(items,c"objectAtIndex:",native.num(i))
+            if value(item,"archived") == 0.0 && search_finds(item,needle) { found += 1 }
+        }
+        if found > 0 { return (other,found) }
+    }
+    (0,0)
+}
+pub fn search_finds(item: native.Obj,needle: native.Obj) -> bool needs { native.Apple } {
+    for key in ["title","author","source","excerpt"] {
+        if native.send(node(item,key),c"localizedStandardContainsString:",needle).bits() & 1 != 0 { return true }
+    }
+    false
+}
+/// Takes the words to the other list, which has something for them.
+pub fn search_go(root: native.Obj) needs { native.Apple,Library,Settings } {
+    let db = store(root)
+    let query = native.text(native.get(node(db,"search"),c"text"))
+    let (next,found) = search_elsewhere(db,query)
+    if found == 0 { return }
+    let old = value(db,"tab").to_u64()
+    native.put(db,"query$next",native.string(query))
+    save(db,"searching$next",1.0)
+    save(db,"page$next",0.0)
+    switch_tab(root,next+1)
+    save(db,"searching$old",0.0)
+    forget(db,"query$old")
+    refresh(root,false)
+}
+
+/// Remembers the words, and the rows found by an author they don't show.
+pub fn search_note(db: native.Obj,items: native.Obj,visible: native.Obj,needle: native.Obj) needs { native.Apple } {
+    let marked = node(db,"search.by")
+    for i in 0u64..native.get(marked,c"count").bits() { forget(native.send(marked,c"objectAtIndex:",native.num(i)),"search.by") }
+    forget(db,"search.by")
+    forget(db,"search.words")
+    if native.get(needle,c"length").bits() == 0 { return }
+    native.put(db,"search.words",needle)
+    let found = native.make(c"NSMutableArray")
+    let has = c"localizedStandardContainsString:"
+    for i in 0u64..native.get(visible,c"count").bits() {
+        let index = native.get(native.send(visible,c"objectAtIndex:",native.num(i)),c"unsignedLongLongValue").bits()
+        let item = native.send(items,c"objectAtIndex:",native.num(index))
+        if native.send(node(item,"title"),has,needle).bits() & 1 != 0 || native.send(node(item,"source"),has,needle).bits() & 1 != 0 || native.send(node(item,"author"),has,needle).bits() & 1 == 0 { continue }
+        save(item,"search.by",1.0)
+        native.set(found,c"addObject:",item)
+    }
+    native.put(db,"search.by",found)
+}
+
+/// Puts the letters that were searched for in the accent.
+pub fn search_mark(parts: native.Obj,label: native.Obj,p: native.Palette) needs { native.Apple } {
+    let needle = node(parts,"search.words")
+    if needle == native.nil() { return }
+    let r = native.Apple.range_of(native.get(label,c"text"),native.Apple.sel(c"localizedStandardRangeOfString:"),needle)
+    if r.length == 0 || r.location > 100000 { return }
+    let words = native.Apple.auto(native.get(native.get(label,c"attributedText"),c"mutableCopy"))
+    reader_attribute(words,"NSColor",native.color(native.navigation(p)),markup.Utf16Range { location: r.location,length: r.length })
+    native.set(label,c"setAttributedText:",words)
+}

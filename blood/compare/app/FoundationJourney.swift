@@ -430,6 +430,65 @@ final class FoundationJourney: XCTestCase {
         XCTAssertEqual((editor.value as? String ?? "").count, plain + 4)
     }
 
+    @MainActor func testSearchInTheThreeLists() {
+        let app = XCUIApplication()
+        let fixtures = ProcessInfo.processInfo.environment["INKLING_FIXTURES"] ?? ""
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": "light", "INKLING_DEMO": "bundled",
+                                 "INKLING_FIXTURES": fixtures, "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
+        app.launch()
+        defer { app.terminate() }
+        let walking = app.buttons["item-Walking"], idlers = app.buttons["item-An Apology for Idlers"], emerson = app.buttons["item-Self-Reliance"]
+        let field = app.textFields["list-search"], close = app.buttons["close-search"], clear = app.buttons["clear-draft-search"]
+        XCTAssertTrue(walking.waitForExistence(timeout: 15))
+
+        // The field takes the title's place and the list stands still until something is typed.
+        let before = walking.frame
+        app.buttons["list-search"].tap()
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertEqual(walking.frame.minY, before.minY, accuracy: 0.5)
+        XCTAssertTrue(idlers.exists)
+        XCTAssertFalse(clear.exists && clear.isHittable)
+        field.typeText("wal")
+        XCTAssertTrue(idlers.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(walking.exists)
+        XCTAssertTrue(emerson.label.contains("Ralph Waldo Emerson"), "a row found by its author names the author")
+        capture("search-found")
+        clear.tap()
+        XCTAssertTrue(idlers.waitForExistence(timeout: 5))
+
+        // What the Inbox doesn't have, the Library may.
+        field.typeText("pride")
+        let elsewhere = app.buttons["search-elsewhere"]
+        XCTAssertTrue(elsewhere.waitForExistence(timeout: 5))
+        capture("search-elsewhere")
+        elsewhere.tap()
+        let austen = app.buttons["item-Pride and Prejudice"]
+        XCTAssertTrue(austen.waitForExistence(timeout: 5))
+        XCTAssertEqual(field.value as? String, "pride")
+        XCTAssertFalse(app.buttons["item-Walden"].exists)
+        austen.tap()
+        XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
+        sleep(1)
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 38, dy: 84)).tap()
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5), "the words are still there after a book")
+        XCTAssertEqual(field.value as? String, "pride")
+        close.tap()
+        XCTAssertTrue(app.buttons["item-Walden"].waitForExistence(timeout: 5))
+        XCTAssertFalse(field.exists)
+        app.buttons["tab-inbox"].tap()
+        XCTAssertTrue(idlers.waitForExistence(timeout: 5))
+        XCTAssertFalse(field.exists, "the search went to the Library")
+
+        app.buttons["tab-writing"].tap()
+        app.buttons["list-search"].tap()
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.typeText("desk")
+        XCTAssertTrue(app.buttons["doc-On Keeping a Quiet Desk"].waitForExistence(timeout: 5))
+        capture("search-writing")
+        close.tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+    }
+
     @MainActor func testBrowseAndDiscover() throws {
         let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
         try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
