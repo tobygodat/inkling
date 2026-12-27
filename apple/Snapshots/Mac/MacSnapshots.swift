@@ -290,6 +290,16 @@ final class MacSnapshots {
         #expect(rendered.range(of: moved) == at, "and when its chapter was folded into another")
         moved.words = "words the book no longer has"
         #expect(rendered.range(of: moved) == nil)
+        moved = passage
+        moved.words = "the work-house\tis | too good for you"
+        #expect(rendered.range(of: moved) == at, "words another device drew with other marks between them stay where they were made")
+        let theirs = Passage(chapter: passage.chapter, start: passage.start, end: passage.end, words: "words only another device's copy has", made: 7)
+        relaunched.removeHighlight(passage, for: idlers.id)
+        relaunched.addHighlight(theirs, for: idlers.id)
+        let beside = ReaderModel(item: item, rendered: rendered, shelf: relaunched)
+        #expect(beside.highlightRanges.isEmpty, "a highlight of words this copy lacks isn't drawn over others")
+        beside.highlight(at)
+        #expect(Set(relaunched.highlights(idlers.id).map(\.words)) == [theirs.words, words], "and making one there leaves it alone")
         #expect(again.jump.map { abs($0 - middle) <= 1 } == true, "the reader opens at the place, to the character a stored f32 fraction keeps")
 
         let heading = "A walk 🌲\n"
