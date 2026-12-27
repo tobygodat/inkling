@@ -289,3 +289,42 @@ test "a place left beside an older index brought back harms nothing" {
         assert indexed("shelf",ids[0])?.position.fraction == 0.4f32 && indexed("shelf",ids[2])?.position == books.book.Position {}
     }
 }
+
+test "a place he reached in an article read again twice is carried from the text he had" {
+    provide { Services,native.Apple,IndexLock } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-place-twice")?
+        defer { let _ = try temp.close() }
+        let db = store(open_reader(temp.path())?)
+        let dir = "${temp.path()}/library"
+        let old = old_tide(dir)?
+        // Each time, the page gains a long part before where he is, as one with captions does.
+        let more = "<p>The harbour keeps a record of every tide, and the record goes back two hundred years.</p>"
+        let once = tide_page().replace("<h1>Tide</h1>","<h1>Tide</h1>${more}${more}${more}${more}${more}${more}")
+        std.sys.write_text(books.library.original_path(dir,old.id,.Article),once)?
+        assert reread_article(dir,old.id)
+        let middle = books.library.load(dir,old.id)?
+        let item = voice_dict()
+        native.put(item,"id",native.string(old.id.value))
+        native.put(item,"reader.file",native.string(books.library.text_stamp(dir,old.id)))
+        save(item,"fraction",0.25)
+        save(node(db,"reader.model"),"reader.count",1.0)
+        for key in ["reader.item","loaded"] { native.put(db,key,item) }
+        native.put(db,"reread.id",native.string(old.id.value))
+        save(db,"reread.busy",1.0)
+        save(db,"movedReader",1.0)
+        let page = once.replace("<h1>Tide</h1>","<h1>Tide</h1><p>Ann Quill has read them all, and she says that the marks on the wall agree with the log.</p>${more}${more}")
+        std.sys.write_text(books.library.original_path(dir,old.id,.Article),page)?
+        assert reread_article(dir,old.id)
+        keep_place(db)
+        let now = books.library.load(dir,old.id)?
+        let e = indexed(dir,old.id)?
+        let was = reader_render_plain(middle)
+        let is = reader_render_plain(now)
+        let at = was.text.len().to_f64()*0.25
+        let there = is.text.len().to_f64()*e.position.fraction.to_f64()
+        let gained = (is.text.len()-was.text.len()).to_f64()
+        assert gained > 200.0 && std.f64.abs(there-at-gained) < 4.0
+    }
+}

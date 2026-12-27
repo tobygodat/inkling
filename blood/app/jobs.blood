@@ -102,6 +102,7 @@ pub fn complete(move job: native.Obj) {
                 reload(db)
                 plate_active(root,true)
                 sync_soon(db)
+                reread_soon(root)
             }
         }
         refresh(root,false)
@@ -122,15 +123,24 @@ test "shared page fixtures cannot change hosts" {
 }
 pub layer TimedLinkImages(timeout: u64): books.import.ImageFetcher needs { host.Http,native.Apple,sources.Cancellation } {
     fn fetch(url: str) -> Option<Vec<u8>> {
-        if sources.Cancellation.is_cancelled() { return .None }
-        let .Some(address) = sources.SharedArticle.parse(url) else { return .None }
-        let local = isolated()
-        if local && !fixture_url(address.url) { return .None }
-        let req = host.Request { url: address.url,headers: [host.Header { name: "User-Agent",value: sources.PICTURE_FETCHER_USER_AGENT }], max_bytes: 26214400,answer_ms: timeout,timeout_ms: timeout,total_ms: timeout,redirects: !local }
-        let response = host.Http.send(req) ?? return .None
-        if response.status < 200 || response.status >= 300 { return .None }
-        .Some(response.body)
+        match ask_picture(url,timeout) { .Got(bytes) => .Some(bytes), _ => .None }
     }
+}
+pub layer LinkPictures: PictureSite needs { host.Http,native.Apple } {
+    fn ask(url: str) -> Asked { provide { sources.NeverCancelled } { ask_picture(url,15000) } }
+}
+priv fn ask_picture(url: str,timeout: u64) -> Asked needs { host.Http,native.Apple,sources.Cancellation } {
+    if sources.Cancellation.is_cancelled() { return .Failed }
+    let .Some(address) = sources.SharedArticle.parse(url) else { return .Gone }
+    let local = isolated()
+    if local && !fixture_url(address.url) { return .Gone }
+    let req = host.Request { url: address.url,headers: [host.Header { name: "User-Agent",value: sources.PICTURE_FETCHER_USER_AGENT }], max_bytes: 26214400,answer_ms: timeout,timeout_ms: timeout,total_ms: timeout,redirects: !local }
+    let response = try { host.Http.send(req)? } catch {
+        host.HttpError.Failed { message } => return if message == "Response is too large" { .Gone } else { .Failed }
+        host.HttpError.Offline | host.HttpError.TimedOut | host.HttpError.Cancelled => return .Failed
+    }
+    if response.status >= 200 && response.status < 300 { return .Got(response.body) }
+    if response.status == 408 || response.status == 425 || response.status == 429 || response.status >= 500 { .Busy } else { .Gone }
 }
 pub fn save_link(dir: str,input: str,mut reason: str) -> Option<SavedLink> needs { IndexGuard,Pages,std.sys.Clock,std.sys.Fs,std.sys.Random,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
     let text = core.words.trim(input)
@@ -142,6 +152,9 @@ pub struct SavedLink { id: str,added: bool }
 pub fn store_page(dir: str,link: sources.SharedArticle,html: str) -> Option<SavedLink> needs { IndexGuard,std.sys.Clock,std.sys.Fs,std.sys.Random,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
     let current = open_library(dir) ?? return .None
     let url = if current.entry(books.import.article_id(link.url)) is .Some(_) { link.url.clone() } else { sources.source_address_cleaned(link.url) ?? link.url.clone() }
+    // One he already has is read again with the page as it is now, when he isn't in the middle of it.
+    let had=books.import.article_id(url)
+    if current.entry(had) is .Some(_) && (try books.library.load(dir,had)) is .Ok(book) && !books.library.is_placeholder(book) { let _=gather_again(dir,had,html) }
     let phone=IndexGuard.keeps_plates() && html.len()<=4194304 && plate_host(url) is .Some(_)
     let hints=std.sync.Shared.new_mutex(PlateHints {})
     defer std.sync.Shared.release_mutex(move hints)

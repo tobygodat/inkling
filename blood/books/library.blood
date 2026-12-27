@@ -14,6 +14,8 @@
 /// - `before/<id>.json`: an article as it was before its page was read again (`Library.reread`).
 /// - `unsent/<id>.json`: highlights of words only that newer text has, which stay on this device.
 /// - `places/<id>.json`: written once that was done or refused, with where its highlights are now.
+/// - `places/<id>.pictures`: the `IMPORTER` for which an article has every picture its site gives.
+/// - `arriving/<id>/`: pictures an article lacks, or its newer page, until it is read again with them.
 ///
 /// Every write goes to a temporary file first and is renamed into place, the parsed book last. Only
 /// `places.log` is written where it is, and a line cut short there is passed over.
@@ -859,7 +861,7 @@ pub fn Library.moved_chapter(lib: Library, id: books.book.BookId, chapter: u64) 
 
 /// Counts the importers that found more in a web page than the one before. An article is read again
 /// when a newer one arrives, whether or not the last could do anything with it.
-pub const IMPORTER: u64 = 5
+pub const IMPORTER: u64 = 6
 
 /// What came of reading an article's page again.
 @derive(Eq, Show, std.Json)
@@ -870,6 +872,10 @@ pub struct Places {
     /// Why the article was left as it is, or empty.
     pub kept: str = ""
     pub steps: Vec<Step> = []
+    /// Once an article has been read again twice, the stamp of the text that this one took the
+    /// place of, and the steps from that one. `steps` are from the first.
+    pub from: str = ""
+    pub last: Vec<Step> = []
 }
 
 /// A character of an article's older text and the same one in the text it has now, in UTF-16 units.
@@ -957,6 +963,13 @@ pub fn place_between(dir: str, id: books.book.BookId, p: books.book.Position, ba
     .Some(step(steps.view_of(), p, back))
 }
 
+/// Where a place in the text stamped `stamp` is in the one that has replaced it.
+pub fn place_from(dir: str, id: books.book.BookId, p: books.book.Position, stamp: str) -> Option<books.book.Position> needs { std.sys.Fs } {
+    let places = load_places(dir, id)
+    if !stamp.is_empty() && places.from == stamp && !places.last.is_empty() { return .Some(step(places.last.view_of(), p, false)) }
+    place_between(dir, id, p, false)
+}
+
 priv fn unsent_path(dir: str, id: books.book.BookId) -> str { std.path.join(std.path.join(dir, "unsent"), "${id.value}.json") }
 
 /// Highlights of words that only the newer text of an article has, with their places in it. No
@@ -1022,6 +1035,7 @@ pub fn Library.reread(mut lib: Library, book: books.book.Book, images: [books.ep
     let folder = std.path.join(lib.dir, books.import.image_dir(book.id))
     if images.len > 0 { std.sys.Fs.make_dir_all(folder)? }
     let was = load(lib.dir, book.id)?
+    let kept = places.clone()
     if was != book {
         if !path_exists(before_path(lib.dir, book.id)) {
             std.sys.Fs.make_dir_all(std.path.join(lib.dir, "before"))?
@@ -1044,6 +1058,7 @@ pub fn Library.reread(mut lib: Library, book: books.book.Book, images: [books.ep
                 write_atomic(unsent_path(lib.dir, book.id), std.bytes.of_str(std.json.encode(Unsent { text: text_key(book), highlights, next: next.clone() })).view_of())?
             }
         }
+        if !kept.last.is_empty() { kept.from = text_stamp(lib.dir, book.id) }
         // They are for the text that goes.
         remove_file_if_exists(places_path(lib.dir, book.id))
         store_book(lib.dir, book)?
@@ -1054,14 +1069,17 @@ pub fn Library.reread(mut lib: Library, book: books.book.Book, images: [books.ep
             let e = old.clone()
             // It isn't a new place, so its time stays and no other device moves.
             e.position = still_finished(old.position, old.chapters, position, book.chapters.len())
-            e.words = Prepared.of(book).words
+            let now = Prepared.of(book)
+            e.words = now.words
+            let bare = match e.picture { .Some(p) => !is_file(std.path.join(lib.dir, p)), .None => true }
+            if bare && now.picture is .Some(_) { e.picture = now.picture }
             if e != old {
                 lib.entries[at] = e
                 try { save_index(mut lib)? } catch { std.sys.IoError { kind, path } => { lib.entries[at] = old; fail std.sys.IoError { kind, path } } }
             }
         }
     }
-    save_places(lib.dir, book.id, places)?
+    save_places(lib.dir, book.id, kept)?
     if unsent is .Some(next) && !next.is_empty() { save_unsent(lib.dir, book.id, next)? }
     remove_file_if_exists(began_path(lib.dir, book.id))
 }

@@ -1,0 +1,311 @@
+namespace app
+
+// Pictures an article he already has lacks, and the page of one he saves again, wait in
+// `library/arriving/<id>/` until the article is read again with them. They are asked for when he
+// opens it and never in the background. Nothing he sees changes before all of them are here.
+
+/// How asking a site for a picture went.
+pub enum Asked {
+    Got(Vec<u8>)
+    /// The site answered, and has no picture there for us.
+    Gone
+    /// The site is busy or failing, and may have it later.
+    Busy
+    /// Nothing answered.
+    Failed
+}
+pub service PictureSite { fn ask(url:str) -> Asked; }
+
+/// A picture's address and the file its bytes wait in, or no file when its site has none.
+@derive(Eq, Show, std.Json)
+priv struct Arrival { url:str, file:str = "" }
+@derive(Eq, Show, std.Json)
+priv struct Arrivals {
+    all:Vec<Arrival> = []
+    /// How many times its sites were asked and some picture didn't come.
+    tries:u64 = 0
+    /// Whether nothing is left to ask for later.
+    whole:bool = false
+}
+priv const ARRIVAL_TRIES:u64=3
+/// Longest one opening goes on asking, in milliseconds. The next goes on from there.
+priv const ARRIVAL_TIME:u64=45000
+
+priv fn arriving(dir:str,id:books.book.BookId) -> str { "$dir/arriving/${id.value}" }
+priv fn gathered_path(dir:str,id:books.book.BookId) -> str { "$dir/places/${id.value}.pictures" }
+
+/// Whether an article's missing pictures, or its newer page, are all here and not in it yet.
+pub fn arrived(dir:str,id:books.book.BookId) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${arriving(dir,id)}/ready") ?? false }
+/// The articles for which that is so.
+pub fn all_arrived(dir:str) -> Vec<books.book.BookId> needs { std.sys.Fs } {
+    let out:Vec<books.book.BookId>=[]
+    for f in std.sys.Fs.list("$dir/arriving") ?? [] { if arrived(dir,books.book.BookId.new(f.name)) { out.push(books.book.BookId.new(f.name)) } }
+    out
+}
+priv fn arrivals(dir:str,id:books.book.BookId) -> Arrivals needs { std.sys.Fs } {
+    std.json.decode<Arrivals>(std.sys.Fs.read_text("${arriving(dir,id)}/list") ?? return Arrivals {}) ?? Arrivals {}
+}
+priv fn keep_arrivals(dir:str,id:books.book.BookId,all:Arrivals) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(arriving(dir,id))?
+    books.library.write_atomic("${arriving(dir,id)}/list",std.bytes.of_str(std.json.encode(all)).view_of())?
+}
+/// Forgets what waited for an article. With `whole`, this importer never asks for its pictures again.
+pub fn arrival_over(dir:str,id:books.book.BookId,whole:bool) needs { std.sys.Fs } {
+    if whole {
+        std.sys.Fs.make_dir_all("$dir/places") ?? return
+        books.library.write_atomic(gathered_path(dir,id),std.bytes.of_str("${books.library.IMPORTER}").view_of()) ?? return
+    }
+    // Without its mark the rest is only pictures that would be asked for again.
+    let path=arriving(dir,id)
+    if std.sys.Fs.exists("$path/ready") ?? false { std.sys.Fs.remove("$path/ready") ?? return }
+    if std.sys.Fs.exists(path) ?? false { std.sys.Fs.remove_tree(path) ?? {} }
+}
+/// The page he saved again, if that is what waits.
+pub fn arrived_page(dir:str,id:books.book.BookId) -> Option<str> needs { std.sys.Fs } {
+    let path="${arriving(dir,id)}/page.html"
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    .Some(std.sys.Fs.read_text(path) ?? return .None)
+}
+pub fn arrived_whole(dir:str,id:books.book.BookId) -> bool needs { std.sys.Fs } { arrivals(dir,id).whole }
+
+/// Hands an article the pictures that wait for it.
+pub layer Waiting(dir:str,id:books.book.BookId): books.import.ImageFetcher needs { std.sys.Fs } {
+    fn fetch(url:str) -> Option<Vec<u8>> {
+        for a in arrivals(dir,id).all { if a.url==url { return if a.file.is_empty() { .None } else { .Some(std.sys.Fs.read("${arriving(dir,id)}/${a.file}") ?? return .None) } } }
+        .None
+    }
+}
+
+/// Asks for the pictures of its page an article lacks. Returns whether it is ready to be read again.
+pub fn gather_missing(dir:str,id:books.book.BookId) -> bool needs { PictureSite,std.sys.Fs,std.sys.Clock,std.sys.Random,host.Hash } {
+    if arrived(dir,id) { return true }
+    if (std.sys.Fs.read_text(gathered_path(dir,id)) ?? "")=="${books.library.IMPORTER}" { return false }
+    let page=match arrived_page(dir,id) { .Some(p) => p, .None => std.sys.Fs.read_text(books.library.original_path(dir,id,.Article)) ?? return false }
+    gather_from(dir,id,page,false) { url => PictureSite.ask(url) }
+}
+
+/// Makes ready the page of an article he saves again, with the pictures only it has.
+pub fn gather_again(dir:str,id:books.book.BookId,page:str) -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random,host.Hash,books.import.ImageFetcher } {
+    arrival_over(dir,id,false)
+    let path=arriving(dir,id)
+    if std.sys.Fs.exists(path) ?? true { return false }
+    std.sys.Fs.make_dir_all(path) ?? return false
+    books.library.write_atomic("$path/page.html",std.bytes.of_str(page).view_of()) ?? return false
+    gather_from(dir,id,page,true) { url => match books.import.ImageFetcher.fetch(url) { .Some(b) => .Got(b), .None => .Busy } }
+}
+
+priv fn gather_from(dir:str,id:books.book.BookId,page:str,again:bool,ask:str -> Asked) -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random,host.Hash } {
+    let book=books.library.load(dir,id) ?? return false
+    let names:Vec<str>=[]
+    for f in std.sys.Fs.list("$dir/${books.import.image_dir(id)}") ?? [] { names.push(f.name.clone()) }
+    let done=match importing.rebuild_article(book,page,names.view_of()) { .Ok(r) => r, .Err(_) => { arrival_over(dir,id,!again); return false } }
+    let have=arrivals(dir,id)
+    let began=std.sys.Clock.now()
+    let (answered,late,silent)=(false,0u64,0u64)
+    for url in done.wanted {
+        let known=for a in have.all { if a.url==url { break true } } else { false }
+        if known { continue }
+        // With no connection there is no use in asking for them all.
+        if silent>=2 && !answered || (std.sys.Clock.now()-began)/1000000>ARRIVAL_TIME { late+=1; continue }
+        let file=""
+        match ask(url) {
+            .Got(bytes) => {
+                answered=true
+                file="${have.all.len()+1}"
+                std.sys.Fs.make_dir_all(arriving(dir,id)) ?? return false
+                books.library.write_atomic("${arriving(dir,id)}/$file",bytes.view_of()) ?? return false
+            }
+            .Gone => answered=true
+            .Busy => { answered=true; late+=1; continue }
+            .Failed => { silent+=1; late+=1; continue }
+        }
+        have.all.push(Arrival {url:url.clone(),file})
+        keep_arrivals(dir,id,have) ?? return false
+    }
+    // Removed while its sites were answering.
+    if !(std.sys.Fs.exists(books.library.book_path(dir,id)) ?? true) { arrival_over(dir,id,false); return false }
+    if late>0 {
+        if answered { have.tries+=1 }
+        if !again && have.tries<ARRIVAL_TRIES { if answered { keep_arrivals(dir,id,have) ?? {} }; return false }
+    }
+    have.whole=late==0 || have.tries>=ARRIVAL_TRIES
+    let some=for a in have.all { if !a.file.is_empty() { break true } } else { false }
+    if !some && !(arrived_page(dir,id) is .Some(_) && done.text is .Some(_)) { arrival_over(dir,id,have.whole); return false }
+    keep_arrivals(dir,id,have) ?? return false
+    books.library.write_atomic("${arriving(dir,id)}/ready",[]) ?? return false
+    true
+}
+
+priv const PIER:str="https://shore.example/pier"
+priv fn pier_page(more:str) -> str {
+    let calm="<p>The water moved quietly over the sand while people watched from the wall above the harbor, and the keeper wrote it down.</p>"
+    let body=""
+    for i in 0u64..9 { body.push("<p>Paragraph $i says that the pier was ${i*7+3} paces long that year, and that nobody believed the man who had measured it.</p>$calm") }
+    "<html><head><title>The pier</title></head><body><main><article><header><h1>The pier</h1><div class='page-cover'><img width=1600 src='/cover.png'></div></header><div class=content>$body$more<div class='relative overflow-hidden'><picture><img alt='Its length by year' src='/chart.png'></picture></div><p>After the chart the birds came back to the flats.</p>$body</div></article></main></body></html>"
+}
+priv fn dot() -> Vec<u8> { std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",.Standard) ?? [] }
+/// Answers every address as its name says, and counts how often it is asked.
+priv layer Pier(asked:std.sync.Shared<std.sync.Mutex<Vec<str>>>,cover:u64,chart:u64): PictureSite {
+    fn ask(url:str) -> Asked {
+        std.sync.Shared.with_mutex(asked) { mut a => a.push(url.clone()) }
+        match if url.ends_with("cover.png") { cover } else { chart } { 0 => .Got(dot()), 1 => .Gone, 2 => .Busy, _ => .Failed }
+    }
+}
+/// The article as the importer before this one kept it, with a highlight and a place.
+priv fn old_pier(dir:str) -> books.book.Book needs { std.sys.Fs,std.sys.Clock,std.sys.Random,host.Hash,IndexGuard } fails { std.sys.IoError,books.import.ImportError,std.NotFound } {
+    let parsed=provide { books.import.NoImages } { importing.parse_article(PIER,pier_page(""),false)? }
+    let old=parsed.book
+    let lib=open_library(dir)?
+    let _=lib.insert(old)?
+    std.sys.Fs.make_dir_all("$dir/originals")?
+    std.sys.write_text(books.library.original_path(dir,old.id,.Article),pier_page(""))?
+    lib.edit_highlights(old.id,[mark_of(old,"the birds came back")],[])?
+    lib.set_position(old.id,books.book.Position {fraction:0.75f32})?
+    old
+}
+priv fn pictures_in(book:books.book.Book) -> u64 { book.chapters[0].text.split("](images/").len()-1 }
+
+test "an article he already has gets its pictures when he opens it, once" {
+    let asked=std.sync.Shared.new_mutex(Vec<str>.new())
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter } {
+        let old=old_pier("shelf")?
+        let id=old.id.clone()
+        // The pass in the background asks nobody.
+        let _=reread_article("shelf",id)
+        assert pictures_in(books.library.load("shelf",id)?)==0 && !arrived("shelf",id)
+        // With no connection he reads on, and it is tried whenever he opens it.
+        provide { Pier(asked,3,3) } { for _ in 0u64..5 { assert !gather_missing("shelf",id) } }
+        assert books.library.load("shelf",id)?==old
+        provide { Pier(asked,0,0) } { assert gather_missing("shelf",id) }
+        assert books.library.load("shelf",id)?==old && all_arrived("shelf")==[id.clone()]
+        assert reread_article("shelf",id)
+        let book=books.library.load("shelf",id)?
+        assert pictures_in(book)==2 && !arrived("shelf",id) && !(std.sys.Fs.exists(arriving("shelf",id))?)
+        let traced=Tracer.of("shelf",id)
+        for h in open_library("shelf")?.highlights(id) { assert drawn(book,traced.find(h))=="the birds came back" }
+        let .Some(e)=open_library("shelf")?.entry(id) else { assert false; return }
+        let .Some(sent)=books.library.place_between("shelf",id,e.position,true) else { assert false; return }
+        assert std.f32.abs(sent.fraction-0.75f32)<0.0005f32 && e.picture is .Some(_)
+        std.sync.Shared.with_mutex(asked) { mut a => a.clear() }
+        provide { Pier(asked,0,0) } { assert !gather_missing("shelf",id) }
+        assert std.sync.Shared.with_mutex(asked) { a => a.is_empty() }
+    }
+}
+
+test "a picture that is gone isn't waited for, and one that is late is, three times" {
+    let asked=std.sync.Shared.new_mutex(Vec<str>.new())
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter } {
+        let id=old_pier("gone")?.id
+        provide { Pier(asked,1,0) } { assert gather_missing("gone",id) }
+        assert reread_article("gone",id) && pictures_in(books.library.load("gone",id)?)==1
+        provide { Pier(asked,0,0) } { assert !gather_missing("gone",id) }
+        let _=old_pier("late")?
+        provide { Pier(asked,0,2) } { assert !gather_missing("late",id) && !gather_missing("late",id) && !arrived("late",id) }
+        // The one that came isn't asked for again.
+        assert std.sync.Shared.with_mutex(asked) { a => a.len() }==5
+        provide { Pier(asked,0,2) } { assert gather_missing("late",id) }
+        assert reread_article("late",id) && pictures_in(books.library.load("late",id)?)==1
+        let _=old_pier("none")?
+        provide { Pier(asked,1,1) } { assert !gather_missing("none",id) && !gather_missing("none",id) }
+        assert std.sync.Shared.with_mutex(asked) { a => a.len() }==8
+    }
+}
+
+test "cut short at any write, pictures still arrive, and his place and highlight stay" {
+    let ctrl=std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    let asked=std.sync.Shared.new_mutex(Vec<str>.new())
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host,host.PureHash,SingleWriter } {
+        let temp=std.r#test.TempDir.with_prefix("inkling-arrive-cut")?
+        defer { let _=try temp.close() }
+        for kind in [FaultKind.CrashBefore,FaultKind.CrashAfter] {
+            for again in [false,true] {
+                let (halfway,n)=(0u64,0u64)
+                loop {
+                    n+=1
+                    let dir="${temp.path()}/${if kind==.CrashBefore { "before" } else { "after" }}$again$n"
+                    let old=old_pier(dir)?
+                    let id=old.id.clone()
+                    let new=pier_page(if again { "<p>A line the keeper added when the pier was mended.</p>" } else { "" })
+                    std.sync.Shared.with_mutex(ctrl) { mut st => st=FaultState {watch_prefix:dir.clone(),kind,target_op:n} }
+                    provide { FaultFs(ctrl),Pier(asked,0,0),Dots } {
+                        let _=if again { gather_again(dir,id,new) } else { gather_missing(dir,id) }
+                        let _=reread_article(dir,id)
+                    }
+                    let cut=std.sync.Shared.with_mutex(ctrl) { st => st.tripped }
+                    let mid=books.library.load(dir,id)?
+                    if cut && mid!=old { halfway+=1 }
+                    // Every picture the text shows is there, wherever it was cut.
+                    for part in mid.chapters[0].text.split("](") { if part.starts_with("images/") { assert std.sys.Fs.exists("$dir/${part.split(")")[0]}")? } }
+                    provide { Pier(asked,0,0),Dots } {
+                        let _=if again { gather_again(dir,id,new) } else { gather_missing(dir,id) }
+                        let _=reread_article(dir,id)
+                    }
+                    let book=books.library.load(dir,id)?
+                    assert pictures_in(book)==2 && !arrived(dir,id)
+                    assert book.chapters[0].text.contains("pier was mended")==again
+                    assert std.sys.Fs.read_text(books.library.original_path(dir,id,.Article))?==new
+                    let traced=Tracer.of(dir,id)
+                    for h in open_library(dir)?.highlights(id) { assert drawn(book,traced.find(h))=="the birds came back" }
+                    let .Some(e)=open_library(dir)?.entry(id) else { assert false; return }
+                    let .Some(sent)=books.library.place_between(dir,id,e.position,true) else { assert false; return }
+                    assert std.f32.abs(sent.fraction-0.75f32)<0.0005f32
+                    if !cut { break }
+                }
+                assert halfway>0 && n>10
+            }
+        }
+    }
+}
+priv layer Dots: books.import.ImageFetcher { fn fetch(_url:str) -> Option<Vec<u8>> { .Some(dot()) } }
+
+test "an article saved again is brought up to date, unless the page lost words or a highlight's" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,Dots,importing.Article } {
+        let old=old_pier("shelf")?
+        let id=old.id.clone()
+        let link=sources.SharedArticle { url:PIER }
+        let was=std.sys.Fs.read_text(books.library.original_path("shelf",id,.Article))?
+        // A page that asks him to sign in says none of it.
+        for bad in ["<html><body><article><h1>The pier</h1><p>Sign in to read this article, which is only for those who have an account with us.</p><p>It takes a minute, and costs nothing at all.</p></article></body></html>",pier_page("").replace("After the chart the birds came back to the flats.","After the chart nothing more was seen of them.")] {
+            assert store_page("shelf",link,bad) is .Some(_)
+            let _=reread_article("shelf",id)
+            assert std.sys.Fs.read_text(books.library.original_path("shelf",id,.Article))?==was
+            assert !books.library.load("shelf",id)?.chapters[0].text.contains("nothing more") && !arrived("shelf",id)
+        }
+        let new=pier_page("<p>A line the keeper added when the pier was mended.</p>")
+        assert store_page("shelf",link,new) is .Some(saved) && !saved.added
+        assert reread_article("shelf",id)
+        let book=books.library.load("shelf",id)?
+        assert book.chapters[0].text.contains("pier was mended") && pictures_in(book)==2
+        assert books.library.load_before("shelf",id)==.Some(old) && std.sys.Fs.read_text(books.library.original_path("shelf",id,.Article))?==new
+        let traced=Tracer.of("shelf",id)
+        for h in open_library("shelf")?.highlights(id) { assert drawn(book,traced.find(h))=="the birds came back" }
+    }
+}
+
+/// He removes the article while its last picture comes.
+priv layer Leaving(dir:str,id:books.book.BookId): PictureSite needs { std.sys.Fs } {
+    fn ask(url:str) -> Asked {
+        if url.ends_with("chart.png") { let lib=open_library(dir) ?? return .Gone; let _=lib.remove(id) ?? return .Gone }
+        .Got(dot())
+    }
+}
+test "what waits for an article goes with it when he removes it, and comes back with it" {
+    let asked=std.sync.Shared.new_mutex(Vec<str>.new())
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter } {
+        let id=old_pier("shelf")?.id
+        provide { Pier(asked,0,0) } { assert gather_missing("shelf",id) }
+        let lib=open_library("shelf")?
+        let gone=lib.remove(id)?
+        assert !arrived("shelf",id) && all_arrived("shelf").is_empty()
+        lib.restore(move gone)?
+        assert arrived("shelf",id) && reread_article("shelf",id) && pictures_in(books.library.load("shelf",id)?)==2
+        let _=old_pier("racing")?
+        provide { Leaving("racing",id) } { assert !gather_missing("racing",id) }
+        assert !(std.sys.Fs.exists(arriving("racing",id))?) && all_arrived("racing").is_empty()
+    }
+}
