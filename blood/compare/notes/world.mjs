@@ -79,7 +79,11 @@ export async function world(tmp, { script, migrations = 99 } = {}) {
   const server = http.createServer(async (req, res) => {
     w.requests += 1;
     const parts = [];
-    for await (const p of req) parts.push(p);
+    try {
+      for await (const p of req) parts.push(p);
+    } catch {
+      return; // The device was killed while it was sending.
+    }
     const fault = w.faults();
     if (fault === "request") return req.socket.destroy();
     const a = await mf.dispatchFetch(`http://localhost${req.url}`, {
