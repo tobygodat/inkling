@@ -831,6 +831,8 @@ pub fn load_unsent(dir: str, id: books.book.BookId) -> Option<Vec<books.highligh
     if !raw.starts_with("{\"text\":") { return .Some(all) }
     // The text was about to change when these were written.
     let both = std.json.decode<Unsent>(raw) ?? return .None
+    // Or `unread` put them by, for whenever the article is read again.
+    if both.highlights.is_empty() && rebuilt(dir, id) && load_before(dir, id) != .Some(load(dir, id) ?? return .None) { return .Some(both.next) }
     .Some(if both.text == text_key(load(dir, id) ?? return .None) { both.next } else { both.highlights })
 }
 
@@ -919,6 +921,34 @@ pub fn Library.reread(mut lib: Library, book: books.book.Book, images: [books.ep
     save_places(lib.dir, book.id, places)?
     if unsent is .Some(next) && !next.is_empty() { save_unsent(lib.dir, book.id, next)? }
     remove_file_if_exists(began_path(lib.dir, book.id))
+}
+
+/// Undoes `reread` for a build from before it, which would draw his highlights on the newer text at
+/// their places in the older one. The article gets its first text back, and he stays at the same
+/// line; `steps` say where the texts keep step. Highlights only the newer text has a place for
+/// wait in `unsent/` until it is read again.
+pub fn Library.unread(mut lib: Library, id: books.book.BookId, steps: [Step]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = std.sys.Fs.read(before_path(lib.dir, id))?
+    let .Some(was) = load_before(lib.dir, id) else { fail std.sys.IoError { kind: .Invalid, path: before_path(lib.dir, id) } }
+    let now = load(lib.dir, id)?
+    if was != now {
+        let .Some(own) = load_unsent(lib.dir, id) else { fail std.sys.IoError { kind: .Invalid, path: unsent_path(lib.dir, id) } }
+        if !own.is_empty() {
+            write_atomic(unsent_path(lib.dir, id), std.bytes.of_str(std.json.encode(Unsent { text: text_key(now), highlights: [], next: own })).view_of())?
+        }
+        if find_entry_index(lib, id) is .Some(at) {
+            let old = lib.entries[at].clone()
+            // Cut short before his place was moved, it is still where the older text has it.
+            let place = if unmoved(lib.dir, id, old.position) { old.position } else { step(steps, old.position, true) }
+            lib.entries[at].position = still_finished(old.position, old.chapters, place, was.chapters.len())
+            lib.entries[at].words = Prepared.of(was).words
+            if lib.entries[at] != old { save_index(mut lib)? }
+        }
+        write_atomic(book_path(lib.dir, id), first.view_of())?
+    }
+    remove_file_if_exists(places_path(lib.dir, id))
+    remove_file_if_exists(began_path(lib.dir, id))
+    std.sys.Fs.remove(before_path(lib.dir, id))?
 }
 
 priv fn began_path(dir: str, id: books.book.BookId) -> str { std.path.join(std.path.join(dir, "places"), "${id.value}.began") }

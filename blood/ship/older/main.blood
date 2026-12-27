@@ -1,0 +1,40 @@
+/// `older LIBRARY` gives every article that was read again its first text back, with his place and
+/// highlights as that text has them. Only for a copy: `trial.py` checks it, then swaps it in.
+/// Prints how many it changed, and how many highlights wait for the newer text.
+namespace older
+
+pub struct Done { pub articles: u64 = 0, pub waiting: u64 = 0 }
+
+pub fn put_back(dir: str) -> Done needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lib = books.library.Library.open(dir)?
+    let path = std.path.join(dir, "library.json")
+    if lib.entries().len == 0 && std.sys.Fs.exists(path)? {
+        let read = books.library.decode_index_bytes(std.sys.Fs.read(path)?.view_of()) ?? fail std.sys.IoError { kind: .Invalid, path }
+        if !read.is_empty() { fail std.sys.IoError { kind: .Invalid, path } }
+    }
+    let done = Done {}
+    let all: Vec<books.library.Entry> = []
+    for e in lib.entries() { all.push(e.clone()) }
+    for e in all {
+        if !books.library.rebuilt(dir, e.id) { continue }
+        let steps = books.library.load_places(dir, e.id).steps
+        let was = books.library.load_before(dir, e.id) ?? fail std.sys.IoError { kind: .Invalid, path: "before/${e.id.value}.json" }
+        // Cut short, the two texts still say where they keep step.
+        if steps.is_empty() { steps = importing.Following.of(was, books.library.load(dir, e.id)?).steps() }
+        done.waiting += (books.library.load_unsent(dir, e.id) ?? []).len()
+        lib.unread(e.id, steps.view_of())?
+        done.articles += 1
+    }
+    done
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { std.sys.Stdio.eprintln("usage: older LIBRARY"); return 2 }
+        match (try put_back(args[0])) {
+            .Ok(d) => { std.sys.Stdio.write_out(std.bytes.of_str("{\"articles\":${d.articles},\"waiting\":${d.waiting}}\n").view_of()) ?? return 1; 0 }
+            .Err(e) => { std.sys.Stdio.eprintln("Couldn't put back: ${e.path}"); 1 }
+        }
+    }
+}

@@ -699,3 +699,67 @@ test "a second rebuild, cut short at any write, keeps the first text and every h
         }
     }
 }
+
+test "put back for an older app, an article is as it was, and what only the better text has returns with it" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter } {
+        let (old,_,birds,own)=half_tide("shelf")?
+        let id=old.id.clone()
+        let page=books.library.original_path("shelf",id,.Article)
+        let file=std.sys.Fs.read_text("shelf/before/${id.value}.json")?
+        let marks=std.sys.Fs.read_text("shelf/highlights/${id.value}.json")?
+        let lib=open_library("shelf")?
+        // Read on since, in the better text.
+        lib.set_position(id,books.book.Position {fraction:0.4f32})?
+        let .Some(sent)=books.library.place_between("shelf",id,books.book.Position {fraction:0.4f32},true) else { assert false; return }
+        let lib=open_library("shelf")?
+        lib.unread(id,books.library.load_places("shelf",id).steps.view_of())?
+        assert std.sys.Fs.read_text(books.library.book_path("shelf",id))?==file && !books.library.rebuilt("shelf",id)
+        assert std.sys.Fs.read_text("shelf/highlights/${id.value}.json")?==marks
+        assert open_library("shelf")?.entry(id) is .Some(e) && std.f32.abs(e.position.fraction-sent.fraction)<0.0001f32
+        // Nothing in the older text shows it, and an app that knows of it finds nothing to draw.
+        assert books.library.load_unsent("shelf",id)==.Some([])
+        assert std.sys.Fs.read_text("shelf/unsent/${id.value}.json")?.contains("return hour * 2")
+        assert open_library("shelf")?.to_reread()==[id.clone()]
+        // The page reads a little differently the next time.
+        std.sys.write_text(page,std.sys.Fs.read_text(page)?.replace("<p>Call the function","<p>One more line that nobody had read.</p><p>Call the function"))?
+        assert reread_article("shelf",id)
+        let now=books.library.load("shelf",id)?
+        let .Some(back)=books.library.load_unsent("shelf",id) else { assert false; return }
+        assert back.len()==1 && back[0].made==own.made && drawn(now,.Some(back[0].clone()))=="return hour * 2"
+        let traced=Tracer.of("shelf",id)
+        assert drawn(now,traced.find(birds))=="the birds came back"
+    }
+}
+
+test "put back while an article was half read again, he is still at his line" {
+    let ctrl=std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash,SingleWriter } {
+        let temp=std.r#test.TempDir.with_prefix("inkling-unread-cut")?
+        defer { let _=try temp.close() }
+        for kind in [FaultKind.CrashBefore,FaultKind.CrashAfter] {
+            let n=0u64
+            loop {
+                n+=1
+                let dir="${temp.path()}/${if kind==.CrashBefore { "before" } else { "after" }}$n"
+                let old=old_tide(dir)?
+                let id=old.id.clone()
+                let first=open_library(dir)?
+                first.set_position(id,books.book.Position {fraction:0.75f32})?
+                std.sync.Shared.with_mutex(ctrl) { mut st => st=FaultState {watch_prefix:dir.clone(),kind,target_op:n} }
+                provide { FaultFs(ctrl) } { let _=reread_article(dir,id) }
+                let cut=std.sync.Shared.with_mutex(ctrl) { st => st.tripped }
+                if books.library.rebuilt(dir,id) {
+                    let steps=importing.Following.of(old,books.library.load(dir,id)?).steps()
+                    let lib=open_library(dir)?
+                    lib.unread(id,steps.view_of())?
+                }
+                assert books.library.load(dir,id)?==old
+                let .Some(e)=open_library(dir)?.entry(id) else { assert false; return }
+                assert std.f32.abs(e.position.fraction-0.75f32)<0.0005f32
+                if !cut { break }
+            }
+            assert n>4
+        }
+    }
+}

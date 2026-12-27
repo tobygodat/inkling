@@ -38,6 +38,37 @@ as the account that owns the library. Don't use `sudo`. Leave the phone alone.
    Keep any separate beta entry pointed explicitly at the absolute `Inkling Blood` path.
    Both servers default to **Inkling**, regardless of the app's plist.
 
+## Update to a newer Blood build
+
+The app is closed only while files are copied: the build is made and signed beforehand.
+
+1. `python3 blood/ship/trial.py prepare FOLDER` builds the checked-out commit, signs it and writes
+   its checksums. It needs a checkout without local changes, and doesn't touch the app or library.
+2. Quit both apps and stop the agent. `python3 blood/ship/trial.py update FOLDER --check` changes nothing.
+3. `python3 blood/ship/trial.py update FOLDER` makes a checked backup of the library, recordings and
+   settings in `~/Library/Application Support/Inkling Mac Update`, then swaps the app. The library
+   isn't touched, nor is `Inkling Mac Trial`. A local agent can use the new `mcp.json` there.
+4. Open Inkling. A few seconds later it reads saved articles again, one at a time, to recover code,
+   tables, formulas and diagrams. Quitting part way is safe. It goes on at the next launch.
+5. Quit, then `python3 blood/ship/trial.py check` counts what of the backup is missing or changed.
+
+To undo, quit both apps and run one of these. Each first saves the present library in the update's folder.
+
+| Command | App you get | Library |
+| --- | --- | --- |
+| `trial.py undo` | the Blood build from before the update | everything since the update stays |
+| `trial.py back` | the original Swift app | the same |
+| `trial.py undo --restore` | the Blood build from before the update | as it was before the update |
+
+**Never put an older app back by hand after an update.** Highlights keep their places in the text an
+article had first. An older app doesn't know that, and draws some of them over other words. So `undo` and
+`back` give each article its first text again, move the reading place to the same line, and check
+the result on a copy before swapping it in. Highlights on words that only the newer text has can't be
+shown there. They stay in `library/unsent/`, and are drawn again after another update.
+
+If `undo` or `back` was cut short, run it again. After either, the backup is in `Inkling Update Archive …`.
+After `undo`, the original app is still one `back` away.
+
 ## Go back
 
 1. Quit both apps and stop the agent. Choose **one** command:
