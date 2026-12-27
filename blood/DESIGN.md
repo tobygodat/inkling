@@ -15,13 +15,15 @@ What is true of every screen today. Change it when you find something better, an
 
 **Bar** (`app/bars.blood`). A 44 pt button on the left edge, the title beside it from 64 pt in Inter SemiBold 17, and actions on the right. No glass behind single buttons. The photo becomes Back when a page opens and the rest keeps its place. Build every bar with `bar_button`, `bar_title` and `bar_room`.
 
-**Rows** (`app/phone_rows.blood`, measured in `list_metrics.blood`). Title in serif 19, one small line in Inter 13, the picture on the right. An article shows its picture if it brought one, 76 by 60. A book always shows a cover, 48 by 72; without one of its own its title is set on cloth, in a color that stays the same for that title. A PDF named by the program that printed it is shown without the program and the file ending (`document_title`). A note shows an excerpt and its day. Use `row_plan` and `row_draw` for any list.
+**Rows** (`app/phone_rows.blood`, measured in `list_metrics.blood`). Title in serif 19, one small line in Inter 13, the picture on the right. An article shows its picture if it brought one, 76 by 60. A book always shows a cover, 48 by 72; without one of its own its title is set on cloth, in a color that stays the same for that title. A PDF named by the program that printed it is shown without the program and the file ending (`document_title`). A note shows an excerpt and its day. A folder is the app's own, so it looks it: an accent symbol on the margin, its name in Inter 17 set in 40 pt, then its count and a chevron. A note changed in two places says so in the accent on its second line, and a tap there opens the other version. Use `row_plan` and `row_draw` for any list.
 
 **Passage** (`app/passage.blood`). The last thing opened that is neither new nor finished, on an unfiltered Inbox or Library. The end of the sentence before yours stays on its line, muted. A picture or a table near your place is passed over for the prose after it, and a passage of fewer lines takes less room and does not fade.
 
 **The words you are on.** Read aloud or asked about, words take the same mark: a wash and a fine line under each (`mark_lines`). While Ask is open the page lifts only as far as it must to keep them above the answer, and closing puts it back, unless you have read on. The selection's handles are the accent.
 
-**Movement.** Things already on screen stay where they are, or travel to their new place. A page that is not the passage slides in from the right with the list a third behind it. A pressed row dips and takes the wash; the passage takes only the wash. Under Reduce Motion all of it becomes a short crossfade. The springs are the `INKLINGMOTION_` constants in `native/design.blood`.
+**Pages.** The title comes into the bar, over the small line, once it has scrolled under it. This holds for reading and writing alike. A page you read folds its bars away as you go down; the writing page keeps them, for Back, the save state and Done.
+
+**Movement.** Things already on screen stay where they are, or travel to their new place. A page that is not the passage slides in from the right with the list a third behind it, and so does a folder of notes. A swipe to the right goes back from either. A pressed row dips and takes the wash; the passage takes only the wash. Under Reduce Motion all of it becomes a short crossfade. The springs are the `INKLINGMOTION_` constants in `native/design.blood`.
 
 **Large text.** Above 25 pt body text, pictures leave the rows, titles wrap freely and the small line breaks in two.
 
