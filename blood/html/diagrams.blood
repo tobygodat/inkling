@@ -230,14 +230,40 @@ fn diagram_order(d:Dom) -> std.Map<u64,u64> {
     move order
 }
 
+priv fn icon(n:Node) -> bool {
+    let (w,h)=dimensions(n) ?? (96.0,96.0)
+    std.f64.max(w,h)<96.0 && attr(n,"role")!="img"
+}
+
+/// How many of the page's own drawings each of its demonstrations holds. None when one of them is among
+/// `refused`, as the demonstration then shows more than the article does.
+pub fn demo_drawings(page:str,refused:[u64]) -> Vec<u64> {
+    let d=parse_for_article(page) ?? return []
+    let order=diagram_order(d)
+    let out:Vec<u64>=[]
+    for g in select(d,"div") {
+        let n=d.nodes[g]
+        if attr(n,"role")!="group" || !has(n,"aria-label") || d.nodes[n.parent].tag!="figure" { continue }
+        let held=0u64
+        let whole=true
+        for i in descendants(d,g) {
+            let index=order.get_cloned(i) ?? continue
+            if icon(d.nodes[i]) { continue }
+            held+=1
+            for r in refused { if r==index { whole=false } }
+        }
+        out.push(if whole { held } else { 0 })
+    }
+    out
+}
+
 fn inline_diagrams(mut d: Dom, body: u64, styles: Paints, order:std.Map<u64,u64>, mut rejected:Vec<u64>) {
     let budget=4194304u64
     let count=0u64
     for i in descendants(d,body) {
         if d.nodes[i].tag!="svg" || d.nodes[d.nodes[i].parent].ns!="" { continue }
         let index=order.get_cloned(i) ?? continue
-        let (w,h)=dimensions(d.nodes[i]) ?? (96.0,96.0)
-        if std.f64.max(w,h)<96.0 && attr(d.nodes[i],"role")!="img" { continue }
+        if icon(d.nodes[i]) { continue }
         if count>=128 { break }
         count+=1
         let .Some(svg)=diagram(d,i,styles) else { rejected.push(index); continue }
