@@ -1,0 +1,82 @@
+namespace importing
+
+pub fn may_have_plots(page:str) -> bool {
+    page.len()<=4194304 && (page.contains("<canvas") || page.contains("<CANVAS") || page.contains("drawer_container")
+        || page.contains("plotly-graph-div") || page.contains("data-grapher-src") || page.contains("datawrapper.dwcdn.net")
+        || (page.contains("<iframe") && page.contains("ourworldindata.org/grapher/"))
+        || page.contains("GrapherImage") || (page.contains("<figure") && page.contains("role=\"group\"")))
+}
+
+pub fn needs_plots(page:str) -> bool {
+    if !may_have_plots(page) { return false }
+    let doc=html.parse(page) ?? return false
+    for i in 0u64..doc.nodes.len() {
+        let n=doc.nodes[i]
+        if n.tag=="iframe" {
+            let src=html.attr(n,"src")
+            if src.starts_with("https://ourworldindata.org/grapher/") || src.starts_with("https://datawrapper.dwcdn.net/") { return true }
+        }
+        if n.tag!="canvas" && n.tag!="div" && n.tag!="figure" { continue }
+        if html.has(n,"hidden") || html.attr(n,"aria-hidden")=="true" { continue }
+        let classes=html.attr(n,"class").split(" ")
+        let demo=doc.nodes[n.parent].tag=="figure" && html.attr(n,"role")=="group" && html.has(n,"aria-label")
+        if !demo && n.tag!="canvas" && !classes.contains("drawer_container") && !classes.contains("plotly-graph-div") && !html.has(n,"data-grapher-src") { continue }
+        let parent=n.parent
+        let hidden=false
+        while parent!=0 && doc.nodes[parent].tag!="body" {
+            let ancestor=doc.nodes[parent]
+            if ancestor.tag=="template" || ancestor.tag=="noscript" || html.has(ancestor,"hidden") || html.attr(ancestor,"aria-hidden")=="true" { hidden=true; break }
+            if ancestor.tag=="figure" { break }
+            parent=ancestor.parent
+        }
+        if hidden { continue }
+        let root=if parent!=0 && doc.nodes[parent].tag=="figure" { parent } else { i }
+        let poster=for child in html.descendants(doc,root) {
+            if doc.nodes[child].tag=="img" && !html.attr(doc.nodes[child],"src").is_empty() { break true }
+        } else { false }
+        if !poster { return true }
+    }
+    false
+}
+
+pub fn missing_posters(page:str,url:str) -> Vec<(str,str)> needs { std.sys.Random } {
+    let missing:Vec<(str,str)>=[]
+    if !page.contains("GrapherImage") { return missing }
+    let article=html.article(page,url) ?? return missing
+    let kept=html.inner(article.dom,article.root)
+    let doc=html.parse(page) ?? return missing
+    let before=""
+    let seen:Vec<str>=[]
+    for i in 0u64..doc.nodes.len() {
+        let n=doc.nodes[i]
+        if n.tag=="p" {
+            let text=html.text(doc,i)
+            if text.len()>=18 && kept.contains(text) { before=text }
+        }
+        if n.tag!="img" || !html.attr(n,"class").split(" ").contains("GrapherImage") { continue }
+        let parent=n.parent
+        while parent!=0 && doc.nodes[parent].tag!="article" && !html.attr(doc.nodes[parent],"class").contains("all-charts-block") {
+            parent=doc.nodes[parent].parent
+        }
+        if parent==0 || doc.nodes[parent].tag!="article" { continue }
+        let src=html.attr(n,"src")
+        if src.starts_with("https://ourworldindata.org/grapher/") && !kept.contains(src.replace("&","&amp;")) && !before.is_empty() && !seen.contains(src) {
+            seen.push(src.clone())
+            missing.push((src,before.clone()))
+            if missing.len()>=16 { break }
+        }
+    }
+    missing
+}
+
+test "ordinary images and publisher stills need no scripted load" {
+    assert !needs_plots("<p>Prose</p><script>let tag='<canvas>'</script>")
+    assert !needs_plots("<figure><canvas></canvas><img src='still.png'></figure>")
+    assert !needs_plots("<canvas hidden></canvas>")
+    assert !needs_plots("<section hidden><canvas></canvas></section>")
+    assert needs_plots("<figure><div role=\"group\" aria-label=\"A simulation\"></div></figure>")
+    assert !needs_plots("<figure class='grapherPreview'><img src='https://ourworldindata.org/grapher/chart.png'></figure>")
+    assert needs_plots("<div class='drawer_container ratio_60'></div>")
+    assert needs_plots("<p>Paragraph</p><canvas></canvas>")
+    assert needs_plots("<iframe src='https://ourworldindata.org/grapher/map'></iframe>")
+}
