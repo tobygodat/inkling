@@ -1,6 +1,6 @@
 namespace app
 
-priv fn reader_style(s: markup.ReaderStyleSpan, type: native.Typography, phone: bool, face: str, p: native.Palette)
+priv fn reader_style(s: markup.ReaderStyleSpan, type: native.Typography, phone: bool, face: str, p: native.Palette,d:ReadingDetail)
     -> native.Obj needs { native.Apple } {
     let em = type.size
     let size = em*s.size_scale
@@ -43,15 +43,15 @@ priv fn reader_style(s: markup.ReaderStyleSpan, type: native.Typography, phone: 
     }
     let font = match s.face {
         .Reading => {
-            reader_face_font(face,s.bold,s.italic,size)
+            reader_face_font(face,s.bold || d.weight==1,s.italic,size)
         }
         .Interface => measured_font(if s.bold { "Inter-Medium" } else { "Inter-Regular" },size)
-        .Monospace => native.Apple.mono(native.platform(c"NSFont",c"UIFont"),native.Apple.sel(c"monospacedSystemFontOfSize:weight:"),size,0.0)
+        .Monospace => native.Apple.mono(native.platform(c"NSFont",c"UIFont"),native.Apple.sel(c"monospacedSystemFontOfSize:weight:"),size,if d.weight==1 || (phone && native.Apple.bold_text()!=0) { 0.4 } else { 0.0 })
     }
     let para=native.make(c"NSMutableParagraphStyle")
     for sel in [c"setMinimumLineHeight:",c"setMaximumLineHeight:"] { let _=native.Apple.scalar(para,native.Apple.sel(sel),line) }
     let _=native.Apple.scalar(para,native.Apple.sel(c"setParagraphSpacingBefore:"),before)
-    let _=native.Apple.scalar(para,native.Apple.sel(c"setParagraphSpacing:"),after)
+    let _=native.Apple.scalar(para,native.Apple.sel(c"setParagraphSpacing:"),after*para_gap(d))
     let _=native.Apple.scalar(para,native.Apple.sel(c"setFirstLineHeadIndent:"),indent)
     let _=native.Apple.scalar(para,native.Apple.sel(c"setHeadIndent:"),indent+hanging)
     if hanging > 0.0 {
@@ -61,7 +61,9 @@ priv fn reader_style(s: markup.ReaderStyleSpan, type: native.Typography, phone: 
     native.Apple.float_value(para,native.Apple.sel(c"setHyphenationFactor:"),0.2f32)
     native.set(para,c"setLineBreakStrategy:",native.num(1))
     if centered { native.set(para,c"setAlignment:",native.num(1)) }
+    if d.alignment==1 && (s.paragraph==.Body || s.paragraph==.Quote) { justify(para) }
     let a=native.make(c"NSMutableDictionary")
+    if d.letters>0 { native.put(a,"NSKern",native.number(size*tracking(d))) }
     // A note's mark rises from the baseline of the words around it, so it takes their height.
     let height=(native.Apple.d(font,native.Apple.sel(c"ascender"))-native.Apple.d(font,native.Apple.sel(c"descender")))/(if s.superscript { 0.64 } else { 1.0 })
     let offset=(line-height)/4.0+(if s.superscript { size*0.36/0.64 } else { 0.0 })
@@ -108,6 +110,7 @@ pub fn reader_typeset(doc: markup.RenderedDoc, idx: markup.Utf16Index, job: nati
     let phone=native.phone()
     let type=native.typography(value(job,"reader.size"),value(job,"reader.spacing"),phone)
     let face=native.text(node(job,"reader.face"))
+    let detail=reading_detail(job)
     let result=native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSMutableAttributedString"),c"alloc"),c"initWithString:",native.string(doc.text)))
     let styles=native.make(c"NSMutableDictionary")
     let _=native.get(result,c"beginEditing")
@@ -118,7 +121,7 @@ pub fn reader_typeset(doc: markup.RenderedDoc, idx: markup.Utf16Index, job: nati
         defer native.Apple.pop(pool)
         let key="${s.paragraph} ${s.face} ${s.color} ${s.size_scale} ${s.bold} ${s.italic} ${s.strike} ${s.code} ${s.link_styled} ${s.superscript} ${s.indent_depth}"
         let a=node(styles,key)
-        if a == native.nil() { a=reader_style(s,type,phone,face,p); native.put(styles,key,a) }
+        if a == native.nil() { a=reader_style(s,type,phone,face,p,detail); native.put(styles,key,a) }
         let _=native.msg_three(result,native.Apple.sel(c"addAttributes:range:"),a,native.num(r.location),native.num(r.length))
         if s.link is .Some(link) {
             let url=reader_link(doc,idx,link)
@@ -136,6 +139,7 @@ pub fn reader_typeset(doc: markup.RenderedDoc, idx: markup.Utf16Index, job: nati
             }
         }
     }
+    space_words(result,doc.text,idx,detail,type.size)
     let _=native.get(result,c"endEditing")
     result
 }

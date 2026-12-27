@@ -48,15 +48,19 @@ pub fn reader_reference_text(job:native.Obj,i:u64,part:markup.InlineMarkdownText
     let full=markup.Utf16Range { location:0,length:idx.utf16_length() }
     reader_attribute(text,"NSColor",native.color(value(job,"reader.ink").to_u64()),full)
     let face=native.text(node(job,"reader.face"))
-    reader_attribute(text,"NSFont",reader_face_font(face,false,false,size),full)
+    let detail=reading_detail(job)
+    reader_attribute(text,"NSFont",reader_face_font(face,detail.weight==1,false,size),full)
+    if detail.letters>0 { reader_attribute(text,"NSKern",native.number(size*tracking(detail)),full) }
+    space_words(text,part.text,idx,detail,size)
     let paragraph=native.make(c"NSMutableParagraphStyle")
+    if detail.alignment==1 { justify(paragraph) }
     let _=native.Apple.scalar(paragraph,native.Apple.sel(c"setLineSpacing:"),value(job,"reader.leading"))
     native.set(paragraph,c"setLineBreakStrategy:",native.num(65535))
     reader_attribute(text,"NSParagraphStyle",paragraph,full)
     for run in part.runs.view_of() {
         let r=idx.range_to_utf16(part.text,run.range)
         if run.link is .Some(raw) && sources.SharedArticle.parse(raw) is .Some(link) { reader_attribute(text,"NSLink",native.url(link.url),r) }
-        if run.bold || run.italic { reader_attribute(text,"NSFont",reader_face_font(face,run.bold,run.italic,size),r) }
+        if run.bold || run.italic { reader_attribute(text,"NSFont",reader_face_font(face,run.bold || detail.weight==1,run.italic,size),r) }
         if run.strike { reader_attribute(text,"NSStrikethrough",native.number(1.0),r) }
     }
     native.put(job,"reader.part$i",text)
@@ -77,6 +81,7 @@ pub fn reader_reference(root:native.Obj,url:str,action:ReaderReferenceAction) ne
     save(job,"reader.font",type.size)
     save(job,"reader.leading",std.f64.max(2.0,type.size*(type.line_height-1.25)))
     native.put(job,"reader.face",node(m,"reader.face"))
+    if node(m,"reader.detail")!=native.nil() { native.put(job,"reader.detail",node(m,"reader.detail")) }
     // The link's own words stand in for a title until the page has loaded, and if it can't.
     let label=if push { node(db,"reader.linkLabel") } else { node(previous,"reader.label") }
     if label!=native.nil() { native.put(job,"reader.label",label) }
@@ -222,7 +227,7 @@ pub fn reader_reference_sheet_fill(root:native.Obj,page:native.Obj,footer:native
             y+=60.0
         } else if value(ref,"reader.failed")==1.0 {
             let url=native.text(node(ref,"reader.url"))
-            y+=selectable(page,p,url,"Inter-Regular",body_pt,p.muted,20.0,y,inner_w)+12.0
+            y+=selectable(page,p,url,native.nil(),body_pt,p.muted,20.0,y,inner_w)+12.0
             let msg="This page couldn’t be previewed."
             let read_pt=value(ref,"reader.font")
             let msg_h=reader_measure_label(msg,"SourceSerif4-Regular",read_pt,inner_w,0).h
@@ -268,7 +273,7 @@ pub fn reader_reference_sheet_fill(root:native.Obj,page:native.Obj,footer:native
         let height=native.Apple.fit(view,native.Apple.sel(c"sizeThatFits:"),native.Size { w:inner_w,h:50000.0 }).h
         place(view,20.0,y,inner_w,height)
         if note && i==0 { note_h=height+32.0 }
-        y+=height+12.0
+        y+=height+12.0*para_gap(reading_detail(ref))
     }
     y+=16.0
     let footer_h=0.0f64
