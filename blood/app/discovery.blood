@@ -1,0 +1,155 @@
+namespace app
+
+priv const INDEX:str="https://flaneur.sdan.io/api/public/v1/links?limit=100"
+
+priv struct Suggestion {
+    address:str
+    site:str
+    title:str
+    snippet:str
+    minutes:u64
+    score:u64
+}
+
+priv fn publisher(input:str) -> Option<(str,str)> {
+    if input.len()>2048 || !input.starts_with("https://") || input.contains("\\") { return .None }
+    let link=sources.SharedArticle.parse(input)?
+    let url=sources.UrlParts.parse(link.url)?
+    let host=url.host?
+    if url.is_ipv6_host || url.has_empty_port || url.port is .Some(_) || !host.contains(".") || host.ends_with(".") || sources.inet_aton_parse(host) is .Some(_) { return .None }
+    for suffix in [".localhost",".local",".internal",".home",".lan",".arpa",".onion"] {
+        if host.ends_with(suffix) { return .None }
+    }
+    if !link.url.starts_with("https://$host/") { return .None }
+    .Some((link.url,host))
+}
+
+priv fn interest(lib:books.library.Library) -> std.SecureMap<str,u64> needs { std.sys.Random } fails { std.sys.IoError } {
+    let weights=std.SecureMap.new<str,u64>()?
+    let count=0u64
+    for entry in lib.entries() {
+        if entry.format!=.Article || entry.progress()<0.1f32 { continue }
+        if entry.title.len()>512 { continue }
+        let weight=if entry.progress()>=0.75f32 { 3u64 } else { 1u64 }
+        for word in core.words.unicode_words(std.text.lower(entry.title)) {
+            if word.len()<5 || " about their there would which these where other things ".contains(" $word ") { continue }
+            weights.insert(word.clone(),(weights.get_cloned(word) ?? 0)+weight)
+        }
+        count+=1
+        if count>=200 { break }
+    }
+    weights
+}
+
+priv fn suggestions(lib:books.library.Library,json:str) -> Vec<Suggestion> needs { host.Hash,std.sys.Random } fails { std.sys.IoError,std.json.Bad } {
+    let index=std.json.Cursor.new(json)
+    let out:Vec<Suggestion>=[]
+    if index.field("kind")?.as_str()?!="links" || index.field("schemaVersion")?.as_u64()?!=1 { return out }
+    let links=index.field("items")?
+    let weights=interest(lib)?
+    let seen=std.SecureMap.new<str,bool>()?
+    for _ in 0u64..100 {
+        let .Some(raw)=links.next_elem()? else { break }
+        if (raw.field("category")?.as_str() ?? "")!="clean_article" { continue }
+        let .Some((address,site))=publisher(raw.field("url")?.as_str()?) else { continue }
+        let title=raw.field("title")?.as_str()?
+        let snippet=raw.field("snippet")?.as_str() ?? ""
+        let length=std.text.char_count(snippet)
+        if title.is_empty() || title.len()>512 || snippet.is_empty() || length>200 { continue }
+        if length==200 && !snippet.ends_with(".") && !snippet.ends_with("?") && !snippet.ends_with("!") {
+            let cut=snippet.rfind(" ") ?? snippet.len()
+            snippet="${snippet[0..cut]}…"
+        }
+        let id=books.import.article_id(sources.source_address_cleaned(address) ?? address.clone())
+        if lib.entry(id) is .Some(_) || lib.entry(books.import.article_id(address)) is .Some(_) || seen.contains(id.value) { continue }
+        seen.insert(id.value,true)
+        let score=0u64
+        for word in core.words.unicode_words(std.text.lower("$title $snippet")) {
+            score+=std.num.min(6u64,weights.get_cloned(word) ?? 0)
+        }
+        let words=std.num.min(1_000_000u64,raw.field("words")?.as_u64() ?? 0)
+        out.push(Suggestion { address,site,title,snippet,minutes:minutes(words),score })
+    }
+    out.sort_by { a,b => b.score.cmp(a.score) }
+    out
+}
+
+priv fn discover_fetch(job:native.Obj,url:str,index:bool) -> Option<str> needs { native.Apple,std.sys.Fs,host.Http } {
+    if isolated() {
+        if !native.snapshots() { return .None }
+        let file=if index { "links.json" } else { "publisher.html" }
+        return .Some(std.sys.Fs.read_text("${directory(job)}/$file") ?? return .None)
+    }
+    let limit=if index { 524288u64 } else { 6291456u64 }
+    let response=host.Http.send(host.Request { url:url.clone(),answer_ms:10000,timeout_ms:10000,total_ms:15000,max_bytes:limit,redirects:false }) ?? return .None
+    if response.status!=200 { return .None }
+    if index { return .Some(std.bytes.to_str(response.body.view_of()) ?? return .None) }
+    let charset=page_headers(response,limit) ?? return .None
+    native.page_text(response.body,charset)
+}
+
+priv fn discover_links(job:native.Obj) -> bool needs { native.Apple,std.sys.Fs,host.Http,host.Hash,std.sys.Random } {
+    let after=native.text(node(job,"after"))
+    let url=if after.is_empty() { INDEX } else { "$INDEX&after=${sources.percent_encode_url_query_item(after)}" }
+    let .Some(json)=discover_fetch(job,url,true) else { return false }
+    let lib=open_library("${directory(job)}/library") ?? return false
+    let items=suggestions(lib,json) ?? return false
+    let order=native.make(c"NSMutableArray")
+    for pick in items {
+        let item=native.make(c"NSMutableDictionary")
+        native.put(item,"source",native.string(pick.site))
+        native.put(item,"title",native.string(pick.title))
+        native.put(item,"url",native.string(pick.address))
+        native.put(item,"snippet",native.string(pick.snippet))
+        save(item,"minutes",pick.minutes.to_f64())
+        native.set(order,c"addObject:",item)
+    }
+    let cursor=std.json.Cursor.new(json).field("nextCursor") ?? return false
+    let next=cursor.as_str() ?? ""
+    if next.len()<=128 { native.put(job,"next",native.string(next)) }
+    native.put(job,"suggestions",order)
+    true
+}
+
+pub fn discover_work(job:native.Obj) -> bool needs { native.Apple,std.sys.Fs,std.sys.Clock,host.Http,host.Hash,std.sys.Random,IndexGuard,books.import.ImageFetcher,books.import.ArticleParser } {
+    if node(job,"url")==native.nil() { return discover_links(job) }
+    let .Some((url,site))=publisher(native.text(node(job,"url"))) else { return false }
+    let html=if node(job,"html")!=native.nil() { native.text(node(job,"html")) }
+        else { discover_fetch(job,url,false) ?? return false }
+    if value(job,"save")==1.0 {
+        let .Some(saved)=store_page("${directory(job)}/library",sources.SharedArticle { url },html) else { return false }
+        native.put(job,"saved",native.string(saved.id))
+        return true
+    }
+    let parsed=importing.parse_article(url,html,false) ?? return false
+    let doc=markup.render_book(reader_book(parsed.book),.Some(site),.IOS,{ _ => false })
+    if doc.prose.is_empty() { return false }
+    let idx=markup.Utf16Index.build(doc.text)
+    let palette=if value(job,"reader.dark")==1.0 { native.DARK } else { native.LIGHT }
+    palette.ink=value(job,"reader.ink").to_u64()
+    let storage=reader_typeset(doc,idx,job,palette)
+    let end=idx.to_utf16(doc.text,doc.prose[0].end)
+    native.put(job,"text",native.msg_two(storage,native.Apple.sel(c"attributedSubstringFromRange:"),native.nil(),native.num(end)))
+    native.put(job,"html",native.string(html))
+    true
+}
+
+test "Discovery ranks by reading locally, skips saved and duplicate pages and rejects local addresses" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,host.PureHash,std.sys.Random.Fixed } {
+        for url in ["http://site.net/one","https://user@site.net/one","https://site.net:80/a","https://127.1/a","https://[::1]/b","https://print.local/a","https://2130706433/a"] {
+            assert publisher(url) is .None
+        }
+        let lib=open_library("library")?
+        let id=books.import.article_id("https://site.net/saved")
+        let _=lib.add(books.library.Prepared { id:id.clone(),title:"A history of gardens",format:.Article,chapters:1,words:101 })?
+        lib.set_position(id,books.book.Position { fraction:0.8f32 })?
+        let result=suggestions(lib,r#"{"kind":"links","schemaVersion":1,"items":[
+            {"category":"clean_article","url":"https://site.net/cars","title":"Cars","snippet":"Engines","words":250},
+            {"category":"clean_article","url":"https://site.net/saved","title":"Gardens","snippet":"Flowers","words":210},
+            {"category":"clean_article","url":"https://other.net/a","title":"Winter gardens","snippet":"Plants","words":900},
+            {"category":"clean_article","url":"https://other.net/a#start","title":"Winter gardens","snippet":"Plants","words":900}
+        ]}"#)?
+        assert result.len()==2 && result[0].title=="Winter gardens" && result[1].title=="Cars"
+        assert lib.entries().len==1
+    }
+}

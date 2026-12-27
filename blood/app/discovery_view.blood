@@ -1,0 +1,171 @@
+namespace app
+
+pub fn discovering(db:native.Obj) -> bool needs { native.Apple } {
+    node(db,"discover.local")!=native.nil()
+}
+
+pub fn discover_mount(root:native.Obj,pane:native.Obj) needs { native.Apple } {
+    let db=store(root)
+    native.put(db,"discover.start",bar_button(root,"discover-start","Find new articles","safari",137))
+    native.put(db,"discover.back",bar_button(root,"discover-back","Back to Browse","chevron.backward",139))
+    native.put(db,"discover.close",bar_button(root,"discover-close","Close article","chevron.backward",139))
+    let view=native.make(c"UITextView")
+    native.set(view,c"setEditable:",native.nil())
+    native.set(view,c"setSelectable:",native.nil())
+    native.set(view,c"setContentInsetAdjustmentBehavior:",native.num(2))
+    native.set(view,c"setScrollsToTop:",native.nil())
+    native.add(pane,view)
+    native.put(db,"discover.page",view)
+    hidden(view,true)
+    let notice=label(db,pane,"discover.notice","")
+    wrapping(notice)
+    native.set(notice,c"setTextAlignment:",native.num(1))
+    hidden(notice,true)
+}
+
+pub fn discover_nav(db:native.Obj,item:native.Obj) needs { native.Apple } {
+    let preview=node(db,"discover.html")!=native.nil()
+    let back=node(db,if preview { "discover.close" } else { "discover.back" })
+    if node(db,"navState")==back { return }
+    native.put(db,"navState",back)
+    native.set(item,c"setRightBarButtonItems:",native.nil())
+    native.set(item,c"setLeftBarButtonItem:",back)
+    native.set(item,c"setTitle:",if preview { node(browse_current(db),"source") } else { native.string("Discover") })
+}
+
+pub fn discover_reset(db:native.Obj) needs { native.Apple } {
+    for key in ["local","ticket","html","message"] { forget(db,"discover.$key") }
+    hidden(node(db,"discover.page"),true)
+    hidden(node(db,"discover.notice"),true)
+    hidden(node(db,"browse.scroll"),false)
+    native.set(node(db,"discover.page"),c"setAttributedText:",native.nil())
+}
+
+pub fn discover_action(root:native.Obj,tag:u64) needs { native.Apple,Library } {
+    let db=store(root)
+    if tag==137 {
+        choices(root,"Find new articles?","For this session, Inkling gets public links and snippets from flaneur.sdan.io. Only Read or Save contacts the publisher. Your reading history stays on this phone.",["Browse suggestions"],138)
+        return
+    }
+    if tag==139 {
+        if node(db,"discover.html")!=native.nil() {
+            forget(db,"discover.html")
+            forget(db,"discover.message")
+            native.set(node(db,"discover.page"),c"setAttributedText:",native.nil())
+        } else {
+            native.put(db,"browse.order",node(db,"discover.local"))
+            save(db,"browse.index",value(db,"discover.index"))
+            discover_reset(db)
+            forget(db,"browse.layout")
+        }
+        refresh(root,false)
+        return
+    }
+    if node(db,"discover.ticket")!=native.nil() { return }
+    let job=native.make(c"NSMutableDictionary")
+    if tag==138 {
+        native.put(db,"discover.local",node(db,"browse.order"))
+        save(db,"discover.index",value(db,"browse.index"))
+        native.put(db,"browse.order",native.make(c"NSMutableArray"))
+        save(db,"browse.index",0.0)
+        forget(db,"browse.layout")
+        let after=node(db,"discover.after")
+        if after!=native.nil() { native.put(job,"after",after) }
+    } else {
+        let current=browse_current(db)
+        if current==native.nil() || node(current,"url")==native.nil() { return }
+        if tag==134 && value(current,"saved")==1.0 { return }
+        native.put(job,"url",node(current,"url"))
+        native.put(job,"item",current)
+        if node(db,"discover.html")!=native.nil() { native.put(job,"html",node(db,"discover.html")) }
+        if tag==134 { save(job,"save",1.0) }
+        let p=surfaces(root).paper
+        save(job,"reader.size",reader_size(db))
+        save(job,"reader.spacing",reader_leading(db))
+        save(job,"reader.ink",p.ink.to_f64())
+        save(job,"reader.dark",if native.dark(p) { 1.0 } else { 0.0 })
+        native.put(job,"reader.face",node(db,"reader.face"))
+    }
+    let token=native.make(c"NSObject")
+    native.put(db,"discover.ticket",token)
+    native.put(job,"discover",token)
+    native.put(job,"root",root)
+    native.put(job,"directory",node(db,"directory"))
+    native.put(db,"discover.message",native.string(if tag==134 { "Saving…" } else if tag==138 { "Finding articles…" } else { "Opening article…" }))
+    refresh(root,false)
+    Library.opening(job)
+}
+
+pub fn discover_ready(root:native.Obj,job:native.Obj) needs { native.Apple,Library } {
+    let db=store(root)
+    if node(job,"saved")!=native.nil() {
+        reload(db)
+        sync_soon(db)
+        save(node(job,"item"),"saved",1.0)
+    }
+    if node(db,"discover.ticket")!=node(job,"discover") { return }
+    forget(db,"discover.ticket")
+    forget(db,"discover.message")
+    if node(job,"suggestions")!=native.nil() {
+        native.put(db,"browse.order",node(job,"suggestions"))
+        forget(db,"browse.layout")
+        if node(job,"next")!=native.nil() { native.put(db,"discover.after",node(job,"next")) }
+    } else if node(job,"item")!=browse_current(db) {
+        refresh(root,false)
+        return
+    } else if node(job,"text")!=native.nil() {
+        let view=node(db,"discover.page")
+        native.put(db,"discover.html",node(job,"html"))
+        native.set(view,c"setAttributedText:",node(job,"text"))
+        native.Apple.size(view,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:0.0 })
+    } else if node(job,"saved")==native.nil() {
+        let message=if node(job,"url")==native.nil() { "Couldn’t reach the public index." }
+            else if value(job,"save")==1.0 { "Couldn’t save this article." } else { "Couldn’t open this article." }
+        native.put(db,"discover.message",native.string(message))
+        native.say(message)
+    }
+    refresh(root,false)
+}
+
+pub fn discover_controls(db:native.Obj,item:native.Obj,p:native.Palette,w:f64,h:f64) needs { native.Apple } {
+    let preview=node(db,"discover.html")!=native.nil()
+    let busy=node(db,"discover.ticket")!=native.nil()
+    let message=node(db,"discover.message")
+    let notice=node(db,"discover.notice")
+    let page=node(db,"discover.page")
+    let scroll=node(db,"browse.scroll")
+    hidden(scroll,preview || busy || (item==native.nil() && message!=native.nil()))
+    hidden(page,!preview || busy)
+    if preview {
+        native.fill(page,p.ground,0.0)
+        place(page,0.0,0.0,w,h)
+        let margin=std.f64.max(16.0,value(db,"reader.margin"))
+        let _=native.Apple.rect(page,native.Apple.sel(c"setTextContainerInset:"),native.frame(16.0,margin-5.0,16.0,margin-5.0))
+    }
+    let full=busy || item==native.nil()
+    hidden(notice,message==native.nil())
+    if message!=native.nil() {
+        text(notice,message)
+        style(notice,"Inter-Medium",reader_scaled_pt(15.0,21.0),p.ink)
+        native.fill(notice,p.ground,0.0)
+        place(notice,14.0,if full { h*0.36 } else { h-72.0 },w-28.0,72.0)
+    }
+    for id in ["archive","less","save"] { hidden(node(db,"browse-$id"),true) }
+    let saved=value(item,"saved")==1.0
+    for (key,tag,title) in [("read",if preview || item==native.nil() { 139u64 } else { 133 },if preview { "Close" } else if item==native.nil() { "Back to Browse" } else { "Read" }),
+        ("save",134,if saved { "Saved" } else { "Save" })] {
+        let b=node(db,"browse-$key")
+        let read=key=="read"
+        hidden(b,busy || (!read && item==native.nil()))
+        native.set(b,c"setEnabled:",native.num(if !read && saved { 0 } else { 1 }))
+        reader_button_symbol(b,native.nil())
+        native.identify(b,"browse-$key",title)
+        native.set(b,c"setTag:",native.num(tag))
+        let _=native.msg_two(b,native.Apple.sel(c"setTitle:forState:"),native.string(title),native.nil())
+        native.set(native.get(b,c"titleLabel"),c"setFont:",measured_font("Inter-Medium",reader_scaled_pt(16.0,22.0)))
+        let _=native.msg_two(b,native.Apple.sel(c"setTitleColor:forState:"),native.color(if read { p.ground } else { p.ink }),native.nil())
+        native.fill(b,if read { p.ink } else { p.ground },23.0)
+        let width=if item==native.nil() { w-44.0 } else { w/2.0-26.0 }
+        place(b,if read { 22.0 } else { w/2.0+4.0 },h+7.0,width,46.0)
+    }
+}
