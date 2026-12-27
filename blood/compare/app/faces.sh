@@ -19,11 +19,11 @@ blood pkg fetch
 ./build.sh sim
 ditto out/sim/Inkling.app "$temp/Inkling.app"
 xcrun --sdk iphonesimulator clang -target arm64-apple-ios26.0-simulator -fblocks -fobjc-arc \
-  compare/app/faces.m native/blocks.c app/note_stream.c app/note_disk.c speech/ort.c \
+  compare/app/faces.m app/note_disk.c app/note_stream.c app/place_map.c app/plate_address.c native/blocks.c speech/ort.c \
   out/sim/phone.a speech/.ort/sim/libonnxruntime.a \
   -framework PhotosUI -framework UniformTypeIdentifiers -framework AuthenticationServices \
   -framework Foundation -framework UIKit -framework QuartzCore -framework CoreText -framework CoreGraphics \
-  -framework ImageIO -framework Security -framework CoreML -lobjc -lsqlite3 -lc++ -o "$temp/Inkling.app/Inkling"
+  -framework ImageIO -framework Security -framework CoreML -framework WebKit -framework PDFKit app/out/resvg/sim/libresvg.a -Wl,-dead_strip -lobjc -lsqlite3 -lc++ -o "$temp/Inkling.app/Inkling"
 if [[ -z $id ]]; then
   id=$(xcrun simctl create "Inkling-faces-${temp##*/}" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro)
   xcrun simctl boot "$id"
