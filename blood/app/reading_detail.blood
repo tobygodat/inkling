@@ -1,0 +1,110 @@
+namespace app
+
+@derive(Copy,Eq,std.Json)
+struct ReadingDetail {
+    weight:u64=0
+    paragraphs:u64=1
+    letters:u64=0
+    words:u64=0
+    alignment:u64=0
+}
+
+priv fn detail_key(writing:bool) -> str {
+    if writing { "inkling.writingType" } else { "inkling.readingType" }
+}
+
+priv fn detail_from(raw:str) -> ReadingDetail {
+    let d=std.json.decode<ReadingDetail>(raw) ?? return ReadingDetail {}
+    if d.weight>1 || d.alignment>1 || d.paragraphs>3 || d.letters>3 || d.words>3 { return ReadingDetail {} }
+    d
+}
+
+priv fn reading_detail(db:native.Obj) -> ReadingDetail needs { native.Apple } {
+    detail_from(native.text(node(db,"reader.detail")))
+}
+
+priv fn draft_detail(db:native.Obj) -> ReadingDetail needs { native.Apple } {
+    detail_from(native.text(node(db,"writer.typography")))
+}
+
+priv fn load_detail(db:native.Obj) needs { native.Apple } {
+    if !native.phone() { return }
+    for draft in [true,false] {
+        let key=if draft { "writer.typography" } else { "reader.detail" }
+        let raw=native.text(node(native.preferences(),detail_key(draft)))
+        if draft && raw!=native.text(node(db,key)) { save(db,"writer.size",0.0) }
+        native.put(db,key,native.string(raw))
+    }
+}
+
+priv fn extra_space(d:ReadingDetail) -> f64 {
+    [0.0f64,0.06,0.12,0.2][d.words]
+}
+
+priv fn tracking(d:ReadingDetail) -> f64 {
+    [0.0f64,0.015,0.03,0.06][d.letters]
+}
+
+priv fn para_gap(d:ReadingDetail) -> f64 {
+    [0.5f64,1.0,1.4,1.8][d.paragraphs]
+}
+
+priv fn space_words(storage:native.Obj,body:str,index:markup.Utf16Index,d:ReadingDetail,em:f64) needs { native.Apple } {
+    if d.words==0 { return }
+    let space=native.number(em*(tracking(d)+extra_space(d)))
+    let key=native.string("NSKern")
+    for i in 0u64..body.len() {
+        if body.byte(i)==32 {
+            let _=native.msg_four(storage,native.Apple.sel(c"addAttribute:value:range:"),key,space,native.num(index.to_utf16(body,i)),native.num(1))
+        }
+    }
+}
+
+priv fn justify(para:native.Obj) needs { native.Apple } {
+    native.set(para,c"setAlignment:",native.num(3))
+    native.Apple.float_value(para,native.Apple.sel(c"setHyphenationFactor:"),1.0f32)
+}
+
+priv fn set_detail(root:native.Obj,id:str,index:u64) needs { native.Apple,Library } {
+    let db=store(root)
+    let writing=editing_draft(root)
+    let d=if writing { draft_detail(db) } else { reading_detail(db) }
+    match id {
+        "weight" => { d.weight=index }
+        "paragraphs" => { d.paragraphs=index }
+        "letters" => { d.letters=index }
+        "words" => { d.words=index }
+        "alignment" => { d.alignment=index }
+        _ => return
+    }
+    for draft in [true,false] {
+        if draft==writing || value(db,"appearance.separate")==0.0 {
+            native.put(native.preferences(),detail_key(draft),native.string(std.json.encode(d)))
+        }
+    }
+    load_detail(db)
+    refresh(root,false)
+    redraw(root)
+}
+
+priv fn detail_row(f:Form,y:f64,key:str,title:str,options:Vec<str>,current:u64) -> f64 needs { native.Apple } {
+    reader_options_row(f.root,f.doc,f.p,f.w,y,key,title,995,options[current],options.view_of(),native.scaled_size(17.0))
+}
+
+priv fn detail_page(f:Form,y0:f64,writing:bool) -> f64 needs { native.Apple } {
+    let d=if writing { draft_detail(f.db) } else { reading_detail(f.db) }
+    let y=appearance_back(f,y0,"Typography")
+    let size=value(f.db,if writing { "settings.writing.size" } else { "settings.reading.size" })
+    let spacing=value(f.db,if writing { "settings.writing.spacing" } else { "reader.spacing" })
+    let type=native.typography(native.scaled_size(size),spacing,true)
+    let paper=if writing { surfaces(f.root).paper } else { reader_palette(f.db,app_palette(f.db)) }
+    y=appearance_preview(f,y,writing,paper)
+    y+=detail_row(f,y,"weight","Text weight",["Regular","Bold"],d.weight)
+    y+=reader_step_row(f.root,f.doc,f.p,f.w,y,1,type,native.scaled_size(17.0),size.to_u64(),spacing.to_u64())
+    y+=detail_row(f,y,"paragraphs","Paragraph spacing",["Tight","Standard","Open","Wide"],d.paragraphs)
+    y+=detail_row(f,y,"letters","Letter spacing",["Default","Slight","Open","Wide"],d.letters)
+    y+=detail_row(f,y,"words","Word spacing",["Default","Slight","Open","Wide"],d.words)
+    y+=detail_row(f,y,"alignment","Alignment",["Natural","Justified"],d.alignment)
+    if d.alignment==1 { y=appearance_note(f,y,"Justified text uses automatic hyphenation.") }
+    y+20.0
+}
