@@ -2,7 +2,7 @@
 
 Inkling's next version, written in Blood. The Rust, Swift and TypeScript beside it are useful to read for how something was solved. They aren't a specification: where you can do better, do.
 
-Run `blood guide`, then the topics you need, before writing. `app/README.md` explains the app's structure and proof commands, `native/README.md` the Apple layer.
+Run `blood guide`, then the topics you need, before writing. `app/README.md` explains the app's structure and proof commands, `native/README.md` the Apple layer. [DESIGN.md](DESIGN.md) says how the iPhone app looks and moves.
 
 ## Keep safe
 
