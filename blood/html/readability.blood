@@ -59,6 +59,25 @@ fn clean_attrs(mut n: Node) {
         } else if n.ns == "svg" || !one(a.key,"align background bgcolor border cellpadding cellspacing frame hspace rules style valign vspace") && !(one(n.tag,"table th td hr pre") && one(a.key,"width height")) { n.attrs.push(move a) }
     }
 }
+priv fn readable_math(mut d: Dom, i: u64) fails { Limit } {
+    let source = attr(d.nodes[i],"alttext")
+    let structured = false
+    for child in descendants(d,i) {
+        let tag = d.nodes[child].tag
+        if tag == "annotation" || tag == "annotation-xml" {
+            if source.is_empty() && attr(d.nodes[child],"encoding") == "application/x-tex" { source = text(d,child) }
+            detach(mut d,child)
+        } else if !one(tag,"#text semantics mrow mi mn mo mtext mspace mstyle") { structured = true }
+    }
+    let plain = trimmed(text(d,i))
+    if source.is_empty() { source = attr(d.nodes[i],"aria-label") }
+    let formula = if structured && source.is_empty() { "[formula]" }
+        else if structured || plain.is_empty() { source } else { plain }
+    clear_children(mut d,i)
+    d.nodes[i].tag = "span"
+    d.nodes[i].ns = ""
+    let _ = add(mut d,i,Node { tag: "#text", data: formula },0)?
+}
 /// Walk root's children for Markdown. Prepend title as a separate heading.
 /// Content remains untrusted and is never meant for a browser or script engine.
 pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails { std.sys.IoError, Limit } {
@@ -127,6 +146,7 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
     for _ in notes { visible.push(false) }
     let need_excerpt = a.excerpt.is_empty()
     for i in descendants(d,wrapper) {
+        if d.nodes[i].tag == "math" { readable_math(mut d,i)? }
         clean_attrs(mut d.nodes[i])
         if need_excerpt && d.nodes[i].tag == "p" { a.excerpt = tidy(trimmed(text(d,i))); need_excerpt = false }
         let href = attr(d.nodes[i],"href")
