@@ -863,42 +863,16 @@ priv fn voice_cue_turn(db: native.Obj, page: native.Obj) -> native.Obj needs { n
     next
 }
 
-priv fn reader_cue(db: native.Obj, start: u64, length: u64, follow: bool) needs { native.Apple } {
-    let v = node(db, "reader")
-    if v == native.nil() { return }
-    let rects = voice_cue_lines(v, db, start, length)
-    if rects.is_empty() {
-        let _ = native.get(node(db, "reader.cue"), c"removeFromSuperview")
-        reader_drop(db, "reader.cue")
-        return
-    }
-    let min_x = rects[0].x
-    let min_y = rects[0].y
-    let max_x = rects[0].x + rects[0].w
-    let max_y = rects[0].y + rects[0].h
-    for r in rects.view_of() {
-        min_x = std.f64.min(min_x, r.x)
-        min_y = std.f64.min(min_y, r.y)
-        max_x = std.f64.max(max_x, r.x + r.w)
-        max_y = std.f64.max(max_y, r.y + r.h)
-    }
-    let box_r = native.frame(min_x, min_y, max_x - min_x, max_y - min_y)
-    let cue = node(db, "reader.cue")
-    let old = frame_of(cue)
-    // Along one line the mark moves. Anywhere else it goes out where it was as it comes in where it is.
-    let moves = cue != native.nil() && value(db, "reduced") != 1.0 && old.y == box_r.y && old.h == box_r.h
-    if !moves { cue = voice_cue_turn(db, v) }
-    if native.phone() { native.set(cue, c"setUserInteractionEnabled:", native.nil()) }
-    else { native.set(cue, c"setHidden:", native.nil()) }
-    let _ = native.Apple.rect(cue, native.Apple.sel(c"setFrame:"), box_r)
+/// The words the app is attending to, read aloud or asked about: a wash and a fine line under each.
+priv fn mark_lines(db: native.Obj, cue: native.Obj, rects: [native.Rect], box_r: native.Rect) needs { native.Apple } {
     voice_clear_children(cue)
-    let link_rgb = value(db, "reader.linkColor").to_u64()
+    let link_rgb = value(db, if native.phone() { "paperAccent" } else { "reader.linkColor" }).to_u64()
     if link_rgb == 0 { link_rgb = if value(db, "paperDark") == 1.0 { native.DARK.link } else { native.LIGHT.link } }
     let pass_cls = native.Apple.cls(c"InkReaderPass")
-    for r in rects.view_of() {
-        let lx = r.x - min_x
+    for r in rects {
+        let lx = r.x - box_r.x
         // A plain AppKit view counts up from its foot.
-        let ly = if native.phone() { r.y - min_y } else { max_y - r.y - r.h }
+        let ly = if native.phone() { r.y - box_r.y } else { (box_r.y + box_r.h) - r.y - r.h }
         let foot = if native.phone() { ly + r.h - 1.0 } else { ly }
         let wash = if !native.phone() && pass_cls != native.nil() { native.make(c"InkReaderPass") } else { native.view(.Box, native.frame(lx, ly, r.w, r.h)) }
         if !native.phone() { native.set(wash, c"setWantsLayer:", native.num(1)) } else { native.set(wash, c"setUserInteractionEnabled:", native.nil()) }
@@ -913,6 +887,98 @@ priv fn reader_cue(db: native.Obj, start: u64, length: u64, follow: bool) needs 
         native.fill(rule, link_rgb, 0.0)
         native.add(cue, rule)
     }
+}
+/// The words being read keep their mark when the paper under them changes.
+pub fn mark_recolor(db: native.Obj, ink: u64) needs { native.Apple } {
+    let parts = native.get(node(db, "reader.cue"), c"subviews")
+    for i in 0u64..native.get(parts, c"count").bits() {
+        native.fill(native.send(parts, c"objectAtIndex:", native.num(i)), ink, if i % 2 == 0 { native.CORNER_MARK } else { 0.0 })
+    }
+}
+pub fn mark_bounds(rects: [native.Rect]) -> native.Rect {
+    let (x, y, right, foot) = (rects[0].x, rects[0].y, rects[0].x + rects[0].w, rects[0].y + rects[0].h)
+    for r in rects {
+        x = std.f64.min(x, r.x)
+        y = std.f64.min(y, r.y)
+        right = std.f64.max(right, r.x + r.w)
+        foot = std.f64.max(foot, r.y + r.h)
+    }
+    native.frame(x, y, right - x, foot - y)
+}
+
+/// While Ask is open the words you asked about stay marked, and stay above it. Closing gives the
+/// page back as it was, unless you have read on.
+pub fn asked_mark(db: native.Obj) needs { native.Apple } {
+    let v = node(db, "reader")
+    let (start, end) = (value(db, "ask.start").to_u64(), value(db, "ask.end").to_u64())
+    let on = value(db, "asking") == 1.0 && value(db, "page") == 1.0 && value(db, "tab") != 2.0 && node(db, "ask.selection") != native.nil() && end > start
+    let mark = node(db, "ask.mark")
+    if !on {
+        if mark != native.nil() {
+            forget(db, "ask.mark")
+            alpha(mark, 0.0)
+            native.settle(native.get(mark, c"layer"), "opacity", 1.0, native.INKLINGMOTION_TOUCHSPRING)
+            native.Apple.later(mark, native.Apple.sel(c"performSelector:withObject:afterDelay:"), native.Apple.sel(c"removeFromSuperview"), native.nil(), 0.4)
+        }
+        if value(db, "asking") == 0.0 && node(db, "ask.pageWas") != native.nil() {
+            if value(db, "page") == 1.0 && std.f64.abs(bounds(v).y - value(db, "ask.pageNow")) < 1.0 { asked_scroll(db, value(db, "ask.pageWas")) }
+            forget(db, "ask.pageWas")
+        }
+        return
+    }
+    let key = "$start $end ${bounds(v).w} ${value(db, "paperAccent")} ${native.text(node(node(db, "reader.model"), "reader.metrics"))}"
+    if mark == native.nil() || native.text(node(db, "ask.markKey")) != key {
+        let _ = native.get(mark, c"removeFromSuperview")
+        forget(db, "ask.mark")
+        let rects = voice_cue_lines(v, db, start, end - start)
+        if rects.is_empty() { return }
+        let at = mark_bounds(rects.view_of())
+        mark = native.view(.Box, at)
+        native.set(mark, c"setUserInteractionEnabled:", native.nil())
+        native.add(v, mark)
+        native.put(db, "ask.mark", mark)
+        native.put(db, "ask.markKey", native.string(key))
+        mark_lines(db, mark, rects.view_of(), at)
+    }
+    let at = frame_of(mark)
+    let y = bounds(v).y
+    let foot = frame_of(node(db, "ask-panel")).y - 44.0
+    let top = value(db, if value(db, "folded") == 1.0 { "reader.glassTop" } else { "reader.barsTop" }) + 8.0
+    // A long passage keeps its first line.
+    let to = std.f64.min(at.y + at.h - foot, at.y - top)
+    if to <= y + 1.0 { return }
+    if node(db, "ask.pageWas") == native.nil() { save(db, "ask.pageWas", y) }
+    // Read on under Ask, the page is yours again.
+    else if std.f64.abs(y - value(db, "ask.pageNow")) > 1.0 { return }
+    asked_scroll(db, to)
+}
+priv fn asked_scroll(db: native.Obj, to: f64) needs { native.Apple } {
+    let v = node(db, "reader")
+    let y = bounds(v).y
+    save(db, "ask.pageNow", to)
+    native.Apple.size(v, native.Apple.sel(c"setContentOffset:"), native.Size { w: 0.0, h: to })
+    if value(db, "reduced") == 0.0 { native.settle(native.get(v, c"layer"), "bounds.origin.y", y - to, native.INKLINGMOTION_PLACESPRING) }
+}
+
+priv fn reader_cue(db: native.Obj, start: u64, length: u64, follow: bool) needs { native.Apple } {
+    let v = node(db, "reader")
+    if v == native.nil() { return }
+    let rects = voice_cue_lines(v, db, start, length)
+    if rects.is_empty() {
+        let _ = native.get(node(db, "reader.cue"), c"removeFromSuperview")
+        reader_drop(db, "reader.cue")
+        return
+    }
+    let box_r = mark_bounds(rects.view_of())
+    let cue = node(db, "reader.cue")
+    let old = frame_of(cue)
+    // Along one line the mark moves. Anywhere else it goes out where it was as it comes in where it is.
+    let moves = cue != native.nil() && value(db, "reduced") != 1.0 && old.y == box_r.y && old.h == box_r.h
+    if !moves { cue = voice_cue_turn(db, v) }
+    if native.phone() { native.set(cue, c"setUserInteractionEnabled:", native.nil()) }
+    else { native.set(cue, c"setHidden:", native.nil()) }
+    let _ = native.Apple.rect(cue, native.Apple.sel(c"setFrame:"), box_r)
+    mark_lines(db, cue, rects.view_of(), box_r)
     if moves && old.x != box_r.x { native.settle(native.get(cue, c"layer"), "position.x", old.x - box_r.x + (old.w - box_r.w) / 2.0, 0.13) }
     if !follow { return }
     if native.phone() {

@@ -445,6 +445,7 @@ final class FoundationJourney: XCTestCase {
             let back = app.buttons["BackButton"]
             XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 5))
             sleep(1)
+            XCTAssertTrue(app.buttons["listen"].isEnabled, "the page can be read aloud as soon as it is up")
             capture("passage-page-\(turn)")
             back.tap()
             XCTAssertTrue(back.waitForNonExistence(timeout: 5))
