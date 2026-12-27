@@ -50,18 +50,56 @@
             frame.replaceWith(img)
         } catch {}
     }
-    const all = [...document.querySelectorAll("p, h2, h3, canvas, .drawer_container, .plotly-graph-div, .tsne-group, img, svg, figure > div[role=group][aria-label]")].filter(n => !n.matches("img,svg") || diagrams.has(n) || n.matches("img[data-ink-plot]"))
+    const drawn = new Set()
+    const seen = n => { const r = n.getBoundingClientRect(); return r.width >= 120 && r.height >= 60 && getComputedStyle(n).visibility !== "hidden" }
+    // An SVG that shows its overflow often keeps axis labels and legends outside its own box.
+    const extent = n => {
+        const r = n.getBoundingClientRect(), box = {left:r.left, top:r.top, right:r.right, bottom:r.bottom}
+        if (drawn.has(n) && n.matches("svg") && getComputedStyle(n).overflow === "visible") for (const text of n.querySelectorAll("text")) {
+            const t = text.getBoundingClientRect()
+            if (!t.width || !t.height) continue
+            box.left = Math.min(box.left, t.left)
+            box.top = Math.min(box.top, t.top)
+            box.right = Math.max(box.right, t.right)
+            box.bottom = Math.max(box.bottom, t.bottom)
+        }
+        return box
+    }
+    if (globalThis.inkPlots) {
+        for (const plot of document.querySelectorAll(".js-plotly-plot")) {
+            const inner = plot.querySelector(".svg-container")
+            if (!inner || !seen(inner)) continue
+            const p = plot.getBoundingClientRect(), r = inner.getBoundingClientRect()
+            if (r.width > p.width + 1) plot.style.cssText += `;width:${r.width}px;max-width:none`
+            if (r.height > p.height + 1) plot.style.height = r.height + "px"
+            drawn.add(plot)
+        }
+        for (const svg of document.querySelectorAll("svg:not([data-ink-own])")) {
+            if (diagrams.has(svg) || svg.parentElement.closest("svg, .js-plotly-plot, nav, header, footer, button, a, mjx-container, .MathJax, .MathJax_SVG, .MathJax_Display")) continue
+            if (svg.querySelectorAll("path,rect,circle,line,polyline,polygon,ellipse,image,text,use").length >= 3 && seen(svg)) drawn.add(svg)
+        }
+        for (const node of drawn) {
+            const r = extent(node)
+            const zoom = Math.min(1, (innerWidth - 16) / (r.right - r.left), (innerHeight - 64) / (r.bottom - r.top))
+            if (zoom < 1) node.style.zoom = zoom
+            const {left, right} = extent(node)
+            const shift = left < 0 ? -left : Math.min(0, innerWidth - right)
+            if (shift) node.style.cssText += `;position:relative;left:${shift / zoom}px`
+        }
+    }
+    const all = [...document.querySelectorAll("p, h2, h3, canvas, .drawer_container, .plotly-graph-div, .js-plotly-plot, .tsne-group, img, svg, figure > div[role=group][aria-label]")].filter(n => !n.matches("img,svg") || diagrams.has(n) || drawn.has(n) || n.matches("img[data-ink-plot]"))
     const boxes = []
     for (let [position, node] of all.entries()) {
         if (boxes.length === 128) break
         if (node.matches("p,h2,h3") || node.closest("[hidden], [aria-hidden=true], .cover-shimmer")) continue
-        if (node.parentElement.closest(".drawer_container,.plotly-graph-div,.tsne-group,.demo-data,figure > div[role=group][aria-label]")) continue
+        if (node.parentElement.closest(".drawer_container,.plotly-graph-div,.js-plotly-plot,.tsne-group,.demo-data,figure > div[role=group][aria-label]")) continue
         if (node.matches("canvas") && !node.offsetWidth && node.parentElement.querySelector("svg")) node = node.parentElement
         if (node.matches(".tsne-group")) {
             if (!node.querySelector("img") || [...node.querySelectorAll("img")].some(img => !img.naturalWidth)) continue
             node.style.cssText += ";display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;height:auto"
             for (const cell of node.children) cell.style.cssText += ";display:block;width:100%;height:auto;position:relative"
         }
+        if (boxes.some(b => b.node.contains(node) || node.contains(b.node))) continue
         const figure = node.closest("figure")
         if (figure && !diagrams.has(node) && !node.hasAttribute("data-ink-plot") && figure.querySelector("img[src]:not([data-ink-plot])")) continue
         const text = direction => {
@@ -90,7 +128,7 @@
         const {node,before,after,caption} = box
         if (node.matches("img") && !node.naturalWidth) return ""
         node.scrollIntoView({block:"center", inline:"center", behavior:"instant"})
-        let r = node.getBoundingClientRect()
+        let r = extent(node)
         if (diagrams.has(node)) {
             const aspect = node.matches("img") ? node.naturalWidth / node.naturalHeight : node.viewBox.baseVal.width / node.viewBox.baseVal.height
             if (Number.isFinite(aspect) && aspect > 0) {

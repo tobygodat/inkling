@@ -61,8 +61,11 @@ priv fn plate_asset(url:str,origin:str) -> bool {
     (url.starts_with("https://ourworldindata.org/grapher/") || url.starts_with("https://datawrapper.dwcdn.net/")) && plate_type(url)==.Some("image/png")
 }
 
+/// The most one file may be. Four downloads reserve this much each, and wait when less is left.
+pub const PLATE_FILE:f64=6291456.0
+
 priv fn plate_request(url:str,origin:str,bytes:u64,seconds:f64,public_name:|str| -> bool) -> Option<host.Request> {
-    if bytes==0 || bytes>4194304 || seconds<=0.01 || !plate_asset(url,origin) { return .None }
+    if bytes==0 || bytes.to_f64()>PLATE_FILE || seconds<=0.01 || !plate_asset(url,origin) { return .None }
     if !public_name(plate_host(url) ?? return .None) { return .None }
     let ms=(std.f64.min(6.0,seconds)*1000.0).to_u64()
     .Some(host.Request { url:url.clone(),max_bytes:bytes,answer_ms:ms,timeout_ms:ms,total_ms:ms,redirects:false })
@@ -169,21 +172,15 @@ pub fn plate_resource(move run:native.Obj,move cmd:native.Obj,move web:native.Ob
 priv fn plate_drain(db:native.Obj) needs { native.Apple,PlateKit } {
     let waiting=node(db,"waiting")
     while native.get(waiting,c"count").bits()!=0 && value(db,"active")<4.0 {
-        let bytes=std.f64.min(4194304.0,value(db,"remaining"))
-        if bytes<4194304.0 && value(db,"active")>0.0 { return }
+        let bytes=std.f64.min(PLATE_FILE,value(db,"remaining"))
+        if bytes<PLATE_FILE && value(db,"active")>0.0 { return }
         let job=native.Apple.auto(native.Apple.retain(native.get(waiting,c"firstObject")))
         native.set(waiting,c"removeObjectAtIndex:",native.nil())
         save(db,"active",value(db,"active")+1.0)
         save(db,"remaining",value(db,"remaining")-bytes)
         save(job,"bytes",bytes)
-        save(job,"share",bytes)
         native.Apple.post(native.Apple.background(17,0),native.Apple.retain(job),PlateKit.fetch())
     }
-}
-
-/// A file refused because the page has spent its whole allowance, not for its own size.
-priv fn plate_spent(job:native.Obj) needs { native.Apple } {
-    if value(job,"share")<4194304.0 { save(job,"short",1.0) }
 }
 
 @c_fn("ink_plate_fetch")
@@ -195,7 +192,7 @@ pub fn plate_fetch(move job:native.Obj) {
         defer native.post(job,PlateKit.deliver())
         let url=native.text(node(job,"url"))
         let origin=native.text(node(job,"origin"))
-        if value(job,"bytes")<=0.0 { plate_spent(job); return }
+        if value(job,"bytes")<=0.0 { save(job,"short",1.0); return }
         if native.Apple.media_time()>=value(job,"until") { return }
         if !(std.sys.Fs.exists("${native.text(node(job,"path"))}/pending") ?? false) { return }
         if value(job,"offline")!=0.0 {
@@ -205,13 +202,13 @@ pub fn plate_fetch(move job:native.Obj) {
             if size>0.0 && size<=value(job,"bytes") {
                 native.put(job,"body",body)
                 save(job,"bytes",value(job,"bytes")-size)
-            } else if size>0.0 { plate_spent(job) }
+            } else if size>0.0 { save(job,"short",1.0) }
             return
         }
         let key=host.sha256_hex(std.bytes.of_str(url).view_of())
         let cache="${native.text(node(job,"path"))}/resources/$key"
         if (try std.sys.Fs.read(cache)) is .Ok(bytes) {
-            if bytes.len().to_f64()>value(job,"bytes") { plate_spent(job); return }
+            if bytes.len().to_f64()>value(job,"bytes") { save(job,"short",1.0); return }
             save(job,"bytes",value(job,"bytes")-bytes.len().to_f64())
             native.put(job,"body",native.data(bytes.view_of()))
             return
@@ -227,7 +224,7 @@ pub fn plate_fetch(move job:native.Obj) {
             }
             if native.Apple.media_time()>=value(job,"until") { return }
             let response=try { host.Http.send(req)? } catch { error => {
-                if plate_unreached(error) { save(job,"missed",1.0) } else { plate_spent(job) }
+                if plate_unreached(error) { save(job,"missed",1.0) } else { save(job,"short",1.0) }
                 save(job,"bytes",0.0)
                 return
             } }
@@ -269,7 +266,7 @@ test "asset hops check fresh addresses and never replenish time, size or redirec
         let hop=plate_redirect(url,redirect,1) ?? continue
         assert plate_request(hop,"site.test",103,3.0,|_name:str| -> bool { true }) is .None
     }
-    for n in [0u64,4194305] { assert plate_request(url,"site.test",n,1.0,|_name:str| -> bool { true }) is .None }
+    for n in [0u64,6291457] { assert plate_request(url,"site.test",n,1.0,|_name:str| -> bool { true }) is .None }
     assert plate_request(url,"site.test",30,0.0,|_name:str| -> bool { true }) is .None
 }
 

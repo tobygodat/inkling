@@ -85,7 +85,7 @@ One line sits above the tabs. It marks the current tab in blue, shows how far yo
 
 Tapping a row carries its title into the page. Going back brings it home. [PageStage](Inkling/Views/PageStage.swift) moves the page from a single number, [PageTravel](Inkling/Model/PageTravel.swift), so a swipe back can start anywhere on the page and be turned round partway. Reduce Motion crossfades instead.
 
-Sizes, gaps, corners and speeds come from [Design](Inkling/Design): `TypeSize`, `Space`, `Corner`, `Opacity` and `InklingMotion`. Nothing bounces. `repo_invariants` fails on a raw value in an iPhone view and names the ones to use.
+Sizes, gaps, corners and speeds come from [Design](Inkling/Design): `TypeSize`, `Space`, `Corner`, `Opacity` and `InklingMotion`.
 
 ## What stays local
 
