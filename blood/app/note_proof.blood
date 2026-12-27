@@ -66,6 +66,34 @@ pub fn note_await(db: native.Obj) -> bool needs { native.Apple } {
     false
 }
 
+/// One launch of the app against the Worker of compare/notes/apps.mjs, until nothing is left to sync.
+/// `mode` is "off" with the folder not syncing, "on", or "type" to write in the note Typed.md first.
+priv fn note_sync_proof(root: native.Obj,mode: str) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    // What other devices delete stays out of the Mac's own Trash.
+    let trash = "${directory(db)}/Trash"
+    std.sys.Fs.make_dir_all(trash) ?? return 164
+    native.put(db,"notes.trash",native.string(trash))
+    if mode == "off" && value(db,"notes.sync") == 1.0 { note_sync_switch(root) }
+    if mode != "off" && value(db,"notes.sync") != 1.0 { note_sync_switch(root) }
+    if mode == "type" {
+        note_show(root,(note_at(note_database(db),"Typed.md") ?? return 160).id)
+        proof_type(node(db,"writer.editor")," Typed on the Mac.",false)
+    }
+    sync_soon(db)
+    let quiet = 0u64
+    for _ in 0u64..1500 {
+        proof_wait(0.04)
+        let still = value(db,"account.busy") == 0.0 && value(db,"account.due") == 0.0 && value(db,"notes.adopting") == 0.0 && value(db,"writer.dirty") == 0.0
+        quiet = if still { quiet+1 } else { 0 }
+        if quiet > 12 { break }
+    }
+    if quiet <= 12 { return 161 }
+    if value(db,"account.stopped") != 0.0 { return 162 }
+    if !writer_leave(db) || !note_await(db) { return 163 }
+    0
+}
+
 priv fn note_film(frame: native.Obj,dir: str,mut tick: u64,count: u64) -> bool needs { native.Apple } {
     for _ in 0u64..count {
         let pool = native.pool()
@@ -104,6 +132,7 @@ pub fn note_proof(root: native.Obj,frame: native.Obj,env: native.Obj) -> u8 need
     if !note_await(db) { return 34 }
     if node(env,"INKLING_AGENT_PROOF") != native.nil() { return agent_proof(root,frame,film) }
     if node(env,"INKLING_NOTE_BENCH") != native.nil() { return note_measure(root,frame,env) }
+    if node(env,"INKLING_NOTE_SYNC") != native.nil() { return note_sync_proof(root,native.text(node(env,"INKLING_NOTE_SYNC"))) }
     if node(env,"INKLING_NOTE_FAULT") != native.nil() { return note_fault(root,native.text(node(env,"INKLING_NOTE_FAULT"))) }
     let index = note_database(db)
     let row = note_at(index,path) ?? return 35
@@ -119,7 +148,7 @@ pub fn note_proof(root: native.Obj,frame: native.Obj,env: native.Obj) -> u8 need
             if !note_film(frame,dir,mut tick,2) { return 51 }
         }
     }
-    let article = native.text(node(proof_search(db,if prior { "moonlight" } else { "kingfisher" }),"id"))
+    let article = native.text(node(proof_search(db,if prior { "nightjar" } else { "kingfisher" }),"id"))
     if article != row.id { return 37 }
     if !native.render(frame,false,"$dir/search.png") { return 38 }
     if film && !note_film(frame,dir,mut tick,11) { return 51 }
@@ -146,7 +175,7 @@ pub fn note_proof(root: native.Obj,frame: native.Obj,env: native.Obj) -> u8 need
     let moved = "Essays/Early evening.md"
     std.sys.Fs.rename("$vault/$path","$vault/$moved") ?? return 75
     proof_wait(0.4)
-    if !note_await(db) || (note_lookup(index,row.id) ?? return 76).file.path != moved || value(db,"notes.conflict") != 0.0 { return 77 }
+    if !note_await(db) || (note_lookup(index,row.id) ?? return 76).file.path != moved { return 77 }
     std.sys.Fs.rename("$vault/$moved","$vault/$path") ?? return 78
     proof_wait(0.4)
     if !note_await(db) || native.text(node(node(db,"writer.item"),"path")) != path { return 79 }
@@ -170,18 +199,21 @@ pub fn note_proof(root: native.Obj,frame: native.Obj,env: native.Obj) -> u8 need
     let outside = "$changed\n\nThe river glows in the moonlight."
     if native.msg_two(native.data(outside),native.Apple.sel(c"writeToFile:atomically:"),native.string("$vault/$path"),native.num(1)).bits() == 0 { return 58 }
     proof_wait(0.8)
-    if value(db,"notes.conflict") != 1.0 || writer_leave(db) || note_read(note_local(db),path) != .Some(outside.clone()) { return 59 }
-    if !native.render(frame,false,"$dir/conflict.png") { return 60 }
-    if film && !note_film(frame,dir,mut tick,15) { return 51 }
-    dispatch(root,962)
-    if native.text(node(db,"notes.preview")) != outside || !native.render(frame,false,"$dir/compare.png") { return 61 }
-    if film && !note_film(frame,dir,mut tick,23) { return 51 }
-    dispatch(root,963)
-    let twin = "Essays/A walk at dusk (Inkling).md"
-    if value(db,"notes.conflict") != 0.0 || !note_await(db) || note_read(note_local(db),twin) != .Some("$changed\n\nThe river falls quiet.") { return 62 }
+    let ours = "$changed\n\nThe river falls quiet."
+    let twin = "Essays/A walk at dusk, edited outside Inkling.md"
+    if !writer_leave(db) || note_read(note_local(db),path) != .Some(ours.clone()) || note_read(note_local(db),twin) != .Some(outside.clone()) { return 59 }
+    // Edits to different lines come together in the open note.
+    let both = "Evening walk.\n\n$ours\n\nNightjar."
+    proof_type(editor,"\n\nNightjar.",false)
+    if native.msg_two(native.data("Evening walk.\n\n$ours"),native.Apple.sel(c"writeToFile:atomically:"),native.string("$vault/$path"),native.num(1)).bits() == 0 { return 60 }
+    proof_wait(0.8)
+    if !note_await(db) || note_read(note_local(db),path) != .Some(both.clone()) { return 61 }
+    note_refresh(root)
+    if writer_body(db) != .Some(both.clone()) { return 62 }
+    if !native.render(frame,false,"$dir/conflict.png") { return 63 }
     if film && !note_film(frame,dir,mut tick,12) { return 51 }
     dispatch(root,20)
-    if native.text(node(proof_search(db,"moonlight"),"id")) != row.id { return 46 }
+    if native.text(node(proof_search(db,"nightjar"),"id")) != row.id { return 46 }
     let _ = proof_search(db,"")
     for i in 0u64..16 {
         if i >= native.get(tree,c"numberOfRows").bits() { break }
@@ -228,6 +260,6 @@ pub fn note_proof(root: native.Obj,frame: native.Obj,env: native.Obj) -> u8 need
     native.set(tree,c"treeAction:",node(db,"tree.drafts"))
     if note_browsing(db) || note_selected(db) { return 48 }
     if !native.render(frame,false,"$dir/drafts.png") { return 49 }
-    if (std.sys.Fs.read_text("$vault/$path") ?? "") != outside { return 50 }
+    if (std.sys.Fs.read_text("$vault/$path") ?? "") != both { return 50 }
     0
 }

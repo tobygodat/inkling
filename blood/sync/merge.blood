@@ -1,0 +1,83 @@
+/// Two edits of one text, made apart, put together line by line.
+namespace sync
+
+priv fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < text.len() {
+        let end = match (try text.find_from("\n",at)) { .Ok(n) => n+1, .Err(_) => text.len() }
+        out.push(text[at..end].clone())
+        at = end
+    }
+    out
+}
+
+/// Longer texts are kept apart instead: comparing them would hold up the sync.
+priv const MERGE_BYTES: u64 = 2097152
+
+/// `base` with the changes of both. `.None` when they touch the same lines or lines next to each other:
+/// then only the writer can say what was meant, and both texts are kept.
+pub fn merge(base: str, ours: str, theirs: str) -> Option<str> {
+    if ours == theirs || theirs == base { return .Some(ours.clone()) }
+    if ours == base { return .Some(theirs.clone()) }
+    if base.len() > MERGE_BYTES || ours.len() > MERGE_BYTES || theirs.len() > MERGE_BYTES { return .None }
+    let old = lines_of(base)
+    let a = core.myers.changes(old,lines_of(ours),base,false)
+    let b = core.myers.changes(old,lines_of(theirs),base,false)
+    let out = ""
+    let at = 0u64
+    let i = 0u64
+    let j = 0u64
+    while i < a.len() || j < b.len() {
+        let same = false
+        if i < a.len() && j < b.len() && a[i].x <= b[j].end_x && b[j].x <= a[i].end_x {
+            same = a[i].x == b[j].x && a[i].end_x == b[j].end_x && ours[a[i].y..a[i].end_y] == theirs[b[j].y..b[j].end_y]
+            if !same { return .None }
+        }
+        let first = j >= b.len() || (i < a.len() && a[i].x <= b[j].x)
+        let s = if first { a[i] } else { b[j] }
+        out.push(base[at..s.x])
+        out.push(if first { ours[s.y..s.end_y] } else { theirs[s.y..s.end_y] })
+        at = s.end_x
+        if first { i += 1 }
+        if !first || same { j += 1 }
+    }
+    out.push(base[at..base.len()])
+    .Some(out)
+}
+
+test "edits to different lines come together, and edits to the same or touching lines don't" {
+    let base = "# Title\n\nOne.\n\nTwo.\n\nThree.\n"
+    assert merge(base,"# Title\n\nOne, longer.\n\nTwo.\n\nThree.\n","# Title\n\nOne.\n\nTwo.\n\nThree.\n\nFour.\n") ==
+        .Some("# Title\n\nOne, longer.\n\nTwo.\n\nThree.\n\nFour.\n")
+    assert merge(base,"# Title\n\nTwo.\n\nThree.\n","# New\n\nOne.\n\nTwo.\n\n3.\n") == .Some("# New\n\nTwo.\n\n3.\n")
+    assert merge(base,"# Title\n\nOne!\n\nTwo.\n\nThree.\n","# Title\n\nOne?\n\nTwo.\n\nThree.\n") is .None
+    // The same change on both sides counts once, beside changes that differ.
+    assert merge("a\nb\nc\nd\ne\n","A\nb\nc\nd\nE\n","A\nb\nC\nd\ne\n") == .Some("A\nb\nC\nd\nE\n")
+    assert merge("a\n","a\nours\n","a\ntheirs\n") is .None
+    assert merge("a","a b","a") == .Some("a b") && merge("a\r\nb\r\nc\r\n","a\r\nb\r\nC\r\n","A\r\nb\r\nc\r\n") == .Some("A\r\nb\r\nC\r\n")
+    assert merge("","ours","theirs") is .None
+}
+
+/// Every line either side added is in the result, and merging is the same both ways round.
+test "a merge keeps every added line" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let base = ""
+        for n in 0..12 { base.push("line $n\n") }
+        let sides = [base.clone(),base.clone()]
+        let added: Vec<str> = []
+        for s in 0u64..2 {
+            for e in 0..2 {
+                let at = "line ${rng.below(12)}\n"
+                let word = "side $s edit $e ${rng.below(1000)}\n"
+                if !sides[s].contains(at) { continue }
+                sides[s] = sides[s].replace(at,if rng.below(2) == 0 { "$at$word" } else { word.clone() })
+                added.push(word)
+            }
+        }
+        let one = merge(base,sides[0],sides[1])
+        assert one == merge(base,sides[1],sides[0])
+        if one is .Some(text) { for word in added { if sides[0].contains(word) || sides[1].contains(word) { assert text.contains(word) } } }
+    }
+}

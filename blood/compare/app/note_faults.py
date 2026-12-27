@@ -34,7 +34,7 @@ def run(work, mode):
     settings = dict(env, INKLING_DATA_DIR=str(data), INKLING_NOTE_FAULT=mode)
     if mode == "disconnect":
         subprocess.run([binary], env=settings, timeout=30, check=True)
-        assert paper.read_bytes() == b"original"
+        assert paper.read_bytes() == b"original typed"
         print("passed", mode, flush=True)
         return
     with paper.open("r+b") as writer, subprocess.Popen([binary], env=settings) as app:
@@ -46,8 +46,8 @@ def run(work, mode):
             if mode == "checkout":
                 git("checkout", "--", ".")
                 assert app.wait(20) == 0, (mode, app.returncode)
-                assert paper.read_bytes() == b"edited"
-                assert (vault / "Paper (Inkling).md").read_text() == "original朝"
+                assert paper.read_text() == "original朝"
+                assert (vault / "Paper, edited outside Inkling.md").read_bytes() == b"edited"
                 for i in range(1000):
                     assert (vault / f"P{i}.md").read_text() == f"checkedout {i}\n"
             elif mode == "late":
@@ -63,7 +63,7 @@ def run(work, mode):
                 assert paper.read_bytes() == (b"original" if mode == "before" else b"typed")
                 recovery = "agent-recover" if mode == "agent" else "recover"
                 subprocess.run([binary], env=dict(settings, INKLING_NOTE_FAULT=recovery), timeout=20, check=True)
-                assert sorted(f.read_bytes() for f in vault.iterdir()) == ([b"original", b"typed"] if mode == "before" else [b"typed"])
+                assert sorted(f.read_bytes() for f in vault.iterdir()) == [b"typed"]
                 if mode == "agent":
                     with sqlite3.connect(next((data / "Folders").glob("*.sqlite"))) as db:
                         assert db.execute("SELECT body,actor FROM history ORDER BY seq").fetchall() == [

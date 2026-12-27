@@ -108,7 +108,7 @@ class Inventory(unittest.TestCase):
             with self.assertRaises(ValueError) as error:
                 t.switch()
             build.assert_not_called()
-            for reason in ("Unrecognized", "free space", "signing identity", "0.0.19", "clang"):
+            for reason in ("Unrecognized", "free space", "signing identity", f"Need Blood {trial.BLOOD_VERSION}", "clang"):
                 self.assertIn(reason, str(error.exception))
             self.assertIn("0.0.18", log.getvalue())
 
@@ -125,7 +125,7 @@ class Inventory(unittest.TestCase):
         with patch.object(trial, "stopped"), patch.object(trial, "inspect", return_value=({}, "test")), \
                 patch.object(trial, "preferences"), patch.object(trial, "build") as build, \
                 patch.object(trial, "updater"), patch("shutil.which", return_value="tool"), \
-                patch.object(trial, "run", side_effect=[b"blood 0.0.19\n", b"clang"]), \
+                patch.object(trial, "run", side_effect=[f"blood {trial.BLOOD_VERSION}\n".encode(), b"clang"]), \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(ValueError, "collision"):
                 t.switch(bring_beta=True)

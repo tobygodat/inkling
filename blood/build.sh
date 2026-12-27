@@ -58,6 +58,9 @@ else
   key MinimumOSVersion string 26.0
   key UIDeviceFamily json '[1]'
   key UILaunchScreen json '{}'
+  # The writing folder is this app's folder in Files, under On My iPhone.
+  key UIFileSharingEnabled bool YES
+  key LSSupportsOpeningDocumentsInPlace bool YES
   key UISupportedInterfaceOrientations json '["UIInterfaceOrientationPortrait"]'
   key UIApplicationSceneManifest json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneConfigurationName":"Inkling","UISceneDelegateClassName":"InkScene"}]}}'
   cp ../apple/Inkling/PrivacyInfo.xcprivacy "$app/"
@@ -85,10 +88,10 @@ X
   blood build scene --emit staticlib --target "$target" -o "$out/phone.a"
   bash app/math.sh "$sdk" "$triple" "$out" "$app"
   cp native/phone/plates.js "$res/"
-  xcrun --sdk "$sdk" clang -target "$triple" ${sim_entitlements[@]+"${sim_entitlements[@]}"} -fblocks -fobjc-arc native/phone/main.c native/phone/live_chart.m native/image_info.c app/note_stream.c app/note_disk.c app/plate_address.c speech/ort.c "$out/phone.a" "speech/.ort/$1/libonnxruntime.a" \
+  xcrun --sdk "$sdk" clang -target "$triple" ${sim_entitlements[@]+"${sim_entitlements[@]}"} -fblocks -fobjc-arc native/phone/main.c native/phone/live_chart.m native/blocks.c app/note_stream.c app/note_disk.c app/plate_address.c speech/ort.c "$out/phone.a" "speech/.ort/$1/libonnxruntime.a" \
     -Xlinker -force_load -Xlinker "$out/math.a" \
     -framework PhotosUI -framework UniformTypeIdentifiers -framework AuthenticationServices -framework Foundation -framework UIKit -framework QuartzCore -framework CoreText -framework CoreGraphics \
-    -framework ImageIO -framework Security -framework CoreML -framework WebKit -framework PDFKit "app/out/resvg/$1/libresvg.a" -Wl,-dead_strip,-no_compact_unwind -lobjc -lsqlite3 -lc++ -o "$bin/Inkling"
+    -framework ImageIO -framework Security -framework CoreML -framework WebKit -framework PDFKit "app/out/resvg/$1/libresvg.a" -Wl,-dead_strip -lobjc -lsqlite3 -lc++ -o "$bin/Inkling"
   # The extension needs an App Group, which only Apple's website can make. INKLING_SHARE=NO leaves it
   # out of a build whose bundle ID has none.
   rm -rf "$app/PlugIns"
@@ -111,7 +114,7 @@ X
   if [[ $1 = device ]]; then key CFBundleSupportedPlatforms json '["iPhoneOS"]'; fi
   blood build share --emit staticlib --target "$target" -o "$out/share.a"
   xcrun --sdk "$sdk" clang -target "$triple" ${sim_entitlements[@]+"${sim_entitlements[@]}"} -fapplication-extension -fblocks -Wl,-e,_NSExtensionMain \
-    share/bootstrap.c native/image_info.c "$out/share.a" -framework Foundation -framework UIKit -framework QuartzCore \
+    share/bootstrap.c native/blocks.c "$out/share.a" -framework Foundation -framework UIKit -framework QuartzCore \
     -framework CoreText -framework CoreGraphics -framework ImageIO -framework Security -lobjc -o "$extension/InklingShare"
 fi
 echo "$app"

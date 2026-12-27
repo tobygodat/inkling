@@ -219,21 +219,20 @@ static NSURL *acceptable(NSURL *url) {
 @end
 
 static BOOL handles_nothing(id self, SEL _cmd, NSString *scheme) { return NO; }
-static void raises_nothing(id self, SEL _cmd, NSString *name, NSString *format, ...) {}
 
-// WebKit keeps https for itself unless it believes it has no loader for it, and raises if asked anyway. Both
-// answers are changed for these two calls on the main thread and put back at once. The app is linked without
-// the tables a catch needs, so the exception is kept from being raised. If a later system still refuses,
-// there is no handler, no live chart, and the still opens instead.
+// WebKit keeps https for itself unless it believes it has no loader for it. Its answer is changed for these
+// two calls on the main thread and put back at once. If a later system still refuses, there is no live
+// chart, and the still opens instead.
 static BOOL take_web(WKWebViewConfiguration *config, LiveLoader *loader) {
     Method handles = class_getClassMethod(WKWebView.class, @selector(handlesURLScheme:));
-    Method raise = class_getClassMethod(NSException.class, @selector(raise:format:));
-    IMP handled = method_setImplementation(handles, (IMP)handles_nothing), raised = method_setImplementation(raise, (IMP)raises_nothing);
-    [config setURLSchemeHandler:loader forURLScheme:@"https"];
-    [config setURLSchemeHandler:loader forURLScheme:@"http"];
-    method_setImplementation(raise, raised);
-    method_setImplementation(handles, handled);
-    return [config urlSchemeHandlerForURLScheme:@"https"] == loader && [config urlSchemeHandlerForURLScheme:@"http"] == loader;
+    IMP before = method_setImplementation(handles, (IMP)handles_nothing);
+    BOOL taken = YES;
+    @try {
+        [config setURLSchemeHandler:loader forURLScheme:@"https"];
+        [config setURLSchemeHandler:loader forURLScheme:@"http"];
+    } @catch (NSException *e) { taken = NO; }
+    method_setImplementation(handles, before);
+    return taken;
 }
 
 static BOOL drawn(CGImageRef image) {

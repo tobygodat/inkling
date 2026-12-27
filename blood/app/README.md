@@ -1,6 +1,6 @@
 # Inkling shell
 
-Run from `blood/` with Blood 0.0.19 on PATH. `blood pkg fetch` prepares a
+Run from `blood/` with Blood on PATH. `blood pkg fetch` prepares a
 new checkout. `./build.sh mac`, `./build.sh sim` and `./build.sh device`
 produce unsigned bundles under `out/`. Normal launches use `core.store.mac()`, the same
 Application Support location as Swift. Headless launches require an
