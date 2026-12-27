@@ -1,0 +1,141 @@
+namespace app
+
+/// One row of a list on the Mac: Inbox, Library and Writing. It says what the iPhone's row says, in
+/// the same places. Every row of a list has one height, so a long list measures only what it shows.
+const MAC_SIDE: f64 = 20.0
+const MAC_ART: (f64,f64) = (60.0,46.0)
+const MAC_COVER: (f64,f64) = (36.0,54.0)
+
+pub fn mac_row_mount(parts: native.Obj,cell: native.Obj,slot: str) needs { native.Apple } {
+    let _ = box(parts,cell,"settings.selection$slot")
+    // The row reads them out as one, as it opens as one.
+    for key in ["name","settings.excerpt","meta","fraction"] { quiet(label(parts,cell,"$key$slot","")) }
+    cover_mount(parts,cell,slot)
+    let _ = image(parts,cell,"row.icon$slot","book",true)
+    native.set(node(parts,"row.icon$slot"),c"setImage:",native.nil())
+    for key in ["thumb","row.icon"] { native.set(node(parts,"$key$slot"),c"setImageScaling:",native.num(2)) }
+    quiet(node(parts,"settings.plate$slot"))
+}
+
+/// How tall these words are in this width, up to so many lines. The last one ends in an ellipsis.
+priv fn mac_fit(v: native.Obj,width: f64,most: u64) -> f64 needs { native.Apple } {
+    lines(v,most)
+    let font = native.get(v,c"font")
+    let line = std.f64.ceil(native.Apple.d(font,native.Apple.sel(c"ascender"))-native.Apple.d(font,native.Apple.sel(c"descender"))+native.Apple.d(font,native.Apple.sel(c"leading")))
+    if most == 1 { return line }
+    std.f64.min(line*most.to_f64(),std.f64.ceil(native.Apple.cell_size(native.get(v,c"cell"),native.Apple.sel(c"cellSizeForBounds:"),native.frame(0.0,0.0,width,4096.0)).h))
+}
+
+/// Draws the row and gives back what it says, for VoiceOver.
+pub fn mac_row(parts: native.Obj,slot: str,item: native.Obj,w: f64,h: f64,p: native.Palette,roomy: bool,draft: bool) -> str needs { native.Apple } {
+    let title = node(parts,"name$slot")
+    let excerpt = node(parts,"settings.excerpt$slot")
+    let meta = node(parts,"meta$slot")
+    let day = node(parts,"fraction$slot")
+    let icon = node(parts,"row.icon$slot")
+    let article = value(item,"settings.article") == 1.0
+    let pictured = !draft && row_pictured(item)
+    let (aw,ah) = if article { MAC_ART } else { MAC_COVER }
+    let room = w-2.0*MAC_SIDE-(if pictured { aw+14.0 } else { 0.0 })
+    let name = native.text(node(item,"title"))
+    text(title,node(item,"title"))
+    style(title,"SourceSerif4-Semibold",16.0,if name == "Untitled" { p.muted } else { p.ink })
+    let wide = room
+    hidden(day,!draft)
+    if draft {
+        text(day,node(item,"writer.day"))
+        style(day,"Inter-Regular",12.0,p.muted)
+        let _ = native.get(day,c"sizeToFit")
+        wide -= std.f64.ceil(bounds(day).w)+10.0
+    }
+    let th = mac_fit(title,wide,if draft { 1 } else { 2 })
+    let shown = (draft || roomy) && native.get(node(item,"excerpt"),c"length").bits() > 0
+    let eh = 0.0
+    hidden(excerpt,!shown)
+    if shown {
+        text(excerpt,node(item,"excerpt"))
+        style(excerpt,"SourceSerif4-Regular",14.0,p.muted)
+        eh = mac_fit(excerpt,room,if !draft && th > 30.0 { 1 } else { 2 })
+    }
+    let mh = if draft { 0.0 } else { 16.0 }
+    let all = th+(if shown { eh+3.0 } else { 0.0 })+(if draft { 0.0 } else { mh+3.0 })
+    let y = std.f64.floor((h-2.0-all)/2.0+0.5)
+    place(title,MAC_SIDE-2.0,y,wide+4.0,th)
+    if draft {
+        let dw = std.f64.ceil(bounds(day).w)
+        place(day,w-MAC_SIDE-dw,y+4.0,dw,16.0)
+    }
+    y += th+3.0
+    if shown { place(excerpt,MAC_SIDE-2.0,y,room+4.0,eh); y += eh+3.0 }
+    let marked = !draft && article && node(item,"picture") != native.nil()
+    if marked { place(icon,MAC_SIDE,y+1.0,14.0,14.0); marked = row_picture(parts,icon,"row.iconAsset$slot",node(item,"picture"),14.0) }
+    hidden(icon,!marked)
+    hidden(meta,draft)
+    if !draft {
+        let _ = native.Apple.scalar(native.get(icon,c"layer"),native.Apple.sel(c"setCornerRadius:"),3.5)
+        lines(meta,1)
+        style(meta,"Inter-Regular",12.0,p.muted)
+        rich(meta,row_meta(item,false,12.0,p))
+        let x = if marked { ICON_ROOM } else { 0.0 }
+        place(meta,MAC_SIDE+x-2.0,y,room-x+4.0,mh)
+    }
+    if pictured { row_cover(parts,slot,item,native.frame(w-MAC_SIDE-aw,std.f64.floor((h-2.0-ah)/2.0+0.5),aw,ah),p,false) }
+    else { for key in ["settings.plate","thumb","row.board"] { hidden(node(parts,"$key$slot"),true) } }
+    let spoken: Vec<str> = [if name.is_empty() { "Untitled" } else { name }]
+    if draft { spoken.push(native.text(node(item,"writer.day"))) }
+    else {
+        let (source,_) = row_said(item)
+        spoken.push(source)
+        spoken.push(time_left(item))
+        let progress = value(item,"progress")
+        if progress >= 0.98 { spoken.push("Finished") } else if progress > 0.005 { spoken.push("${(progress*100.0+0.5).to_u64()} percent read") }
+    }
+    if shown { spoken.push(native.text(node(item,"excerpt"))) }
+    spoken_words(spoken)
+}
+
+/// A picture fills its frame and is cut at the edges. UIKit does this by itself.
+pub fn picture_fit(view: native.Obj) needs { native.Apple } {
+    if native.phone() { return }
+    let made = native.get(view,c"image")
+    if made == native.nil() { return }
+    let (at,size) = (bounds(view),native.Apple.dimensions(made,native.Apple.sel(c"size")))
+    if size.w <= 0.0 || size.h <= 0.0 { return }
+    let by = std.f64.max(at.w/size.w,at.h/size.h)
+    native.Apple.size(made,native.Apple.sel(c"setSize:"),native.Size { w: size.w*by,h: size.h*by })
+}
+
+/// The filters of the list on screen. The button beside the title and the View menu each have one.
+priv fn mac_filters(root: native.Obj) -> native.Obj needs { native.Apple } {
+    let db = store(root)
+    let books = value(db,"tab") == 1.0
+    let menu = native.make(c"NSMenu")
+    for i in 0u64..(if books { 4u64 } else { 5u64 }) {
+        command(menu,root,filter_name(books,i),"",50+i,false)
+        if value(db,if books { "bookFilter" } else { "filter" }) == i.to_f64() { native.set(native.send(menu,c"itemWithTag:",native.num(50+i)),c"setState:",native.num(1)) }
+    }
+    menu
+}
+pub fn mac_filter(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let menu = mac_filters(root)
+    native.put(db,"panel.filterMenu",menu)
+    if native.snapshots() { return }
+    let b = node(db,"panel.filter")
+    native.hold_down(b,true)
+    let _ = native.Apple.show_menu(menu,native.Apple.sel(c"popUpMenuPositioningItem:atLocation:inView:"),native.nil(),native.Size { w: 0.0,h: bounds(b).h+4.0 },b)
+    native.hold_down(b,false)
+}
+/// The View menu's copy, made again when the list or its filter changes.
+pub fn mac_filter_item(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let item = node(db,"mac.showItem")
+    if item == native.nil() { return }
+    let tab = value(db,"tab")
+    // Never 0, which is what a menu not yet made has.
+    let key = 1.0+10.0*tab+value(db,if tab == 1.0 { "bookFilter" } else { "filter" })
+    native.set(item,c"setHidden:",native.num(if tab == 2.0 { 1 } else { 0 }))
+    if native.get(item,c"submenu") != native.nil() && value(db,"mac.showKey") == key { return }
+    save(db,"mac.showKey",key)
+    native.set(item,c"setSubmenu:",mac_filters(root))
+}
