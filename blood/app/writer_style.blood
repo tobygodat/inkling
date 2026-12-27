@@ -2,7 +2,7 @@ namespace app
 
 priv fn reading_font(db: native.Obj, size: f64, bold: bool, italic: bool) -> native.Obj needs { native.Apple } {
     let face = native.text(node(db,"writer.face"))
-    if native.phone() { return reader_face_font(face,bold,italic,size) }
+    if native.phone() { return reader_face_font(face,bold || draft_detail(db).weight==1,italic,size) }
     if !face.is_empty() && face != "Source Serif 4" {
         let desc = native.send(native.Apple.auto(native.get(native.platform(c"NSFontDescriptor",c"UIFontDescriptor"),c"new")),c"fontDescriptorWithFamily:",native.string(face))
         let traits = (if bold { 2u64 } else { 0 }) + (if italic { 1u64 } else { 0 })
@@ -16,6 +16,7 @@ priv fn reading_font(db: native.Obj, size: f64, bold: bool, italic: bool) -> nat
 }
 
 pub fn writer_palette(db: native.Obj) -> native.Palette needs { native.Apple } {
+    if native.phone() && active_theme(db)!=native.nil() { return theme_palette(active_theme(db)) }
     let p = if value(db,"paperDark") == 1.0 { native.DARK } else { native.LIGHT }
     p.ink = value(db,"writer.ink").to_u64()
     p.ground = value(db,"writer.paper").to_u64()
@@ -30,6 +31,7 @@ pub fn paragraph(db: native.Obj, block: markup.LiveBlockKind, p: native.Palette)
     let attrs = native.make(c"NSMutableDictionary")
     let para = native.make(c"NSMutableParagraphStyle")
     let s = value(db,"writer.size")
+    let detail=draft_detail(db)
     let h = value(db,"writer.leading")*s
     let font = reading_font(db,s,false,false)
     let before = 0.0f64
@@ -47,7 +49,7 @@ pub fn paragraph(db: native.Obj, block: markup.LiveBlockKind, p: native.Palette)
             font = reading_font(db,points,true,false)
             if i < 2 { native.put(attrs,"NSKern",native.number(points*(if i == 0 { -0.018 } else { -0.012 }))) }
         },
-        .Blank => { h = s*0.68 },
+        .Blank => { h = s*0.68*para_gap(detail) },
         .ThematicBreak => {
             h = s*1.4; before = s*0.4; after = before; color = p.muted
             native.set(para,c"setAlignment:",native.num(1))
@@ -59,12 +61,12 @@ pub fn paragraph(db: native.Obj, block: markup.LiveBlockKind, p: native.Palette)
             native.put(attrs,"writer.quote",native.Apple.scalar(native.color(p.muted),native.Apple.sel(c"colorWithAlphaComponent:"),if native.dark(p) { 0.42 } else { 0.34 }))
         },
         .TableRow => {
-            font = measured_font("Menlo-Regular",s*0.78)
+            font = code_font(detail,s*0.78)
             h = s*1.25
             native.put(attrs,"NSBackgroundColor",native.color(p.segment))
         },
         .CodeBlock { top,bottom,is_fence } => {
-            font = measured_font("Menlo-Regular",s*0.78)
+            font = code_font(detail,s*0.78)
             h = s*0.78*1.48; indent = 16.0
             if top { before = s*0.45 }
             if bottom { after = s*0.45 }
@@ -81,8 +83,10 @@ pub fn paragraph(db: native.Obj, block: markup.LiveBlockKind, p: native.Palette)
     }
     let _ = native.Apple.scalar(para,native.Apple.sel(c"setFirstLineHeadIndent:"),indent)
     let _ = native.Apple.scalar(para,native.Apple.sel(c"setHeadIndent:"),indent+hanging)
+    if detail.letters>0 { native.put(attrs,"NSKern",native.number(s*tracking(detail))) }
+    if detail.alignment==1 && (block is .Body || block is .Blockquote) { justify(para) }
     let _ = native.Apple.scalar(para,native.Apple.sel(c"setParagraphSpacingBefore:"),before)
-    let _ = native.Apple.scalar(para,native.Apple.sel(c"setParagraphSpacing:"),after)
+    let _ = native.Apple.scalar(para,native.Apple.sel(c"setParagraphSpacing:"),after*para_gap(detail))
     let _ = native.Apple.scalar(para,native.Apple.sel(c"setMinimumLineHeight:"),h)
     let _ = native.Apple.scalar(para,native.Apple.sel(c"setMaximumLineHeight:"),h)
     native.put(attrs,"NSParagraphStyle",para)
@@ -141,7 +145,7 @@ priv fn draw_lines(db: native.Obj, storage: native.Obj, body: str, index: markup
                     native.put(a,"NSFont",reading_font(db,size,style == .Bold || style == .BoldItalic,style == .Italic || style == .BoldItalic))
                 },
                 .InlineCode => {
-                    native.put(a,"NSFont",measured_font("Menlo-Regular",s*0.84))
+                    native.put(a,"NSFont",code_font(draft_detail(db),s*0.84))
                     native.put(a,"NSBackgroundColor",native.color(p.segment))
                 },
                 .Strikethrough => {
@@ -158,6 +162,11 @@ priv fn draw_lines(db: native.Obj, storage: native.Obj, body: str, index: markup
             native.Apple.attributes(storage,native.Apple.sel(c"addAttributes:range:"),a,target)
         }
     }
+    space_words(storage,body,index,draft_detail(db),s)
+}
+
+priv fn code_font(detail:ReadingDetail,size:f64) -> native.Obj needs { native.Apple } {
+    measured_font(if detail.weight==1 || (native.phone() && native.Apple.bold_text()!=0) { "Menlo-Bold" } else { "Menlo-Regular" },size)
 }
 
 pub fn selected_bytes(editor: native.Obj, body: str) -> Option<markup.ByteRange> needs { native.Apple } {
