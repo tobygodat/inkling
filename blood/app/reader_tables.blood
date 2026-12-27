@@ -131,15 +131,15 @@ priv fn table_blocks(job:native.Obj,path:str) needs { native.Apple,std.sys.Fs } 
         let formulas=node(job,"reader.mathGroup")!=native.nil() && (for c in g.cells.view_of() { if c.text.contains("\\") || c.text.contains("^") || c.text.contains("_{") { break true } } else { false })
         if formulas { waiting.push(kept.len()) }
         kept.push(i)
-        let block=if formulas { native.make(c"NSMutableDictionary") } else { table_layout(g,column,body,bold,p,native.nil()) }
+        let block=if formulas { native.make(c"NSMutableDictionary") } else { table_layout(g,column,body,bold,p,[]) }
         native.put(block,"key",native.data(key))
         native.set(blocks,c"addObject:",block)
     }
     // Only a table with formulas has to wait to learn how wide they are.
     if !waiting.is_empty() && native.Apple.join(node(job,"reader.mathGroup"),std.u64.MAX)==0 {
-        let items=node(node(job,"reader.formulas"),"items")
+        let formulas=drawn_formulas(node(node(job,"reader.formulas"),"items"))
         for at in waiting {
-            let block=table_layout(grids[kept[at]],column,body,bold,p,items)
+            let block=table_layout(grids[kept[at]],column,body,bold,p,formulas.view_of())
             native.put(block,"key",node(native.send(blocks,c"objectAtIndex:",native.num(at)),"key"))
             let _=native.msg_two(blocks,native.Apple.sel(c"replaceObjectAtIndex:withObject:"),native.num(at),block)
         }
@@ -178,26 +178,34 @@ priv fn extent(axis:[f64],start:u64,n:u64) -> f64 {
     sum
 }
 
-/// The words of a cell without its formulas, and the room those take once they are drawn.
-priv fn without_formulas(text:str,items:native.Obj) -> (str,f64,f64) needs { native.Apple } {
-    let rest=text.clone()
-    let w=0.0f64
-    let h=0.0f64
+/// The formulas that are drawn within lines of text, and how large each one is.
+priv fn drawn_formulas(items:native.Obj) -> Vec<(str,f64,f64)> needs { native.Apple } {
+    let out:Vec<(str,f64,f64)>=[]
     for i in 0u64..native.get(items,c"count").bits() {
         let item=native.send(items,c"objectAtIndex:",native.num(i))
         let picture=node(item,"picture")
         if picture==native.nil() || native.send(picture,c"isKindOfClass:",native.Apple.cls(c"NSDictionary")).bits()&1!=0 { continue }
-        let words=native.text(node(item,"words"))
+        let b=native.Apple.bounds(picture,native.Apple.sel(c"bounds"))
+        out.push((native.text(node(item,"words")),b.w*0.78,b.h*0.78))
+    }
+    out
+}
+
+/// The words of a cell without its formulas, and the room those take once they are drawn.
+priv fn without_formulas(text:str,formulas:[(str,f64,f64)]) -> (str,f64,f64) {
+    let rest=text.clone()
+    let w=0.0f64
+    let h=0.0f64
+    for (words,wide,tall) in formulas {
         let at=rest.find(words) ?? continue
         rest="${rest[..at]}${rest[at+words.len()..]}"
-        let b=native.Apple.bounds(picture,native.Apple.sel(c"bounds"))
-        w+=b.w*0.78
-        h=std.f64.max(h,b.h*0.78)
+        w+=wide
+        h=std.f64.max(h,tall)
     }
     (rest,w,h)
 }
 
-priv fn table_layout(g:importing.Grid,column:f64,body:native.Obj,bold:native.Obj,p:native.Palette,formulas:native.Obj) -> native.Obj needs { native.Apple } {
+priv fn table_layout(g:importing.Grid,column:f64,body:native.Obj,bold:native.Obj,p:native.Palette,formulas:[(str,f64,f64)]) -> native.Obj needs { native.Apple } {
     let block=native.make(c"NSMutableDictionary")
     native.put(block,"ink",native.color(p.ink))
     native.put(block,"ground",native.color(p.ground))
@@ -229,7 +237,7 @@ priv fn table_layout(g:importing.Grid,column:f64,body:native.Obj,bold:native.Obj
         native.set(cells,c"addObject:",cell)
         native.put(attrs,"NSFont",font)
         let room=limit*c.columns.to_f64()-21.0
-        let (rest,wide,tall)=if formulas==native.nil() { (c.text.clone(),0.0f64,0.0f64) } else { without_formulas(c.text,formulas) }
+        let (rest,wide,tall)=if formulas.is_empty() { (c.text.clone(),0.0f64,0.0f64) } else { without_formulas(c.text,formulas) }
         let bounds=native.Apple.measure_text(if wide>0.0 { native.string(rest) } else { text },measure,native.Size {w:room,h:10000.0},3,attrs,native.nil())
         if wide>0.0 {
             let line=std.f64.max(bounds.h,tall+4.0)
@@ -378,7 +386,7 @@ priv fn dress_table(m:native.Obj,block:native.Obj) needs { native.Apple } {
                 reader_attribute(words,key,node(look,key),r)
             }
             if node(look,"NSAttachment")!=native.nil() {
-                let _=native.msg_three(words,native.Apple.sel(c"replaceCharactersInRange:withString:"),native.num(r.location),native.num(r.length),native.string("\u{fffc}${std.text.repeat("\u{2060}",r.length-1)}"))
+                let _=native.msg_three(words,native.Apple.sel(c"replaceCharactersInRange:withString:"),native.num(r.location),native.num(r.length),native.string("\u{fffc}${unseen(r.length-1)}"))
                 let marked=for k in 0..marks { if spans[k].location<spans[j].end() && spans[k].end()>spans[j].location { break true } } else { false }
                 reader_attribute(words,"NSAttachment",if marked { tinted(node(look,"NSAttachment"),node(m,"reader.highlight")) } else { node(look,"NSAttachment") },markup.Utf16Range {location:r.location,length:1})
             }
