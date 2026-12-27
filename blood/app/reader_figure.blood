@@ -1,0 +1,114 @@
+namespace app
+
+pub fn register_figure() -> bool needs { native.Apple,ReaderEvents } {
+    let cls=native.subclass(c"UIViewController",c"InkReaderFigure")
+    if !native.method(cls,c"viewDidLayoutSubviews",ReaderEvents.figure_layout(),c"v@:")
+        || !native.method(cls,c"viewForZoomingInScrollView:",ReaderEvents.figure_image(),c"@@:@")
+        || !native.method(cls,c"scrollViewDidZoom:",ReaderEvents.figure_event(),c"v@:@")
+        || !native.method(cls,c"closeFigure:",ReaderEvents.figure_event(),c"v@:@") { return false }
+    native.Apple.register(cls)
+    true
+}
+
+pub fn show_figure(root:native.Obj,attachment:native.Obj) needs { native.Apple,ReaderEvents } {
+    let parent=native.get(root,c"nextResponder")
+    let picture=native.Apple.associated(attachment,native.Apple.sel(c"readerPicture"))
+    if picture==native.nil() || native.get(parent,c"presentedViewController")!=native.nil() { return }
+    let vc=native.make(c"InkReaderFigure")
+    let page=native.get(vc,c"view")
+    let db=native.make(c"NSMutableDictionary")
+    native.Apple.associate(vc,native.Apple.sel(c"inkStore"),db,1)
+    let paper=surfaces(root).paper
+    native.set(page,c"setBackgroundColor:",native.color(paper.ground))
+    let scroll=native.make(c"UIScrollView")
+    native.set(scroll,c"setContentInsetAdjustmentBehavior:",native.num(2))
+    native.set(scroll,c"setDelegate:",vc)
+    let _=native.Apple.scalar(scroll,native.Apple.sel(c"setMaximumZoomScale:"),8.0)
+    native.add(page,scroll)
+    let image=native.make(c"UIImageView")
+    native.set(image,c"setBackgroundColor:",native.color(0xffffff))
+    native.set(image,c"setContentMode:",native.num(1))
+    native.set(image,c"setImage:",reader_decode(attachment))
+    native.add(scroll,image)
+    let done=native.button(page,native.frame(0.0,0.0,76.0,48.0),"Done",paper.ground,paper.ink,"Inter-Medium",17.0)
+    native.identify(done,"figure.close","Done")
+    native.action(done,vc,c"closeFigure:")
+    native.put(db,"scroll",scroll)
+    native.put(db,"image",image)
+    native.put(db,"done",done)
+    save(db,"aspect",value(picture,"reader.w")/value(picture,"reader.h"))
+    native.set(vc,c"setModalPresentationStyle:",native.num(5))
+    native.set(vc,c"setModalTransitionStyle:",native.num(2))
+    native.sheet(parent,vc)
+    let job=native.make(c"NSMutableDictionary")
+    native.put(job,"view",image)
+    native.put(job,"file",node(picture,"reader.file"))
+    native.Apple.post(native.Apple.background(25,0),native.Apple.retain(job),ReaderEvents.figure_load())
+}
+
+@c_fn("ink_figure_load")
+pub fn figure_load(move job:native.Obj) {
+    provide { native.Apple,ReaderEvents } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let image=native.reader_detail(node(job,"file"))
+        if image!=native.nil() { native.put(job,"detail",image) }
+        native.post(job,ReaderEvents.figure_ready())
+    }
+}
+
+@c_fn("ink_figure_ready")
+pub fn figure_ready(move job:native.Obj) {
+    provide { native.Apple } {
+        defer native.Apple.release(job)
+        let image=node(job,"detail")
+        if image!=native.nil() { native.set(node(job,"view"),c"setImage:",image) }
+    }
+}
+
+@c_fn("ink_figure_image")
+pub fn figure_image(move vc:native.Obj,move cmd:native.Obj,move scroll:native.Obj) -> native.Obj {
+    provide { native.Apple } { node(store(vc),"image") }
+}
+
+priv fn center_figure(scroll:native.Obj) needs { native.Apple } {
+    let size=native.Apple.dimensions(scroll,native.Apple.sel(c"contentSize"))
+    let box=bounds(scroll)
+    let x=std.f64.max(0.0,(box.w-size.w)/2.0)
+    let y=std.f64.max(0.0,(box.h-size.h)/2.0)
+    let _=native.Apple.rect(scroll,native.Apple.sel(c"setContentInset:"),native.frame(y,x,y,x))
+}
+
+@c_fn("ink_figure_event")
+pub fn figure_event(move vc:native.Obj,move cmd:native.Obj,move sender:native.Obj) {
+    provide { native.Apple } {
+        if cmd==native.Apple.sel(c"closeFigure:") {
+            native.Apple.dismiss(vc,native.Apple.sel(c"dismissViewControllerAnimated:completion:"),true,native.nil())
+        } else { center_figure(sender) }
+    }
+}
+
+@c_fn("ink_figure_layout")
+pub fn figure_layout(move vc:native.Obj,move cmd:native.Obj) {
+    provide { native.Apple } {
+        let db=store(vc)
+        let page=native.get(vc,c"view")
+        let safe=native.Apple.bounds(page,native.Apple.sel(c"safeAreaInsets"))
+        let width=bounds(page).w-safe.y-safe.h
+        let height=bounds(page).h-safe.x-safe.w-48.0
+        let scroll=node(db,"scroll")
+        if width<=0.0 || height<=0.0 || scroll==native.nil() { return }
+        place(node(db,"done"),safe.y+width-84.0,safe.x,76.0,48.0)
+        let resize=bounds(scroll).w!=width || bounds(scroll).h!=height
+        place(scroll,safe.y,safe.x+48.0,width,height)
+        if !resize { return }
+        let _=native.Apple.scalar(scroll,native.Apple.sel(c"setZoomScale:"),1.0)
+        let aspect=value(db,"aspect")
+        let w=std.f64.min(width,height*aspect)
+        let h=w/aspect
+        place(node(db,"image"),0.0,0.0,w,h)
+        native.Apple.size(scroll,native.Apple.sel(c"setContentSize:"),native.Size { w,h })
+        center_figure(scroll)
+    }
+}
