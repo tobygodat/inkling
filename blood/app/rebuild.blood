@@ -4,39 +4,60 @@ namespace app
 // from the page saved with them: one at a time, quietly, once each, and without contacting a site.
 // One that came from another device has no page here. Its site is asked for it when he opens it.
 
-/// Reads one article's page again. Returns true when its text changed. When a highlight or a
+/// Reads one article's page again. Returns true when what he sees changed. When a highlight or a
 /// picture has no certain place in the new text, everything stays as it is.
 pub fn reread_article(dir:str,id:books.book.BookId) -> bool needs { IndexGuard,std.sys.Fs,std.sys.Random,host.Hash } {
-    let now=books.library.load(dir,id) ?? return false
-    if books.library.load_before(dir,id) is .Some(was) && was!=now { return reread_rest(dir,id,was,now) }
-    let old=now
-    let page=std.sys.Fs.read_text(books.library.original_path(dir,id,.Article)) ?? return refuse(dir,id,"its page can’t be read")
+    let old=books.library.load(dir,id) ?? return false
+    // The text other devices have, once the one here is newer.
+    let first=books.library.load_before(dir,id)
+    let settled=false
+    if first is .Some(was) && was!=old && books.library.load_places(dir,id).steps.is_empty() {
+        settled=reread_rest(dir,id,was,old)
+        if books.library.load_places(dir,id).steps.is_empty() { return false }
+    }
+    let page=std.sys.Fs.read_text(books.library.original_path(dir,id,.Article)) ?? return refuse(dir,id,"its page can’t be read") || settled
     let names:Vec<str>=[]
     for f in std.sys.Fs.list("$dir/${books.import.image_dir(id)}") ?? [] { names.push(f.name.clone()) }
-    let done=match importing.rebuild_article(old,page,names.view_of()) { .Ok(r) => r, .Err(why) => return refuse(dir,id,why) }
+    let done=match importing.rebuild_article(old,page,names.view_of()) { .Ok(r) => r, .Err(why) => return refuse(dir,id,why) || settled }
     IndexGuard.acquire()
     defer IndexGuard.release()
-    let lib=open_library(dir) ?? return false
-    let entry=lib.entry(id) ?? return false
-    let current=books.library.load(dir,id) ?? return false
-    if current!=old { return false }
+    let lib=open_library(dir) ?? return settled
+    let entry=lib.entry(id) ?? return settled
+    if (books.library.load(dir,id) ?? return settled)!=old { return settled }
     let path="$dir/highlights/${id.value}.json"
     let marks=books.highlights.Marks {}
-    if std.sys.Fs.exists(path) ?? return false {
-        let bytes=std.sys.Fs.read(path) ?? return false
-        marks=books.highlights.decode_file_bytes(bytes.view_of()) ?? return refuse(dir,id,"its highlights can’t be read")
+    if std.sys.Fs.exists(path) ?? return settled {
+        let bytes=std.sys.Fs.read(path) ?? return settled
+        marks=books.highlights.decode_file_bytes(bytes.view_of()) ?? return refuse(dir,id,"its highlights can’t be read") || settled
     }
     let position=entry.position
-    let places=books.library.Places {}
+    let places=books.library.load_places(dir,id)
+    places.kept=""
+    places.importer=books.library.IMPORTER
+    let unsent:Option<Vec<books.highlights.Highlight>>=.None
     if done.text is .Some(text) {
-        let (found,lost)=text.places(marks.highlights.view_of())
-        if lost>0 { return refuse(dir,id,"$lost of its highlights have no certain place") }
+        let whole:Option<importing.Following>=match first { .Some(was) if was!=old => .Some(importing.Following.of(was,done.book)), _ => .None }
+        let (found,_)=match whole { .Some(w) => w.places(marks.highlights.view_of()), .None => text.places(marks.highlights.view_of()) }
+        // One that had no place in the text he has now can't lose it.
+        let traced=Tracer.of(dir,id)
+        let lost=0u64
+        for h in marks.highlights {
+            let had=for p in found { if p.from==h { break true } } else { false }
+            if had { continue }
+            if traced.find(h) is .Some(_) { lost+=1 } else { found.push(books.highlights.Placed {from:h.clone(),to:.None}) }
+        }
+        let own:Vec<books.highlights.Highlight>=[]
+        for h in books.library.load_unsent(dir,id) ?? return refuse(dir,id,"its highlights can’t be read") || settled {
+            match text.highlight(h) { .Same => own.push(h.clone()), .Moved(to) => own.push(to), .Lost => lost+=1 }
+        }
+        if lost>0 { return refuse(dir,id,"$lost of its highlights have no certain place") || settled }
+        unsent=.Some(own)
         places.places=found
-        places.steps=text.steps()
-        position=books.library.step(places.steps.view_of(),position,false)
+        places.steps=match whole { .Some(w) => w.steps(), .None => text.steps() }
+        position=books.library.step(text.steps().view_of(),position,false)
     }
-    lib.reread(done.book,done.images.view_of(),position,places) ?? return false
-    current!=done.book || !done.images.is_empty()
+    lib.reread(done.book,done.images.view_of(),position,places,unsent) ?? return settled
+    settled || old!=done.book || !done.images.is_empty()
 }
 
 /// Cut short last time, the new text took the old one's place but not where things are in it. He may
@@ -50,8 +71,8 @@ priv fn reread_rest(dir:str,id:books.book.BookId,old:books.book.Book,now:books.b
     if (books.library.load(dir,id) ?? return false)!=now { return false }
     let (found,_)=text.places(lib.highlights(id).view_of())
     let steps=text.steps()
-    let position=if books.library.unmoved(dir,id,entry.position) { books.library.step(steps.view_of(),entry.position,false) } else { entry.position }
-    lib.reread(now,[],position,books.library.Places {places:found,steps}) ?? return false
+    let position=if books.library.unmoved(dir,id,entry.position) { books.library.began_for(dir,now,entry.position) ?? books.library.step(steps.view_of(),entry.position,false) } else { entry.position }
+    lib.reread(now,[],position,books.library.Places {places:found,steps},.None) ?? return false
     position!=entry.position
 }
 
@@ -71,7 +92,7 @@ pub fn fetch_page(dir:str,id:books.book.BookId) -> bool needs { IndexGuard,Pages
     let names:Vec<str>=[]
     for f in std.sys.Fs.list("$dir/${books.import.image_dir(id)}") ?? [] { names.push(f.name.clone()) }
     let done=match importing.rebuild_article(book,html,names.view_of()) { .Ok(r) => r, .Err(why) => return missed(dir,id,why) }
-    if done.edited() is .Some(why) { return missed(dir,id,why) }
+    if done.site_edited(book,html,names.view_of()) is .Some(why) { return missed(dir,id,why) }
     IndexGuard.acquire()
     defer IndexGuard.release()
     let after=open_library(dir) ?? return false
@@ -87,7 +108,10 @@ priv fn missed(dir:str,id:books.book.BookId,why:str) -> bool needs { std.sys.Fs 
 }
 priv fn refuse(dir:str,id:books.book.BookId,why:str) -> bool needs { std.sys.Fs } {
     books.library.forget_before(dir,id) ?? return false
-    books.library.save_places(dir,id,books.library.Places {kept:why.clone()}) ?? {}
+    let places=books.library.load_places(dir,id)
+    places.kept=why.clone()
+    places.importer=books.library.IMPORTER
+    books.library.save_places(dir,id,places) ?? {}
     false
 }
 
@@ -250,7 +274,11 @@ pub fn reread_done(move result:native.Obj) {
         let root=node(result,"root")
         let db=store(root)
         if node(result,"todo")!=native.nil() { native.put(db,"reread.todo",node(result,"todo")) }
-        if node(result,"left")!=native.nil() { native.put(db,"reread.left",node(result,"left")) }
+        if node(result,"left")!=native.nil() {
+            native.put(db,"reread.left",node(result,"left"))
+            // Its page is here now, so its charts can be looked for.
+            if native.phone() && native.text(node(node(db,"reader.item"),"id"))==native.text(node(result,"left")) { plates_arrived(root,node(result,"left")) }
+        }
         if value(result,"fetch")!=0.0 { save(db,"reread.busy",0.0); return }
         let changed=node(result,"changed")
         // The shelf's item still says where he was in the old text.
@@ -564,5 +592,110 @@ test "a page its site edited changes nothing, and is asked for three times at mo
         assert std.sys.Fs.read_text(books.library.book_path("shelf",old.id))?==was
         assert !(std.sys.Fs.exists(books.library.original_path("shelf",old.id,.Article))?)
         assert open_library("shelf")?.to_reread().is_empty()
+    }
+}
+
+/// Forgets which importer read an article, as builds before it was written down left it.
+priv fn as_older(dir:str,id:books.book.BookId) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let path="$dir/places/${id.value}.json"
+    std.sys.write_text(path,std.sys.Fs.read_text(path)?.replace("\"importer\":${books.library.IMPORTER},",""))?
+}
+
+test "an article an older importer read or refused is tried once more, and no oftener" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter } {
+        // Refused here with its page.
+        let old=old_tide("refused")?
+        let id=old.id.clone()
+        std.sys.Fs.make_dir_all("refused/places")?
+        std.sys.write_text("refused/places/${id.value}.json",r#"{"places":[],"kept":"its page can’t be read","steps":[]}"#)?
+        assert open_library("refused")?.to_reread()==[id.clone()]
+        assert reread_article("refused",id) && open_library("refused")?.to_reread().is_empty()
+        // Refused three times from its site.
+        let _=sent_tide("sent")?
+        std.sys.Fs.make_dir_all("sent/places")?
+        std.sys.write_text("sent/places/${id.value}.missed","3")?
+        std.sys.write_text("sent/places/${id.value}.json",r#"{"places":[],"kept":"the page has 2504 more words","steps":[]}"#)?
+        assert open_library("sent")?.lacks_page(id)
+        let edited=tide_page().replace("Call the function before dawn","Call the function after dawn")
+        provide { Site(edited) } { for _ in 0u64..3 { assert open_library("sent")?.lacks_page(id) && !fetch_page("sent",id) } }
+        assert !open_library("sent")?.lacks_page(id)
+        // Rebuilt, with nothing more to find.
+        as_older("refused",id)?
+        let was=(books.library.load("refused",id)?,books.library.load_before("refused",id),books.library.load_places("refused",id).steps)
+        assert open_library("refused")?.to_reread()==[id.clone()]
+        let _=reread_article("refused",id)
+        assert (books.library.load("refused",id)?,books.library.load_before("refused",id),books.library.load_places("refused",id).steps)==was
+        assert open_library("refused")?.to_reread().is_empty()
+    }
+}
+
+/// The words he sees highlighted, or nothing.
+priv fn drawn(book:books.book.Book,h:Option<books.highlights.Highlight>) -> str {
+    let mark=h ?? return ""
+    let doc=reader_render_plain(book)
+    let idx=markup.Utf16Index.build(doc.text)
+    let r=reader_mark(doc,idx,mark,.None) ?? return ""
+    doc.text[idx.to_utf8(doc.text,r.location)..idx.to_utf8(doc.text,r.location+r.length)].clone()
+}
+
+/// Rebuilt by an older importer, which missed a block of the page. One highlight syncs, one stays here.
+priv fn half_tide(dir:str) -> (books.book.Book,books.book.Book,books.highlights.Highlight,books.highlights.Highlight)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,host.Hash,IndexGuard } fails { std.sys.IoError,books.import.ImportError,std.NotFound,std.json.Bad,std.Malformed } {
+    let old=old_tide(dir)?
+    let id=old.id.clone()
+    let birds=mark_of(old,"the birds came back")
+    let lib=open_library(dir)?
+    lib.edit_highlights(id,[birds.clone()],[])?
+    lib.set_position(id,books.book.Position {fraction:0.75f32})?
+    let _=reread_article(dir,id)
+    let mid=books.library.load(dir,id)?
+    let own=mark_of(mid,"return hour * 2")
+    books.library.save_unsent(dir,id,[own.clone()])?
+    as_older(dir,id)?
+    let more="<p>A keeper of the wall wrote this note about the sand and the tide, and nobody had seen it until now.</p>"
+    std.sys.write_text(books.library.original_path(dir,id,.Article),tide_page().replace("<p>Call the function","$more$more$more<p>Call the function"))?
+    (old,mid,birds,own)
+}
+
+test "a second rebuild, cut short at any write, keeps the first text and every highlight and place" {
+    let ctrl=std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash,SingleWriter } {
+        let temp=std.r#test.TempDir.with_prefix("inkling-reread-twice")?
+        defer { let _=try temp.close() }
+        for kind in [FaultKind.CrashBefore,FaultKind.CrashAfter] {
+            let (halfway,n)=(0u64,0u64)
+            loop {
+                n+=1
+                let dir="${temp.path()}/${if kind==.CrashBefore { "before" } else { "after" }}$n"
+                let (old,mid,birds,own)=half_tide(dir)?
+                let id=old.id.clone()
+                let marks=std.sys.Fs.read_text("$dir/highlights/${id.value}.json")?
+                std.sync.Shared.with_mutex(ctrl) { mut st => st=FaultState {watch_prefix:dir.clone(),kind,target_op:n} }
+                provide { FaultFs(ctrl) } { let _=reread_article(dir,id) }
+                let cut=std.sync.Shared.with_mutex(ctrl) { st => st.tripped }
+                let now=books.library.load(dir,id)?
+                if cut && now!=mid { halfway+=1 }
+                // Whatever text he opens now, what stays on the device is where its words are.
+                let .Some(there)=books.library.load_unsent(dir,id) else { assert false; return }
+                assert there.len()==1 && drawn(now,.Some(there[0].clone()))=="return hour * 2"
+                let one=Tracer.of(dir,id)
+                assert drawn(now,one.find(birds))=="the birds came back"
+                let _=reread_article(dir,id)
+                let book=books.library.load(dir,id)?
+                assert book!=mid && book.chapters[0].text.contains("nobody had seen it")
+                assert open_library(dir)?.to_reread().is_empty()
+                assert books.library.load_before(dir,id)==.Some(old.clone()) && std.sys.Fs.read_text("$dir/highlights/${id.value}.json")?==marks
+                let .Some(last)=books.library.load_unsent(dir,id) else { assert false; return }
+                assert last.len()==1 && last[0].made==own.made && drawn(book,.Some(last[0].clone()))=="return hour * 2"
+                let two=Tracer.of(dir,id)
+                assert drawn(book,two.find(birds))=="the birds came back"
+                let .Some(e)=open_library(dir)?.entry(id) else { assert false; return }
+                let .Some(sent)=books.library.place_between(dir,id,e.position,true) else { assert false; return }
+                assert std.f32.abs(sent.fraction-0.75f32)<0.0005f32
+                if !cut { break }
+            }
+            assert halfway>0 && n>6
+        }
     }
 }

@@ -8,6 +8,8 @@ priv struct DiagramWork {
     stops: u64 = 0
     clips: u64 = 0
     groups: u64 = 0
+    effects: u64 = 0
+    pixels: u64 = 0
     dashed: f64 = 0.0
     drawn: bool = false
 }
@@ -76,6 +78,14 @@ priv fn visit_shape(d:Dom,i:u64,ids:std.Map<str,u64>,visible:bool,inherited_dash
     if n.tag=="stop" { work.stops+=1 }
     if n.tag=="clipPath" { work.clips+=1 }
     if one(n.tag,"svg g symbol use") && has(n,"opacity") && attr(n,"opacity")!="1" { work.groups+=1 }
+    // Each is worked out over as much as the whole drawing, and seen here once more where it is defined.
+    if n.tag.starts_with("fe") { work.effects+=1 } else if n.tag=="mask" { work.effects+=4 }
+    if work.effects>320 { return false }
+    if n.tag=="image" {
+        work.pixels+=raster_pixels(attr(n,"href")) ?? return false
+        if work.pixels>16777216 { return false }
+        if visible { work.drawn=true }
+    }
     if work.nodes>4097 || work.text>16384 || work.stops>128 || work.clips>512 || work.groups>64 { return false }
     if visible && one(n.tag,"path rect circle ellipse line polygon polyline text") { work.drawn=true }
     if n.tag=="use" && !has(n,"href") { return false }
@@ -97,6 +107,7 @@ priv fn visit_shape(d:Dom,i:u64,ids:std.Map<str,u64>,visible:bool,inherited_dash
         }
     }
     for a in n.attrs {
+        if n.tag=="image" && a.key=="href" { continue }
         work.bytes+=a.value.len()+a.key.len()
         if work.bytes>2097152 { return false }
         let key=a.key
@@ -106,7 +117,10 @@ priv fn visit_shape(d:Dom,i:u64,ids:std.Map<str,u64>,visible:bool,inherited_dash
             work.dashed+=sum*dash_cost
             if work.dashed>65536.0 { return false }
         }
-        if one(key,"filter mask marker vector-effect") && v!="none" { return false }
+        if one(key,"marker vector-effect") && v!="none" { return false }
+        if key=="stdDeviation" {
+            for part in std.text.split_whitespace(v.replace(","," ")) { if !((std.num.parse_f64(part) ?? return false)<=100.0) { return false } }
+        }
         let target=""
         let copies=1u64
         let kind=""
@@ -120,18 +134,21 @@ priv fn visit_shape(d:Dom,i:u64,ids:std.Map<str,u64>,visible:bool,inherited_dash
             target=v[5..v.len()-1].clone()
             if one(key,"fill stroke") { kind="linearGradient radialGradient" }
             else if key=="clip-path" { kind="clipPath" }
+            else if key=="mask" { kind="mask" }
+            else if key=="filter" { kind="filter" }
             else if one(key,"marker-start marker-mid marker-end") {
                 if !one(n.tag,"line path polyline polygon") { return false }
                 kind="marker"
                 if key=="marker-mid" { copies+=attr(n,"d").len()+attr(n,"points").len() }
             } else { return false }
         } else {
-            if one(key,"marker-start marker-mid marker-end clip-path") && v!="none" { return false }
-            if one(key,"fill stroke color stop-color") && !pigment(v) { return false }
+            if one(key,"marker-start marker-mid marker-end clip-path mask filter") && v!="none" { return false }
+            if one(key,"fill stroke color stop-color flood-color") && !pigment(v) { return false }
             if presentation(key) && lower(v).contains("url") { return false }
             continue
         }
         let j=ids.get_cloned_str(target) ?? return false
+        if j==0 { return false }
         if !one(d.nodes[j].tag,kind) { return false }
         for _ in 0..copies {
             if !visit_shape(d,j,ids,visible && key=="href",dash_cost,mut work) { return false }
@@ -139,7 +156,7 @@ priv fn visit_shape(d:Dom,i:u64,ids:std.Map<str,u64>,visible:bool,inherited_dash
     }
     let j=n.first
     while j!=0 {
-        let draw=visible && !one(d.nodes[j].tag,"defs symbol marker clipPath")
+        let draw=visible && !one(d.nodes[j].tag,"defs symbol marker clipPath mask filter")
         if !visit_shape(d,j,ids,draw,dash_cost,mut work) { return false }
         j=d.nodes[j].next
     }
@@ -152,8 +169,9 @@ fn bounded_diagram(d:Dom) -> bool {
     for i in 1..d.nodes.len() {
         if !has(d.nodes[i],"id") { continue }
         let id=attr(d.nodes[i],"id")
-        if !local_id(id) || ids.contains_str(id) { return false }
-        ids.insert(move id,i)
+        // One given twice, or oddly, is fine until something points to it.
+        if !local_id(id) { continue }
+        ids.insert(id.clone(),if ids.contains_str(id) { 0u64 } else { i })
     }
     let work=DiagramWork {}
     visit_shape(d,1,ids,true,0.0,mut work) && work.drawn
