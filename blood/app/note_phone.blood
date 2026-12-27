@@ -114,6 +114,7 @@ pub fn note_phone_rows(db: native.Obj,query: str) -> bool needs { native.Apple }
     let rows = if bin { note_deleted(index) } else { note_entries(index,here,words,if value(db,"notes.byDate") == 1.0 { .Edited } else { .Name }) }
     let folders = 0u64
     let paths: Map<str,str> = Map.new()
+    let seconds: Map<str,(str,str)> = Map.new()
     for row in rows { if !row.folder { let _ = paths.insert(row.path.clone(),row.id.clone()) } }
     for row in rows {
         if bin && !words.is_empty() && !std.text.lower(row.title).contains(std.text.lower(words)) { continue }
@@ -129,12 +130,21 @@ pub fn note_phone_rows(db: native.Obj,query: str) -> bool needs { native.Apple }
         native.put(item,"writer.time",native.string("${row.at}"))
         native.put(item,"excerpt",native.string(row.excerpt))
         if row.folder || bin { continue }
-        for device in ["Mac","iPhone","another"] {
+        for device in ["Mac","iPhone","another",""] {
             if paths.get_cloned(note_beside(row.path,device)) is .Some(other) {
                 native.put(item,"beside",native.string(other))
-                native.put(item,"excerpt",native.string(note_beside_line(device)))
+                native.put(item,"excerpt",native.string("Also edited ${note_by(device)}. See that version"))
+                let _ = seconds.insert(other,(row.title.clone(),device.clone()))
                 break
             }
+        }
+    }
+    // The other version goes by the note's name, and says where it is from.
+    for i in 0u64..native.get(items,c"count").bits() {
+        let item = native.send(items,c"objectAtIndex:",native.num(i))
+        if seconds.get_cloned(native.text(node(item,"note"))) is .Some((title,device)) {
+            native.put(item,"shown",native.string(title))
+            native.put(item,"excerpt",native.string("The version edited ${note_by(device)}"))
         }
     }
     if bin || (words.is_empty() && !here.is_empty()) { return true }
@@ -158,9 +168,9 @@ pub fn note_phone_rows(db: native.Obj,query: str) -> bool needs { native.Apple }
     true
 }
 priv fn note_holds(n: u64) -> str { if n == 0 { "Empty folder" } else if n == 1 { "1 item" } else { "$n items" } }
-priv fn note_beside_line(device: str) -> str {
-    let by = if device == "another" { "another device" } else { "your $device" }
-    "Also edited on $by. Both versions are here."
+/// Where a version of a note was edited, by the name `note_beside` gives it.
+fn note_by(device: str) -> str {
+    if device.is_empty() { "outside Inkling" } else if device == "another" { "on another device" } else { "on your $device" }
 }
 
 /// A tap on a row of the list. Returns whether the row was a folder or note.
@@ -171,7 +181,7 @@ pub fn note_phone_tap(root: native.Obj,tag: u64) -> bool needs { native.Apple,Li
     let kind = native.text(node(item,"kind"))
     if kind.is_empty() { forget(db,"notes.item"); return false }
     if value(db,"slide") == 1.0 && value(db,"target") == 1.0 { return true }
-    if kind == "Folder" { note_enter(root,native.text(node(item,"item"))); return true }
+    if kind == "Folder" { note_turn(root,true,native.text(node(item,"item")),false); return true }
     if kind == "Deleted" {
         let work = note_ask(root,"Put back “${native.text(node(item,"title"))}”?","","Put Back",154)
         native.Apple.associate(work,native.Apple.sel(c"inkItem"),node(item,"item"),1)
@@ -202,7 +212,13 @@ priv fn note_hold(db: native.Obj,id: str,path: str) needs { native.Apple } {
     native.put(db,"notes.item",item)
 }
 
-priv fn note_enter(root: native.Obj,id: str) needs { native.Apple,Library } {
+fn note_inside(db: native.Obj) -> bool needs { native.Apple } { note_phone(db) && (note_bin_open(db) || !note_here(db).is_empty()) }
+/// The folder the way back leads to, "" for the top.
+fn note_up(db: native.Obj) -> str needs { native.Apple } {
+    if note_bin_open(db) { return "" }
+    if note_at(note_database(db),note_above(note_here(db))) is .Some(row) { row.id } else { "" }
+}
+fn note_list_at(root: native.Obj,id: str,bin: bool) needs { native.Apple,Library } {
     let db = store(root)
     close_reveal(db,false)
     if value(db,"searching") == 1.0 {
@@ -211,7 +227,7 @@ priv fn note_enter(root: native.Obj,id: str) needs { native.Apple,Library } {
         save(db,"searching",0.0)
     }
     note_put_place(db,id)
-    save(db,"notes.bin",0.0)
+    save(db,"notes.bin",if bin { 1.0 } else { 0.0 })
     save(db,"dirty",1.0)
     refresh(root,false)
     note_nav_update(db)
@@ -349,13 +365,14 @@ priv fn note_ask(root: native.Obj,title: str,start: str,action: str,tag: u64) ->
     work
 }
 
-/// Every action of the folder list, tags 141 to 179.
+/// Every action of the folder list, tags 141 to 180.
 pub fn note_phone_action(root: native.Obj,tag: u64) needs { native.Apple,Library,Events,std.sys.Fs } {
     let db = store(root)
     if !note_phone(db) { return }
     let index = note_database(db)
     let folder = note_local(db)
-    let id = native.text(node(db,"profile.item"))
+    // 180 is the line in a row that opens the other version.
+    let id = native.text(node(db,if tag == 180 { "profile.value" } else { "profile.item" }))
     let to = native.text(node(db,"profile.pin"))
     let name = native.text(native.get(node(db,"notes.field"),c"text")).trim().clone()
     for key in ["profile.item","profile.pin","notes.field"] { forget(db,key) }
@@ -369,11 +386,9 @@ pub fn note_phone_action(root: native.Obj,tag: u64) needs { native.Apple,Library
         save(db,"notes.byDate",if tag == 142 { 1.0 } else { 0.0 })
         if !native.snapshots() { native.put(native.preferences(),"inkling.notes.byName",native.number(if tag == 143 { 1.0 } else { 0.0 })) }
     }
-    if tag == 144 { note_enter(root,""); save(db,"notes.bin",1.0); save(db,"dirty",1.0); refresh(root,false); note_nav_update(db); return }
+    if tag == 144 { note_turn(root,true,"",true); return }
     if tag == 145 {
-        if note_bin_open(db) { note_enter(root,""); return }
-        let above = note_above(note_here(db))
-        note_enter(root,if note_at(index,above) is .Some(row) { row.id } else { "" })
+        note_turn(root,false,note_up(db),false)
         return
     }
     if tag == 146 {
@@ -391,7 +406,7 @@ pub fn note_phone_action(root: native.Obj,tag: u64) needs { native.Apple,Library
         note_after(root)
         return
     }
-    if tag == 155 {
+    if tag == 155 || tag == 180 {
         if note_lookup(index,id) is .Some(row) { note_phone_open(root,id,row.file.path) }
         return
     }

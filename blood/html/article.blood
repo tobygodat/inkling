@@ -202,11 +202,22 @@ fn mark(mut d: Dom, link: u64, number: u64) fails { Limit } {
         let _ = add(mut d,link,Node { tag: "#text", data: "${number}" },0)?
     }
 }
+/// Whether `link` is a raised number that leads to an item of a numbered list.
+priv fn cited(d: Dom, link: u64, target: u64) -> bool {
+    let number = trimmed(text(d,link))
+    if number.len() > 3 || (std.num.parse_u64(number) ?? 0) == 0 || d.nodes[target].tag != "li" || d.nodes[d.nodes[target].parent].tag != "ol" { return false }
+    any_inside(d,link,"sup") || ancestor(d,link,"sup",3)
+}
 fn collect_notes(mut d: Dom, base: str, mut budget: u64) -> Vec<u64> needs { std.sys.Random } fails { std.sys.IoError, Limit } {
     let targets = ids(d)?
     let named = std.SecureMap.new<u64,u64>()?
     let notes: Vec<u64> = []
     let margins = ".sidenote,.marginnote,.margin-note,.side-note,aside[role=note]"
+    if since(d,4) {
+        margins = "${margins},.ltx_role_footnote"
+        // LaTeXML writes a note's number once for the text and twice more in the note.
+        for i in select(d,".ltx_role_footnote .ltx_note_mark,.ltx_role_footnote .ltx_tag_note") { detach(mut d,i) }
+    }
     for link in select(d,"a[href]") {
         let href = attr(d.nodes[link],"href")
         if !href.contains("#") { continue }
@@ -214,7 +225,7 @@ fn collect_notes(mut d: Dom, base: str, mut budget: u64) -> Vec<u64> needs { std
         let target = targets.get(parts[parts.len()-1]) ?? 0
         if target == 0 || !ancestor(d,link,"body",MAX_CLIMB) { continue }
         let explicit = matches(d,link,"[role=doc-noteref],[rel~=footnote],.footnote-ref,.noteref") || matches(d,d.nodes[link].parent,"[role=doc-noteref],[data-footnote-reference],.footnote-reference")
-        if !explicit && ((!parts[0].is_empty() && parts[0] != base) || !(named.contains(target) || matches(d,target,"[role=doc-endnote],[role=doc-footnote],.footnote,.endnote,[data-footnote-item],${margins}") || ancestor(d,target,".footnotes,[role=doc-endnotes]",3))) { continue }
+        if !explicit && !(since(d,4) && cited(d,link,target)) && ((!parts[0].is_empty() && parts[0] != base) || !(named.contains(target) || matches(d,target,"[role=doc-endnote],[role=doc-footnote],.footnote,.endnote,[data-footnote-item],${margins}") || ancestor(d,target,".footnotes,[role=doc-endnotes]",3))) { continue }
         if !named.contains(target) {
             clean_note(mut d,target,link,base,mut budget)?
             notes.push(target)
