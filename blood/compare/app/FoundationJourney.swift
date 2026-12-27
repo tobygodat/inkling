@@ -1,3 +1,4 @@
+import CoreGraphics
 import XCTest
 
 final class FoundationJourney: XCTestCase {
@@ -359,5 +360,64 @@ final class SettingsPictures: XCTestCase {
                 shoot("readwise-setup")
             }
         }
+    }
+}
+
+/// A table, a formula and code already on screen are drawn as the article opens, before any
+/// scrolling. One that isn't leaves its room blank, so the page must hold no tall even band.
+final class FirstScreen: XCTestCase {
+    @MainActor func testBlocksAreDrawnWithoutScrolling() throws {
+        let saved = try XCTUnwrap(ProcessInfo.processInfo.environment["INKLING_FIRST_SCREEN"])
+        for (tone, reopened) in [("light", false), ("dark", false), ("light", true)] {
+            let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+            try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+            let library = data.appendingPathComponent("library")
+            try FileManager.default.copyItem(at: URL(fileURLWithPath: saved), to: library)
+            if reopened {
+                // Kept from an earlier visit, a place in the page brings it up already scrolled.
+                let index = library.appendingPathComponent("library.json")
+                let text = try String(contentsOf: index, encoding: .utf8)
+                let moved = text.replacingOccurrences(of: "\"fraction\": 0.0", with: "\"fraction\": 0.08")
+                XCTAssertNotEqual(text, moved)
+                try moved.write(to: index, atomically: true, encoding: .utf8)
+            }
+            let app = XCUIApplication()
+            app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": tone, "INKLING_DATA_DIR": data.path]
+            app.launch()
+            let row = app.buttons["item-First screen"]
+            XCTAssertTrue(row.waitForExistence(timeout: 30))
+            row.tap()
+            XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
+            sleep(2)
+            let screen = XCUIScreen.main.screenshot()
+            let shot = XCTAttachment(screenshot: screen)
+            shot.name = "first-screen-\(tone)\(reopened ? "-reopened" : "")"
+            shot.lifetime = .keepAlways
+            add(shot)
+            XCTAssertLessThan(try blankBand(screen), 70, "\(shot.name ?? "") has a block that wasn't drawn")
+            app.terminate()
+        }
+    }
+
+    /// The most points in a row, between the bars, where the reading column is all one color.
+    private func blankBand(_ screen: XCUIScreenshot) throws -> Int {
+        let image = try XCTUnwrap(screen.image.cgImage)
+        let scale = Int((CGFloat(image.width) / screen.image.size.width).rounded())
+        let (width, height) = (image.width / scale, image.height / scale)
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let context = try XCTUnwrap(CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var (best, run) = (0, 0)
+        for y in 150..<(height - 130) {
+            var (low, high) = (UInt8.max, UInt8.min)
+            for x in 30..<(width - 30) {
+                let green = pixels[(y * width + x) * 4 + 1]
+                (low, high) = (min(low, green), max(high, green))
+            }
+            run = high - low < 10 ? run + 1 : 0
+            best = max(best, run)
+        }
+        return best
     }
 }
