@@ -10,9 +10,10 @@ out="$PWD/server/worker.wasm"
 if [ -f "$feeds/xml.blood" ]; then
   # Compile against the sibling parser when available, without modifying
   # either package manifest or adding a dependency to the shipping workspace.
-  tmp=$(mktemp -d "$PWD/server/.bridge.XXXXXX")
-  trap 'rm -rf "$tmp"' EXIT
-  mkdir "$tmp/server" "$tmp/feeds" "$tmp/html" "$tmp/host"
+  root=$(mktemp -d)
+  trap 'rm -rf "$root"' EXIT
+  tmp="$root/src"
+  mkdir "$tmp" "$tmp/server" "$tmp/feeds" "$tmp/html" "$tmp/host"
   cp "$host_pkg"/*.blood "$tmp/host/"
   cp "$feeds"/*.blood "$tmp/feeds/"
   cp "$html_pkg"/*.blood "$tmp/html/"
@@ -32,7 +33,7 @@ Package {
 }
 EOF
   cd "$tmp"
-  # Each build has a new folder, whose store Blood would otherwise keep in ~/.cache for good.
-  export BLOOD_DB="$tmp/.blood"
+  # Every build has a new folder, so its store would only pile up in ~/.cache.
+  export BLOOD_DB="$root/store"
 fi
 blood build server --target wasm32-unknown-unknown --emit cdylib -o "$out"

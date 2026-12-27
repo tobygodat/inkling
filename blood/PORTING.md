@@ -28,7 +28,7 @@ Run `blood guide`, then the topics you need, before writing. `app/README.md` exp
 ## Facts that save time
 
 - `toolchain` in `workspace.blood` pins the compiler. Any installed `blood` reads it, downloads that version beside its own and runs it, so branches on different versions build side by side. To move: `blood toolchain use X.Y.Z`, `blood pkg update`, `blood rewrite --to X.Y.Z`, and the version and checksums in `.github/actions/blood/action.yml`. A build in a generated workspace needs the pin copied into it.
-- Build stores are in `~/.cache/blood/v1/ws`, not the checkout. `blood cache prune` frees them.
+- Build stores are in `~/.cache/blood/v1/ws`, not the checkout. `blood cache prune --max-gb N` trims them.
 - `test.sh` runs every test in parts, side by side, and `test.sh app sync` only those packages. A second plain `blood test` in one checkout cancels the first.
 - A bare struct parameter in an `extern service` is a borrow and passes a pointer. By-value C structs (`CGRect`, `NSRange`, our `Obj`) need `move`: `fn init(o: Ptr<u8>, move r: Rect)`, and `CFn<fn(move Obj) -> ()>` in a callback's type.
 - Only a local package that declares `ffi` may use `std.Unsafe`, so `pkg/objc`'s class builder is refused as a dependency. `native` binds the Objective-C runtime.
