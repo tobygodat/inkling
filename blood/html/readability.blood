@@ -15,6 +15,7 @@ fn strip(mut d: Dom, body: u64, title: str, strip_unlikely: bool) fails { Limit 
         let t = d.nodes[i].tag.clone()
         let style = lower(attr(d.nodes[i],"style")).replace(" ","")
         let invisible = has(d.nodes[i],"hidden") || (attr(d.nodes[i],"aria-hidden") == "true" && !attr(d.nodes[i],"class").contains("fallback-image")) || style.contains("display:none") || style.contains("visibility:hidden")
+        if invisible && kept(d.nodes[i]) { invisible = false }
         let skip = false
         if invisible || t == "dialog" || (attr(d.nodes[i],"aria-modal") == "true" && attr(d.nodes[i],"role") == "dialog") {
             detach(mut d,i)
@@ -57,7 +58,7 @@ fn clean_attrs(mut n: Node) {
     }
     let old = std.mem.take(mut n.attrs)
     for a in move old {
-        if one(a.key,"data-readability-table data-readability-score") { continue }
+        if one(a.key,"data-readability-table data-readability-score data-inkling-kept") { continue }
         if a.key == "class" {
             let keep: Vec<str> = []
             for c in tidy(a.value).split(" ") {
@@ -95,14 +96,14 @@ priv fn readable_math(mut d: Dom, i: u64,mut formulas:Vec<Formula>,mut maths:Vec
 }
 /// Walk root's children for Markdown. Prepend title as a separate heading.
 /// Content remains untrusted and is never meant for a browser or script engine.
-pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails { std.sys.IoError, Limit } { article_as(input,url,false)? }
-/// `article`, or with `older`, the blocks an older importer found in the same page. What differs
-/// between the two is ours, and not the site's.
-pub fn article_as(input: str, url: str, older: bool) -> Article needs { std.sys.Random } fails { std.sys.IoError, Limit } {
+pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails { std.sys.IoError, Limit } { article_as(input,url,0)? }
+/// `article`, as the importer of that number read the same page, or the newest for 0. What differs
+/// between two of them is ours, and not the site's.
+pub fn article_as(input: str, url: str, importer: u64) -> Article needs { std.sys.Random } fails { std.sys.IoError, Limit } {
     if url.len() > 8192 || origin(url).is_empty() { fail Limit { at: 0 } }
     let base = url.split("#")[0].clone()
     let d = parse_for_article(input)?
-    d.older = older
+    d.importer = importer
     let order=diagram_order(d)
     let images = head_images(d,base)
     stream(mut d)?
@@ -123,22 +124,24 @@ pub fn article_as(input: str, url: str, older: bool) -> Article needs { std.sys.
     code_languages(mut d,body)
     let paints=diagram_styles(d)
     fallback_images(mut d)?
-    if !older {
+    if since(d,2) {
         drop_twins(mut d)
         boxed_words(mut d)?
     }
+    if since(d,3) { keep_sections(mut d,body)? }
     replace_breaks(mut d)
     for i in descendants(d,body) {
         if d.nodes[i].tag == "#comment" { detach(mut d,i) }
         if d.nodes[i].tag == "font" { d.nodes[i].tag = "span"; d.nodes[i].attrs.clear() }
     }
+    let page = if since(d,3) { around(d,body,title) } else { Around {} }
     let original = move d
     let longest: u64 = 0
     let winner = Dom {}
     for attempt in 0..4 {
         let doc = if attempt == 3 { std.mem.replace(mut original, Dom {}) } else { original.clone() }
         strip(mut doc,body,title,attempt == 0)?
-        let fallback = join_candidates(mut doc,body,attempt < 2)?
+        let fallback = join_candidates(mut doc,body,attempt < 2,page)?
         if fallback {
             // Readability reparents body children into a synthetic div.
             doc.nodes[body].tag = "div"
