@@ -237,6 +237,21 @@ test "reader footnotes, offset maps, links, and reference sheet excerpt" {
         assert links.view_of() == [.Note { chapter: 0u64, number: 1u64 }, .Location { chapter: 0u64, byte: 2u64 }, .External { url: "https://example.com/a" }]
     }
 
+    // Words picked in code map to their own bytes, past wide characters and up to the prose around it.
+    let coded = BookInput { chapters: [ChapterInput { title: .None, label: "One", text: "Before é.\n\n```\nlet é = 1\nrange_at(é)\n```\n\nAfter.\n" }], ..linked }
+    let code_doc = render_book(coded, .None, .IOS, { _ => false })
+    for picked in ["range_at", "é = 1\nrange", "range_at(é)\nAfter"] {
+        let at = code_doc.text.find(picked) ?? 0u64
+        let picked_range = ByteRange { start: at, end: at + picked.len }
+        let kept = code_doc.passage_for(picked_range, 1u64)
+        assert kept.is_some()
+        if kept is .Some(p) {
+            assert p.words == picked
+            assert coded.chapters[0u64].text[p.start..p.end] == picked.replace("\nAfter", "\n```\n\nAfter")
+            assert code_doc.range_of(p) == .Some(picked_range)
+        }
+    }
+
     // Destination validation
     assert parse_destination("#2:145") == .Some(.Location { chapter: 2u64, byte: 145u64 })
     assert parse_destination("HTTPS://Example.COM/path#frag") == .Some(.External { url: "https://example.com/path" })
