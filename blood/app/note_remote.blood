@@ -51,6 +51,10 @@ priv fn note_sync_schema(conn: u64) needs { native.Apple } fails { NoteError } {
         END;
         PRAGMA user_version=3;"#)?
 }
+/// Which notes the older apps have as drafts too.
+priv fn note_draft_schema(conn: u64) needs { native.Apple } fails { NoteError } {
+    note_exec(conn,"ALTER TABLE remote ADD COLUMN draft INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=4;")?
+}
 
 /// Before a note's text is replaced: keeps the text both sides had, if this is still it.
 priv const NOTE_ORIGIN: str = r#"
@@ -68,7 +72,7 @@ priv fn note_hash(body: str) -> str needs { native.Apple } {
 @derive(Eq, Show, std.Json)
 pub struct RemoteNote {
     id: str, parent: str, name: str, folder: bool, version: u64, hash: str, saved_at: u64, device: str,
-    reading: Option<u64>, editing: Option<u64>, trash: str, trashed_at: u64
+    reading: Option<u64>, editing: Option<u64>, trash: str, trashed_at: u64, draft: bool
 }
 @derive(std.Json) priv struct RemotePage { notes: Vec<RemoteNote>, next: str, more: bool, reset: bool }
 @derive(std.Json) priv struct RemotePush { notes: Vec<RemoteNote>, refused: Vec<str> }
@@ -95,11 +99,11 @@ priv fn setting(v: Option<u64>) -> str { if v is .Some(n) { "$n" } else { "" } }
 priv fn note_number(text: str) -> u64 { std.num.parse_u64(text) ?? 0 }
 
 priv fn remote_take(conn: u64,notes: [RemoteNote]) needs { native.Apple } fails { NoteError } {
-    let put = note_prepare(conn,"INSERT OR REPLACE INTO remote VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")?
+    let put = note_prepare(conn,"INSERT OR REPLACE INTO remote VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?
     defer { let _ = native.Apple.sql_finalize(put) }
     for n in notes {
         let row = [n.id.clone(),n.parent.clone(),n.name.clone(),if n.folder { "1" } else { "0" },"${n.version}",n.hash.clone(),
-            "${n.saved_at}",n.device.clone(),setting(n.reading),setting(n.editing),n.trash.clone(),"${n.trashed_at}"]
+            "${n.saved_at}",n.device.clone(),setting(n.reading),setting(n.editing),n.trash.clone(),"${n.trashed_at}",if n.draft { "1" } else { "0" }]
         for i in 0u64..row.len() { note_bind(put,(i+1).to_i32(),row[i])? }
         note_apply(put)?
     }
