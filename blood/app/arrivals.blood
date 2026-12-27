@@ -122,6 +122,8 @@ priv fn gather_from(dir:str,id:books.book.BookId,page:str,again:bool,ask:str -> 
         have.all.push(Arrival {url:url.clone(),file})
         keep_arrivals(dir,id,have) ?? return false
     }
+    // Removed while its sites were answering.
+    if !(std.sys.Fs.exists(books.library.book_path(dir,id)) ?? true) { arrival_over(dir,id,false); return false }
     if late>0 {
         if answered { have.tries+=1 }
         if !again && have.tries<ARRIVAL_TRIES { if answered { keep_arrivals(dir,id,have) ?? {} }; return false }
@@ -281,5 +283,29 @@ test "an article saved again is brought up to date, unless the page lost words o
         assert books.library.load_before("shelf",id)==.Some(old) && std.sys.Fs.read_text(books.library.original_path("shelf",id,.Article))?==new
         let traced=Tracer.of("shelf",id)
         for h in open_library("shelf")?.highlights(id) { assert drawn(book,traced.find(h))=="the birds came back" }
+    }
+}
+
+/// He removes the article while its last picture comes.
+priv layer Leaving(dir:str,id:books.book.BookId): PictureSite needs { std.sys.Fs } {
+    fn ask(url:str) -> Asked {
+        if url.ends_with("chart.png") { let lib=open_library(dir) ?? return .Gone; let _=lib.remove(id) ?? return .Gone }
+        .Got(dot())
+    }
+}
+test "what waits for an article goes with it when he removes it, and comes back with it" {
+    let asked=std.sync.Shared.new_mutex(Vec<str>.new())
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter } {
+        let id=old_pier("shelf")?.id
+        provide { Pier(asked,0,0) } { assert gather_missing("shelf",id) }
+        let lib=open_library("shelf")?
+        let gone=lib.remove(id)?
+        assert !arrived("shelf",id) && all_arrived("shelf").is_empty()
+        lib.restore(move gone)?
+        assert arrived("shelf",id) && reread_article("shelf",id) && pictures_in(books.library.load("shelf",id)?)==2
+        let _=old_pier("racing")?
+        provide { Leaving("racing",id) } { assert !gather_missing("racing",id) }
+        assert !(std.sys.Fs.exists(arriving("racing",id))?) && all_arrived("racing").is_empty()
     }
 }
