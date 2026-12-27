@@ -201,6 +201,7 @@ test "places noted without the index lock survive everything else that writes th
         let dir = temp.path()
         let ids = place_shelf("$dir/library")?
         let errs = std.sync.Atomic.new(0u64)
+        let read = std.sync.Atomic.new(false)
         scope {
             let reading = fork {
                 let stamp = books.library.text_stamp("$dir/library",ids[0])
@@ -211,8 +212,18 @@ test "places noted without the index lock survive everything else that writes th
                     while took is .None { took = put("$dir/library",ids[0],1,books.book.Position { fraction: i.to_f32()/400.0f32 },last,stamp) ?? .None }
                     if took is .Some(at) { last = at }
                 }
+                read.store(true,.SeqCst)
             }
-            let settling = fork { provide { ChanIndexGuard(sem) } { for _ in 0u64..60 { settle_places(dir) } } }
+            let settling = fork {
+                provide { ChanIndexGuard(sem) } {
+                    let rounds = 0u64
+                    // Stopping any sooner could leave the reader waiting for a free slot for good.
+                    while rounds < 60 || !read.load(.SeqCst) {
+                        settle_places(dir)
+                        rounds += 1
+                    }
+                }
+            }
             let others = fork {
                 provide { ChanIndexGuard(sem) } {
                     for i in 0u64..40 {
