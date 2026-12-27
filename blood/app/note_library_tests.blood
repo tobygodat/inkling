@@ -85,3 +85,47 @@ test "a deleted folder comes back whole, where it was or beside what took its na
         assert note_undelete(index,folder,b.id) == .Some("B.md")
     }
 }
+
+test "writing reached through a link is the same writing, through moving in, edits, deletion and the next launch" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-link")?
+        defer { let _ = try temp.close() }
+        let real = native.text(native.get(native.file(temp.path()),c"path"))
+        std.sys.Fs.make_dir_all("$real/data/Folders/Trash")?
+        std.sys.Fs.make_dir_all("$real/data/Writing")?
+        std.sys.Fs.symlink("$real/data","$real/way")?
+        let way = "$real/way"
+        assert note_real(way) == "$real/data" && note_real("$real/data") == "$real/data"
+        assert note_real("$real/missing") == "$real/missing"
+        // The index follows no link, so an unresolved path is a failure and not an empty folder.
+        assert !note_readable("$way/Folders/writing.sqlite")
+        let dir = note_real(way)
+        let index = "$dir/Folders/writing.sqlite"
+        let folder = NoteRoot { path: note_real("$way/Writing"),identity: note_root(note_real("$way/Writing")) ?? "" }
+        assert note_readable(index) && !folder.identity.is_empty()
+        let docs = core.documents.Documents.new(way)
+        docs.write("1","# Dusk\n\nA river.")?
+        docs.write("2","# Dawn\n\nA hill.")?
+        assert note_adopt_all(way,index,folder) == 0 && docs.list().is_empty() && library_count(folder) == 2
+        assert note_create(folder,"Essays",true,"") && note_list(index,folder).is_some()
+        let dusk = note_lookup(index,"1") ?? return
+        assert note_move_saved(index,folder,"1",dusk.file,"Essays/Dusk.md")
+        assert note_lookup(index,"1") is .Some(row) && row.file.path == "Essays/Dusk.md"
+        assert note_delete(index,folder,"2","$dir/Folders/Trash") && note_lookup(index,"2").is_none()
+        assert note_undelete(index,folder,"2") == .Some("Dawn.md")
+        // The next launch comes by the real path, and the one after by the link again.
+        for road in ["$real/data",way] {
+            let again = NoteRoot { path: note_real("$road/Writing"),identity: note_root(note_real("$road/Writing")) ?? "" }
+            assert again == folder
+            let same = "${note_real(road)}/Folders/writing.sqlite"
+            assert note_adopt_all(road,same,again) == 0 && note_list(same,again).is_some()
+            assert library_count(again) == 3 && note_entries(same,"","",.Name).len() == 2
+            assert note_lookup(same,"1") is .Some(row) && note_read(again,row.file.path) == .Some("# Dusk\n\nA river.")
+            assert note_lookup(same,"2") is .Some(row) && note_read(again,row.file.path) == .Some("# Dawn\n\nA hill.")
+        }
+        // A link planted inside the folder is still refused.
+        std.sys.write_text("$real/outside.md","Not yours")?
+        std.sys.Fs.symlink("$real/outside.md","$dir/Writing/Planted.md")?
+        assert note_read(folder,"Planted.md").is_none() && library_count(folder) == 3
+    }
+}
