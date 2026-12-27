@@ -5,33 +5,49 @@ import subprocess
 import tempfile
 import time
 
-binary = 'blood/out/mac/Inkling.app/Contents/MacOS/Inkling'
+binary = os.environ.get('INKLING_MAC_APP', 'blood/out/mac/Inkling.app') + '/Contents/MacOS/Inkling'
 output = pathlib.Path(os.environ['OUT'])
 assert os.environ['INKLING_FAKE_AI'] == '1' and os.environ['INKLING_SNAPSHOTS'] == 'YES'
-with tempfile.TemporaryDirectory() as location:
-    root = pathlib.Path(location)
-    process = subprocess.Popen([binary], env=dict(os.environ, INKLING_DATA_DIR=location, INKLING_WRITER_BURST='1'))
+def killed(burst):
+    """Kill the app just after it types, and return whether the saved draft holds up."""
+    with tempfile.TemporaryDirectory() as location:
+        root = pathlib.Path(location)
+        process = subprocess.Popen([binary], env=dict(os.environ, INKLING_DATA_DIR=location, INKLING_WRITER_BURST=burst))
+        return check_kill(root, process, burst)
+
+
+def check_kill(root, process, burst):
     try:
         deadline = time.monotonic() + 50
         marker = root / 'burst'
         while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
             time.sleep(0.005)
-        if marker.exists():
-            started = time.monotonic()
-            time.sleep(0.08)
-            process.kill()
-            process.wait(5)
-            elapsed = time.monotonic() - started
-            body = (root / 'documents' / (marker.read_text() + '.md')).read_bytes()
-            burst_ok = process.returncode == -9 and elapsed < .5 and body == "kept 🌊".encode()
-            print('SIGKILL in %.3fs after burst, prior autosave intact' % elapsed, burst_ok)
-        else:
+        if not marker.exists():
             print('Burst failed before marker', process.returncode)
-            burst_ok = False
+            return False
+        started = time.monotonic()
+        time.sleep(0.08)
+        process.kill()
+        process.wait(5)
+        elapsed = time.monotonic() - started
+        body = (root / 'documents' / (marker.read_text() + '.md')).read_bytes().decode()
+        if burst == 'steady':
+            words = body.removeprefix('kept 🌊')
+            kept = words.count(' on')
+            intact = words == ' on' * kept and kept >= 16
+            print('SIGKILL after 32 words typed without a pause, %d saved' % kept, intact)
+        else:
+            intact = body == 'kept 🌊'
+            print('SIGKILL in %.3fs after burst, prior autosave intact' % elapsed, intact)
+        return process.returncode == -9 and elapsed < .5 and intact
     finally:
         if process.poll() is None:
             process.kill()
             process.wait(5)
+
+
+burst_ok = killed('1')
+steady_ok = killed('steady')
 
 with tempfile.TemporaryDirectory() as location:
     root = pathlib.Path(location)
@@ -48,7 +64,7 @@ with tempfile.TemporaryDirectory() as location:
     print('Mac exit harness', result.returncode)
     for key, text in samples.items():
         assert (docs / (key + '.md')).read_bytes() == (text + 'z').encode(), key
-    assert result.returncode == 0 and burst_ok
+    assert result.returncode == 0 and burst_ok and steady_ok
 
 with tempfile.TemporaryDirectory() as location:
     result = subprocess.run([binary], env=dict(os.environ, INKLING_DATA_DIR=location, INKLING_WRITER_SYNC='1'), timeout=45)
