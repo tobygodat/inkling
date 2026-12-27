@@ -181,16 +181,13 @@ export async function keepFoldersInUse(env: Env, draft: Draft, changes: NoteChan
     }
   }
 
-  // Reviving adds to `touched`, and a set is walked through to what is added on the way.
   for (const id of draft.touched) {
-    const n = draft.notes.get(id);
+    // Up to the top each time: a folder passed before may have been brought back since.
+    for (let n = draft.notes.get(id); n && n.trash === "" && n.parent !== ""; n = draft.notes.get(n.parent)) {
+      const above = draft.notes.get(n.parent);
 
-    if (!n || n.trash !== "" || n.parent === "") continue;
-    const above = draft.notes.get(n.parent);
-
-    if (above) revive(draft, above);
-    else {
-      n.parent = "";
+      if (above) revive(draft, above);
+      else n.parent = "";
     }
   }
 }

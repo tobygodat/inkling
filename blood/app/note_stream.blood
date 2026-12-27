@@ -141,36 +141,31 @@ pub fn note_scanned(move job: native.Obj) {
     }
 }
 
+/// Shows what the open note says now, once nothing typed here is waiting to be saved: saving merges the two.
 pub fn note_refresh(root: native.Obj) needs { native.Apple,Library } {
     let db = store(root)
     if agent_reviewing(db) { return }
-    if !note_browsing(db) || value(db,"target") == 0.0 || value(db,"writer.saving") != 0.0 || node(db,"writer.disk") == native.nil() || value(db,"notes.conflict") != 0.0 { return }
+    if !note_browsing(db) || value(db,"target") == 0.0 || value(db,"writer.saving") != 0.0 || node(db,"writer.disk") == native.nil() { return }
     let item = node(db,"writer.item")
     let index = note_database(db)
+    let folder = note_local(db)
     let id = native.text(node(item,"note"))
     let row = note_lookup(index,id)
-    let path = native.text(node(item,"path"))
-    if row is .Some(latest) {
-        path = latest.file.path.clone()
-        native.put(item,"path",native.string(path))
-        native.put(item,"title",native.get(native.string(path),c"lastPathComponent"))
+    if row is .Some(latest) && latest.file.path != native.text(node(item,"path")) {
+        native.put(item,"path",native.string(latest.file.path))
+        native.put(item,"title",native.get(native.string(latest.file.path),c"lastPathComponent"))
     }
-    let observed = note_read(note_local(db),path)
-    let base = native.text(node(db,"writer.disk"))
-    if observed == .Some(base.clone()) { return }
     let editor = node(db,"writer.editor")
-    if observed.is_none() && (value(db,"notes.queued") == 1.0 || node(db,"notes.scanning") != native.nil()) { return }
-    if observed.is_none() || value(db,"writer.dirty") != 0.0 || composing(editor) || value(db,"review.active") != 0.0 || node(db,"ask.token") != native.nil() {
-        let body = nsstring_utf8(writer_kept(db)) ?? return
-        if !note_conflicted(index,id,path,DraftChange { id: "note:$id",base,body }) {
-            issue(db,"Can’t save recovery text. Check free space.")
-            return
-        }
-        save(db,"writer.dirty",1.0)
-        note_notice(db)
+    if value(db,"writer.dirty") != 0.0 || composing(editor) || value(db,"review.active") != 0.0 || node(db,"ask.token") != native.nil() { return }
+    if row.is_none() && value(db,"notes.queued") == 0.0 && node(db,"notes.scanning") == native.nil() &&
+        note_root(folder.path) == .Some(folder.identity.clone()) {
+        // Deleted elsewhere.
+        forget(db,"notes.item")
+        go(root,0.0)
         return
     }
-    let body = observed ?? return
+    let body = note_read(folder,native.text(node(item,"path"))) ?? return
+    if body == native.text(node(db,"writer.disk")) { return }
     if !note_preserve(index,id,body) { issue(db,"Can’t save local history. Check free space."); return }
     let scroll = node(db,"writer.scroll")
     let clip = native.get(scroll,c"contentView")

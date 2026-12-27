@@ -548,6 +548,31 @@ pub fn note_keep_typing(db: str, id: str, body: str) -> bool needs { native.Appl
     note_revise_intent(db,id,body) ?? false
 }
 
+priv fn note_rename_intent(db: str, id: str) -> bool needs { native.Apple } {
+    note_change(db,"UPDATE intents SET id='kept:'||id,stage='' WHERE id=? AND NOT EXISTS(SELECT 1 FROM intents k WHERE k.id='kept:'||intents.id)",id) ?? false
+}
+
+/// A note that was gone, at the file it now has.
+priv fn note_restore_row(db: str, id: str, file: NoteFile) -> bool needs { native.Apple } fails { NoteError } {
+    let conn = note_open(db)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    note_put_row(conn,id,file)?
+    note_exec(conn,"COMMIT")?
+    true
+}
+priv fn note_put_row(conn: u64, id: str, file: NoteFile) needs { native.Apple } fails { NoteError } {
+    // A scan that saw the file first gave it an id of its own.
+    agent_exec(conn,"DELETE FROM notes WHERE identity=? AND id<>?",[file.identity.clone(),id.clone()])?
+    let put = note_prepare(conn,r#"
+        INSERT INTO notes(path,parent,name,identity,stamp,folder,id,pending) VALUES(?1,?2,?3,?4,?5,?6,?7,1-?6)
+        ON CONFLICT(id) DO UPDATE SET path=?1,parent=?2,name=?3,identity=?4,stamp=?5,gone=0,pending=1-?6"#)?
+    defer { let _ = native.Apple.sql_finalize(put) }
+    note_file_bind(put,file)?
+    note_bind(put,7,id)?
+    note_apply(put)?
+}
+
 pub fn note_finish(db: str, id: str) -> bool needs { native.Apple } {
     note_change(db,"DELETE FROM intents WHERE id=?",id) ?? false
 }

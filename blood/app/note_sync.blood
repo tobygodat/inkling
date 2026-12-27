@@ -27,6 +27,9 @@ priv const NOTE_SEND_BYTES: u64 = 2000000
 
 /// Whether the server keeps notes at all: until its update, it only has drafts.
 pub fn note_sync(s: NoteSyncing) -> bool needs { native.Apple,sync.Transport } fails { NoteError,sync.Error } {
+    lock_index()
+    let _ = note_sweep(s.index,s.folder)
+    unlock_index()
     if !notes_pull(s)? { return false }
     for round in 0u64..8 {
         let walk = note_list(s.index,s.folder) ?? fail NoteError {}
@@ -223,11 +226,11 @@ pub fn note_numbered(name: str,folder: bool,n: u64) -> str {
     "${name[..cut]} $n${name[stem..]}"
 }
 
-/// `path`, or the first numbered name beside it that is free.
-priv fn notes_free(s: NoteSyncing,parent: str,name: str,folder: bool) -> Option<str> needs { native.Apple } {
+/// `name` in `parent`, or the first numbered name beside it that is free.
+priv fn note_free(folder: NoteRoot,parent: str,name: str,is_folder: bool) -> Option<str> needs { native.Apple } {
     for n in 1u64..1000 {
-        let path = note_child(parent,if n == 1 { name.clone() } else { note_numbered(name,folder,n) })
-        if note_absent(s.folder,path) { return .Some(path) }
+        let path = note_child(parent,if n == 1 { name.clone() } else { note_numbered(name,is_folder,n) })
+        if note_absent(folder,path) { return .Some(path) }
     }
     .None
 }
@@ -235,13 +238,7 @@ priv fn notes_free(s: NoteSyncing,parent: str,name: str,folder: bool) -> Option<
 /// Puts an item that came from the server into the index, with a folder's settings from the start, so an
 /// agent never sees it without them.
 priv fn notes_enter(conn: u64,item: SyncItem,file: NoteFile) needs { native.Apple } fails { NoteError } {
-    let put = note_prepare(conn,r#"
-        INSERT INTO notes(path,parent,name,identity,stamp,folder,id,pending) VALUES(?1,?2,?3,?4,?5,?6,?7,1-?6)
-        ON CONFLICT(id) DO UPDATE SET path=?1,parent=?2,name=?3,identity=?4,stamp=?5,gone=0,pending=1-?6"#)?
-    defer { let _ = native.Apple.sql_finalize(put) }
-    note_file_bind(put,file)?
-    note_bind(put,7,item.id)?
-    note_apply(put)?
+    note_put_row(conn,item.id,file)?
     if item.folder { note_rule_put(conn,item.id,file.identity,item.remote.reading,item.remote.editing)? }
 }
 
@@ -266,15 +263,13 @@ priv fn notes_add_folders(s: NoteSyncing,items: [SyncItem],round: u64) -> bool n
             let path = note_child(parent,item.remote.name)
             if !note_create_folder(s.folder,path) {
                 if round < NOTE_PATIENCE { continue }
-                path = notes_free(s,parent,item.remote.name,true) ?? continue
+                path = note_free(s.folder,parent,item.remote.name,true) ?? continue
                 if !note_create_folder(s.folder,path) { continue }
             }
             let file = note_stat(s.folder,path) ?? continue
             let conn = note_open(s.index)?
             defer { let _ = native.Apple.sql_close(conn) }
             note_exec(conn,"BEGIN IMMEDIATE")?
-            // A scan that saw it first gave it an id of its own.
-            agent_exec(conn,"DELETE FROM notes WHERE identity=? AND id<>?",[file.identity.clone(),item.id.clone()])?
             notes_enter(conn,item,file)?
             if item.known { note_agree(conn,item.id,true,NoteState { trash: "",..item.remote.clone() },.None)? }
             note_exec(conn,"COMMIT")?
@@ -302,7 +297,7 @@ priv fn notes_place(s: NoteSyncing,item: SyncItem,to: NoteState,round: u64) -> b
     let _ = note_finish(s.index,"move:${item.id}")
     if note_stat(s.folder,row.file.path) != .Some(file.clone()) || note_absent(s.folder,dest) { return false }
     let settling = note_at(s.index,dest).is_some() && round < NOTE_PATIENCE
-    let other = notes_free(s,parent,to.name,item.folder) ?? return false
+    let other = note_free(s.folder,parent,to.name,item.folder) ?? return false
     if !note_move_saved(s.index,s.folder,item.id,file,other) { return false }
     let a = item.agreed.clone()
     a.parent = to.parent.clone()
@@ -432,7 +427,7 @@ priv fn notes_add(s: NoteSyncing,items: [SyncItem],texts: Map<str,str>,round: u6
         let path = note_child(parent,item.remote.name)
         if !note_write_new(s.folder,staging,path,body,.Some(item.saved_at)) {
             if round < NOTE_PATIENCE { continue }
-            path = notes_free(s,parent,item.remote.name,false) ?? continue
+            path = note_free(s.folder,parent,item.remote.name,false) ?? continue
             if !note_write_new(s.folder,staging,path,body,.Some(item.saved_at)) { continue }
         }
         let file = note_stat(s.folder,path) ?? continue
@@ -459,7 +454,7 @@ priv fn notes_change(s: NoteSyncing,item: SyncItem,theirs: str,base: Option<str>
         let merged: Option<str> = if base is .Some(old) { sync.merge(old,ours,theirs) } else { .None }
         if merged is .Some(text) && text.len() <= NOTE_LIMIT { next = text }
         else {
-            if !notes_beside(s,row.file.path,theirs,item.device,item.saved_at) { return false }
+            if !note_put_beside(s.index,s.folder,row.file.path,theirs,item.device,.Some(item.saved_at)) { return false }
             next = ours.clone()
         }
     }
@@ -475,24 +470,25 @@ priv fn notes_change(s: NoteSyncing,item: SyncItem,theirs: str,base: Option<str>
     true
 }
 
-/// "Essay, edited on Mac.md", in the same folder.
+/// "Essay, edited on Mac.md", or for a change another app made here, "Essay, edited outside Inkling.md".
 pub fn note_beside(name: str,device: str) -> str {
-    let on = if device == "Mac" || device == "iPhone" { device.clone() } else { "another device" }
+    let by = if device.is_empty() { "outside Inkling" } else if device == "Mac" || device == "iPhone" { "on $device" } else { "on another device" }
     let stem = name.len()-3
     let cut = name.floor_char_boundary(std.num.min(stem,200))
-    "${name[..cut]}, edited on $on.md"
+    "${name[..cut]}, edited $by.md"
 }
-priv fn notes_beside(s: NoteSyncing,path: str,theirs: str,device: str,saved_at: u64) -> bool needs { native.Apple } {
+/// Keeps the other text of a note that changed twice, in the same folder.
+priv fn note_put_beside(index: str,folder: NoteRoot,path: str,body: str,device: str,saved_at: Option<u64>) -> bool needs { native.Apple } {
     let parent = note_above(path)
     let name = note_beside(std.path.file_name(path) ?? return false,device)
     for n in 1u64..1000 {
         let dest = note_child(parent,if n == 1 { name.clone() } else { note_numbered(name,false,n) })
-        if note_read(s.folder,dest) == .Some(theirs.clone()) { return true }
-        if !note_absent(s.folder,dest) { continue }
-        if !note_write_new(s.folder,note_staging_dir(s.folder) ?? return false,dest,theirs,.Some(saved_at)) || !note_settle_disk(s.folder) { return false }
-        let file = note_stat(s.folder,dest) ?? return false
-        let row = note_add(s.index,file) ?? note_at(s.index,dest) ?? return false
-        return note_record(s.index,row,theirs)
+        if note_read(folder,dest) == .Some(body.clone()) { return true }
+        if !note_absent(folder,dest) { continue }
+        if !note_write_new(folder,note_staging_dir(folder) ?? return false,dest,body,saved_at) || !note_settle_disk(folder) { return false }
+        let file = note_stat(folder,dest) ?? return false
+        let row = note_add(index,file) ?? note_at(index,dest) ?? return false
+        return note_record(index,row,body)
     }
     false
 }
