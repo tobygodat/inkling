@@ -1,0 +1,520 @@
+namespace importing
+
+// An article saved by an older importer, read again from the page kept with it. Highlights and
+// the reading place hold positions in its text, so each word is followed from the old to the new.
+
+@derive(Copy) struct Word { start:u64,end:u64,key:u64 }
+
+fn words_of(text:str) -> Vec<Word> {
+    let out:Vec<Word>=[]
+    let at=0u64
+    let start=0u64
+    let key=0u64
+    let within=false
+    for c in text.chars() {
+        let size=if c<0x80 { 1u64 } else if c<0x800 { 2 } else if c<0x10000 { 3 } else { 4 }
+        let word=if c<0x80 { c>='0' && c<='9' || (c|32)>='a' && (c|32)<='z' } else {
+            match std.text.Char.check(c) { .Some(ch) => std.text.is_alphanumeric(ch), .None => false }
+        }
+        if word {
+            if !within { start=at; key=14695981039346656037; within=true }
+            key=(key^c.to_u64()).wrapping_mul(1099511628211)
+        } else if within { out.push(Word {start,end:at,key}); within=false }
+        at+=size
+    }
+    if within { out.push(Word {start,end:at,key}) }
+    out
+}
+
+const NOWHERE:u64=18446744073709551615
+
+/// Where each word of `a` is in `b`, never crossing. Runs of words found once in each fix the
+/// rest, so text that only gained or lost a passage lines up on both sides of it.
+fn follow(a:[Word],b:[Word]) -> Vec<u64> {
+    let map:Vec<u64>=Vec.with_capacity<u64>(a.len)
+    for _ in 0..a.len { map.push(NOWHERE) }
+    let todo:Vec<(u64,u64,u64,u64)>=[(0,a.len,0,b.len)]
+    while !todo.is_empty() {
+        let (alo,ahi,blo,bhi)=todo.pop() ?? break
+        while alo<ahi && blo<bhi && a[alo].key==b[blo].key { map[alo]=blo; alo+=1; blo+=1 }
+        while alo<ahi && blo<bhi && a[ahi-1].key==b[bhi-1].key { ahi-=1; bhi-=1; map[ahi]=bhi }
+        if alo==ahi || blo==bhi { continue }
+        if (ahi-alo)*(bhi-blo)<=1048576 { common(a,b,part_of(alo,ahi,blo,bhi),mut map); continue }
+        for size in [6u64,3,1] {
+            let anchors=anchored(a,b,part_of(alo,ahi,blo,bhi),size)
+            if anchors.is_empty() { continue }
+            let (x,y)=(alo,blo)
+            for (i,j) in anchors {
+                if i<x || j<y { continue }
+                todo.push((x,i,y,j))
+                for k in 0..size { map[i+k]=j+k }
+                x=i+size
+                y=j+size
+            }
+            todo.push((x,ahi,y,bhi))
+            break
+        }
+    }
+    map
+}
+priv fn part_of(alo:u64,ahi:u64,blo:u64,bhi:u64) -> (u64,u64,u64,u64) { (alo,ahi,blo,bhi) }
+
+priv fn common(a:[Word],b:[Word],part:(u64,u64,u64,u64),mut map:Vec<u64>) {
+    let (alo,ahi,blo,bhi)=part
+    let wide=bhi-blo+1
+    let best:Vec<u32>=[]
+    for _ in 0..(ahi-alo+1)*wide { best.push(0) }
+    for i in 0..ahi-alo {
+        let row=ahi-alo-1-i
+        for j in 0..bhi-blo {
+            let col=bhi-blo-1-j
+            best[row*wide+col]=if a[alo+row].key==b[blo+col].key { best[(row+1)*wide+col+1]+1 }
+                else { std.num.max(best[(row+1)*wide+col],best[row*wide+col+1]) }
+        }
+    }
+    let (i,j)=(0u64,0u64)
+    while i<ahi-alo && j<bhi-blo {
+        if a[alo+i].key==b[blo+j].key && best[i*wide+j]==best[(i+1)*wide+j+1]+1 { map[alo+i]=blo+j; i+=1; j+=1 }
+        else if best[(i+1)*wide+j]>=best[i*wide+j+1] { i+=1 } else { j+=1 }
+    }
+}
+
+/// The runs of `size` words that stand once in each part, in an order both share.
+priv fn anchored(a:[Word],b:[Word],part:(u64,u64,u64,u64),size:u64) -> Vec<(u64,u64)> {
+    let (alo,ahi,blo,bhi)=part
+    if ahi-alo<size || bhi-blo<size { return [] }
+    let seen:Map<u64,u64>=Map.new()
+    for j in blo..bhi-size+1 {
+        let key=run_key(b,j,size)
+        seen.insert(key,if seen.lookup(key) is .Some(_) { NOWHERE } else { j })
+    }
+    let mine:Map<u64,u64>=Map.new()
+    for i in alo..ahi-size+1 {
+        let key=run_key(a,i,size)
+        mine.insert(key,if mine.lookup(key) is .Some(_) { NOWHERE } else { i })
+    }
+    let pairs:Vec<(u64,u64)>=[]
+    for i in alo..ahi-size+1 {
+        let key=run_key(a,i,size)
+        if mine.lookup(key)!=.Some(i) { continue }
+        let j=seen.lookup(key) ?? NOWHERE
+        if j!=NOWHERE { pairs.push((i,j)) }
+    }
+    // The longest run of pairs that go forward in both.
+    let tails:Vec<u64>=[]
+    let back:Vec<u64>=[]
+    for n in 0..pairs.len() {
+        let lo=0u64
+        let hi=tails.len()
+        while lo<hi { let mid=(lo+hi)/2; if pairs[tails[mid]].1<pairs[n].1 { lo=mid+1 } else { hi=mid } }
+        back.push(if lo>0 { tails[lo-1] } else { NOWHERE })
+        if lo==tails.len() { tails.push(n) } else { tails[lo]=n }
+    }
+    let out:Vec<(u64,u64)>=[]
+    let at=if tails.is_empty() { NOWHERE } else { tails[tails.len()-1] }
+    while at!=NOWHERE { out.push(pairs[at]); at=back[at] }
+    out.reverse()
+    out
+}
+priv fn run_key(w:[Word],at:u64,size:u64) -> u64 {
+    let key=1469598103934665603u64
+    for k in 0..size { key=(key^w[at+k].key).wrapping_mul(1099511628211) }
+    key
+}
+
+/// An old text beside its new one, as the reader draws both.
+pub struct Following {
+    old: markup.RenderedDoc
+    new: markup.RenderedDoc
+    before: markup.Utf16Index
+    after: markup.Utf16Index
+    from: Vec<Word>
+    to: Vec<Word>
+    map: Vec<u64>
+}
+
+fn drawn(book:books.book.Book) -> markup.RenderedDoc {
+    let chapters:Vec<markup.ChapterInput>=[]
+    for c in book.chapters { chapters.push(markup.ChapterInput {title:c.title.clone(),label:c.label(chapters.len()),text:c.text.clone()}) }
+    markup.render_book(markup.BookInput {id:book.id.value.clone(),title:book.title.clone(),author:book.author.clone(),kind:.Article,excerpt:.None,chapters},.None,.IOS,{ _ => true })
+}
+
+pub fn Following.of(old:books.book.Book,new:books.book.Book) -> Following {
+    let a=drawn(old)
+    let b=drawn(new)
+    let from=words_of(a.text)
+    let to=words_of(b.text)
+    let map=follow(from.view_of(),to.view_of())
+    let before=markup.Utf16Index.build(a.text)
+    let after=markup.Utf16Index.build(b.text)
+    Following {old:a,new:b,before,after,from,to,map}
+}
+
+/// The first word that ends after `at`.
+priv fn word_after(words:[Word],at:u64) -> u64 {
+    let lo=0u64
+    let hi=words.len
+    while lo<hi { let mid=(lo+hi)/2; if words[mid].end<=at { lo=mid+1 } else { hi=mid } }
+    lo
+}
+
+/// Where a word is now, when that is certain: it kept its neighbours, or it is the only one
+/// spelled so between the nearest words that did.
+priv fn sure(f:Following,i:u64) -> Option<u64> {
+    if in_step(f,i) is .Some(j) { return .Some(j) }
+    let lo=i
+    while lo>0 && in_step(f,lo-1) is .None { lo-=1 }
+    let hi=i+1
+    while hi<f.map.len() && in_step(f,hi) is .None { hi+=1 }
+    let only=NOWHERE
+    for j in (if lo>0 { f.map[lo-1]+1 } else { 0u64 })..(if hi<f.map.len() { f.map[hi] } else { f.to.len() }) {
+        if f.to[j].key!=f.from[i].key { continue }
+        if only!=NOWHERE { return .None }
+        only=j
+    }
+    for k in lo..hi { if k!=i && f.from[k].key==f.from[i].key { return .None } }
+    if only==NOWHERE { .None } else { .Some(only) }
+}
+priv fn in_step(f:Following,i:u64) -> Option<u64> {
+    let j=f.map[i]
+    if j==NOWHERE { return .None }
+    let n=1u64
+    let k=i
+    while n<3 && k>0 && f.map[k-1]!=NOWHERE && f.map[k-1]+1==f.map[k] { k-=1; n+=1 }
+    k=i
+    while n<3 && k+1<f.map.len() && f.map[k+1]!=NOWHERE && f.map[k+1]==f.map[k]+1 { k+=1; n+=1 }
+    if n>=3 || f.map.len()<3 { .Some(j) } else { .None }
+}
+
+/// Where the reader would draw a highlight.
+priv fn shown(doc:markup.RenderedDoc,idx:markup.Utf16Index,mark:markup.Passage) -> Option<markup.ByteRange> {
+    let r=doc.range_of_utf16(idx,mark) ?? return .None
+    .Some(markup.ByteRange {start:idx.to_utf8(doc.text,r.location),end:idx.to_utf8(doc.text,r.location+r.length)})
+}
+
+/// A range without the spaces and line breaks at its ends, which a reader can't see are picked.
+priv fn tight(text:str,r:markup.ByteRange) -> markup.ByteRange {
+    let (start,end)=(r.start,r.end)
+    while start<end && text.byte(start)<=32 { start+=1 }
+    while end>start && text.byte(end-1)<=32 { end-=1 }
+    markup.ByteRange {start,end}
+}
+
+pub enum Place { Same, Moved(books.highlights.Highlight), Lost }
+
+/// Where a highlight belongs in the new text. One the reader would find there by itself is left
+/// as it was made.
+pub fn Following.highlight(f:Following,h:books.highlights.Highlight) -> Place {
+    if h.chapter>4294967295 { return .Same }
+    let mark=markup.Passage {chapter:h.chapter.to_u32(),start:h.start,end:h.end,words:h.words.clone(),made:h.made}
+    // It isn't drawn now either, so there is nothing to follow.
+    let was=shown(f.old,f.before,mark) ?? return .Same
+    let now=f.range(was) ?? return .Lost
+    if shown(f.new,f.after,mark) is .Some(there) && tight(f.new.text,there)==now { return .Same }
+    match f.passage(now,h.made) { .Some(to) => .Moved(to), .None => .Lost }
+}
+
+/// What the reader finds at `now` in the new text, and finds again from its words and place.
+priv fn Following.passage(f:Following,now:markup.ByteRange,made:u64) -> Option<books.highlights.Highlight> {
+    let found=f.new.passage_for(now,made) ?? return .None
+    let there=shown(f.new,f.after,found) ?? return .None
+    if tight(f.new.text,there)!=now { return .None }
+    .Some(books.highlights.Highlight {chapter:found.chapter.to_u64(),start:found.start,end:found.end,words:found.words.clone(),made})
+}
+
+/// A highlight made in `new` as it is in `old`, the text other devices have. Nothing unless the
+/// very same characters stand there together, and lead back to where he made it.
+pub fn earlier(old:books.book.Book,new:books.book.Book,h:books.highlights.Highlight) -> Option<books.highlights.Highlight> {
+    if h.chapter>4294967295 { return .None }
+    let back=Following.of(new,old)
+    let was=tight(back.old.text,shown(back.old,back.before,markup.Passage {chapter:h.chapter.to_u32(),start:h.start,end:h.end,words:h.words.clone(),made:h.made}) ?? return .None)
+    let now=back.range(was) ?? return .None
+    if seen(back.old.text[was.start..was.end])!=seen(back.new.text[now.start..now.end]) { return .None }
+    let to=back.passage(now,h.made) ?? return .None
+    let again=match Following.of(old,new).highlight(to) { .Moved(x) => x, .Same => to.clone(), .Lost => return .None }
+    let there=shown(back.old,back.before,markup.Passage {chapter:again.chapter.to_u32(),start:again.start,end:again.end,words:again.words.clone(),made:h.made}) ?? return .None
+    if tight(back.old.text,there)!=was { return .None }
+    .Some(to)
+}
+/// The characters of a passage that can be seen.
+priv fn seen(text:str) -> str {
+    let out=""
+    for c in text.chars() { if c>32 && c!=0xa0 && !(c>=0x2000 && c<=0x200f) && c!=0x2028 && c!=0x2029 && c!=0x202f && c!=0x2060 && c!=0xfeff { std.text.push_char(mut out,c) } }
+    out
+}
+
+/// Where a range of the old text is in the new one, when that is certain.
+priv fn Following.range(f:Following,was:markup.ByteRange) -> Option<markup.ByteRange> {
+    let first=word_after(f.from.view_of(),was.start)
+    let last=word_after(f.from.view_of(),was.end.saturating_sub(1))
+    if last==f.from.len() || f.from[last].start>=was.end { if last==0 { return .None }; last-=1 }
+    if first>last { return .None }
+    let a=sure(f,first) ?? return .None
+    let b=sure(f,last) ?? return .None
+    if b<a { return .None }
+    for i in first..last+1 { if f.map[i]==NOWHERE { return .None } }
+    // Marks and spaces around the words come along while they are the same.
+    let (x,y)=(f.from[first].start,f.to[a].start)
+    let start=if was.start>=x { y+(was.start-x) } else {
+        while x>was.start && y>0 && f.old.text.byte(x-1)==f.new.text.byte(y-1) { x-=1; y-=1 }
+        while !f.new.text.is_char_boundary(y) { y+=1 }
+        y
+    }
+    let (p,q)=(f.from[last].end,f.to[b].end)
+    let end=if was.end<=p { q-(p-was.end) } else {
+        while p<was.end && q<f.new.text.len() && f.old.text.byte(p)==f.new.text.byte(q) { p+=1; q+=1 }
+        while !f.new.text.is_char_boundary(q) { q-=1 }
+        q
+    }
+    if end<=start { return .None }
+    .Some(tight(f.new.text,markup.ByteRange {start,end}))
+}
+
+/// Where `all` are in the new text. Second, how many have no certain place.
+pub fn Following.places(f:Following,all:[books.highlights.Highlight]) -> (Vec<books.highlights.Placed>,u64) {
+    let out:Vec<books.highlights.Placed>=[]
+    let lost=0u64
+    for h in all {
+        match f.highlight(h) {
+            .Same => out.push(books.highlights.Placed {from:h.clone(),to:.Some(h.clone())})
+            .Moved(to) => out.push(books.highlights.Placed {from:h.clone(),to:.Some(to)})
+            .Lost => lost+=1
+        }
+    }
+    (out,lost)
+}
+
+/// Where the two texts keep step, for `books.library.step`.
+pub fn Following.steps(f:Following) -> Vec<books.library.Step> {
+    let was=f.before.range_to_utf16(f.old.text,f.old.chapters[0])
+    let now=f.after.range_to_utf16(f.new.text,f.new.chapters[0])
+    let out:Vec<books.library.Step>=[books.library.Step {old:0,new:0}]
+    let i=0u64
+    while i<f.map.len() {
+        let first=in_step(f,i) ?? { i+=1; continue }
+        let last=i
+        while last+1<f.map.len() && f.map[last+1]==f.map[last]+1 && f.to[f.map[last+1]].start+f.from[i].start==f.from[last+1].start+f.to[first].start { last+=1 }
+        for (a,b) in [(f.from[i].start,f.to[first].start),(f.from[last].end,f.to[f.map[last]].end)] {
+            let old=f.before.to_utf16(f.old.text,a).saturating_sub(was.location)
+            let new=f.after.to_utf16(f.new.text,b).saturating_sub(now.location)
+            let end=out[out.len()-1]
+            if old>end.old && new>end.new { out.push(books.library.Step {old,new}) }
+        }
+        i=last+1
+    }
+    let end=out[out.len()-1]
+    if was.length<=end.old || now.length<=end.new { let _=try out.pop() }
+    out.push(books.library.Step {old:was.length,new:now.length})
+    out
+}
+
+/// How many words of the old text have no place in the new one.
+pub fn Following.dropped(f:Following) -> u64 {
+    let n=0u64
+    for at in f.map { if at==NOWHERE { n+=1 } }
+    n
+}
+
+pub struct Rebuilt {
+    pub book: books.book.Book
+    pub images: Vec<books.epub.ImageData>
+    /// The words the page's formulas came to.
+    maths: Vec<str>
+    /// What moved, or nothing when the text is the same.
+    pub text: Option<Following>
+}
+
+/// What differs from the text he has, for a page its site has just sent, which may have been edited
+/// since. Nothing when it is all still here as he has it. A formula may come in where there was none or only its bare digits,
+/// and whole new blocks such as captions, but no word of a paragraph may go, change or be added.
+pub fn Rebuilt.edited(r:Rebuilt) -> Option<str> {
+    let f=match r.text { .Some(f) => f, .None => return .None }
+    let words=f.to.view_of()
+    let maths:Vec<str>=[]
+    for m in r.maths { maths.push(m.replace("...","…")) }
+    let hit:Vec<bool>=[]
+    for _ in 0..words.len { hit.push(false) }
+    let i=0u64
+    let next=0u64
+    while i<f.map.len() {
+        if f.map[i]!=NOWHERE { hit[f.map[i]]=true; next=f.map[i]+1; i+=1; continue }
+        let gone=""
+        while i<f.map.len() && f.map[i]==NOWHERE { gone.push(f.old.text[f.from[i].start..f.from[i].end]); i+=1 }
+        let put=""
+        let to=if i<f.map.len() { f.map[i] } else { words.len }
+        let all=""
+        for j in next..to { all.push(f.new.text[words[j].start..words[j].end]) }
+        // The same letters, now with the sign or the formula that belongs between them.
+        if all==gone || to>next && around_formula(f.new.text[words[next].start..words[to-1].end],gone,maths.view_of()) { for j in next..to { hit[j]=true }; continue }
+        for j in next..to {
+            if within(f.new.text,words[j],maths.view_of()) { put.push(f.new.text[words[j].start..words[j].end]) }
+        }
+        let k=0u64
+        for at in 0..put.len() { if k<gone.len() && gone.byte(k)==put.byte(at) { k+=1 } }
+        if k<gone.len() { return .Some("the page now lacks “$gone”") }
+    }
+    let more=0u64
+    let j=0u64
+    while j<words.len {
+        if hit[j] { j+=1; continue }
+        let first=j
+        while j<words.len && !hit[j] { j+=1 }
+        let before=if first>0 { words[first-1].end } else { 0u64 }
+        let after=if j<words.len { words[j].start } else { f.new.text.len() }
+        let block=(first==0 || f.new.text[before..words[first].start].contains("\n")) && (j==words.len || f.new.text[words[j-1].end..after].contains("\n"))
+        for k in first..j {
+            if within(f.new.text,words[k],maths.view_of()) { continue }
+            if !block { return .Some("the page now has “${f.new.text[words[k].start..words[k].end]}” within a paragraph") }
+            more+=1
+        }
+    }
+    if more*10>f.from.len() { .Some("the page has $more more words") } else { .None }
+}
+
+/// Whether `text` is `words` and one of the page's formulas.
+priv fn around_formula(text:str,words:str,maths:[str]) -> bool {
+    for m in maths {
+        if m.is_empty() { continue }
+        let at=text.find(m) ?? continue
+        let rest=""
+        for part in [text[..at].clone(),text[at+m.len()..].clone()] { for w in words_of(part) { rest.push(part[w.start..w.end]) } }
+        if rest==words { return true }
+    }
+    false
+}
+
+/// Whether a word stands in one of the page's formulas, written out in full around it.
+priv fn within(text:str,w:Word,maths:[str]) -> bool {
+    let word=text[w.start..w.end]
+    for m in maths {
+        let from=0u64
+        while from+word.len()<=m.len() {
+            let at=m.find_from(word,from) ?? break
+            from=at+word.len()
+            if w.start>=at && w.start-at+m.len()<=text.len() && text.is_char_boundary(w.start-at) && text.is_char_boundary(w.start-at+m.len()) && text[w.start-at..w.start-at+m.len()]==m { return true }
+        }
+    }
+    false
+}
+
+/// Reads `book` again from `page`, the HTML kept with it, without asking any site for anything.
+/// `names` are the files its pictures are in. When it can't all be followed, the reason why not.
+pub fn rebuild_article(book:books.book.Book,page:str,names:[str]) -> Result<Rebuilt,str> needs { host.Hash,std.sys.Random } {
+    let source=book.source.clone() ?? return .Err("it has no source")
+    if book.chapters.len()!=1 { return .Err("it is not one chapter") }
+    let folder="${books.import.image_dir(book.id)}/"
+    let first=1u64
+    for name in names { first=std.num.max(first,(std.num.parse_u64(name.split(".")[0]) ?? 0)+1) }
+    let urls:Vec<str>=[]
+    // Once to learn where each picture goes, then again with those that are stored.
+    let maths:Vec<str>=[]
+    let draft=reread(source.url,page,first,mut maths,|url:str| -> Option<str> {
+        if url.starts_with("data:") { return .None }
+        urls.push(url.clone())
+        .Some("${folder}u${urls.len()-1}.x")
+    }) ?? return .Err("its page can’t be read")
+    if draft.book.chapters.len()!=1 { return .Err("its page is not one chapter") }
+    let trial=Following.of(book,draft.book)
+    let stored:Map<str,str>=Map.new()
+    match pictures(trial,folder,urls.view_of()) {
+        .Ok(found) => { for (url,path) in found { stored.insert(url.clone(),path.clone()) } }
+        .Err(why) => return .Err(why)
+    }
+    let parsed=reread(source.url,page,first,mut maths,|url:str| -> Option<str> { stored.lookup(url) }) ?? return .Err("its page can’t be read")
+    let after=book.clone()
+    after.chapters=parsed.book.chapters.clone()
+    after.chapters[0].title=book.chapters[0].title.clone()
+    if after.chapters[0].text==book.chapters[0].text { return .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.None}) }
+    let text=Following.of(book,after)
+    if notes(after.chapters[0].text)<notes(book.chapters[0].text) { return .Err("it would lose a note") }
+    let dropped=text.dropped()
+    if dropped*100>text.from.len() { return .Err("$dropped of ${text.from.len()} words would go") }
+    .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.Some(text)})
+}
+
+priv fn reread(url:str,page:str,first:u64,mut maths:Vec<str>,kept:|str| -> Option<str>) -> Option<books.import.Parsed> needs { host.Hash,std.sys.Random } {
+    provide { books.import.NoImages } {
+        let rejected=DiagramFallbacks {}
+        if (try parse_stored(url,page,true,first,kept,mut rejected)) is .Ok(parsed) { maths=rejected.maths.clone(); .Some(parsed) } else { .None }
+    }
+}
+
+priv fn notes(text:str) -> u64 {
+    let n=0u64
+    for line in text.lines() { if line.starts_with("[^") && line.contains("]: ") { n+=1 } }
+    n
+}
+
+/// Which stored file each address of the page is, told by the words around the picture.
+priv fn pictures(f:Following,folder:str,urls:[str]) -> Result<Vec<(str,str)>,str> {
+    let out:Vec<(str,str)>=[]
+    let taken:Vec<bool>=[]
+    for _ in f.new.pictures { taken.push(false) }
+    let old=f.old.pictures.view_of()
+    let i=0u64
+    while i<old.len {
+        // Every old picture between the same two words, and every new one.
+        let (lo,hi)=around(f,old[i].location)
+        let end=i
+        while end<old.len && old[end].location<=old[i].location || end<old.len && around(f,old[end].location)==(lo,hi) { end+=1 }
+        let here:Vec<u64>=[]
+        for k in 0..f.new.pictures.len() {
+            let p=f.new.pictures[k]
+            if p.location>=lo && p.location<hi && p.source.starts_with("${folder}u") && !taken[k] { here.push(k) }
+        }
+        for n in i..end {
+            let pick:Option<u64>=if here.len()==end-i { .Some(here[n-i]) } else {
+                let same:Vec<u64>=[]
+                for k in here { if f.new.pictures[k].caption==old[n].caption && !old[n].caption.is_empty() && !taken[k] { same.push(k) } }
+                if same.len()==1 { .Some(same[0]) } else { .None }
+            }
+            let k=pick ?? return .Err("a picture has no certain place")
+            taken[k]=true
+            let name=f.new.pictures[k].source[folder.len()+1..].clone()
+            let url=urls[std.num.parse_u64(name.split(".")[0]) ?? return .Err("a picture has no address")].clone()
+            for (u,path) in out { if u==url && path!=old[n].source { return .Err("one picture is stored twice") } }
+            out.push((url,old[n].source.clone()))
+        }
+        i=end
+    }
+    .Ok(out)
+}
+
+/// The part of the new text that lies between the words on either side of `at` in the old.
+priv fn around(f:Following,at:u64) -> (u64,u64) {
+    let i=word_after(f.from.view_of(),at)
+    let hi=i
+    while hi<f.map.len() && in_step(f,hi) is .None { hi+=1 }
+    let lo=i
+    while lo>0 && in_step(f,lo-1) is .None { lo-=1 }
+    (if lo>0 { f.to[f.map[lo-1]].end } else { 0u64 },if hi<f.map.len() { f.to[f.map[hi]].start } else { f.new.text.len()+1 })
+}
+
+priv const SHORE:str="https://shore.example/match"
+priv fn shore(body:str) -> str {
+    let calm=""
+    for i in 0u64..9 { calm.push("<p>Paragraph $i says that the water moved quietly over the sand while people watched from the wall above the harbor. It was the ${i*7+3}rd time that year.</p>") }
+    "<html><head><title>Tide</title></head><body><article><h1>Tide</h1>$calm$body$calm</article></body></html>"
+}
+priv fn still_matches(before:str,after:str) -> Option<bool> needs { host.Hash,std.sys.Random } {
+    let old=provide { books.import.NoImages } { parse_article(SHORE,shore(before),false) ?? return .None }
+    let done=match rebuild_article(old.book,shore(after),[]) { .Ok(r) => r, .Err(_) => return .None }
+    .Some(done.edited() is .None)
+}
+test "a page its site edited since is told from one that only reads better now" {
+    provide { std.sys.Random.Fixed,host.PureHash } {
+        let kept="<p>The tide rose by 10 meters before the boats came back to the harbor.</p>"
+        assert still_matches(kept,kept)==.Some(true)
+        // A caption or a list the older importer missed.
+        assert still_matches(kept,"$kept<p>The harbor wall at low tide.</p>")==.Some(true)
+        assert still_matches(kept,"<p>The tide rose by 12 meters before the boats came back to the harbor.</p>")==.Some(false)
+        assert still_matches(kept,"<p>The tide never rose by 10 meters before the boats came back to the harbor.</p>")==.Some(false)
+        assert still_matches(kept,"<p>The tide rose by 10 meters before the boats came back.</p>")==.Some(false)
+        let formula="<math><semantics><mrow><mn>8</mn><mo>×</mo><mn>22</mn></mrow><annotation encoding='application/x-tex'>8\\times 22</annotation></semantics></math>"
+        assert still_matches("<p>The model called 822 won the harbor race that year.</p>","<p>The model called $formula won the harbor race that year.</p>")==.Some(true)
+        assert still_matches("<p>The model called 823 won the harbor race that year.</p>","<p>The model called $formula won the harbor race that year.</p>")==.Some(false)
+        let long=""
+        for i in 0u64..12 { long.push("<p>Number $i is a new paragraph the site wrote after he had saved the page, with news he never read.</p>") }
+        assert still_matches(kept,"$kept$long")==.Some(false)
+    }
+}

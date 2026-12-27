@@ -1,0 +1,143 @@
+namespace app
+
+// Articles saved before charts were kept, or captured when a page's scripts could run before its styles,
+// are captured once more: the first time each is opened, and never in the background.
+
+/// The page has arrived with an article on it.
+pub fn plates_opened(root:native.Obj) needs { native.Apple,PlateEvents } {
+    let db=store(root)
+    let id=node(node(db,"reader.item"),"id")
+    if value(db,"tab")==2.0 || id==native.nil() || native.text(node(db,"plates.opened"))==native.text(id) { return }
+    native.put(db,"plates.opened",id)
+    plates_arrived(root,id)
+}
+
+/// The open article's saved page is here to be looked at.
+pub fn plates_arrived(root:native.Obj,id:native.Obj) needs { native.Apple,PlateEvents } {
+    let job=native.make(c"NSMutableDictionary")
+    native.put(job,"root",root)
+    native.put(job,"id",id)
+    native.put(job,"directory",node(store(root),"directory"))
+    native.Apple.post(native.Apple.background(17,0),native.Apple.retain(job),PlateEvents.opened())
+}
+
+@c_fn("ink_plates_opened")
+pub fn plates_look(move job:native.Obj) {
+    provide { Services,native.Apple,IndexLock } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let id=native.text(node(job,"id"))
+        if id.len()==64 && reader_valid_id(id) && plates_due("${native.text(node(job,"directory"))}/library",books.book.BookId.new(id)) { native.post(job,PlateEvents.queued()) }
+    }
+}
+
+@c_fn("ink_plates_queued")
+pub fn plates_queued(move job:native.Obj) {
+    provide { Services,native.Apple } {
+        defer native.Apple.release(job)
+        plate_active(node(job,"root"),true)
+    }
+}
+
+/// Queues an article whose charts have not been looked for as they are now. Its page is read here and no
+/// site is contacted; the queue drops it if nothing is missing.
+pub fn plates_due(dir:str,id:books.book.BookId) -> bool needs { IndexGuard,std.sys.Fs,std.sys.Random,host.Hash } {
+    let path="$dir/plates/${id.value}"
+    for file in ["done","pending"] { if std.sys.Fs.exists("$path/$file") ?? true { return false } }
+    let book=books.library.load(dir,id) ?? return false
+    let .Some(source)=book.source else { return false }
+    if books.import.article_id(source.url)!=id || plate_host(source.url) is .None { return false }
+    let page=std.sys.Fs.read_text(books.library.original_path(dir,id,.Article)) ?? return false
+    if page.len()>4194304 { return false }
+    let captured=std.sys.Fs.exists(path) ?? return false
+    let plots=if captured { importing.needs_plots(page) } else { importing.may_have_plots(page) }
+    let hints=PlateHints {}
+    // A drawing in the page is found from the page alone. A linked one would have to be fetched to be judged.
+    if plots || !captured {
+        let rejected=importing.DiagramFallbacks {}
+        provide { books.import.NoImages } { let _=importing.parse_article_with_fallbacks(source.url,page,false,mut rejected) ?? return false }
+        hints.inline=rejected.inline.clone()
+    }
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    if !(std.sys.Fs.exists(books.library.book_path(dir,id)) ?? false) || (std.sys.Fs.exists("$path/pending") ?? true) { return false }
+    if !plots && (captured || hints.inline.is_empty()) {
+        std.sys.Fs.make_dir_all(path) ?? return false
+        plate_forget(path)
+        return false
+    }
+    if captured && !plate_stills(path).is_empty() { std.sys.Fs.make_dir_all("$path/again") ?? return false }
+    queue_plates(dir,source.url,hints,plots)
+    true
+}
+
+struct PlateStill { index:u64,info:PlateRect }
+
+fn plate_stills(path:str) -> Vec<PlateStill> needs { std.sys.Fs } {
+    let all:Vec<PlateStill>=[]
+    for i in 1u64..129 {
+        if !(std.sys.Fs.exists("$path/$i.jpg") ?? false) { continue }
+        let info=std.json.decode<PlateRect>(std.sys.Fs.read_text("$path/$i.json") ?? continue) ?? continue
+        all.push(PlateStill { index:i,info })
+    }
+    all
+}
+
+/// Puts charts drawn again in place of the ones before, and returns whether it did. A good still never
+/// gives way to an empty place: it moves into it. When the two sets can't be matched, the first stays.
+pub fn plate_settle(path:str) -> bool needs { std.sys.Fs } {
+    let again="$path/again"
+    if !(std.sys.Fs.exists("$again/ready") ?? return false) {
+        let new=plate_stills(again)
+        let old=plate_stills(path)
+        let moves:Vec<(u64,u64)>=[]
+        for n in 0u64..old.len() {
+            let o=old[n]
+            let first=true
+            for m in 0u64..n { if old[m].info.before==o.info.before && old[m].info.after==o.info.after { first=false } }
+            if !first { continue }
+            let good:Vec<u64>=[]
+            for p in old { if p.info.before==o.info.before && p.info.after==o.info.after && !p.info.blank { good.push(p.index) } }
+            let places:Vec<u64>=[]
+            let drawn=0u64
+            for p in new {
+                if p.info.before!=o.info.before || p.info.after!=o.info.after { continue }
+                places.push(p.index)
+                if !p.info.blank { drawn+=1 }
+            }
+            if drawn>=good.len() { continue }
+            if places.len()!=good.len() { plate_forget(path); return false }
+            for p in new {
+                if !p.info.blank { continue }
+                for k in 0u64..places.len() { if places[k]==p.index { moves.push((good[k],p.index)) } }
+            }
+        }
+        for (from,to) in moves {
+            for kind in ["jpg","json"] {
+                let bytes=std.sys.Fs.read("$path/$from.$kind") ?? return false
+                books.library.write_atomic("$again/$to.$kind",bytes.view_of()) ?? return false
+            }
+        }
+        if new.is_empty() { plate_forget(path); return false }
+        let list=""
+        for p in new { list.push(if list.is_empty() { "${p.index}" } else { " ${p.index}" }) }
+        books.library.write_atomic("$again/ready",std.bytes.of_str(list).view_of()) ?? return false
+    }
+    // Cut short from here on, the next scan finishes it.
+    let kept:Vec<str>=[]
+    for name in (std.sys.Fs.read_text("$again/ready") ?? return false).split(" ") { kept.push(name.clone()) }
+    for name in kept {
+        for kind in ["jpg","json"] {
+            if std.sys.Fs.exists("$again/$name.$kind") ?? return false { std.sys.Fs.rename("$again/$name.$kind","$path/$name.$kind") ?? return false }
+        }
+    }
+    if std.sys.Fs.exists("$again/original.pdf") ?? return false { std.sys.Fs.rename("$again/original.pdf","$path/original.pdf") ?? return false }
+    for i in 1u64..129 {
+        if kept.contains("$i") { continue }
+        for kind in ["json","jpg"] { std.sys.Fs.remove("$path/$i.$kind") ?? continue }
+    }
+    plate_forget(path)
+    true
+}
+
