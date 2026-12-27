@@ -32,6 +32,8 @@ fn unlikely(d: Dom, i: u64) -> bool {
     if d.nodes[i].tag == "a" { return false }
     let name = lower("${attr(d.nodes[i],"class")} ${attr(d.nodes[i],"id")}")
     if name == " " { return false }
+    // LaTeXML marks a data table with header cells `ltx_guessed_headers`.
+    if d.nodes[i].tag == "table" && name.contains("header") && data_table(d,i) { name = name.replace("header","") }
     contains_any(name,"-ad- ai2html banner breadcrumbs combx comment community cover-wrap disqus extra footer gdpr header legends menu related remark replies rss shoutbox sidebar skyscraper social sponsor supplemental ad-break agegate pagination pager popup yom-remote") &&
         !contains_any(name,"and article body column content layout main mathjax shadow") &&
         !ancestor(d,i,"table,code",3)
@@ -99,6 +101,25 @@ fn choose(d: Dom, body: u64, scores: Vec<f32>, ranked: Vec<u64>, weigh: bool) ->
     }
     best
 }
+/// The page's only `<article>`, when most of its prose is outside `best`: a long panel inside it,
+/// such as a worked example, can outscore a story that is split into short sections.
+priv fn article_around(d: Dom, body: u64, best: u64) -> u64 {
+    if best == body { return 0 }
+    let found = select(d,"article")
+    if found.len() != 1 || found[0] == best || above(d,found[0],body) || !above(d,found[0],best) { return 0 }
+    let sections: u64 = 0
+    let size: u64 = 0
+    let last: u64 = 0
+    for i in descendants(d,found[0]) {
+        if d.nodes[i].tag != "p" || above(d,best,i) { continue }
+        let n = length(d,i)
+        if n < 80 || density(d,i,n) >= 0.25 { continue }
+        size += n
+        let p = d.nodes[i].parent
+        if p != last { sections += 1; last = p }
+    }
+    if sections >= 4 && size >= 2000 { found[0] } else { 0 }
+}
 fn join_candidates(mut d: Dom, body: u64, weigh: bool) -> bool fails { Limit } {
     let scores: Vec<f32> = []
     let seen: Vec<bool> = []
@@ -154,6 +175,8 @@ fn join_candidates(mut d: Dom, body: u64, weigh: bool) -> bool fails { Limit } {
         cut(mut ranked,5)
     }
     let best = choose(d,body,scores,ranked,weigh)
+    let whole = article_around(d,body,best)
+    if whole != 0 { best = whole }
     if best == body { return true }
     let siblings: Vec<u64> = []
     let score = if scores[best] > 0.0 { scores[best] } else { weight(d.nodes[best],weigh) }
@@ -181,6 +204,35 @@ fn join_candidates(mut d: Dom, body: u64, weigh: bool) -> bool fails { Limit } {
     }
     false
 }
+/// Turns the asides that belong to the article into quotes, or plain blocks when they hold a table
+/// or only code. `prepare` drops the rest: links elsewhere, players, credits and pull quotes.
+priv fn keep_callouts(mut d: Dom, body: u64, order: Vec<u64>) {
+    let whole = ""
+    let kept: u64 = 0
+    for i in order {
+        if d.nodes[i].tag != "aside" || kept == 256 { continue }
+        let name = lower("${attr(d.nodes[i],"class")} ${attr(d.nodes[i],"id")}")
+        if contains_any(name,"sidebar related share promo newsletter subscribe sponsor advert") || any_inside(d,i,"audio video iframe form") { continue }
+        let table = any_inside(d,i,"table")
+        let prose = any_inside(d,i,"p li")
+        if !table && !prose && !any_inside(d,i,"pre") { continue }
+        if density(d,i,length(d,i)) >= 0.25 { continue }
+        let first = ""
+        for k in descendants(d,i) {
+            if d.nodes[k].tag == "p" { first = normalized(text(d,k)); if !first.is_empty() { break } }
+        }
+        // A pull quote often ends with a full stop where the sentence it repeats goes on.
+        while first.ends_with(".") || first.ends_with(",") { first = first[..first.len()-1].clone() }
+        if !table && first.len() >= 24 && first.len() < 1024 {
+            if whole.is_empty() { whole = normalized(text(d,body)) }
+            let at = whole.find(first) ?? whole.len()
+            if at < whole.len() && (whole.find_from(first,at+first.len()) ?? whole.len()) < whole.len() { continue }
+        }
+        d.nodes[i].tag = if prose && !table { "blockquote" } else { "div" }
+        d.nodes[i].attrs.clear()
+        kept += 1
+    }
+}
 priv fn prepare(mut d: Dom, body: u64, weigh: bool, conditional: bool) fails { Limit } {
     let order = descendants(d,body)
     for i in order {
@@ -190,6 +242,7 @@ priv fn prepare(mut d: Dom, body: u64, weigh: bool, conditional: bool) fails { L
         if one(d.nodes[i].tag,"img picture figure") { lazy(mut d,i)? }
     }
     if conditional { let _ = discard_blocks(mut d,body,"form fieldset",weigh) }
+    keep_callouts(mut d,body,order)
     for i in order {
         let tag = d.nodes[i].tag.clone()
         if one(tag,"iframe embed object") && video(d.nodes[i]) { continue }
