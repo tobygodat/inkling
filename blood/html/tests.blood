@@ -361,3 +361,68 @@ test "a picture given for phones and for wide screens is saved once" {
         assert kept.len() == 1 && attr(a.dom.nodes[kept[0]],"src").ends_with("small.png")
     }
 }
+test "sections folded shut, tabs, invited comments and the appendix are part of the article" {
+    provide { std.sys.Host } {
+        let story = "The harbour keeps a record of every tide, and the record goes back two hundred years. "
+        let long = "${story}${story}${story}${story}${story}${story}${story}"
+        let page = "<body><d-title><h1>Harbour tides</h1><p>How a wall came to be measured by the sea.</p></d-title><d-article><p>${long}</p><h2 onclick=\"toggle(event, '#how')\">How it works</h2><div id=how class=hidden><p>A float in a well rises with the water, and a pen draws the height on a drum of paper.</p></div>"
+        page.push("<button aria-controls=menu>Menu</button><div id=menu class=hidden><a href='/a'>Elsewhere on the site, with a good many words in it so that it is long</a></div>")
+        page.push("<div role=tablist><button role=tab>Spring tides</button><button role=tab>Neap tides</button></div><div><div><p>The sun and moon pull <a href='/s'>together</a>, twice a month.</p></div><div hidden><p>The sun and moon pull apart, a week after each spring tide.</p></div></div>")
+        page.push("<p>${long}</p><div class=comment id=comment-ann><h3>A second record</h3><div class=commenter-description><p>Ann Quill keeps the light.</p></div><p>I measured the same wall for a year and found the same heights.</p></div></d-article><d-appendix><h3>Acknowledgments</h3><p>We thank the harbour master.</p></d-appendix></body>")
+        let a = article(page,"https://example.org/")?
+        let s = text(a.dom,a.root)
+        let last: u64 = 0
+        for part in ["How a wall came","A float in a well","Spring tides","pull together","Neap tides","pull apart","A second record","Ann Quill","the same heights","We thank the harbour master"] {
+            let at = s.find(part)?
+            assert at >= last
+            last = at
+        }
+        assert !s.contains("Elsewhere") && !inner(a.dom,a.root).contains("data-inkling")
+        // The importer before these read the page without them.
+        let b = article_as(page,"https://example.org/",2)?
+        let was = text(b.dom,b.root)
+        assert was.contains("two hundred years") && !was.contains("How a wall came") && !was.contains("harbour master")
+    }
+}
+test "lines under the title come first, and only those of the article" {
+    provide { std.sys.Host } {
+        let story = "The harbour keeps a record of every tide, and the record goes back two hundred years. "
+        let long = "${story}${story}${story}${story}${story}${story}${story}"
+        let a = article("<body><main><div class=layout__header><h1>Harbour tides</h1><details><p>This works in every harbour that has a wall.</p></details><section><p>The tide is the rise and fall of the sea.</p></section><p class=byline>Ann Quill, who writes about water and walls</p><form><p>Get a letter from us every single week.</p></form></div><div class=layout__body><p>${long}</p><p>${long}</p><p>${long}</p></div></main></body>","https://example.org/")?
+        let s = trimmed(text(a.dom,a.root))
+        assert s.starts_with("The tide is the rise and fall") && !s.contains("every harbour") && !s.contains("who writes") && !s.contains("a letter")
+    }
+}
+test "a list its writer leads into stays, though it is all links" {
+    provide { std.sys.Host } {
+        let story = "The harbour keeps a record of every tide, and the record goes back two hundred years. "
+        let list = "<ul><li><p><a href='/a.csv'>a.csv</a></p></li><li><p><a href='/b.csv'>b.csv</a></p></li></ul>"
+        let a = article("<article><p>${story}${story}${story}${story}${story}${story}${story}</p><p>You can download the heights as a table:</p>${list}<p>${story}</p></article>","https://example.org/")?
+        assert text(a.dom,a.root).contains("b.csv")
+    }
+}
+test "a paper's footnotes are notes, without the number twice" {
+    provide { std.sys.Host } {
+        let story = "The harbour keeps a record of every tide, and the record goes back two hundred years. "
+        let mark = "<sup class=ltx_note_mark>1</sup>"
+        let page = "<body><article><p>${story}${story}${story}${story}${story}${story}</p><p>We release it under an open license<span class='ltx_note ltx_role_footnote' id=footnote1>${mark}<span class=ltx_note_outer><span class=ltx_note_content>${mark}<span class='ltx_tag ltx_tag_note'>1</span><a href='https://harbour.example/log'>The whole log</a></span></span></span>, free for anyone.</p><p>It holds every storm<sup><a href='#cite-2'>2</a></sup> since.</p></article><section><h2>Citations</h2><ol><li id=cite-2>Quill, A. Storms.</li></ol></section></body>"
+        let a = article(page,"https://example.org/")?
+        let s = text(a.dom,a.root)
+        assert s.contains(", free for anyone") && !s.contains("license11")
+        let notes = select(a.dom,"div.footnote")
+        assert notes.len() == 2
+        let whole = ""
+        for n in notes { whole.push("${trimmed(text(a.dom,n))}|") }
+        assert whole.contains("The whole log|") && whole.contains("Quill, A. Storms.|") && !whole.contains("1The")
+        let b = article_as(page,"https://example.org/",3)?
+        assert select(b.dom,"div.footnote").is_empty()
+    }
+}
+test "a pull quote lifted from inside a sentence goes, and a callout is marked" {
+    provide { std.sys.Host } {
+        let story = "The harbour keeps a record of every tide, and the record goes back two hundred years. "
+        let a = article("<article><p>${story}${story}${story}${story}${story}</p><aside><p>It is no surprise that the marks agree.</p><p>Ann Quill</p></aside><p>She has read them all, and \"it is no surprise that the marks agree.\" ${story}</p><aside class=tip><p>Mind the step at low water, it is slippery.</p></aside><p>${story}</p></article>","https://example.org/")?
+        let s = text(a.dom,a.root)
+        assert !s.contains("Ann Quill") && s.contains("Mind the step") && select(a.dom,"blockquote[data-callout]").len() == 1
+    }
+}

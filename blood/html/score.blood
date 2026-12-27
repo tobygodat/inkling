@@ -28,12 +28,13 @@ fn density(d: Dom, i: u64, count: u64) -> f32 {
     total/count.to_f32()
 }
 fn unlikely(d: Dom, i: u64) -> bool {
+    if kept(d.nodes[i]) { return false }
     if one(attr(d.nodes[i],"role"),"menu menubar complementary navigation alert alertdialog dialog") { return true }
     if d.nodes[i].tag == "a" { return false }
     let name = lower("${attr(d.nodes[i],"class")} ${attr(d.nodes[i],"id")}")
     if name == " " { return false }
     // LaTeXML marks a data table with header cells `ltx_guessed_headers`.
-    if !d.older && d.nodes[i].tag == "table" && name.contains("header") && data_table(d,i) { name = name.replace("header","") }
+    if since(d,2) && d.nodes[i].tag == "table" && name.contains("header") && data_table(d,i) { name = name.replace("header","") }
     contains_any(name,"-ad- ai2html banner breadcrumbs combx comment community cover-wrap disqus extra footer gdpr header legends menu related remark replies rss shoutbox sidebar skyscraper social sponsor supplemental ad-break agegate pagination pager popup yom-remote") &&
         !contains_any(name,"and article body column content layout main mathjax shadow") &&
         !ancestor(d,i,"table,code",3)
@@ -104,7 +105,7 @@ fn choose(d: Dom, body: u64, scores: Vec<f32>, ranked: Vec<u64>, weigh: bool) ->
 /// The page's only `<article>`, when most of its prose is outside `best`: a long panel inside it,
 /// such as a worked example, can outscore a story that is split into short sections.
 priv fn article_around(d: Dom, body: u64, best: u64) -> u64 {
-    if d.older || best == body { return 0 }
+    if !since(d,2) || best == body { return 0 }
     let found = select(d,"article")
     if found.len() != 1 || found[0] == best || above(d,found[0],body) || !above(d,found[0],best) { return 0 }
     let sections: u64 = 0
@@ -120,7 +121,7 @@ priv fn article_around(d: Dom, body: u64, best: u64) -> u64 {
     }
     if sections >= 4 && size >= 2000 { found[0] } else { 0 }
 }
-fn join_candidates(mut d: Dom, body: u64, weigh: bool) -> bool fails { Limit } {
+fn join_candidates(mut d: Dom, body: u64, weigh: bool, page: Around) -> bool fails { Limit } {
     let scores: Vec<f32> = []
     let seen: Vec<bool> = []
     for _ in d.nodes { scores.push(0.0); seen.push(false) }
@@ -197,6 +198,13 @@ fn join_candidates(mut d: Dom, body: u64, weigh: bool) -> bool fails { Limit } {
         if keep { siblings.push(i) }
         i = d.nodes[i].next
     }
+    if since(d,3) {
+        let all = openings(d,page,siblings)
+        let last = endings(mut d,body,best,siblings)
+        for id in siblings { all.push(id) }
+        for id in last { all.push(id) }
+        siblings = move all
+    }
     clear_children(mut d,body)
     for id in siblings {
         if !one(d.nodes[id].tag,"article section p ol ul") { d.nodes[id].tag = "div" }
@@ -223,6 +231,12 @@ priv fn keep_callouts(mut d: Dom, body: u64, order: Vec<u64>) {
         }
         // A pull quote often ends with a full stop where the sentence it repeats goes on.
         while first.ends_with(".") || first.ends_with(",") { first = first[..first.len()-1].clone() }
+        // One lifted from inside a sentence gains a capital.
+        if since(d,5) && !first.is_empty() {
+            let next: u64 = 1
+            while !first.is_char_boundary(next) { next += 1 }
+            first = first[next..].clone()
+        }
         if !table && first.len() >= 24 && first.len() < 1024 {
             if whole.is_empty() { whole = normalized(text(d,body)) }
             let at = whole.find(first) ?? whole.len()
@@ -233,6 +247,7 @@ priv fn keep_callouts(mut d: Dom, body: u64, order: Vec<u64>) {
         let id = attr(d.nodes[i],"id")
         d.nodes[i].attrs.clear()
         if !id.is_empty() { set(mut d.nodes[i],"id",id) }
+        if since(d,5) && d.nodes[i].tag == "blockquote" { set(mut d.nodes[i],"data-callout","true") }
         kept += 1
     }
 }
@@ -245,7 +260,7 @@ priv fn prepare(mut d: Dom, body: u64, weigh: bool, conditional: bool) fails { L
         if one(d.nodes[i].tag,"img picture figure") { lazy(mut d,i)? }
     }
     if conditional { let _ = discard_blocks(mut d,body,"form fieldset",weigh) }
-    if !d.older { keep_callouts(mut d,body,order) }
+    if since(d,2) { keep_callouts(mut d,body,order) }
     for i in order {
         let tag = d.nodes[i].tag.clone()
         if one(tag,"iframe embed object") && video(d.nodes[i]) { continue }
@@ -388,7 +403,7 @@ fn discard_blocks(mut d: Dom, root: u64, tags: str, weigh: bool) -> bool {
     !table[root] && discard_block(d,root,tallies.take(root),false,weigh)
 }
 priv fn discard_block(d: Dom, i: u64, inside: Tally, figure: bool, weigh: bool) -> bool {
-    if inside.keep { return false }
+    if inside.keep || kept(d.nodes[i]) || (since(d,3) && one(d.nodes[i].tag,"ul ol") && introduced(d,i)) { return false }
     let w = class_weight(d.nodes[i],weigh)
     if w < 0.0 { return !inside.pre }
     if inside.commas >= 10 { return false }

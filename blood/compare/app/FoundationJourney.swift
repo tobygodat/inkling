@@ -430,6 +430,60 @@ final class FoundationJourney: XCTestCase {
         XCTAssertEqual((editor.value as? String ?? "").count, plain + 4)
     }
 
+    @MainActor func testFoldersVersionsAndTheWritingBar() throws {
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let writing = data.appending(path: "Writing")
+        try FileManager.default.createDirectory(at: writing.appending(path: "Essays"), withIntermediateDirectories: true)
+        try "The pace decides what you see.".write(to: writing.appending(path: "Essays/On Walking Slowly.md"), atomically: true, encoding: .utf8)
+        try "Four by the tide table.".write(to: writing.appending(path: "Tides.md"), atomically: true, encoding: .utf8)
+        try "Two by the tide table.".write(to: writing.appending(path: "Tides, edited on Mac.md"), atomically: true, encoding: .utf8)
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        app.buttons["tab-writing"].tap()
+        let essays = app.buttons["doc-Essays"], inside = app.buttons["doc-On Walking Slowly"]
+        XCTAssertTrue(essays.waitForExistence(timeout: 10))
+        XCTAssertEqual(essays.label, "Essays, Folder, 1 item")
+        capture("writing-folders")
+
+        // In by a tap, back by a swipe. One let go early leaves the folder open.
+        essays.tap()
+        XCTAssertTrue(inside.waitForExistence(timeout: 5))
+        sleep(1)
+        func point(_ x: CGFloat) -> XCUICoordinate { app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.6)) }
+        point(0.2).press(forDuration: 0.05, thenDragTo: point(0.4), withVelocity: 300, thenHoldForDuration: 0.4)
+        sleep(1)
+        XCTAssertTrue(inside.isHittable && !essays.exists, "the folder came back")
+        point(0.1).press(forDuration: 0.05, thenDragTo: point(0.9), withVelocity: 500, thenHoldForDuration: 0.2)
+        XCTAssertTrue(essays.wait(for: \.isHittable, toEqual: true, timeout: 5), "a swipe goes up a folder")
+        XCTAssertFalse(app.buttons["folder-back"].exists)
+
+        // The second line of a note that changed in two places opens the other version.
+        app.buttons["other-version"].tap()
+        let editor = app.textViews["editor"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        XCTAssertEqual(editor.value as? String, "Two by the tide table.")
+        app.buttons["BackButton"].tap()
+        XCTAssertTrue(essays.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        app.buttons["doc-Tides"].tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        XCTAssertEqual(editor.value as? String, "Four by the tide table.", "the rest of the row opens the note itself")
+        app.buttons["BackButton"].tap()
+        XCTAssertTrue(essays.wait(for: \.isHittable, toEqual: true, timeout: 5))
+
+        // The title comes into the bar once it has gone under it.
+        app.buttons["doc-On Keeping a Quiet Desk"].tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        capture("writing-top")
+        editor.swipeUp(velocity: .slow)
+        sleep(1)
+        capture("writing-titled")
+    }
+
     @MainActor func testPassageOpensAndReturns() {
         let app = demo()
         defer { app.terminate() }
@@ -445,6 +499,7 @@ final class FoundationJourney: XCTestCase {
             let back = app.buttons["BackButton"]
             XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 5))
             sleep(1)
+            XCTAssertTrue(app.buttons["listen"].isEnabled, "the page can be read aloud as soon as it is up")
             capture("passage-page-\(turn)")
             back.tap()
             XCTAssertTrue(back.waitForNonExistence(timeout: 5))

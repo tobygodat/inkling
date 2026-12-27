@@ -1,0 +1,141 @@
+/// How the iPhone's list of notes moves between folders, and the way from a note to its other version.
+namespace app
+
+/// The list as it is, on a leaf of its own over the real one, which can then turn to another folder.
+priv fn note_leaf(db: native.Obj) -> native.Obj needs { native.Apple } {
+    note_leaf_drop(db)
+    let rows = node(db,"rows")
+    let r = frame_of(rows)
+    let shot = native.send(rows,c"snapshotViewAfterScreenUpdates:",native.nil())
+    let leaf = native.view(.Box,r)
+    let ground = home_palette(db).ground
+    native.fill(leaf,ground,0.0)
+    native.fill(rows,ground,0.0)
+    native.set(leaf,c"setClipsToBounds:",native.num(1))
+    native.set(leaf,c"setUserInteractionEnabled:",native.nil())
+    native.set(leaf,c"setAccessibilityElementsHidden:",native.num(1))
+    if shot != native.nil() { place(shot,0.0,0.0,r.w,r.h); native.add(leaf,shot) }
+    native.put(db,"notes.leaf",leaf)
+    // The press that turned the list stays with the leaf.
+    let press = node(db,"motion.press")
+    let _ = native.undip(native.get(native.get(press,c"superview"),c"layer"))
+    let _ = native.get(press,c"removeFromSuperview")
+    // These are other rows, not the same ones in new places.
+    save(db,"motion.tab",-1.0)
+    leaf
+}
+priv fn note_leaf_drop(db: native.Obj) needs { native.Apple } {
+    let _ = native.get(node(db,"notes.leaf"),c"removeFromSuperview")
+    forget(db,"notes.leaf")
+}
+priv fn note_leaf_lay(db: native.Obj,leaf: native.Obj,over: bool) needs { native.Apple } {
+    let rows = node(db,"rows")
+    let how = if over { native.Apple.sel(c"insertSubview:aboveSubview:") } else { native.Apple.sel(c"insertSubview:belowSubview:") }
+    let _ = native.msg_two(native.get(rows,c"superview"),how,leaf,rows)
+}
+priv fn note_leaf_goes(leaf: native.Obj) needs { native.Apple } {
+    native.Apple.later(leaf,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.6)
+}
+priv fn note_glide(v: native.Obj,x: f64,from: f64) needs { native.Apple } {
+    let r = frame_of(v)
+    place(v,x,r.y,r.w,r.h)
+    native.settle(native.get(v,c"layer"),"position.x",from-x,native.INKLINGMOTION_PLACESPRING)
+}
+
+/// Turns the list to another folder: deeper comes in from the right over this one, and the way back
+/// uncovers the one it came from.
+pub fn note_turn(root: native.Obj,deeper: bool,id: str,bin: bool) needs { native.Apple,Library } {
+    let db = store(root)
+    if value(db,"tab") != 2.0 || value(db,"page") != 0.0 || value(db,"reduced") != 0.0 {
+        note_list_at(root,id,bin)
+        native.fade(node(db,"rows"),native.INKLINGMOTION_REDUCEDDURATION)
+        return
+    }
+    let leaf = note_leaf(db)
+    note_leaf_lay(db,leaf,!deeper)
+    note_list_at(root,id,bin)
+    native.fade(node(db,"nav.bar"),0.18)
+    let r = frame_of(node(db,"rows"))
+    let aside = -LIST_BACK*r.w
+    note_glide(node(db,"rows"),r.x,r.x+(if deeper { r.w } else { aside }))
+    note_glide(leaf,r.x+(if deeper { aside } else { r.w }),r.x)
+    note_leaf_goes(leaf)
+}
+
+/// Whether a swipe to the right goes back to the folder above.
+pub fn note_swipes(db: native.Obj) -> bool needs { native.Apple } {
+    value(db,"tab") == 2.0 && value(db,"page") == 0.0 && value(db,"target") == 0.0 && value(db,"pin") == 0.0 &&
+        value(db,"asking") == 0.0 && value(db,"searching") == 0.0 && note_inside(db)
+}
+
+/// The folder follows the finger off the one above it. Let go early, it comes back.
+pub fn note_swipe(root: native.Obj,sender: native.Obj) -> bool needs { native.Apple,Library } {
+    let db = store(root)
+    let state = native.get(sender,c"state").bits()
+    let rows = node(db,"rows")
+    if state == 1 {
+        if !note_swipes(db) { return false }
+        native.put(db,"notes.swipePlace",native.string(native.text(node(db,"notes.place"))))
+        save(db,"notes.swipeBin",value(db,"notes.bin"))
+        save(db,"notes.swipeOffset",native.Apple.dimensions(rows,native.Apple.sel(c"contentOffset")).h)
+        save(db,"notes.swipeX",frame_of(rows).x)
+        native.rest(native.get(rows,c"layer"),"position.x")
+        let leaf = note_leaf(db)
+        note_leaf_lay(db,leaf,true)
+        note_list_at(root,note_up(db),false)
+        native.fade(node(db,"nav.bar"),0.18)
+        save(db,"notes.swiping",1.0)
+    }
+    if value(db,"notes.swiping") == 0.0 { return false }
+    let leaf = node(db,"notes.leaf")
+    let r = frame_of(rows)
+    let home = value(db,"notes.swipeX")
+    let dx = std.f64.max(0.0,std.f64.min(r.w,native.Apple.point(sender,native.Apple.sel(c"translationInView:"),root).w))
+    let under = home-LIST_BACK*(r.w-dx)
+    if state <= 2 {
+        place(leaf,home+dx,r.y,r.w,r.h)
+        place(rows,under,r.y,r.w,r.h)
+        return true
+    }
+    save(db,"notes.swiping",0.0)
+    let speed = native.Apple.point(sender,native.Apple.sel(c"velocityInView:"),root).w
+    if finish(1.0-dx/r.w,speed,r.w,state == 3) == 0.0 {
+        note_glide(rows,home,under)
+        note_glide(leaf,home+r.w,home+dx)
+        note_leaf_goes(leaf)
+        return true
+    }
+    // The folder is drawn again where the finger left it, over a picture of the one above.
+    let above = note_leaf(db)
+    note_leaf_lay(db,above,false)
+    place(rows,home,r.y,r.w,r.h)
+    note_list_at(root,native.text(node(db,"notes.swipePlace")),value(db,"notes.swipeBin") == 1.0)
+    native.Apple.size(rows,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: value(db,"notes.swipeOffset") })
+    native.fade(node(db,"nav.bar"),0.18)
+    note_glide(rows,home,home+dx)
+    note_glide(above,home-LIST_BACK*r.w,under)
+    note_leaf_goes(above)
+    true
+}
+
+/// A note that changed in two places says so on its second line, and a tap on the line opens the other version.
+pub fn note_other(root: native.Obj,cell: native.Obj,slot: u64,item: native.Obj,r: RowPlan,p: native.Palette) needs { native.Apple } {
+    let db = store(root)
+    let b = node(db,"row.other$slot")
+    let other = node(item,"beside")
+    let on = value(db,"tab") == 2.0 && other != native.nil() && r.excerpt > 0.0
+    if !on { hidden(b,true); return }
+    if b == native.nil() {
+        b = native.button(cell,native.frame(0.0,0.0,1.0,1.0),"",p.ground,p.ink,"Inter-Medium",13.0)
+        native.set(b,c"setTag:",native.num(180))
+        native.action(b,root,c"act:")
+        native.put(db,"row.other$slot",b)
+    }
+    hidden(b,false)
+    native.set(b,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+    native.Apple.associate(b,native.Apple.sel(c"inkValue"),other,1)
+    native.identify(b,"other-version","Open the other version")
+    let y = r.top()+r.title
+    let words = native.Apple.dimensions(node(db,"settings.excerpt$slot"),native.Apple.sel(c"intrinsicContentSize")).w
+    place(b,ROW_SIDE-12.0,y,std.f64.min(r.w,words)+24.0,r.h-y)
+}

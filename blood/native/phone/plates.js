@@ -92,6 +92,13 @@
     }
     const all = [...document.querySelectorAll("p, h2, h3, canvas, .drawer_container, .plotly-graph-div, .js-plotly-plot, .tsne-group, img, svg, iframe[data-ink-plot], figure > div[role=group][aria-label]")].filter(n => !n.matches("img,svg") || diagrams.has(n) || drawn.has(n) || n.matches("img[data-ink-plot]"))
     const boxes = []
+    const side = svg => {
+        const [w, h] = ["width", "height"].map(k => +(svg.getAttribute(k) || "").replace(/px$/, "") || 0)
+        const box = svg.viewBox.baseVal
+        if (w && h) return Math.max(w, h)
+        if (!box?.width || !box.height) return 96
+        return w ? Math.max(w, w * box.height / box.width) : h ? Math.max(h, h * box.width / box.height) : Math.max(box.width, box.height)
+    }
     for (let [position, node] of all.entries()) {
         if (boxes.length === 128) break
         if (node.matches("p,h2,h3") || node.closest("[hidden], [aria-hidden=true], .cover-shimmer")) continue
@@ -121,7 +128,9 @@
             node.style.zoom = Math.min(1, (innerWidth - 48) / width, (innerHeight - 64) / node.scrollHeight)
             caption = "Saved still · Tap to zoom"
         }
-        boxes.push({node, before:text(-1), after:text(1), caption})
+        // The page's own drawings that the article has too, and so shows by itself. Counted as the importer does.
+        const own = [...node.querySelectorAll("svg[data-ink-own]")].filter(s => !s.parentElement.closest("svg") && (s.getAttribute("role") === "img" || side(s) >= 96))
+        boxes.push({node, before:text(-1), after:text(1), caption, own:own.some(s => diagrams.has(s)) ? 0 : own.length})
     }
     let chosen = -1
     globalThis.plateAgain = () => {
@@ -161,7 +170,7 @@
         display?.remove()
         const box = boxes[i]
         if (!box) return "end"
-        const {node,before,after,caption} = box
+        const {node,before,after,caption,own} = box
         if (node.matches("img") && !node.naturalWidth) return ""
         if (!live) node.scrollIntoView({block:"center", inline:"center", behavior:"instant"})
         let r = extent(node)
@@ -181,7 +190,7 @@
         }
         const x = Math.max(0,r.left)
         const y = Math.max(0,r.top)
-        return JSON.stringify({before,after,caption,x,y,w:Math.min(innerWidth,r.right)-x,h:Math.min(innerHeight,r.bottom)-y,viewport:innerWidth})
+        return JSON.stringify({before,after,caption,own,x,y,w:Math.min(innerWidth,r.right)-x,h:Math.min(innerHeight,r.bottom)-y,viewport:innerWidth})
     }
     globalThis.plateHide = i => {
         if (boxes[i]) boxes[i].node.style.cssText += ";visibility:hidden!important"

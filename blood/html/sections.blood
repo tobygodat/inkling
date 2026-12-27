@@ -1,0 +1,200 @@
+// Parts of an article that Readability takes for something else: folded sections and tabs, comments
+// the writer invited, the lines under the title, and what follows the last section.
+namespace html
+
+priv const KEPT: str = "data-inkling-kept"
+fn kept(n: Node) -> bool { has(n,KEPT) }
+priv fn keep(mut d: Dom, i: u64) { set(mut d.nodes[i],KEPT,"true") }
+
+priv fn names(n: Node) -> str { lower("${attr(n,"class")} ${attr(n,"id")}") }
+priv fn folded(n: Node) -> bool {
+    let style = lower(attr(n,"style")).replace(" ","")
+    has(n,"hidden") || attr(n,"aria-hidden") == "true" || style.contains("display:none") || contains_any(lower(attr(n,"class")),"hidden collapse")
+}
+/// Whether a paragraph in `root` reads as prose. `left` is how many more nodes the page may have read for this.
+priv fn told(d: Dom, root: u64, least: u64, mut left: u64) -> bool {
+    let i = root
+    loop {
+        i = following(d,i,root)
+        if i == 0 || left == 0 { return false }
+        left -= 1
+        if d.nodes[i].tag == "p" && length_to(d,i,least) >= least && density(d,i,length(d,i)) < 0.25 { return true }
+    }
+}
+priv fn elements(d: Dom, parent: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = d.nodes[parent].first
+    while i != 0 { if !d.nodes[i].tag.starts_with("#") { out.push(i) }; i = d.nodes[i].next }
+    out
+}
+priv fn next_element(d: Dom, i: u64) -> u64 {
+    let j = d.nodes[i].next
+    while j != 0 && d.nodes[j].tag.starts_with("#") { j = d.nodes[j].next }
+    j
+}
+priv fn furniture(d: Dom, i: u64) -> bool { ancestor(d,i,"nav,footer,aside,form,dialog,[role=dialog],[role=menu],[role=navigation]",MAX_CLIMB) }
+
+/// The ids an opener names: `aria-controls`, or a quoted `#id` in what a click runs.
+priv fn opens(n: Node) -> Vec<str> {
+    let out = std.text.split_whitespace(attr(n,"aria-controls"))
+    let click = attr(n,"onclick")
+    if click.len() > 1024 { return move out }
+    for part in click.replace("\"","'").split("'") { if part.starts_with("#") && out.len() < 8 { out.push(part[1..].clone()) } }
+    move out
+}
+
+/// Marks what the page shows its reader and `strip` and `prepare` would drop.
+fn keep_sections(mut d: Dom, body: u64) needs { std.sys.Random } fails { std.sys.IoError, Limit } {
+    // Distill's tag holds the article alone, so a comment in it was invited.
+    let last: u64 = 0
+    for a in select(d,"d-article,dt-article") {
+        if last != 0 && above(d,last,a) { continue }
+        last = a
+        for i in descendants(d,a) { if names(d.nodes[i]).contains("comment") { keep(mut d,i) } }
+    }
+    let left = d.nodes.len()*4
+    let known = ids(d)?
+    let seen: u64 = 0
+    for i in descendants(d,body) {
+        if !has(d.nodes[i],"aria-controls") && !has(d.nodes[i],"onclick") { continue }
+        seen += 1
+        if seen > 1024 { break }
+        for id in opens(d.nodes[i]) {
+            let part = known.get(id) ?? 0
+            if part == 0 || kept(d.nodes[part]) || !one(d.nodes[part].tag,"div section") || !folded(d.nodes[part]) { continue }
+            // A section opens from the heading beside it, and a menu from anywhere.
+            let near = i
+            for _ in 0..3 { if near != 0 && d.nodes[near].parent != d.nodes[part].parent { near = d.nodes[near].parent } }
+            if near == 0 || d.nodes[near].parent != d.nodes[part].parent || furniture(d,part) || contains_any(attr(d.nodes[part],"role"),"dialog menu alert") || !told(d,part,80,mut left) { continue }
+            keep(mut d,part)
+        }
+    }
+    // Hidden until it scrolls into view, by a script that won't run here. A menu or tip is taken out of the flow.
+    let shown: u64 = 0
+    for i in descendants(d,body) {
+        let style = lower(attr(d.nodes[i],"style")).replace(" ","")
+        if !style.contains("visibility:hidden") || shown == 1024 || style.contains("display:none") || style.contains("position:") || left == 0 || has(d.nodes[i],"hidden") || attr(d.nodes[i],"aria-hidden") == "true" { continue }
+        shown += 1
+        if !furniture(d,i) && (any_inside(d,i,"h1 h2 h3 h4") || told(d,i,80,mut left)) { keep(mut d,i) }
+    }
+    let lists = select(d,"[role=tablist]")
+    cut(mut lists,64)
+    for list in lists {
+        if furniture(d,list) { continue }
+        let tabs: Vec<u64> = []
+        for i in descendants(d,list) { if attr(d.nodes[i],"role") == "tab" { tabs.push(i) } }
+        if tabs.is_empty() || tabs.len() > 32 { continue }
+        let panels: Vec<u64> = []
+        for t in tabs {
+            let part = known.get(attr(d.nodes[t],"aria-controls")) ?? 0
+            if part != 0 && !above(d,part,list) { panels.push(part) }
+        }
+        if panels.len() != tabs.len() {
+            let beside = next_element(d,list)
+            if beside == 0 { continue }
+            panels = elements(d,beside)
+        }
+        if panels.len() != tabs.len() { continue }
+        for k in 0..panels.len() {
+            // The same code in another language is left folded.
+            if kept(d.nodes[panels[k]]) || !told(d,panels[k],40,mut left) { continue }
+            keep(mut d,panels[k])
+            let label = normalized(text(d,tabs[k]))
+            if label.is_empty() || label.len() > 256 { continue }
+            let first = d.nodes[panels[k]].first
+            let line = add(mut d,panels[k],Node { tag: "p" },first)?
+            let bold = add(mut d,line,Node { tag: "strong" },0)?
+            let _ = add(mut d,bold,Node { tag: "#text", data: label },0)?
+        }
+    }
+}
+
+/// A list its writer leads into, as in "You can download the data here:", is part of the text.
+fn introduced(d: Dom, i: u64) -> bool {
+    let j = d.nodes[i].prev
+    while j != 0 && d.nodes[j].tag.starts_with("#") { if !blank(d,j) { return false }; j = d.nodes[j].prev }
+    if d.nodes[j].tag != "p" || length_to(d,j,30) < 30 { return false }
+    trimmed(text(d,j)).ends_with(":")
+}
+
+/// Where the page puts each node, and the lines it has under its title.
+struct Around { place: Vec<u64> = [], lead: Vec<u64> = [] }
+
+fn around(d: Dom, body: u64, title: str) -> Around {
+    let out = Around {}
+    for _ in d.nodes { out.place.push(0) }
+    let order = descendants(d,body)
+    for k in 0..order.len() { out.place[order[k]] = k+1 }
+    let tops: Vec<u64> = []
+    for i in order { if d.nodes[i].tag == "h1" { tops.push(i) } }
+    let from = for i in tops { if similar(title,text(d,i)) { break out.place[i] } } else { if tops.len() == 1 { out.place[tops[0]] } else { 0 } }
+    if from == 0 { return move out }
+    let past: u64 = 0
+    let size: u64 = 0
+    for k in from..std.num.min(order.len(),from+2000) {
+        let i = order[k]
+        if past != 0 && above(d,past,i) { continue }
+        past = 0
+        let n = names(d.nodes[i])
+        let style = lower(attr(d.nodes[i],"style")).replace(" ","")
+        if one(d.nodes[i].tag,"nav aside footer form button details dialog figure ul ol table h2 h3") || has(d.nodes[i],"hidden") || style.contains("display:none") ||
+            contains_any(n,"byline author dateline caption breadcrumb newsletter subscribe tooltip cookie share comment promo related sponsor") { past = i; continue }
+        if d.nodes[i].tag != "p" { continue }
+        past = i
+        let s = normalized(text(d,i))
+        if s.len() < 25 || one(s[..(s.find(" ") ?? s.len())],"By Posted Published Updated") || density(d,i,length(d,i)) >= 0.3 { continue }
+        size += s.len()
+        if size > 4000 || out.lead.len() == 6 { break }
+        out.lead.push(i)
+    }
+    move out
+}
+
+/// The lines under the title that come before everything in `chosen`, and aren't said again in it.
+fn openings(d: Dom, a: Around, chosen: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if a.lead.is_empty() { return move out }
+    let first = std.u64.MAX
+    let whole = ""
+    for c in chosen {
+        whole.push(normalized(text(d,c)))
+        for i in descendants(d,c) {
+            if d.nodes[i].tag == "#text" && i < a.place.len() && a.place[i] != 0 && !blank(d,i) { first = std.num.min(first,a.place[i]); break }
+        }
+    }
+    for i in a.lead { if a.place[i] < first && !whole.contains(normalized(text(d,i))) { out.push(i) } }
+    move out
+}
+
+/// The appendix, notes and thanks after `best`, which score too little beside a long article.
+fn endings(mut d: Dom, body: u64, best: u64, chosen: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let have: std.Map<u64,bool> = std.Map.new()
+    for c in chosen { have.insert(c,true) }
+    let p = best
+    for _ in 0..4 {
+        if p == 0 || p == body { break }
+        let i = d.nodes[p].next
+        while i != 0 {
+            let next = d.nodes[i].next
+            if have.lookup(i) is .None && !one(d.nodes[i].tag,"nav footer aside form") && (one(d.nodes[i].tag,"d-appendix dt-appendix") || (one(d.nodes[i].tag,"section div") && ends(d,i))) {
+                keep(mut d,i)
+                out.push(i)
+            }
+            i = next
+        }
+        p = d.nodes[p].parent
+    }
+    move out
+}
+/// Whether `i` opens with the heading of a closing section.
+priv fn ends(d: Dom, i: u64) -> bool {
+    let j = d.nodes[i].first
+    for _ in 0..24 {
+        if j == 0 { return false }
+        if one(d.nodes[j].tag,"h1 h2 h3 h4") { return one(lower(trimmed(text(d,j))),"acknowledgments acknowledgements appendix references bibliography footnotes notes") }
+        if d.nodes[j].tag == "#text" && !blank(d,j) { return false }
+        j = following(d,j,i)
+    }
+    false
+}
