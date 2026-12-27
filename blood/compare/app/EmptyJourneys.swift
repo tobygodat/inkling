@@ -16,14 +16,16 @@ extension PhoneSnapshots {
             shoot("empty-\(name)")
         }
         capture("inbox", "Nothing to read yet")
-        for (filter, title) in [("inProgress", "No unfinished articles"), ("newsletters", "Newsletters and feeds"), ("feeds", "Newsletters and feeds")] {
-            app.buttons["inbox-filter-\(filter)"].tap()
+        for (filter, title) in [("inProgress", "No unfinished articles"), ("saved", "Nothing to read yet"), ("newsletters", "Newsletters and feeds"), ("feeds", "Newsletters and feeds")] {
+            let word = app.buttons["inbox-filter-\(filter)"]
+            if word.exists { word.tap() } else { app.pickFilter(filter == "inProgress" ? "In progress" : filter.capitalized) }
             capture(filter, title)
         }
         app.buttons["tab-library"].tap()
         capture("library", "Your library is empty")
         for (filter, title) in [("reading", "Nothing in progress"), ("finished", "No finished books"), ("archived", "No archived books")] {
-            app.buttons["library-filter-\(filter)"].tap()
+            let word = app.buttons["library-filter-\(filter)"]
+            if word.exists { word.tap() } else { app.pickFilter(filter.capitalized) }
             capture(filter, title)
         }
         app.buttons["tab-writing"].tap()
