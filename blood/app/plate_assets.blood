@@ -40,9 +40,24 @@ priv fn plate_type(url:str) -> Option<str> {
     .None
 }
 
+/// Where pages commonly load a chart's library from. They get the library's address and nothing else.
+pub fn plate_libraries() -> Vec<str> { ["cdnjs.cloudflare.com","cdn.jsdelivr.net","unpkg.com","d3js.org","cdn.plot.ly","code.jquery.com"] }
+
+/// The one type a file may arrive as. A package address such as `/npm/d3@7` names a script without an extension.
+priv fn plate_kind(url:str,origin:str) -> Option<str> {
+    let known=plate_type(url)
+    let name=plate_host(url) ?? return .None
+    if name==origin || !plate_libraries().contains(name) { return known }
+    if url.contains("?") { return .None }
+    if known is .Some(kind) { return if kind=="text/javascript" || kind=="text/css" { .Some(kind) } else { .None } }
+    let path=(sources.UrlParts.parse(url) ?? return .None).path
+    let last=path[(path.rfind("/") ?? 0)+1..].clone()
+    if !last.is_empty() && (last.contains("@") || !last.contains(".")) { .Some("text/javascript") } else { .None }
+}
+
 priv fn plate_asset(url:str,origin:str) -> bool {
     let .Some(name)=plate_host(url) else { return false }
-    if name==origin { return plate_type(url) is .Some(_) }
+    if name==origin || plate_libraries().contains(name) { return plate_kind(url,origin) is .Some(_) }
     (url.starts_with("https://ourworldindata.org/grapher/") || url.starts_with("https://datawrapper.dwcdn.net/")) && plate_type(url)==.Some("image/png")
 }
 
@@ -72,9 +87,10 @@ pub fn plate_send(task:native.Obj,body:native.Obj,kind:str) needs { native.Apple
     }
     let headers=native.make(c"NSMutableDictionary")
     native.put(headers,"Content-Type",native.string(kind))
+    native.put(headers,"Access-Control-Allow-Origin",native.string("*"))
     native.put(headers,"X-DNS-Prefetch-Control",native.string("off"))
     native.put(headers,"Referrer-Policy",native.string("no-referrer"))
-    native.put(headers,"Content-Security-Policy",native.string("default-src 'none'; script-src 'unsafe-inline' plate:; connect-src plate:; style-src 'unsafe-inline' plate:; img-src data: plate:; base-uri 'none'; form-action 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'"))
+    native.put(headers,"Content-Security-Policy",native.string("default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' plate:; connect-src plate:; style-src 'unsafe-inline' plate:; img-src data: plate:; base-uri 'none'; form-action 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'"))
     let url=native.get(native.get(task,c"request"),c"URL")
     let response=native.Apple.auto(native.msg_four(native.get(native.Apple.cls(c"NSHTTPURLResponse"),c"alloc"),native.Apple.sel(c"initWithURL:statusCode:HTTPVersion:headerFields:"),url,native.num(200),native.string("HTTP/1.1"),headers))
     native.set(task,c"didReceiveResponse:",response)
@@ -114,18 +130,20 @@ pub fn plate_resource(move run:native.Obj,move cmd:native.Obj,move web:native.Ob
             plate_send(task,native.nil(),""); return
         }
         let url="https://${address[8..]}"
-        if !plate_asset(url,native.text(node(db,"origin"))) || native.Apple.media_time()>=value(db,"until")
-            || (value(db,"static")!=0.0 && plate_type(url)!=.Some("text/css")) {
+        let origin=native.text(node(db,"origin"))
+        if !plate_asset(url,origin) || native.Apple.media_time()>=value(db,"until")
+            || (value(db,"static")!=0.0 && (plate_type(url)!=.Some("text/css") || plate_host(url)!=.Some(origin.clone()))) {
             plate_send(task,native.nil(),""); return
         }
         let cached=node(node(db,"assets"),url)
         if cached!=native.nil() {
-            plate_send(task,if native.get(cached,c"length").bits()>0 { cached } else { native.nil() },plate_type(url) ?? ""); return
+            plate_send(task,if native.get(cached,c"length").bits()>0 { cached } else { native.nil() },plate_kind(url,origin) ?? ""); return
         }
         let pending=node(db,"pending")
         let list=node(pending,url)
         if list!=native.nil() { native.set(list,c"addObject:",task); native.set(tasks,c"addObject:",task); return }
         if value(db,"requests")>=100.0 || value(db,"closed")!=0.0 {
+            save(db,"short",1.0)
             plate_send(task,native.nil(),""); return
         }
         save(db,"requests",value(db,"requests")+1.0)
@@ -158,8 +176,14 @@ priv fn plate_drain(db:native.Obj) needs { native.Apple,PlateKit } {
         save(db,"active",value(db,"active")+1.0)
         save(db,"remaining",value(db,"remaining")-bytes)
         save(job,"bytes",bytes)
+        save(job,"share",bytes)
         native.Apple.post(native.Apple.background(17,0),native.Apple.retain(job),PlateKit.fetch())
     }
+}
+
+/// A file refused because the page has spent its whole allowance, not for its own size.
+priv fn plate_spent(job:native.Obj) needs { native.Apple } {
+    if value(job,"share")<4194304.0 { save(job,"short",1.0) }
 }
 
 @c_fn("ink_plate_fetch")
@@ -171,7 +195,8 @@ pub fn plate_fetch(move job:native.Obj) {
         defer native.post(job,PlateKit.deliver())
         let url=native.text(node(job,"url"))
         let origin=native.text(node(job,"origin"))
-        if value(job,"bytes")<=0.0 || native.Apple.media_time()>=value(job,"until") { return }
+        if value(job,"bytes")<=0.0 { plate_spent(job); return }
+        if native.Apple.media_time()>=value(job,"until") { return }
         if !(std.sys.Fs.exists("${native.text(node(job,"path"))}/pending") ?? false) { return }
         if value(job,"offline")!=0.0 {
             if node(job,"away")!=native.nil() { save(job,"missed",1.0); return }
@@ -180,13 +205,13 @@ pub fn plate_fetch(move job:native.Obj) {
             if size>0.0 && size<=value(job,"bytes") {
                 native.put(job,"body",body)
                 save(job,"bytes",value(job,"bytes")-size)
-            }
+            } else if size>0.0 { plate_spent(job) }
             return
         }
         let key=host.sha256_hex(std.bytes.of_str(url).view_of())
         let cache="${native.text(node(job,"path"))}/resources/$key"
         if (try std.sys.Fs.read(cache)) is .Ok(bytes) {
-            if bytes.len().to_f64()>value(job,"bytes") { return }
+            if bytes.len().to_f64()>value(job,"bytes") { plate_spent(job); return }
             save(job,"bytes",value(job,"bytes")-bytes.len().to_f64())
             native.put(job,"body",native.data(bytes.view_of()))
             return
@@ -202,17 +227,18 @@ pub fn plate_fetch(move job:native.Obj) {
             }
             if native.Apple.media_time()>=value(job,"until") { return }
             let response=try { host.Http.send(req)? } catch { error => {
-                if plate_unreached(error) { save(job,"missed",1.0) }
+                if plate_unreached(error) { save(job,"missed",1.0) } else { plate_spent(job) }
                 save(job,"bytes",0.0)
                 return
             } }
             save(job,"answered",1.0)
             save(job,"bytes",value(job,"bytes")-response.body.len().to_f64())
             if response.status==200 {
-                let expected=plate_type(native.text(node(job,"url"))) ?? return
+                let expected=plate_kind(native.text(node(job,"url")),origin) ?? return
                 let mime=std.text.lower(sources.header_value(response.headers,"Content-Type") ?? "")
-                if expected!=(plate_type(url) ?? "") { return }
+                if expected!=(plate_kind(url,origin) ?? "") { return }
                 if expected=="text/javascript" && !mime.contains("javascript") && !mime.contains("ecmascript") { return }
+                if expected=="text/css" && !mime.contains("text/css") { return }
                 if expected=="image/png" && books.epub.image_extension(response.body.view_of())!=.Some("png") { return }
                 if response.body.is_empty() { return }
                 native.put(job,"body",native.data(response.body.view_of()))
@@ -234,6 +260,10 @@ test "asset hops check fresh addresses and never replenish time, size or redirec
     assert next=="https://site.test/new.js"
     assert plate_request(next,"site.test",103,1.0,|_name:str| -> bool { false }) is .None
     assert plate_redirect(url,redirect,2) is .None
+    redirect.headers[0].value="/d3@7.9.2/dist/d3.min.js"
+    let .Some(package)=plate_redirect("https://unpkg.com/d3",redirect,0) else { assert false; return }
+    assert plate_request(package,"site.test",103,1.0,|name:str| -> bool { name=="unpkg.com" }) is .Some(_)
+    assert plate_request(package,"site.test",103,1.0,|_name:str| -> bool { false }) is .None
     for dest in ["http://site.test/a.js","https://127.0.0.1/a.js","https://printer.local/a.js","https://another.test/a.js"] {
         redirect.headers[0].value=dest.clone()
         let hop=plate_redirect(url,redirect,1) ?? continue
@@ -265,7 +295,7 @@ pub fn plate_return(move job:native.Obj) {
         defer native.Apple.release(job)
         let db=store(node(job,"run"))
         if value(db,"closed")!=0.0 { return }
-        for key in ["missed","answered"] { if value(job,key)!=0.0 { save(db,key,1.0) } }
+        for key in ["missed","answered","short"] { if value(job,key)!=0.0 { save(db,key,1.0) } }
         let url=native.text(node(job,"url"))
         let list=node(node(db,"pending"),url)
         let tasks=node(db,"tasks")
@@ -277,7 +307,7 @@ pub fn plate_return(move job:native.Obj) {
             let task=native.send(list,c"objectAtIndex:",native.num(i))
             if native.send(tasks,c"containsObject:",task).bits()==0 { continue }
             native.set(tasks,c"removeObject:",task)
-            plate_send(task,body,plate_type(url) ?? "")
+            plate_send(task,body,plate_kind(url,native.text(node(db,"origin"))) ?? "")
         }
         reader_drop(node(db,"pending"),url)
         plate_drain(db)
@@ -288,6 +318,11 @@ test "plate assets have one HTTPS origin, never credentials, local names, number
     assert plate_asset("https://site.test/plot.js","site.test")
     assert !plate_asset("https://site.test/collect","site.test")
     assert !plate_asset("https://other.test/plot.js","site.test")
+    let library="https://cdn.jsdelivr.net/npm/"
+    for file in ["d3@7","d3@7.8.5/dist/d3.min.js","d3@7/+esm","katex@0.16/dist/katex.min.css"] { assert plate_asset("$library$file","site.test") }
+    for file in ["world-atlas@2/countries.json","plot@1/a.png","font.woff2","d3@7/d3.js?page=reading",""] { assert !plate_asset("$library$file","site.test") }
+    assert !plate_asset("https://evil.cdn.jsdelivr.net/a.js","site.test") && !plate_asset("https://cdn.jsdelivr.net.evil.test/a.js","site.test")
+    assert plate_kind("https://unpkg.com/d3","site.test")==.Some("text/javascript") && plate_kind("https://site.test/d3","site.test") is .None
     for host in ["localhost","printer.local","printer.local.","site.test@attacker.test","127.0.0.1","[::1]","192.168.0.1","10.2","0x7f000001","site.test:9999","site.test\\@other.test"] {
         assert plate_host("https://$host/plot.js") is .None
     }

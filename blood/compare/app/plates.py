@@ -1,5 +1,6 @@
 """Run from blood/ with a dedicated booted simulator UDID and an isolated snapshots app installed."""
 
+import base64
 import hashlib
 import json
 import os
@@ -78,6 +79,8 @@ def page(tcp, udp):
       () => new Image().src=u,
       () => {{const f=document.createElement("form");f.action=u;document.body.append(f);f.submit()}},
       () => document.head.append(Object.assign(document.createElement("script"),{{src:u}})),
+      () => eval("fetch(u)"),
+      () => new Function("u","new Image().src=u;return fetch(u)")(u),
       () => setTimeout(()=>location=u,100)
     ];
     for(const f of attempts) try{{f()}}catch(e){{errors.push(e.name)}}
@@ -95,6 +98,10 @@ signals and draw the results on a large chart.</p><canvas width=600 height=400><
 <script src="https://example.invalid/chart.js"></script>"""
 DRAW = b"""const g=document.querySelector("canvas").getContext("2d");
 for(let i=0;i<9;i++){g.fillStyle=`hsl(${i*40} 70% 50%)`;g.fillRect(i*60,20,50,40+i*35)}"""
+
+
+LIBRARY = "https://cdn.jsdelivr.net/npm/draw@1"
+BULK = [f"https://example.invalid/{i}.bin" for i in range(7)]
 
 
 def recover(folder, device, bundle):
@@ -194,6 +201,26 @@ def recover(folder, device, bundle):
     assert (plates / "1.jpg").exists()
     sim("terminate", bundle)
 
+    digest = base64.b64encode(hashlib.sha384(DRAW).digest()).decode()
+    (folder / "chart.html").write_text(CHART.replace(
+        'src="https://example.invalid/chart.js"', f'src="{LIBRARY}" integrity="sha384-{digest}" crossorigin="anonymous"'))
+    home, plates = fresh("library", {LIBRARY: DRAW})
+    launch(home)
+    until(lambda: not (plates / "pending").exists())
+    assert (plates / "1.jpg").exists(), "A chart library did not load"
+    sim("terminate", bundle)
+
+    (folder / "chart.html").write_text(CHART)
+    fetches = ",".join(f"fetch('{b.rsplit('/', 1)[1]}')" for b in BULK)
+    for count, saved in ((5, True), (7, False)):
+        home, plates = fresh(f"bulk{count}", {
+            "https://example.invalid/chart.js": f"Promise.allSettled([{fetches}]);".encode() + DRAW,
+            **{b: bytes(4_000_000) for b in BULK[:count]}})
+        launch(home)
+        until(lambda: not (plates / "pending").exists())
+        assert (plates / "1.jpg").exists() == saved, "A page past its allowance was drawn"
+        sim("terminate", bundle)
+
     home, plates = fresh("away", {"away": True})
     launch(home)
     until(lambda: tries(plates).get("waits") == 1)
@@ -242,7 +269,7 @@ def capture(folder, device, bundle):
             while pending.exists() and time.monotonic() < deadline:
                 time.sleep(0.1)
             assert not pending.exists()
-            assert json.loads((plates / "1.json").read_text())["caption"] == "executed 15 paths"
+            assert json.loads((plates / "1.json").read_text())["caption"] == "executed 17 paths"
             assert (plates / "1.jpg").stat().st_size and (plates / "original.pdf").stat().st_size
             for action in (tcp.accept, lambda: udp.recv(100)):
                 try:
@@ -265,4 +292,5 @@ if __name__ == "__main__":
         capture(folder, *sys.argv[1:])
         recover(folder, *sys.argv[1:])
         print("Passed: mixed, private and NAT64 DNS, wrong TLS certificate, WebKit TCP and UDP isolation, "
-              "killed app, killed web process, leaving the app, and a later try after no connection")
+              "killed app, killed web process, leaving the app, a chart library, a page past its allowance, "
+              "and a later try after no connection")
