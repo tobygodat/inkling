@@ -52,9 +52,10 @@ pub fn reader_at_hand(obj:native.Obj) -> native.Obj needs { native.Apple } {
 pub fn reader_show(obj:native.Obj,view:native.Obj,container:native.Obj,loc:native.Obj) -> native.Obj needs { native.Apple,ReaderEvents } {
     if !reader_main() { return reader_decode(obj) }
     let picture=native.Apple.associated(obj,native.Apple.sel(c"readerPicture"))
+    let drawing=native.Apple.sel(c"readerDrawing")
     let cached=reader_at_hand(obj)
-    if cached!=native.nil() || node(picture,"reader.svg")==native.nil() || (view==native.nil() && value(picture,"reader.drawing")!=0.0) { return cached }
-    save(picture,"reader.drawing",1.0)
+    if cached!=native.nil() || node(picture,"reader.svg")==native.nil() || (view==native.nil() && native.Apple.associated(obj,drawing)!=native.nil()) { return cached }
+    native.Apple.associate(obj,drawing,native.number(1.0),1)
     let job=native.make(c"NSMutableDictionary")
     native.put(job,"attachment",obj)
     if view!=native.nil() { native.put(job,"view",view) }
@@ -83,7 +84,7 @@ pub fn reader_drawn(move job:native.Obj) {
         let image=node(job,"image")
         // One that can't be drawn stays marked, and isn't asked for again.
         if image==native.nil() { return }
-        save(native.Apple.associated(node(job,"attachment"),native.Apple.sel(c"readerPicture")),"reader.drawing",0.0)
+        native.Apple.associate(node(job,"attachment"),native.Apple.sel(c"readerDrawing"),native.nil(),1)
         if node(job,"view")!=native.nil() { native.set(node(job,"view"),c"setImage:",image); return }
         let container=node(job,"container")
         let lm=native.get(container,c"textLayoutManager")
@@ -103,7 +104,7 @@ pub fn reader_image(move obj:native.Obj,move cmd:native.Obj,move r:native.Rect,m
     provide { native.Apple,ReaderEvents } {
         if native.Apple.associated(obj,native.Apple.sel(c"readerBlock"))!=native.nil() { return native.nil() }
         // Left out while the Mac takes a picture of the page, which lays it over instead.
-        if value(native.Apple.associated(obj,native.Apple.sel(c"readerPicture")),"reader.aside")!=0.0 { return native.make(c"NSImage") }
+        if native.Apple.associated(obj,native.Apple.sel(c"readerAside"))!=native.nil() { return native.make(c"NSImage") }
         let image=reader_show(obj,native.nil(),container,loc)
         // AppKit draws a document's icon where it is given nothing.
         if image==native.nil() { native.make(c"NSImage") } else { image }
@@ -209,6 +210,8 @@ pub fn reader_picture(dir:str,source:str,cache:native.Obj,column:f64) -> native.
     reader_picture_data(source,url,cache,move size)
 }
 
+/// Pages set at different times share this, and so do the workers that draw it, so nothing changes it once
+/// it is made. What changes is kept on the attachment.
 priv fn reader_picture_data(source:str,url:native.Obj,cache:native.Obj,move size:markup.PictureMetrics) -> native.Obj needs { native.Apple } {
     // Whole pixels, or the picture is scaled again each time it is drawn.
     if native.phone() {
