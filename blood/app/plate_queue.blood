@@ -1,10 +1,36 @@
 namespace app
 
-pub fn queue_plates(dir:str,url:str) needs { std.sys.Fs,host.Hash } {
-    let _=plate_host(url) ?? return
+@derive(std.Json)
+pub struct PlateHints {
+    inline:Vec<u64>=[]
+    linked:Vec<str>=[]
+    images:Vec<str>=[]
+}
+
+pub layer PlateArticle(hints:std.sync.Shared<std.sync.Mutex<PlateHints>>): books.import.ArticleParser needs { host.Hash,std.sys.Random,books.import.ImageFetcher } {
+    fn parse(url:str,page:str,images:bool) -> books.import.Parsed fails { books.import.ImportError } {
+        let rejected=importing.DiagramFallbacks {}
+        let parsed=importing.parse_article_with_fallbacks(url,page,images,mut rejected)?
+        std.sync.Shared.with_mutex(hints) { mut selection =>
+            selection.inline=rejected.inline.clone()
+            for i in 0u64..rejected.linked.len() {
+                if rejected.bytes[i].is_empty() || rejected.linked[i].len()>4096 { continue }
+                selection.linked.push(rejected.linked[i].clone())
+                selection.images.push(std.enc.base64_str(rejected.bytes[i],.Standard))
+            }
+        }
+        parsed
+    }
+    fn head_images(page:str,url:str) -> books.import.HeadImages { importing.head_images(page,url) }
+}
+
+pub fn queue_plates(dir:str,url:str,hints:PlateHints,plots:bool) needs { std.sys.Fs,host.Hash } {
+    let diagrams=!hints.inline.is_empty() || !hints.linked.is_empty()
+    if !plots && !diagrams { return }
     let id=books.import.article_id(url)
     let folder="$dir/plates/${id.value}"
     std.sys.Fs.make_dir_all(folder) ?? return
+    if diagrams { books.library.write_atomic("$folder/diagrams",std.bytes.of_str(std.json.encode(hints)).view_of()) ?? return }
     books.library.write_atomic("$folder/pending",std.bytes.of_str(url).view_of()) ?? return
 }
 
@@ -68,8 +94,9 @@ priv fn plate_prepare(dir:str,job:native.Obj) needs { std.sys.Fs,std.sys.Random,
         if value(attributes,"NSFileSize")>4194304.0 { continue }
         let page=std.sys.Fs.read_text(original) ?? continue
         let plots=importing.needs_plots(page)
+        let hints=std.sys.Fs.read_text("$path/diagrams") ?? ""
         let posters=importing.missing_posters(page,url)
-        if !plots {
+        if !plots && hints.is_empty() {
             if posters.is_empty() {
                 std.sys.Fs.remove("$path/pending") ?? continue
                 continue
@@ -84,7 +111,12 @@ priv fn plate_prepare(dir:str,job:native.Obj) needs { std.sys.Fs,std.sys.Random,
         let script=std.sys.Fs.read_text("${native.text(native.get(native.bundle(),c"resourcePath"))}/plates.js") ?? return
         let address="plate://${url[8..]}"
         let local=page.replace("https://$origin/","plate://$origin/").replace("https://ourworldindata.org/grapher/","plate://ourworldindata.org/grapher/")
-        save(job,"posters",if plots { 0.0 } else { 1.0 })
+        save(job,"posters",if !plots && hints.is_empty() { 1.0 } else { 0.0 })
+        if !plots && !hints.is_empty() { save(job,"static",1.0) }
+        if !hints.is_empty() {
+            let parsed=std.json.decode<PlateHints>(hints) ?? continue
+            script="globalThis.inkDiagrams=${std.json.encode(parsed)};\n$script"
+        }
         native.put(job,"id",native.string(f.name))
         native.put(job,"path",native.string(path))
         let kept=native.make(c"NSMutableSet")
@@ -183,7 +215,7 @@ pub fn plate_close(run:native.Obj,done:bool) needs { native.Apple,PlateEvents } 
     if done {
         let path=native.text(node(db,"path"))
         let manager=native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager")
-        for file in ["pending","resources"] {
+        for file in ["pending","resources","diagrams"] {
             let _=native.msg_two(manager,native.Apple.sel(c"removeItemAtPath:error:"),native.string("$path/$file"),native.nil())
         }
         if value(db,"saved")!=0.0 {

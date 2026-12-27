@@ -19,6 +19,7 @@ pub fn plate_rules(move run:native.Obj,move rules:native.Obj,move error:native.O
         if rules==native.nil() || error!=native.nil() { plate_close(run,true); return }
         let cfg=native.make(c"WKWebViewConfiguration")
         native.set(cfg,c"setWebsiteDataStore:",native.get(native.Apple.cls(c"WKWebsiteDataStore"),c"nonPersistentDataStore"))
+        if value(db,"static")!=0.0 { native.set(native.get(cfg,c"defaultWebpagePreferences"),c"setAllowsContentJavaScript:",native.nil()) }
         native.set(native.get(cfg,c"preferences"),c"setJavaScriptCanOpenWindowsAutomatically:",native.nil())
         native.set(cfg,c"setAllowsAirPlayForMediaPlayback:",native.nil())
         let _=native.msg_two(cfg,native.Apple.sel(c"setURLSchemeHandler:forURLScheme:"),run,native.string("plate"))
@@ -54,7 +55,14 @@ pub fn plate_step(move run:native.Obj,move cmd:native.Obj,move step:native.Obj) 
         if value(db,"closed")!=0.0 { return }
         let stage=native.text(step)
         let web=node(db,"web")
-        if stage=="timeout" { plate_close(run,true); return }
+        if stage=="timeout" {
+            // What a pass saved is skipped by the next, so a slow phone finishes a long page and a stuck one stops.
+            let root=node(db,"root")
+            let more=value(db,"fresh")!=0.0
+            plate_close(run,!more)
+            if more { plate_active(root,true) }
+            return
+        }
         if stage=="snap" {
             let cfg=node(db,"snapshot")
             let _=native.msg_two(web,native.Apple.sel(c"takeSnapshotWithConfiguration:completionHandler:"),cfg,plate_block(run,PlateEvents.snapshot()))
@@ -63,7 +71,8 @@ pub fn plate_step(move run:native.Obj,move cmd:native.Obj,move step:native.Obj) 
         let i=value(db,"next").to_u64()
         while i<128 && native.send(node(db,"kept"),c"containsObject:",native.string("${i+1}")).bits()!=0 { i+=1 }
         save(db,"next",i.to_f64())
-        if stage!="index" && (i>=value(db,"count").to_u64() || value(db,"saved")>=16777216.0 || value(db,"pixels")>=150000000.0) {
+        if value(db,"saved")>=16777216.0 || value(db,"pixels")>=150000000.0 { plate_close(run,true); return }
+        if stage=="original" {
             let size=native.Apple.dimensions(native.get(web,c"scrollView"),native.Apple.sel(c"contentSize"))
             if value(db,"saved")==0.0 || value(db,"posters")!=0.0 || size.h*size.w>65000000.0 || size.h>145000.0 || size.w>1200.0 { plate_close(run,true); return }
             let cfg=native.make(c"WKPDFConfiguration")
@@ -71,7 +80,7 @@ pub fn plate_step(move run:native.Obj,move cmd:native.Obj,move step:native.Obj) 
             let _=native.msg_two(web,native.Apple.sel(c"createPDFWithConfiguration:completionHandler:"),cfg,plate_block(run,PlateEvents.pdf()))
             return
         }
-        let script=if stage=="index" { node(db,"script") } else { native.string("plateAt($i)") }
+        let script=if stage=="index" { node(db,"script") } else if i>=value(db,"count").to_u64() { native.string("plateAt(-1)") } else { native.string("plateAt($i)") }
         let world=native.get(native.Apple.cls(c"WKContentWorld"),c"defaultClientWorld")
         let _=native.msg_four(web,native.Apple.sel(c"evaluateJavaScript:inFrame:inContentWorld:completionHandler:"),script,native.nil(),world,plate_block(run,PlateEvents.found()))
     }
@@ -98,6 +107,7 @@ pub fn plate_found(move run:native.Obj,move output:native.Obj,move error:native.
             plate_later(run,"next",0.15)
             return
         }
+        if result=="end" { plate_later(run,"original",0.0); return }
         save(db,"next",value(db,"next")+1.0)
         let r=std.json.decode<PlateRect>(result) ?? { plate_later(run,"next",0.0); return }
         let rect=plate_bounds(r) ?? { plate_later(run,"next",0.0); return }
@@ -190,6 +200,7 @@ pub fn plate_written(move job:native.Obj) {
         let db=store(run)
         if value(db,"closed")!=0.0 { return }
         save(db,"saved",value(db,"saved")+value(job,"bytes"))
+        if value(job,"bytes")>0.0 { save(db,"fresh",1.0) }
         plate_later(run,"next",0.0)
     }
 }

@@ -132,23 +132,30 @@ pub layer TimedLinkImages(timeout: u64): books.import.ImageFetcher needs { host.
         .Some(response.body)
     }
 }
-pub fn save_link(dir: str,input: str,mut reason: str) -> Option<SavedLink> needs { IndexGuard,Pages,std.sys.Clock,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
+pub fn save_link(dir: str,input: str,mut reason: str) -> Option<SavedLink> needs { IndexGuard,Pages,std.sys.Clock,std.sys.Fs,std.sys.Random,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
     let text = core.words.trim(input)
     let .Some(link) = sources.SharedArticle.parse(if text.contains("://") { text.clone() } else { "https://$text" }) else { reason = "“$text” isn’t a web address."; return .None }
     let page = try { Pages.load(link,false)? } catch { e => { reason = page_problem(e); return .None } }
     store_page(dir,page.link,page.html)
 }
 pub struct SavedLink { id: str,added: bool }
-pub fn store_page(dir: str,link: sources.SharedArticle,html: str) -> Option<SavedLink> needs { IndexGuard,std.sys.Clock,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
+pub fn store_page(dir: str,link: sources.SharedArticle,html: str) -> Option<SavedLink> needs { IndexGuard,std.sys.Clock,std.sys.Fs,std.sys.Random,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
     let current = open_library(dir) ?? return .None
     let url = if current.entry(books.import.article_id(link.url)) is .Some(_) { link.url.clone() } else { sources.source_address_cleaned(link.url) ?? link.url.clone() }
-    let book = books.library.prepare_article(dir,url,html) ?? return .None
+    let phone=IndexGuard.keeps_plates() && html.len()<=4194304 && plate_host(url) is .Some(_)
+    let hints=std.sync.Shared.new_mutex(PlateHints {})
+    defer std.sync.Shared.release_mutex(move hints)
+    let book=if phone {
+        provide { PlateArticle(hints) } { books.library.prepare_article(dir,url,html) ?? return .None }
+    } else { books.library.prepare_article(dir,url,html) ?? return .None }
     IndexGuard.acquire()
     defer IndexGuard.release()
     let lib = open_library(dir) ?? return .None
     let added = lib.entry(book.id) is .None
     let saved = lib.add(book) ?? return .None
-    if added && IndexGuard.keeps_plates() && importing.may_have_plots(html) { queue_plates(dir,url) }
+    if added && phone {
+        std.sync.Shared.with_mutex(hints) { selection => queue_plates(dir,url,selection,importing.may_have_plots(html)) }
+    }
     if saved.archived != 0 { lib.set_archived(saved.id,false) ?? return .None }
     .Some(SavedLink { id: saved.id.value,added })
 }

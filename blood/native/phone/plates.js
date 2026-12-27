@@ -8,12 +8,32 @@
         .tsne-group .image {width:100%;padding-top:100%;margin-right:0}
         .tsne-group .caption {width:100%}
         figure > [role=group] button {visibility:visible!important}
+        [data-ink-labels] button {visibility:visible!important}
         figure > [role=group] button[aria-pressed], figure > [role=group] button[class*=play] {visibility:hidden!important}
         figure > [role=group] [data-scroll-viewport] {overflow:visible!important}
         .cover-shimmer canvas {display:none!important}
         html {scroll-behavior:auto!important}
         img[data-ink-plot] {width:100%;height:auto}`
     document.head.append(label)
+    const diagrams = new Set()
+    if (globalThis.inkDiagrams) {
+        const {inline, linked, images} = globalThis.inkDiagrams
+        const roots = [...document.querySelectorAll("svg")].filter(s => !s.parentElement.closest("svg,template,noscript"))
+        for (const i of inline) if (roots[i]) diagrams.add(roots[i])
+        for (const img of document.images) {
+            const i = linked.indexOf(img.src.replace(/^plate:/, "https:"))
+            if (i < 0 || !images[i]) continue
+            img.closest("picture")?.querySelectorAll("source").forEach(source => source.remove())
+            img.removeAttribute("srcset")
+            img.loading = "eager"
+            img.src = "data:image/svg+xml;base64," + images[i]
+            diagrams.add(img)
+        }
+        for (const node of diagrams) {
+            node.style.maxWidth = "100%"
+            node.style.height = "auto"
+        }
+    }
     for (const frame of document.querySelectorAll("iframe[src],[data-grapher-src]")) {
         try {
             const url = new URL(frame.getAttribute("src") || frame.dataset.grapherSrc)
@@ -30,7 +50,7 @@
             frame.replaceWith(img)
         } catch {}
     }
-    const all = [...document.querySelectorAll("p, h2, h3, canvas, .drawer_container, .plotly-graph-div, .tsne-group, img[data-ink-plot], figure > div[role=group][aria-label]")]
+    const all = [...document.querySelectorAll("p, h2, h3, canvas, .drawer_container, .plotly-graph-div, .tsne-group, img, svg, figure > div[role=group][aria-label]")].filter(n => !n.matches("img,svg") || diagrams.has(n) || n.matches("img[data-ink-plot]"))
     const boxes = []
     for (let [position, node] of all.entries()) {
         if (boxes.length === 128) break
@@ -43,7 +63,7 @@
             for (const cell of node.children) cell.style.cssText += ";display:block;width:100%;height:auto;position:relative"
         }
         const figure = node.closest("figure")
-        if (figure && !node.hasAttribute("data-ink-plot") && figure.querySelector("img[src]:not([data-ink-plot])")) continue
+        if (figure && !diagrams.has(node) && !node.hasAttribute("data-ink-plot") && figure.querySelector("img[src]:not([data-ink-plot])")) continue
         const text = direction => {
             for (let i = position + direction; all[i]; i += direction) {
                 if (!all[i].matches("p,h2,h3") || all[i].closest(".tsne-group,.drawer_container,.plotly-graph-div") || node.contains(all[i])) continue
@@ -62,13 +82,29 @@
         }
         boxes.push({node, before:text(-1), after:text(1), caption})
     }
+    let display
     globalThis.plateAt = i => {
+        display?.remove()
         const box = boxes[i]
         if (!box) return "end"
         const {node,before,after,caption} = box
         if (node.matches("img") && !node.naturalWidth) return ""
         node.scrollIntoView({block:"center", inline:"center", behavior:"instant"})
-        const r = node.getBoundingClientRect()
+        let r = node.getBoundingClientRect()
+        if (diagrams.has(node)) {
+            const aspect = node.matches("img") ? node.naturalWidth / node.naturalHeight : node.viewBox.baseVal.width / node.viewBox.baseVal.height
+            if (Number.isFinite(aspect) && aspect > 0) {
+                const w = Math.min(innerWidth, (innerHeight - 10) * aspect)
+                const parent = node.parentElement
+                const labels = node.matches("svg") && parent.matches("div") && parent.querySelector("button") && parent.textContent.length < 400
+                display = (labels ? parent : node).cloneNode(true)
+                if (labels) display.dataset.inkLabels = ""
+                const top = Math.max(0, (innerHeight - w / aspect) / 2)
+                display.style.cssText = `display:block!important;position:fixed!important;inset:${top}px auto auto 0!important;margin:0!important;width:${w}px!important;height:${w/aspect}px!important;max-width:none!important;z-index:2147483647!important;background:white!important;filter:none!important;animation:none!important;transition:none!important;opacity:1!important`
+                document.body.append(display)
+                r = display.getBoundingClientRect()
+            }
+        }
         const x = Math.max(0,r.left)
         const y = Math.max(0,r.top)
         return JSON.stringify({before,after,caption,x,y,w:Math.min(innerWidth,r.right)-x,h:Math.min(innerHeight,r.bottom)-y,viewport:innerWidth})
