@@ -54,6 +54,41 @@ test "drafts move into the folder once, with their ids, dates and texts, and syn
     }
 }
 
+test "typing without a pause keeps only the last few replaced files, and what was written late to an older one" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-library")?
+        defer { let _ = try temp.close() }
+        let dir = native.text(native.get(native.file(temp.path()),c"path"))
+        let index = "$dir/index.sqlite"
+        std.sys.Fs.make_dir_all("$dir/Writing")?
+        let folder = NoteRoot { path: "$dir/Writing",identity: note_root("$dir/Writing") ?? "" }
+        assert note_create(folder,"Desk.md",false,"first\n\nlast\n")
+        assert note_list(index,folder).is_some()
+        let id = library_row(index,"Desk.md").id
+        let base = "first\n\nlast\n"
+        for turn in 0u64..40 {
+            let body = "first${" word".repeat(turn+1)}\n\nlast\n"
+            assert note_put(index,folder,id,"Desk.md",base,body) == .Saved
+            base = body
+            if turn == 2 {
+                let held = note_intents(index)
+                std.sys.write_text(held[held.len()-1].stage,"${held[held.len()-1].base}late\n")?
+            }
+        }
+        assert note_intents(index).len() == 6
+        let stages = 0u64
+        for entry in std.sys.Fs.list(dir)? { if entry.name.starts_with("Inkling-swap-") { stages += 1 } }
+        assert stages == 6
+        let _ = note_sweep(index,folder)
+        assert note_intents(index).is_empty()
+        let all = ""
+        if note_walk(folder) is .Some(walk) {
+            for file in walk.files { all = "$all${note_read(folder,file.path) ?? ""}" }
+        }
+        assert all.contains("late") && all.contains("first${" word".repeat(40)}")
+    }
+}
+
 test "a deleted folder comes back whole, where it was or beside what took its name" {
     provide { native.Apple, std.sys.Host } {
         let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-library")?
