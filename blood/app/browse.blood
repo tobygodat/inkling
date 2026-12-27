@@ -89,6 +89,7 @@ pub fn browse_refresh(db:native.Obj) needs { native.Apple } {
 }
 
 pub fn browse_nav(db:native.Obj,item:native.Obj) needs { native.Apple } {
+    if discovering(db) { discover_nav(db,item); return }
     let later=value(db,"browse.laterOnly")==1.0
     let right=node(db,if later { "browse.allButton" } else { "browse.laterButton" })
     if node(db,"navState")==right { return }
@@ -97,7 +98,10 @@ pub fn browse_nav(db:native.Obj,item:native.Obj) needs { native.Apple } {
     native.set(item,c"setLeftBarButtonItems:",native.nil())
     native.set(item,c"setRightBarButtonItems:",native.nil())
     native.set(item,c"setLeftBarButtonItem:",node(db,"browse.back"))
-    native.set(item,c"setRightBarButtonItem:",right)
+    let buttons=native.make(c"NSMutableArray")
+    native.set(buttons,c"addObject:",right)
+    if !later { native.set(buttons,c"addObject:",node(db,"discover.start")) }
+    native.set(item,c"setRightBarButtonItems:",buttons)
     native.set(item,c"setTitleView:",native.nil())
     native.set(item,c"setTitle:",native.string(if later { "Read later" } else { "Browse" }))
 }
@@ -116,12 +120,19 @@ pub fn browse_action(root:native.Obj,tag:u64) needs { native.Apple,Library,Setti
             native.put(db,"browse.$key",set)
         }
         if node(db,"browse.back")==native.nil() { browse_mount(root) }
+        discover_reset(db)
         save(db,"browse.laterOnly",0.0)
         browse_start(db)
         refresh(root,false)
         return
     }
     if !browsing(db) || value(db,"page")!=0.0 || value(db,"target")!=0.0 { return }
+    if discovering(db) {
+        if tag==131 || tag==139 { discover_action(root,139) }
+        else if tag==133 || tag==134 || tag==140 { discover_action(root,tag) }
+        return
+    }
+    if tag==137 || tag==138 { discover_action(root,tag); return }
     if tag==131 {
         for key in ["order","catalog","layout","less","later"] { forget(db,"browse.$key") }
         refresh(root,false)
@@ -177,6 +188,7 @@ pub fn browse_scroll(root:native.Obj) needs { native.Apple,Library } {
     let count=native.get(node(db,"browse.order"),c"count").bits()
     let index=std.f64.min(count.to_f64(),std.f64.max(0.0,std.f64.floor(r.y/r.h+0.5)))
     if index==value(db,"browse.index") { return }
+    if discovering(db) && node(db,"discover.ticket")==native.nil() { forget(db,"discover.message") }
     save(db,"browse.index",index)
     browse_screen(root,surfaces(root).paper)
 }
@@ -190,7 +202,8 @@ pub fn browse_screen(root:native.Obj,p:native.Palette) needs { native.Apple,Libr
     hidden(node(db,"rows"),active)
     if !active { return }
     native.set(node(db,"list"),c"bringSubviewToFront:",pane)
-    browse_refresh(db)
+    let web=discovering(db)
+    if !web { browse_refresh(db) }
     let scroll=node(db,"browse.scroll")
     let r=bounds(node(db,"list"))
     let h=std.f64.max(1.0,r.h-64.0)
@@ -210,8 +223,10 @@ pub fn browse_screen(root:native.Obj,p:native.Palette) needs { native.Apple,Libr
         native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:index.to_f64()*h })
     }
     let current=browse_at(db,index)
-    if current!=native.nil() { native.put(native.preferences(),browse_place(db),node(current,"id")) }
-    else { forget(native.preferences(),browse_place(db)) }
+    if !web {
+        if current!=native.nil() { native.put(native.preferences(),browse_place(db),node(current,"id")) }
+        else { forget(native.preferences(),browse_place(db)) }
+    }
     for slot in 0u64..3 {
         let page=node(db,"browse.page$slot")
         let i=if slot==index%3 { index } else if slot==(index+1)%3 { index+1 } else if index>0 { index-1 } else { count+1 }
@@ -223,7 +238,10 @@ pub fn browse_screen(root:native.Obj,p:native.Palette) needs { native.Apple,Libr
         place(page,0.0,h*i.to_f64(),r.w,h)
         browse_page(root,slot,browse_at(db,i),p,r.w,h)
     }
-    browse_controls(db,current,p,r.w,h)
+    if web && node(db,"discover.html")!=native.nil() && node(db,"discover.ticket")==native.nil() && native.text(node(db,"discover.layout"))!=key {
+        discover_action(root,133)
+    } else if web { discover_controls(db,current,p,r.w,h) }
+    else { browse_controls(db,current,p,r.w,h) }
 }
 
 test "Browse orders unread first, defers a source within each group and keeps Later separate" {

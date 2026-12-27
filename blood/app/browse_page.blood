@@ -32,6 +32,7 @@ pub fn browse_mount(root:native.Obj) needs { native.Apple } {
     for (id,tag) in [("read",133u64),("save",134),("archive",135),("less",136)] {
         let _=button(root,pane,"browse-$id","",tag)
     }
+    discover_mount(root,pane)
 }
 
 pub fn browse_controls(db:native.Obj,item:native.Obj,p:native.Palette,w:f64,y:f64) needs { native.Apple } {
@@ -44,6 +45,8 @@ pub fn browse_controls(db:native.Obj,item:native.Obj,p:native.Palette,w:f64,y:f6
         (2,"less",if less { "minus.circle.fill" } else { "minus.circle" },if less { "Undo less from $source" } else { "Show less from $source" })
     ] {
         let b=node(db,"browse-$id")
+        native.set(b,c"setEnabled:",native.num(1))
+        let _=native.msg_two(b,native.Apple.sel(c"setTitle:forState:"),native.string(""),native.nil())
         hidden(b,item==native.nil() || (id=="less" && source.is_empty()))
         native.identify(b,"browse-$id",title)
         if native.get(b,c"showsLargeContentViewer").bits()==0 { large_label(b,title,symbol) }
@@ -54,6 +57,7 @@ pub fn browse_controls(db:native.Obj,item:native.Obj,p:native.Palette,w:f64,y:f6
         place(b,w-172.0+i.to_f64()*52.0,y+6.0,48.0,48.0)
     }
     let read=node(db,"browse-read")
+    hidden(read,false)
     let title=if item==native.nil() { "Back to Inbox" } else if value(item,"progress")>0.005 { "Continue" } else { "Read" }
     native.identify(read,"browse-read",title)
     native.set(read,c"setTag:",native.num(if item==native.nil() { 131 } else { 133 }))
@@ -78,6 +82,7 @@ pub fn browse_page(root:native.Obj,slot:u64,item:native.Obj,p:native.Palette,w:f
     let size=std.f64.min(48.0,type.title)
     let y=if end { h*0.32 } else { 16.0 }
     let headline=if !end { native.text(node(item,"title")) }
+        else if discovering(db) { "No more suggestions" }
         else if native.get(node(db,"browse.order"),c"count").bits()>0 { "You’re caught up." }
         else if value(db,"browse.laterOnly")==1.0 { "No bookmarks yet" } else { "Nothing to browse yet" }
     text(title,native.string(headline))
@@ -89,7 +94,7 @@ pub fn browse_page(root:native.Obj,slot:u64,item:native.Obj,p:native.Palette,w:f
     place(title,x,y,width,height)
     y+=height+8.0
     hidden(source,end)
-    hidden(tap,end)
+    hidden(tap,end || discovering(db))
     forget(db,"browse.ticket$slot")
     text(body,native.string(""))
     if end { return }
@@ -104,6 +109,18 @@ pub fn browse_page(root:native.Obj,slot:u64,item:native.Obj,p:native.Palette,w:f
     y+=meta*1.5+20.0
     place(body,x,y,width,std.f64.max(0.0,h-y-16.0))
     let job=native.make(c"NSMutableDictionary")
+    save(job,"reader.font",type.size)
+    save(job,"reader.ink",p.ink.to_f64())
+    native.put(job,"reader.face",native.string(face))
+    if node(db,"reader.detail")!=native.nil() { native.put(job,"reader.detail",node(db,"reader.detail")) }
+    if node(item,"snippet")!=native.nil() {
+        save(job,"reader.leading",std.f64.max(2.0,type.size*(type.line_height-1.25)))
+        reader_reference_text(job,0,markup.InlineMarkdownText { text:native.text(node(item,"snippet")),runs:[] })
+        native.set(body,c"setAttributedText:",node(job,"reader.part0"))
+        let fit=native.Apple.fit(body,native.Apple.sel(c"sizeThatFits:"),native.Size { w:width,h:h })
+        place(body,x,y,width,std.f64.min(frame_of(body).h,fit.h))
+        return
+    }
     let token=native.make(c"NSObject")
     native.put(job,"ticket",token)
     native.put(db,"browse.ticket$slot",token)
@@ -111,11 +128,7 @@ pub fn browse_page(root:native.Obj,slot:u64,item:native.Obj,p:native.Palette,w:f
     native.put(job,"id",node(item,"id"))
     native.put(job,"directory",node(db,"directory"))
     save(job,"slot",slot.to_f64())
-    save(job,"reader.font",type.size)
     save(job,"line",type.size*type.line_height)
-    save(job,"reader.ink",p.ink.to_f64())
-    native.put(job,"reader.face",native.string(face))
-    if node(db,"reader.detail")!=native.nil() { native.put(job,"reader.detail",node(db,"reader.detail")) }
     Library.opening(job)
 }
 
@@ -125,6 +138,11 @@ pub fn browse_load(move job:native.Obj) {
         let pool=native.pool()
         defer native.Apple.pop(pool)
         defer native.Apple.release(job)
+        if node(job,"discover")!=native.nil() {
+            provide { IndexLock,books.import.NoImages,importing.Article } { let _=discover_work(job) }
+            native.post(job,ReaderEvents.browse_ready())
+            return
+        }
         let id=native.text(node(job,"id"))
         let dir=directory(job)
         if reader_valid_id(id) && (try books.library.load("$dir/library",books.book.BookId.new(id))) is .Ok(book) && book.id.value==id {
@@ -154,10 +172,11 @@ pub fn browse_load(move job:native.Obj) {
 
 @c_fn("ink_browse_ready")
 pub fn browse_ready(move job:native.Obj) {
-    provide { native.Apple } {
+    provide { native.Apple,Services } {
         let pool=native.pool()
         defer native.Apple.pop(pool)
         defer native.Apple.release(job)
+        if node(job,"discover")!=native.nil() { discover_ready(node(job,"root"),job); return }
         let db=store(node(job,"root"))
         let slot=value(job,"slot").to_u64()
         if node(db,"browse.ticket$slot")!=node(job,"ticket") { return }
