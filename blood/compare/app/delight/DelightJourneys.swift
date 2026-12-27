@@ -374,7 +374,7 @@ extension PhoneSnapshots {
                 spot(app.buttons["close-search"]).tap()
                 usleep(800_000)
                 narrow.tap()
-                if filterMenu { app.buttons["More Filters…"].firstMatch.tap() }
+                if filterMenu { app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'More Filters'")).firstMatch.tap() }
                 usleep(600_000)
                 norm(0.5, 0.3).tap()
                 usleep(600_000)
