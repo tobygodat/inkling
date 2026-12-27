@@ -1,5 +1,7 @@
 /// The books on disk, in the data dir:
 /// - `library.json`: one entry per book (id, title, author, format, position, added time).
+/// - `places.log`: places read since `library.json` was last written, which `Library.open` puts in
+///   their entries. Any save of the index takes them in and empties it.
 /// - `books/<id>.json`: the parsed book, its chapters in Markdown. Named by the hash of the file
 ///   it came from, so importing the same file again reuses it, and two imports writing it at once
 ///   write the same.
@@ -13,7 +15,8 @@
 /// - `unsent/<id>.json`: highlights of words only that newer text has, which stay on this device.
 /// - `places/<id>.json`: written once that was done or refused, with where its highlights are now.
 ///
-/// Every write goes to a temporary file first and is renamed into place, the parsed book last.
+/// Every write goes to a temporary file first and is renamed into place, the parsed book last. Only
+/// `places.log` is written where it is, and a line cut short there is passed over.
 namespace books.library
 
 /// How far through counts as finished, as in the app's `Item.isFinished`.
@@ -66,7 +69,7 @@ pub fn Entry.progress(e: Entry) -> f32 {
     progress_of(e.position, e.chapters)
 }
 
-priv fn progress_of(position: books.book.Position, chapters: u64) -> f32 {
+pub fn progress_of(position: books.book.Position, chapters: u64) -> f32 {
     if chapters == 0 {
         return 0.0f32
     }
@@ -150,6 +153,8 @@ pub struct Library {
     priv entries: Vec<Entry>
     /// Set between `Library.hold` and `Library.commit`: whether anything has changed the index since.
     priv unsaved: Option<bool> = .None
+    /// The full slots of `places.log` when the library was opened, all of them in `entries` by now.
+    priv noted: Vec<Slot> = []
 }
 
 // --- Time & filesystem helpers ---
@@ -445,13 +450,145 @@ pub fn decode_index_bytes(bytes: [u8]) -> Vec<Entry> fails { std.json.Bad } {
 /// an empty library rather than failing the launch.
 pub fn Library.open(dir: str) -> Library needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.join(dir, "books"))?
+    // Before the index: a save in between then leaves a place in both, and never in neither.
+    let noted = read_slots(dir)
     let entries = try {
         let bytes = std.sys.Fs.read(std.path.join(dir, "library.json"))?
         decode_index_bytes(bytes.view_of())?
     } catch {
         std.sys.IoError { .. } | std.json.Bad { .. } => []
     }
-    Library { dir: dir.clone(), entries }
+    take_noted(noted.view_of(), mut entries)
+    Library { dir: dir.clone(), entries, noted }
+}
+
+// --- Places on their way to the index ---
+
+/// Writing the index costs more the more books there are, too much for a page that is moving. So a
+/// place goes in a free slot of this file, and the index takes it in afterwards and frees the slot.
+/// The app keeps the file mapped (`app/place_map.c`), so its size never changes. A slot whose first
+/// byte is 0 is free.
+pub fn noted_path(dir: str) -> str { std.path.join(dir, "places.log") }
+priv const SLOT: u64 = 256
+priv const SLOTS: u64 = 64
+
+@derive(Eq) priv struct Slot { at: u64, line: Vec<u8> }
+@derive(Copy) priv struct Noted { chapters: u64, position: books.book.Position, at: u64 }
+
+priv fn read_slots(dir: str) -> Vec<Slot> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(noted_path(dir)) ?? return []
+    let full: Vec<Slot> = []
+    for i in 0u64..SLOTS {
+        let at = i * SLOT
+        if at >= bytes.len() { break }
+        if bytes[at] == 0 { continue }
+        let end = at + 1
+        while end < bytes.len() && end < at + SLOT && bytes[end] != '\n' { end += 1 }
+        full.push(Slot { at, line: bytes.view_of()[at..end].to_vec() })
+    }
+    full
+}
+
+priv fn line_sum(line: str) -> u64 {
+    let sum: u64 = 14695981039346656037
+    for b in std.bytes.of_str(line) { sum = (sum ^ b.to_u64()).wrapping_mul(1099511628211) }
+    sum
+}
+
+/// A place as its slot holds it, or nothing when its book's id is too long for one.
+pub fn place_line(id: books.book.BookId, chapters: u64, position: books.book.Position, at: u64) -> Option<Vec<u8>> {
+    let line = "${id.value} $chapters ${position.chapter} ${position.fraction} $at"
+    let whole = "$line ${line_sum(line)}\n"
+    if whole.len() > SLOT || id.value.is_empty() || id.value.contains(" ") || id.value.contains("\n") { return .None }
+    .Some(std.bytes.of_str(whole).view_of().to_vec())
+}
+
+priv fn read_line(bytes: [u8]) -> Option<(str, Noted)> {
+    let line = std.text.from_utf8_slice(bytes) ?? return .None
+    let end = line.rfind(" ") ?? return .None
+    let said = line[0..end].clone()
+    if line[end + 1..line.len()] != "${line_sum(said)}" { return .None }
+    let part = said.split(" ")
+    if part.len() != 5 { return .None }
+    let position = books.book.Position { chapter: std.num.parse_u64(part[2]) ?? return .None, fraction: (std.num.parse_f64(part[3]) ?? return .None).to_f32() }
+    .Some((part[0].clone(), Noted { chapters: std.num.parse_u64(part[1]) ?? return .None, position, at: std.num.parse_u64(part[4]) ?? return .None }))
+}
+
+/// Gives each entry the last place noted for it, unless the index has a later one or the book has
+/// been divided into other chapters since.
+priv fn take_noted(noted: [Slot], mut entries: Vec<Entry>) {
+    for slot in noted {
+        let .Some((id, n)) = read_line(slot.line.view_of()) else { continue }
+        for i in 0u64..entries.len() {
+            if entries[i].id.value != id { continue }
+            if n.at > entries[i].position_at && n.chapters == entries[i].chapters {
+                entries[i].position = n.position
+                entries[i].position_at = n.at
+            }
+            break
+        }
+    }
+}
+
+/// `entries` with the places noted in `dir`, for a reader of the index that doesn't open the library.
+pub fn with_noted(dir: str, move entries: Vec<Entry>) -> Vec<Entry> needs { std.sys.Fs } {
+    take_noted(read_slots(dir).view_of(), mut entries)
+    entries
+}
+
+/// Changes whenever a book's text is written again.
+pub fn text_stamp(dir: str, id: books.book.BookId) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(book_path(dir, id)) ?? return ""
+    "${stat.modified.ns} ${stat.len} ${stat.inode}"
+}
+
+/// When a place read now was read. A clock put back, or another device's ahead of this one, must
+/// not make it older than the place it follows.
+pub fn place_time(after: u64) -> u64 needs { std.sys.Clock } {
+    let now = now_millis()
+    if now > after { now } else { after.saturating_add(1) }
+}
+
+/// Puts a line in a free slot, without touching the index, and says whether there was one. This is
+/// the way through the file, for before it is mapped. One thread at a time may note places.
+pub fn note_place(dir: str, line: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let taken = read_slots(dir)
+    let free = for i in 0u64..SLOTS {
+        if !(for s in taken { if s.at == i * SLOT { break true } } else { false }) { break i * SLOT }
+    } else { return false }
+    let fd = std.sys.Fs.open(noted_path(dir), .ReadWriteCreate)?
+    let done: Result<(), std.sys.IoError> = try {
+        if std.sys.Fs.size(fd)? < SLOT * SLOTS {
+            let blank: Vec<u8> = []
+            for _ in std.sys.Fs.size(fd)?..SLOT * SLOTS { blank.push(0) }
+            let _ = std.sys.Fs.write_at(fd, std.sys.Fs.size(fd)?, blank.view_of())?
+        }
+        if std.sys.Fs.write_at(fd, free, line)? != line.len { fail std.sys.IoError { kind: .UnexpectedEof, path: noted_path(dir) } }
+    }
+    std.sys.Fs.close(move fd) ?? {}
+    done?
+    true
+}
+
+/// Whether places are waiting for `Library.settle`.
+pub fn places_wait(dir: str) -> bool needs { std.sys.Fs } { !read_slots(dir).is_empty() }
+
+/// Writes the places noted since into the index, where the Swift app and older builds look.
+pub fn Library.settle(mut lib: Library) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if lib.noted.is_empty() || lib.entries.is_empty() { return }
+    save_index(mut lib)?
+}
+
+/// Frees the slots the index has now. One left full is only taken in again.
+priv fn clear_noted(mut lib: Library) needs { std.sys.Fs } {
+    if lib.noted.is_empty() { return }
+    let fd = std.sys.Fs.open(noted_path(lib.dir), .ReadWrite) ?? return
+    let now = read_slots(lib.dir)
+    for s in lib.noted {
+        if now.contains(s) { let _ = std.sys.Fs.write_at(fd, s.at, [0u8]) ?? 0 }
+    }
+    lib.noted = []
+    std.sys.Fs.close(move fd) ?? {}
 }
 
 pub fn Library.dir(lib: Library) -> str {
@@ -526,6 +663,7 @@ priv fn save_index(mut lib: Library) needs { std.sys.Fs } fails { std.sys.IoErro
     let json = encode_index_pretty(lib.entries.view_of())
     let bytes = std.bytes.of_str(json)
     write_atomic(std.path.join(lib.dir, "library.json"), bytes.view_of())?
+    clear_noted(mut lib)
 }
 
 priv fn find_entry_index(lib: Library, id: books.book.BookId) -> Option<u64> {
@@ -874,7 +1012,9 @@ pub fn save_places(dir: str, id: books.book.BookId, places: Places) needs { std.
 }
 
 /// Gives an article the text and pictures now read from its page. The old text is on disk before
-/// the new one takes its place, and the places come last: without them it is all done again.
+/// the new one takes its place, and the places come last: without them it is all done again. Fails
+/// with `WouldBlock`, and changes no text, when a place was noted since the library was opened:
+/// `position` is then not where he is. The caller lets no place be noted while this runs.
 pub fn Library.reread(mut lib: Library, book: books.book.Book, images: [books.epub.ImageData], position: books.book.Position, places: Places, unsent: Option<Vec<books.highlights.Highlight>>)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let folder = std.path.join(lib.dir, books.import.image_dir(book.id))
@@ -888,6 +1028,9 @@ pub fn Library.reread(mut lib: Library, book: books.book.Book, images: [books.ep
     }
     for img in images { write_atomic(std.path.join(folder, img.name), img.bytes.view_of())? }
     if was != book {
+        for s in read_slots(lib.dir) {
+            if std.bytes.starts_with(s.line.view_of(), std.bytes.of_str("${book.id.value} ").view_of()) && !lib.noted.contains(s) { fail std.sys.IoError { kind: .WouldBlock, path: noted_path(lib.dir) } }
+        }
         // Tells a place still in the old text's terms from one he has moved to since.
         if find_entry_index(lib, book.id) is .Some(at) {
             std.sys.Fs.make_dir_all(std.path.join(lib.dir, "places"))?
