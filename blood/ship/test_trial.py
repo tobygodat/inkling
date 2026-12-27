@@ -383,6 +383,7 @@ class MacTrial(unittest.TestCase):
                                 {"old": 0, "new": 0}, {"old": 27, "new": 27}, {"old": 28, "new": 50}]}}.items():
             (shelf / part).mkdir(exist_ok=True)
             (shelf / part / f"{key}.json").write_text(json.dumps(value))
+        (shelf / f"places/{key}.pictures").write_text("6")
         return shelf, key, old
 
     def wait(self, *places):
@@ -424,7 +425,7 @@ class MacTrial(unittest.TestCase):
 
     def put_back(self, shelf, key, old, changed):
         self.assertEqual(json.loads((shelf / f"books/{key}.json").read_text()), old)
-        self.assertFalse((shelf / f"before/{key}.json").exists() or (shelf / f"places/{key}.json").exists())
+        self.assertFalse((shelf / f"before/{key}.json").exists() or any((shelf / "places").glob(f"{key}.*")))
         self.assertIn("x = 1", (shelf / f"unsent/{key}.json").read_text())
         row = trial.bring.index(self.library)["books"][-1]
         self.assertAlmostEqual(row["position"]["fraction"], 25 / 28, places=4)

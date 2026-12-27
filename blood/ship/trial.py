@@ -516,7 +516,7 @@ class Trial:
         for key in reread:
             require(now.get(f"library/books/{key}.json") == was[f"library/before/{key}.json"], "An article came back different.")
         theirs = {f"library/{part}/{key}{end}" for key in reread for part, end in
-                  (("books", ".json"), ("before", ".json"), ("places", ".json"), ("places", ".began"), ("unsent", ".json"))}
+                  (("books", ".json"), ("before", ".json"), ("places", ".json"), ("places", ".began"), ("places", ".pictures"), ("unsent", ".json"))}
         theirs |= {str(bring.INDEX), "library/places.log"}
         require(all(was.get(k) == now.get(k) for k in was.keys() | now.keys() if k not in theirs), "Other files changed. Nothing was swapped.")
         def fixed(row):

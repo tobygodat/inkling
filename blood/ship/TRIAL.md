@@ -66,7 +66,8 @@ see a reading place still in `library/places.log`, where the app leaves one if i
 and `back` put such places in the index, give each article its first text again and move its reading
 place to the same line. They check the result on a copy before swapping it in. Highlights on words that
 only the newer text has can't be shown there. They stay in `library/unsent/`, and are drawn again after
-another update.
+another update. Pictures an article gained since aren't shown there either. After another update the app
+asks the article's site for them again when it is opened.
 
 If `undo` or `back` was cut short, run it again. After either, the backup is in `Inkling Update Archive …`.
 After `undo`, the original app is still one `back` away.
