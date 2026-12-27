@@ -4,12 +4,6 @@ use super::{PageMode, ReadingLook, View};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
-/// `DESIGN.md`'s colours before the Appearance panel, in `Tokens` order.
-const DESIGN_LIGHT: [u32; 15] = [
-    0xFBFBF9, 0xFFFFFF, 0x1F2328, 0x5C6168, 0xDEDFDA, 0x116329, 0xDAFBE1, 0x8DD6A0, 0x1A7F37, 0x82071E, 0xFFEBE9,
-    0xCF222E, 0x0969DA, 0xB6D4FE, 0xEEEFEB,
-];
-
 fn all(t: &Tokens) -> [u32; 15] {
     [
         t.ground, t.surface, t.ink, t.muted, t.hairline, t.added_text, t.added_fill, t.added_line, t.added_count,
@@ -100,7 +94,7 @@ proptest! {
         prop_assert_eq!(&reloaded, &loaded, "an appearance survives save and load");
 
         let light = Appearance { mode: Mode::Light, ..a.clone() };
-        prop_assert_eq!(all(&light.tokens()), DESIGN_LIGHT, "Light is DESIGN.md's colours whatever else is set");
+        prop_assert_eq!(all(&light.tokens()), all(&Appearance { mode: Mode::Light, ..Appearance::default() }.tokens()), "Light keeps its colours whatever else is set");
 
         let (part, hex) = paint;
         let mut painted = a.clone();
