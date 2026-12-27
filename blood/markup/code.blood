@@ -1,0 +1,212 @@
+namespace markup
+
+/// The few kinds of language a reader's code is colored as. Anything else stays plain.
+@derive(Copy,Eq) pub enum CodeLanguage { Plain, Markup, Style, Python, Curly, Shell, Json, Query }
+@derive(Copy,Eq) pub enum CodeRole { Comment, Text, Keyword, Value }
+@derive(Copy,Eq) pub struct CodeToken { pub start:u64,pub end:u64,pub role:CodeRole }
+
+const PYTHON:str=" and as assert async await break class continue def del elif else except finally for from global if import in is lambda match case nonlocal not or pass raise return try while with yield "
+const CURLY:str=" abstract as async await auto bool break case catch char class const constexpr continue default defer delete do double else enum export extends extern final finally float fn for from func function go goto if impl implements import in inline instanceof int interface let long loop match mod module mut namespace new of package private protected pub public range return short signed sizeof static struct super switch template this throw trait try type typedef typeof union unsigned use using var virtual void volatile where while yield "
+const SHELL:str=" case cd do done echo elif else esac exit export fi for function if in local return set sudo then until while "
+const QUERY:str=" all alter and as asc between by case create delete desc distinct drop else end exists from full group having in index inner insert into is join key left like limit not null on or order outer primary right select set table then union unique update values view when where with "
+
+priv fn letter(c:u8) -> bool { (c|32)>='a' && (c|32)<='z' || c=='_' || c>=128 }
+priv fn here(s:str,at:u64,word:str) -> bool {
+    if word.len()>s.len()-at { return false }
+    for i in 0..word.len() { if s.byte(at+i)!=word.byte(i) { return false } }
+    true
+}
+priv fn digit(c:u8) -> bool { c>='0' && c<='9' }
+
+/// Reads the shape of the code, because saved articles don't say what language it is.
+/// A wrong guess miscolors a page, so one clear sign, or two weaker ones, is needed.
+pub fn code_language(s:str) -> CodeLanguage {
+    let t=s.trim()
+    if t.len()<3 || t.len()>65536 { return .Plain }
+    if t.byte(0)=='@' && (t.find("{") ?? 99)<16 && t.contains(",") && !t.contains(";") { return .Plain }
+    if t.byte(0)=='<' && t.contains(">") && (letter(t.byte(1)) || t.byte(1)=='!' || t.byte(1)=='/' || t.byte(1)=='?') { return .Markup }
+    if (t.byte(0)=='{' || t.byte(0)=='[') && t.contains("\":") && !t.contains(";") { return .Json }
+    let python=0u64
+    let curly=0u64
+    let style=0u64
+    let shell=0u64
+    let lines=0u64
+    let tags=0u64
+    let prose=0u64
+    for raw in t.lines() {
+        let line=raw.trim()
+        if line.is_empty() { continue }
+        lines+=1
+        if lines>200 { break }
+        let last=line.byte(line.len()-1)
+        if line.starts_with(">>> ") || line.starts_with("... ") || line.starts_with("#!/usr/bin/env python") { python+=3; continue }
+        if line.starts_with("$ ") || line.starts_with("#!/bin/") { shell+=3; continue }
+        for word in ["npm ","pip ","git clone ","brew ","curl ","cargo ","apt-get "] { if line.starts_with(word) { shell+=2 } }
+        if line.starts_with("#include") || line.starts_with("//") || line.starts_with("/*") { curly+=2; style+=if line.starts_with("/*") { 2u64 } else { 0u64 }; continue }
+        if line.starts_with("<") && line.contains(">") { tags+=1; continue }
+        if last==':' {
+            for word in ["def ","class ","if ","for ","while ","else","elif ","case ","with ","try","except","async def "] { if line.starts_with(word) { python+=2; break } }
+        }
+        if line.starts_with("import ") || line.starts_with("from ") && line.contains(" import ") { if last==';' { curly+=2 } else { python+=1 } }
+        if line.starts_with("print(") || line.starts_with("return ") && last!=';' || line.starts_with("@") && last!=';' && last!='{' { python+=1 }
+        if last!=';' && last!='{' && last!=',' && line.contains(" = ") { python+=1 }
+        if last==';' {
+            let colon=line.find(":") ?? line.len()
+            let equals=line.find("=") ?? line.len()
+            let call=line.find("(") ?? line.len()
+            if colon<equals && colon<call && !line[..colon].contains(" ") { style+=1 } else { curly+=1 }
+        }
+        if last=='{' {
+            if line.len()==1 || line.contains("\"") { continue }
+            if line.contains("(") && !line.contains(":nth-") && !line.contains(":not(") && !line.starts_with("@") || line.contains("=") || line.starts_with("struct ") || line.starts_with("class ") { curly+=1 }
+            else { style+=1 }
+        }
+        for word in ["const ","let ","var ","function ","func ","fn ","export ","public ","static "] { if line.starts_with(word) { curly+=1; break } }
+        if (last=='.' || last=='?' || last=='!') && line.contains(" ") && letter(line.byte(0)) { prose+=1 }
+    }
+    if prose*3>=lines && prose>1 { return .Plain }
+    if tags*2>lines { return .Markup }
+    let first=std.text.lower(t[..for i in 0..t.len() { if t.byte(i)<=32 { break i } } else { t.len() }])
+    if one_word(" select insert create update delete with ",first) && std.text.lower(t).contains(if first=="select" || first=="delete" || first=="with" { "from" } else if first=="insert" { "into" } else { " table" }) { return .Query }
+    let best=std.num.max(std.num.max(python,curly),std.num.max(style,shell))
+    if best<2 { return .Plain }
+    if best==python { .Python } else if best==curly { .Curly } else if best==style { .Style } else { .Shell }
+}
+
+priv fn one_word(list:str,word:str) -> bool { !word.is_empty() && list.contains(" $word ") }
+
+pub fn code_tokens(s:str,language:CodeLanguage) -> Vec<CodeToken> {
+    let out:Vec<CodeToken>=[]
+    if language==.Plain { return out }
+    let n=s.len()
+    let i=0u64
+    let fresh=true
+    let tag=false
+    let depth=0u64
+    while i<n {
+        let c=s.byte(i)
+        let start=i
+        if c=='\n' { fresh=true; i+=1; continue }
+        if c<=32 { i+=1; continue }
+        let first=fresh
+        fresh=false
+        // Comments.
+        let close:Option<str>=if language==.Markup && here(s,i,"<!--") { .Some("-->") }
+            else if (language==.Curly || language==.Style || language==.Query) && c=='/' && i+1<n && s.byte(i+1)=='*' { .Some("*/") }
+            else if language==.Curly && c=='/' && i+1<n && s.byte(i+1)=='/' { .Some("\n") }
+            else if (language==.Python || language==.Shell && (i==0 || s.byte(i-1)<=32)) && c=='#' { .Some("\n") }
+            else if language==.Query && c=='-' && i+1<n && s.byte(i+1)=='-' { .Some("\n") }
+            else { .None }
+        if close is .Some(mark) {
+            let end=s.find_from(mark,i+(if mark=="\n" { 1u64 } else { 2u64 })) ?? n
+            i=if mark=="\n" { end } else { std.num.min(n,end+mark.len()) }
+            out.push(CodeToken {start,end:i,role:.Comment})
+            continue
+        }
+        // A program's prompt is not part of it.
+        if first && language==.Python && (here(s,i,">>> ") || here(s,i,"... ")) { i+=3; out.push(CodeToken {start,end:i,role:.Comment}); fresh=true; continue }
+        if first && language==.Shell && c=='$' && i+1<n && s.byte(i+1)==' ' { i+=1; out.push(CodeToken {start,end:i,role:.Comment}); continue }
+        if (language!=.Markup || tag) && (c=='"' || c==39 || c==96 && language==.Curly) {
+            let triple=language==.Python && i+2<n && s.byte(i+1)==c && s.byte(i+2)==c
+            i+=if triple { 3u64 } else { 1u64 }
+            let closed=false
+            while i<n && !closed {
+                let d=s.byte(i)
+                if d==92 { i+=2; continue }
+                if d=='\n' && !triple && c!=96 && language!=.Markup { break }
+                if d==c && (!triple || i+2<n && s.byte(i+1)==c && s.byte(i+2)==c) { i+=if triple { 3u64 } else { 1u64 }; closed=true; continue }
+                i+=1
+            }
+            i=std.num.min(i,n)
+            // An apostrophe in code a guess got wrong would color everything after it.
+            if !closed { i=start+1; continue }
+            let role:CodeRole=if language==.Json {
+                let j=i
+                while j<n && s.byte(j)<=32 { j+=1 }
+                if j<n && s.byte(j)==':' { .Keyword } else { .Text }
+            } else { .Text }
+            out.push(CodeToken {start,end:i,role})
+            continue
+        }
+        if language==.Markup {
+            if !tag && c=='<' && i+1<n && (letter(s.byte(i+1)) || s.byte(i+1)=='/' || s.byte(i+1)=='!') {
+                i+=1
+                while i<n && (s.byte(i)=='/' || s.byte(i)=='!') { i+=1 }
+                while i<n && (letter(s.byte(i)) || digit(s.byte(i)) || s.byte(i)=='-' || s.byte(i)==':') { i+=1 }
+                out.push(CodeToken {start,end:i,role:.Keyword})
+                tag=true
+                continue
+            }
+            if tag && c=='>' { out.push(CodeToken {start,end:i+1,role:.Keyword}); tag=false; i+=1; continue }
+            if tag && letter(c) {
+                while i<n && (letter(s.byte(i)) || digit(s.byte(i)) || s.byte(i)=='-' || s.byte(i)==':') { i+=1 }
+                out.push(CodeToken {start,end:i,role:.Value})
+                continue
+            }
+            i+=1
+            continue
+        }
+        if language==.Style {
+            if c=='{' { depth+=1 } else if c=='}' { depth=depth.saturating_sub(1) }
+        }
+        if digit(c) || c=='#' && language==.Style && depth>0 {
+            i+=1
+            while i<n && (letter(s.byte(i)) || digit(s.byte(i)) || s.byte(i)=='.' || s.byte(i)=='%') { i+=1 }
+            out.push(CodeToken {start,end:i,role:.Value})
+            continue
+        }
+        if letter(c) || language==.Style && (c=='-' || c=='@') {
+            i+=1
+            while i<n && (letter(s.byte(i)) || digit(s.byte(i)) || language==.Style && s.byte(i)=='-') { i+=1 }
+            let word=s[start..i]
+            let member=start>0 && s.byte(start-1)=='.'
+            if language==.Style {
+                let j=i
+                while j<n && s.byte(j)==' ' { j+=1 }
+                if c=='@' || depth>0 && j<n && s.byte(j)==':' { out.push(CodeToken {start,end:i,role:.Keyword}) }
+                continue
+            }
+            if !member && (word=="true" || word=="false" || word=="null" || word=="None" || word=="True" || word=="False" || word=="nil" || word=="undefined" || word=="NULL") { out.push(CodeToken {start,end:i,role:.Value}); continue }
+            let known=match language { .Python => one_word(PYTHON,word), .Curly => one_word(CURLY,word), .Shell => one_word(SHELL,word), .Query => one_word(QUERY,std.text.lower(word)), _ => false }
+            if known && !member { out.push(CodeToken {start,end:i,role:.Keyword}) }
+            continue
+        }
+        i+=1
+    }
+    out
+}
+
+priv fn spell(s:str) -> str {
+    let out=""
+    for t in code_tokens(s,code_language(s)) { out.push("${match t.role { .Comment => "c", .Text => "s", .Keyword => "k", .Value => "v" }}:${s[t.start..t.end]}|") }
+    out
+}
+
+test "code is colored only when its language is clear" {
+    assert spell("def tide(n):\n    # it's high\n    return \"4#2\" if n > 1.5 else None")=="k:def|c:# it's high|k:return|s:\"4#2\"|k:if|v:1.5|k:else|v:None|"
+    assert spell("<a href=\"/x\">it's</a>")=="k:<a|v:href|s:\"/x\"|k:>|k:</a|k:>|"
+    assert spell(".bar {\n  color: #ff0;\n  margin: 2px;\n}")=="k:color|v:#ff0|k:margin|v:2px|"
+    assert spell("const n = 1; // it's\nfoo(n);")=="k:const|v:1|c:// it's|"
+    assert spell("{\"tide\": \"high\", \"n\": 2}")=="k:\"tide\"|s:\"high\"|k:\"n\"|v:2|"
+    assert spell("You are a tide keeper.\nIf the user's gauge is low, return it for repair.\nDon't guess.").is_empty()
+    assert spell("@article{olah2017feature,\n  author = {Olah, Chris},\n  year = {2017},\n}").is_empty()
+}
+
+test "tokens stay inside the code, in order, however it is cut" {
+    let text="/* 🌊 <!-- \"\"\" 'it\\' `a(b)` #é $ >>> </a b=\"é\n--x 1.5e3 { @m: #fff; } // é\n... \"\"\"é\\"
+    for language in [CodeLanguage.Markup,.Style,.Python,.Curly,.Shell,.Json,.Query] {
+        for a in 0..text.len() {
+            if !text.is_char_boundary(a) { continue }
+            for b in a..text.len()+1 {
+                if !text.is_char_boundary(b) { continue }
+                let s=text[a..b]
+                let at=0u64
+                for t in code_tokens(s,language) {
+                    assert t.start>=at && t.end>t.start && t.end<=s.len()
+                    assert s.is_char_boundary(t.start) && s.is_char_boundary(t.end)
+                    at=t.end
+                }
+            }
+        }
+    }
+}
