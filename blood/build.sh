@@ -58,6 +58,9 @@ else
   key MinimumOSVersion string 26.0
   key UIDeviceFamily json '[1]'
   key UILaunchScreen json '{}'
+  # The writing folder is this app's folder in Files, under On My iPhone.
+  key UIFileSharingEnabled bool YES
+  key LSSupportsOpeningDocumentsInPlace bool YES
   key UISupportedInterfaceOrientations json '["UIInterfaceOrientationPortrait"]'
   key UIApplicationSceneManifest json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneConfigurationName":"Inkling","UISceneDelegateClassName":"InkScene"}]}}'
   cp ../apple/Inkling/PrivacyInfo.xcprivacy "$app/"

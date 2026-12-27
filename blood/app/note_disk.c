@@ -105,6 +105,11 @@ bool ink_note_permissions(int original, int stage) {
            !fchmod(stage, st.st_mode & 0777);
 }
 
+bool ink_note_date(int fd, uint64_t ms) {
+    struct timespec at = { ms / 1000, ms % 1000 * 1000000 };
+    return !futimens(fd, (struct timespec[]) { at, at });
+}
+
 bool ink_note_sync(int fd) {
     return !fcntl(fd, F_FULLFSYNC);
 }

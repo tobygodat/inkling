@@ -1,0 +1,148 @@
+// Devices that make changes apart, lose requests and get killed, end up the same with nothing lost.
+//   node random.mjs [SEED] [ROUNDS] [SEEDS]
+// With MAC=1 the first is the Mac app, as compare/app/notes.py builds it.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { Device, MacApp, world } from "./world.mjs";
+
+const first = Number(process.argv[2] ?? 1);
+const rounds = Number(process.argv[3] ?? 40);
+const seeds = Number(process.argv[4] ?? 1);
+
+function random(seed) {
+  let s = seed >>> 0;
+  const next = () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return { next, below: (n) => Math.floor(next() * n), pick: (l) => l[Math.floor(next() * l.length)] };
+}
+
+const NAMES = ["Essay", "essay", "Draft", "Notes", "Ideas", "Café", "Journal", "Plan"];
+
+async function run(seed) {
+  const r = random(seed);
+  const tmp = fs.mkdtempSync("/private/tmp/inkling-notes.");
+  const w = await world(tmp);
+  const devices = [process.env.MAC ? new MacApp(w, tmp, "mac") : new Device(w, tmp, "mac", "Mac"), new Device(w, tmp, "phone", "iPhone"), new Device(w, tmp, "other", "iPhone")];
+  // Every line ever written has a mark of its own. One stops counting when it is deleted where it can be seen.
+  const alive = new Map();
+  let n = 0;
+  const line = (what) => {
+    const mark = `m${(n += 1)}m`;
+    alive.set(mark, what);
+    return `${what} ${mark}\n`;
+  };
+  const gone = (text) => {
+    for (const m of text.match(/m\d+m/gu) ?? []) alive.delete(m);
+  };
+  const log = [];
+
+  const change = (d, who) => {
+    const tree = d.tree();
+    const notes = Object.keys(tree).filter((p) => tree[p] !== null);
+    const folders = Object.keys(tree).filter((p) => tree[p] === null);
+    const dir = r.below(3) === 0 || folders.length === 0 ? "" : `${r.pick(folders)}/`;
+    const free = (p) => !fs.existsSync(d.at(p));
+    const kind = r.below(100);
+    const say = (s) => log.push(`${who}: ${s}`);
+    if (kind < 18) {
+      const p = `${dir}${r.pick(NAMES)}${r.below(3) || ""}.md`;
+      if (!free(p)) return;
+      let text = "";
+      for (let i = r.below(6); i >= 0; i -= 1) text += line("first");
+      fs.writeFileSync(d.at(p), text);
+      say(`new ${p}`);
+    } else if (kind < 28) {
+      const p = `${dir}${r.pick(NAMES)} folder${r.below(3) || ""}`;
+      if (!free(p) || p.split("/").length > 6) return;
+      fs.mkdirSync(d.at(p));
+      say(`folder ${p}`);
+    } else if (kind < 68) {
+      if (!notes.length) return;
+      const p = r.pick(notes);
+      const lines = tree[p].split("\n").slice(0, -1);
+      const at = r.below(lines.length + 1);
+      const drop = r.below(3) === 0 && at < lines.length ? 1 : 0;
+      gone(lines.slice(at, at + drop).join("\n"));
+      lines.splice(at, drop, line("edit").trimEnd());
+      const text = `${lines.join("\n")}\n`;
+      if (r.below(4) === 0) {
+        // As some editors save: another file takes its place.
+        fs.writeFileSync(d.at(`${p}.tmp`), text);
+        fs.renameSync(d.at(`${p}.tmp`), d.at(p));
+      } else fs.writeFileSync(d.at(p), text);
+      say(`edit ${p}`);
+    } else if (kind < 78) {
+      if (!notes.length) return;
+      const p = r.pick(notes);
+      const to = `${r.below(2) ? dir : p.slice(0, p.lastIndexOf("/") + 1)}${r.pick(NAMES)}${r.below(4) || ""}.md`;
+      if (!free(to)) return;
+      fs.renameSync(d.at(p), d.at(to));
+      say(`move ${p} → ${to}`);
+    } else if (kind < 88) {
+      if (!folders.length) return;
+      const p = r.pick(folders);
+      const to = `${r.below(2) ? dir : p.slice(0, p.lastIndexOf("/") + 1)}${r.pick(NAMES)} folder${r.below(4) || ""}`;
+      if (!free(to) || `${to}/`.startsWith(`${p}/`)) return;
+      fs.renameSync(d.at(p), d.at(to));
+      say(`move ${p}/ → ${to}/`);
+    } else if (kind < 96) {
+      if (!notes.length) return;
+      const p = r.pick(notes);
+      gone(tree[p]);
+      fs.rmSync(d.at(p));
+      say(`delete ${p}`);
+    } else {
+      if (!folders.length) return;
+      const p = r.pick(folders);
+      for (const q of notes) if (q.startsWith(`${p}/`)) gone(tree[q]);
+      fs.rmSync(d.at(p), { recursive: true });
+      say(`delete ${p}/`);
+    }
+  };
+
+  try {
+    for (let i = 0; i < rounds; i += 1) {
+      const d = r.pick(devices);
+      const who = path.basename(d.home);
+      for (let k = r.below(7); k > 0; k -= 1) change(d, who);
+      if (r.below(3) === 0) continue;
+      w.faults = () => (r.below(12) === 0 ? r.pick(["request", "answer"]) : null);
+      const dies = r.below(5) === 0 ? 5 + r.below(120) : 0;
+      const got = await d.sync({ dies });
+      log.push(`${who}: sync ${got.code ?? got.signal} ${got.said.trim()}`);
+      // The app stops at 162 when a request is lost.
+      assert.ok(got.signal || [0, 5].includes(got.code) || (d instanceof MacApp && got.code === 162), `sync answered ${got.code} ${got.said}`);
+      // Two at once.
+      if (r.below(4) === 0) await Promise.all(devices.map((x) => x.sync()));
+    }
+    w.faults = () => null;
+    for (let i = 0; i < 6; i += 1) for (const d of devices) await d.settle();
+    const trees = devices.map((d) => d.tree());
+    assert.deepEqual(trees[1], trees[0]);
+    assert.deepEqual(trees[2], trees[0]);
+    const all = Object.values(trees[0]).join("\n");
+    const lost = [...alive].filter(([m]) => !all.includes(m));
+    assert.deepEqual(lost, []);
+    // The app asks for more than its folder.
+    const alone = devices.filter((d) => !(d instanceof MacApp));
+    const before = w.requests;
+    for (const d of alone) assert.equal((await d.sync()).code, 0);
+    assert.equal(w.requests - before, alone.length, "a settled folder asks once and sends nothing");
+    const beside = Object.keys(trees[0]).filter((p) => p.includes(", edited on")).length;
+    console.log(`seed ${seed}: ${Object.keys(trees[0]).length} items, ${alive.size} lines, ${beside} kept beside, ${w.requests} requests`);
+    fs.rmSync(tmp, { recursive: true });
+  } catch (e) {
+    console.log(log.join("\n"));
+    console.log(`seed ${seed} failed, in ${tmp}`);
+    throw e;
+  } finally {
+    await w.stop();
+  }
+}
+
+for (let s = first; s < first + seeds; s += 1) await run(s);
