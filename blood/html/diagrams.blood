@@ -1,0 +1,155 @@
+namespace html
+
+pub struct Diagram { xml: str, width: f64, height: f64 }
+
+priv fn pixels(s: str) -> f64 {
+    std.num.parse_f64(if s.ends_with("px") { s[..s.len()-2] } else { s }) ?? 0.0
+}
+
+priv fn dimensions(n: Node) -> Option<(f64,f64)> {
+    let w = pixels(attr(n,"width"))
+    let h = pixels(attr(n,"height"))
+    if w == 0.0 || h == 0.0 {
+        let box = std.text.split_whitespace(attr(n,"viewBox").replace(","," "))
+        if box.len() != 4 { return .None }
+        w = pixels(box[2])
+        h = pixels(box[3])
+    }
+    if w>=1.0 && h>=1.0 && w<=32768.0 && h<=32768.0 && w<=64.0*h && h<=64.0*w { .Some((w,h)) } else { .None }
+}
+
+fn presentation(mut n: Node, key: str, value: str) {
+    if !one(key,"color fill stroke stroke-width stroke-linecap stroke-linejoin stroke-miterlimit fill-rule fill-opacity stroke-opacity opacity stop-color stop-opacity font-size font-weight font-style text-anchor letter-spacing display visibility") { return }
+    if value.len()>128 || value.contains("\\") || value.contains(":") || value.contains(";") { return }
+    if lower(value).contains("url") && !(value.starts_with("url(#") && value.ends_with(")") && !value[5..].contains("(")) { return }
+    if key=="opacity" && one(n.tag,"svg g") { return }
+    set(mut n,key,value)
+}
+
+priv fn shape(d: Dom, i: u64, styles: Paints, mut vars: Node) -> Node {
+    let n = d.nodes[i]
+    let clean = Node { tag:n.tag.clone(), ns:"svg" }
+    for a in n.attrs {
+        if one(a.key,"x y width height rx ry x1 x2 y1 y2 cx cy r dx dy d points viewBox transform preserveAspectRatio gradientUnits gradientTransform offset id") {
+            if a.value.len()<=131072 { set(mut clean,a.key,a.value) }
+        } else { presentation(mut clean,a.key,a.value) }
+    }
+    paint_shape(mut clean,d,i,styles,mut vars)
+    for part in attr(n,"style").split(";") {
+        let i = part.find(":") ?? continue
+        presentation(mut clean,part[..i].trim(),part[i+1..].trim())
+    }
+    clean
+}
+
+priv fn diagram(d: Dom, root: u64, styles: Paints) -> Option<Diagram> {
+    if d.nodes[root].attrs.len()>64 { return .None }
+    let (width,height) = dimensions(d.nodes[root]) ?? return .None
+    let out = Dom { nodes:[Node { tag:"div" }] }
+    let local=Node {tag:"vars"}
+    let svg = shape(d,root,styles,mut local)
+    let stack:Vec<Node>=[move local]
+    set(mut svg,"xmlns","http://www.w3.org/2000/svg")
+    set(mut svg,"width","$width")
+    set(mut svg,"height","$height")
+    let parent = add(mut out,0,move svg,0) ?? return .None
+    let i = d.nodes[root].first
+    let depth = 1u64
+    let drawn = false
+    let chars = 0u64
+    let shapes = 0u64
+    let stops = 0u64
+    while i != 0 {
+        let n = d.nodes[i]
+        if n.tag=="#text" && one(out.nodes[parent].tag,"text tspan") {
+            chars += n.data.len()
+            if chars>16384 { return .None }
+            let _ = add(mut out,parent,Node {tag:"#text",data:n.data.clone()},0) ?? return .None
+        } else if n.ns=="svg" && one(n.tag,"g path rect circle ellipse line polygon polyline text tspan defs linearGradient radialGradient stop") {
+            shapes += 1
+            if n.tag=="stop" { stops+=1 }
+            if shapes>4096 || depth>32 || n.attrs.len()>64 || stops>128 { return .None }
+            if one(n.tag,"path rect circle ellipse line polygon polyline text") { drawn = true }
+            let vars=stack[depth-1].clone()
+            let k = add(mut out,parent,shape(d,i,styles,mut vars),0) ?? return .None
+            if n.first!=0 {
+                stack.push(move vars)
+                parent=k
+                depth+=1
+                i=n.first
+                continue
+            }
+        }
+        while i!=root && d.nodes[i].next==0 {
+            i=d.nodes[i].parent
+            parent=out.nodes[parent].parent
+            let _=stack.pop() ?? return .None
+            depth-=1
+        }
+        if i==root { break }
+        i=d.nodes[i].next
+    }
+    if !drawn { return .None }
+    let xml = inner(out,0).replace("&nbsp;","&#160;")
+    if xml.len()>1048576 { return .None }
+    .Some(Diagram {xml,width,height})
+}
+
+pub fn static_diagram(bytes: [u8]) -> Option<Diagram> {
+    let end=std.num.min(1024u64,bytes.len())
+    if bytes.len()>1048576 || std.bytes.find(bytes,0,end,"<svg")==end { return .None }
+    let tags=0u64
+    for b in bytes {
+        if b=='<' { tags+=1 }
+        if tags>10000 { return .None }
+    }
+    let s=std.bytes.to_str(bytes) ?? return .None
+    if s.contains("<!") && lower(s).contains("<!doctype") { return .None }
+    let d=parse(s) ?? return .None
+    let root=select(d,"svg").get(0) ?? return .None
+    if d.nodes[d.nodes[root].parent].tag!="body" { return .None }
+    diagram(d,root,diagram_styles(d))
+}
+
+fn inline_diagrams(mut d: Dom, body: u64, styles: Paints) {
+    let budget=4194304u64
+    let count=0u64
+    for i in descendants(d,body) {
+        if d.nodes[i].tag!="svg" || d.nodes[d.nodes[i].parent].ns!="" { continue }
+        let (w,h)=dimensions(d.nodes[i]) ?? continue
+        if std.f64.max(w,h)<96.0 && attr(d.nodes[i],"role")!="img" { continue }
+        if count>=128 { break }
+        count+=1
+        let svg=diagram(d,i,styles) ?? continue
+        if svg.xml.len()>budget { break }
+        budget-=svg.xml.len()
+        let label=attr(d.nodes[i],"aria-label")
+        if label.is_empty() {
+            for j in descendants(d,i) {
+                if d.nodes[j].tag=="title" { label=tidy(text(d,j)); break }
+            }
+        }
+        clear_children(mut d,i)
+        d.nodes[i].tag="img"
+        d.nodes[i].ns=""
+        d.nodes[i].attrs.clear()
+        set(mut d.nodes[i],"src","data:image/svg+xml;base64,${std.enc.base64_str(svg.xml,.Standard)}")
+        if std.text.char_count(label)>2 { set(mut d.nodes[i],"alt",label) }
+    }
+}
+
+test "diagram limits also apply to vector files read back from a library" {
+    let box="<svg width='600' height='90'>"
+    let path="<path d='M0 0H5V5Z'/>"
+    for unsafe in [
+        "<!DOCTYPE svg>$box$path</svg>",
+        "<svg viewBox='0 0 1 100000'>$path</svg>",
+        "$box${std.text.repeat("<g>",36)}$path${std.text.repeat("</g>",36)}</svg>",
+        "$box${std.text.repeat(path,4097)}</svg>",
+        "$box<use href='#recursive' id='recursive'/></svg>",
+        "$box<image href='file:///etc/passwd'/></svg>",
+    ] { assert static_diagram(unsafe) is .None }
+    let svg=static_diagram("$box<path d='M0 0H5V5Z' fill='url(https://external.example)'/><animate attributeName='href'/></svg>")
+    let .Some(result)=svg else { assert false; return }
+    assert !result.xml.contains("external") && !result.xml.contains("animate")
+}

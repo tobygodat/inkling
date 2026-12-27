@@ -131,6 +131,32 @@ test "a media column keeps its embedded figure without contacting a server" {
     }
 }
 
+priv layer Diagram: books.import.ImageFetcher {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        if url != "https://shore.example/tide.svg" { return .None }
+        .Some(std.bytes.of_str(r##"<svg width="600" height="90" onload="go()"><script>go()</script><rect width="600" height="90" fill="#224488"/><image href="file:///private"/><use href="https://elsewhere.example/"/><text x="3" y="18">Tide</text></svg>"##))
+    }
+}
+
+test "linked and inline diagrams keep geometry without executable or external content" {
+    let words = std.text.repeat("The tide came in slowly over the flats, and the birds lifted as it reached them. ", 8)
+    let page = "<style>:root{--ink:#204060}.bars{--base:var(--ink)}.bars .top{fill:color-mix(in srgb, var(--base) 50%, #000000)}</style>
+        <article><p>$words</p><figure><img src='/tide.svg'><figcaption>At dawn</figcaption></figure>
+        <figure><svg viewBox='0 0 240 160'><title>At noon</title><g class='bars'><path class='top' d='M0 0H40V60Z'/></g></svg></figure>
+        <p><svg width='12' height='12'><path d='M0 0H5V5Z'/></svg>$words</p></article>"
+    provide { host.PureHash, std.sys.Random.Fixed, Diagram } {
+        let parsed = importing.parse_article("https://shore.example/tide",page,true)?
+        assert parsed.images.len() == 2
+        let linked = std.bytes.to_str(parsed.images[0].bytes)?
+        for unsafe in ["go()", "onload", "script", "file:", "elsewhere", "<image"] { assert !linked.contains(unsafe) }
+        assert linked.contains("#224488") && linked.contains("Tide")
+        let inline = std.bytes.to_str(parsed.images[1].bytes)?
+        assert inline.contains("#102030") && inline.contains("M0 0H40V60Z")
+        let text = parsed.book.chapters[0].text
+        assert text.contains("/1.svg \"At dawn\"") && text.contains("![At noon]") && text.contains("/2.svg")
+    }
+}
+
 test "a page streamed in hidden pieces is read once its pieces are in place" {
     let words = std.text.repeat("The tide came in slowly over the flats, and the birds lifted as it reached them. ", 6)
     let comment = std.text.repeat("I think the flats were quieter last spring, though the birds were the same. ", 6)
