@@ -65,7 +65,13 @@ static NSView *named(NSView *view, NSString *name) {
         [sender setTag:tag];
         [NSApp sendAction:@selector(act:) to:root from:sender];
     };
-    __block NSInteger resizing = -1, rolling = 0;
+    __block NSInteger resizing = -1, rolling = 0, pulling = 0;
+    __block NSView *pulled = nil;
+    __block CGFloat pullTo = 0, pullBy = 0;
+    void (^mouse)(NSEventType) = ^(NSEventType kind) {
+        NSEvent *e = [NSEvent mouseEventWithType:kind location:NSMakePoint(pullTo,300) modifierFlags:0 timestamp:0 windowNumber:root.window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+        if (kind==NSEventTypeLeftMouseDown) [pulled mouseDown:e]; else if (kind==NSEventTypeLeftMouseUp) [pulled mouseUp:e]; else [pulled mouseDragged:e];
+    };
     __block CGFloat roll = 0;
     __block NSScrollView *rolled = nil;
     NSDictionary *keys = @{@"space":@[@" ",@49],@"pagedown":@[@"\uF72D",@121],@"pageup":@[@"\uF72C",@116],@"home":@[@"\uF729",@115],@"end":@[@"\uF72B",@119],@"tab":@[@"\t",@48],@"backtab":@[@"\x19",@48],@"up":@[@"\uF700",@126],@"down":@[@"\uF701",@125],@"return":@[@"\r",@36],@"delete":@[@"\x7f",@51]};
@@ -99,6 +105,16 @@ static NSView *named(NSView *view, NSString *name) {
             [NSNotificationCenter.defaultCenter postNotificationName:NSScrollViewWillStartLiveScrollNotification object:rolled];
             return;
         }
+        // A control's key, points a frame and how many frames: the mouse goes down on it, moves across and lets go.
+        if ([verb isEqual:@"pull"]) {
+            pulled = db[part[1]]; pullBy = [part[2] doubleValue]; pulling = [part[3] integerValue];
+            pullTo = NSMaxX([pulled convertRect:pulled.bounds toView:nil])-3;
+            mouse(NSEventTypeLeftMouseDown);
+            return;
+        }
+        // Every folder in Writing, open. Or one row, chosen.
+        if ([verb isEqual:@"unfold"]) { [(NSOutlineView *)db[@"tree.outline"] expandItem:nil expandChildren:YES]; return; }
+        if ([verb isEqual:@"row"]) { [(NSOutlineView *)db[@"tree.outline"] selectRowIndexes:[NSIndexSet indexSetWithIndex:[part[1] integerValue]] byExtendingSelection:NO]; return; }
         if ([verb isEqual:@"undo"]) { [root.window tryToPerform:@selector(undo:) with:nil]; return; }
         if ([verb isEqual:@"select"]) {
             NSTextView *v = db[part[1]];
@@ -144,6 +160,7 @@ static NSView *named(NSView *view, NSString *name) {
         }
         NSString *name = part.count>1 ? part[1] : verb;
         NSButton *view = db[name] ?: (id)named(frame,name);
+        if ([view isKindOfClass:NSMenuItem.class]) { NSMenuItem *item = (id)view; [NSApp sendAction:item.action to:item.target from:item]; return; }
         if (!view) { fprintf(stderr,"No control %s\n",step.UTF8String); exit(2); }
         if ([verb isEqual:@"type"]) {
             NSRange rest = [step rangeOfString:part[1]];
@@ -199,6 +216,7 @@ static NSView *named(NSView *view, NSString *name) {
         // Let worker replies land, as they would between two frames.
         if (!waiting) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.016]];
         if (resizing>=0) { [root.window setContentSize:NSMakeSize(1280-40*MIN(resizing,28-resizing),800)]; if (++resizing>28) resizing = -1; }
+        if (pulling>0) { pullTo += pullBy; mouse(NSEventTypeLeftMouseDragged); if (--pulling==0) mouse(NSEventTypeLeftMouseUp); }
         if (rolling>0) {
             NSScrollView *v = rolled;
             NSRect to = v.contentView.bounds; to.origin.y += roll;
