@@ -1,0 +1,144 @@
+namespace app
+
+/// A Markdown file opened from Finder, edited where it is.
+///
+/// AppKit's own document does the saving: as he types, keeping the file's permissions, tags and earlier
+/// versions, and asking when another app has changed it. The file never enters the library. One that is
+/// already a note or a draft of his opens as that instead, so it has one page and not two.
+pub fn file_class() needs { native.Apple,LooseEvents } {
+    if native.Apple.cls(c"InkFile") != native.nil() { return }
+    let cls = native.subclass(c"NSDocument",c"InkFile")
+    if !native.method(cls,c"readFromData:ofType:error:",LooseEvents.file_read(),c"B@:@@^@") ||
+        !native.method(cls,c"dataOfType:error:",LooseEvents.file_data(),c"@@:@^@") ||
+        !native.method(cls,c"makeWindowControllers",LooseEvents.file_window(),c"v@:") ||
+        !native.method(native.Apple.object_class(cls),c"autosavesInPlace",LooseEvents.yes(),c"B@:") {
+        native.Apple.discard(cls)
+        return
+    }
+    native.Apple.register(cls)
+}
+
+pub struct FileText { body: str, mark: bool, returns: bool }
+/// The words of a file, without the byte order mark some editors put first. None if it isn't UTF-8.
+pub fn file_text(bytes: Vec<u8>) -> Option<FileText> {
+    let raw = std.text.from_utf8(bytes) ?? return .None
+    let mark = raw.starts_with("\u{FEFF}")
+    let body = if mark { raw[3..].clone() } else { raw }
+    let lines = body.split("\n").len()-1
+    .Some(FileText { returns: lines > 0 && body.split("\r\n").len()-1 == lines,mark,body })
+}
+/// What goes back into the file. New lines end as all the others in it do.
+pub fn file_bytes(body: str,mark: bool,returns: bool) -> str {
+    let out = if returns { body.replace("\r\n","\n").replace("\n","\r\n") } else { body.clone() }
+    if mark { "\u{FEFF}$out" } else { out }
+}
+test "a file that wasn't changed goes back byte for byte" {
+    for raw in ["","# A\n\nb\n","\u{FEFF}# A\r\nb\r\n","a\r\nb\nc","no end 🌊","nul \0 inside\n"] {
+        let t = file_text(raw.to_bytes())?
+        assert file_bytes(t.body,t.mark,t.returns) == raw
+    }
+    let t = file_text("one\r\ntwo\r\n".to_bytes())?
+    assert file_bytes("${t.body}three\n",t.mark,t.returns) == "one\r\ntwo\r\nthree\r\n"
+    assert file_text([255u8,254,65,0]).is_none()
+}
+
+@c_fn("ink_file_read")
+pub fn file_read(move doc: native.Obj,move cmd: native.Obj,move data: native.Obj,move kind: native.Obj,error: u64) -> bool {
+    provide { native.Apple,LooseEvents } {
+        let .Some(t) = file_text(native.bytes(data)) else {
+            if error != 0 {
+                let info = native.make(c"NSMutableDictionary")
+                native.put(info,"NSLocalizedDescription",native.string("This file isn’t written as UTF-8 text"))
+                native.put(info,"NSLocalizedRecoverySuggestion",native.string("Nothing in it was changed. Save it as UTF-8 in the app that made it, then open it again."))
+                let why = native.msg_three(native.Apple.cls(c"NSError"),native.Apple.sel(c"errorWithDomain:code:userInfo:"),native.string("inkling"),native.num(1),info).bits()
+                let _ = native.Apple.store(error,mut why,8)
+            }
+            return false
+        }
+        let db = store(doc)
+        if db == native.nil() {
+            db = native.make(c"NSMutableDictionary")
+            native.Apple.associate(doc,native.Apple.sel(c"inkStore"),db,1)
+        }
+        save(db,"mark",if t.mark { 1.0 } else { 0.0 })
+        save(db,"returns",if t.returns { 1.0 } else { 0.0 })
+        native.put(db,"body",native.string(t.body))
+        // Another app changed it, or he went back to an earlier version.
+        if node(db,"page") != native.nil() { loose_set(node(db,"page"),t.body,true) }
+        true
+    }
+}
+
+@c_fn("ink_file_data")
+pub fn file_data(move doc: native.Obj,move cmd: native.Obj,move kind: native.Obj,error: u64) -> native.Obj {
+    provide { native.Apple,LooseEvents } {
+        let db = store(doc)
+        let page = node(db,"page")
+        let body = if page == native.nil() { nsstring_utf8(node(db,"body")) } else { writer_body(store(page)) }
+        let .Some(words) = body else { return native.nil() }
+        native.data(file_bytes(words,value(db,"mark") == 1.0,value(db,"returns") == 1.0))
+    }
+}
+
+@c_fn("ink_file_window")
+pub fn file_window(move doc: native.Obj,move cmd: native.Obj) {
+    provide { Services,native.Apple,LooseEvents } {
+        let main = native.get(native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication"),c"delegate")
+        let win = window(760.0,820.0)
+        native.set(win,c"setStyleMask:",native.num(32783))
+        native.set(win,c"setTitlebarAppearsTransparent:",native.num(1))
+        native.set(win,c"setRestorable:",native.nil())
+        native.Apple.size(win,native.Apple.sel(c"setContentMinSize:"),native.Size { w: 380.0,h: 260.0 })
+        let page = loose_page(main,"file",760.0,820.0,0.0)
+        native.set(win,c"setContentView:",page)
+        let own = store(page)
+        // The document lives as long as its window, and holds the page.
+        save(own,"file.doc",0.0)
+        native.Apple.associate(page,native.Apple.sel(c"inkFile"),doc,0)
+        let db = store(doc)
+        native.put(db,"page",page)
+        loose_look(page)
+        loose_set(page,nsstring_utf8(node(db,"body")) ?? "",false)
+        let hold = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSWindowController"),c"alloc"),c"initWithWindow:",win))
+        native.set(doc,c"addWindowController:",hold)
+        native.set(win,c"makeFirstResponder:",node(own,"writer.editor"))
+    }
+}
+
+/// Tells the document its words changed. It saves them itself soon after.
+pub fn file_edited(page: native.Obj) needs { native.Apple } {
+    native.set(native.Apple.associated(page,native.Apple.sel(c"inkFile")),c"updateChangeCount:",native.nil())
+}
+
+/// Finder, `open` and a file dropped on the Dock icon.
+@c_fn("ink_file_open")
+pub fn file_open(move root: native.Obj,move cmd: native.Obj,move app: native.Obj,move urls: native.Obj) {
+    provide { Services,native.Apple,Events,LooseEvents } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        for i in 0u64..native.get(urls,c"count").bits() {
+            let url = native.send(urls,c"objectAtIndex:",native.num(i))
+            if !native.yes(url,c"isFileURL") { continue }
+            if file_known(root,note_real(native.text(native.get(url,c"path")))) { continue }
+            let _ = native.msg_three(native.get(native.Apple.cls(c"NSDocumentController"),c"sharedDocumentController"),native.Apple.sel(c"openDocumentWithContentsOfURL:display:completionHandler:"),url,native.num(1),native.Apple.auto(native.Apple.pair_block(native.nil(),LooseEvents.event())))
+        }
+    }
+}
+
+/// Opens a file that is a note or a draft already as what it is.
+pub fn file_known(root: native.Obj,path: str) -> bool needs { Services,Library,Settings,native.Apple,Events,LooseEvents,std.sys.Fs,std.sys.Clock,host.Secrets } {
+    let db = store(root)
+    let folder = native.text(node(db,"notes.path"))
+    if note_enabled(db) && !folder.is_empty() && path.starts_with("$folder/") {
+        let .Some(row) = note_at(note_database(db),path[folder.len()+1..].clone()) else { return false }
+        mac_forward(root)
+        dispatch(root,960)
+        note_show(root,row.id)
+        return true
+    }
+    let drafts = "${note_real(directory(db))}/documents/"
+    if !path.starts_with(drafts) || !path.ends_with(".md") { return false }
+    mac_forward(root)
+    show_draft(root,path[drafts.len()..path.len()-3].clone())
+    true
+}
