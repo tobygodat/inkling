@@ -150,20 +150,33 @@ priv fn sort(given: Vec<str>,texts: Vec<str>,page: native.Obj) -> Shared needs {
         }
     }
     for g in given { if sources.SharedArticle.parse(g) is .Some(a) { if !out.links.contains(a) { out.links.push(a) } } }
-    // Beside a link or another text, words before a link can be the title an app gives with it. Alone, they are his.
-    let alone = texts.len() == 1 && out.links.is_empty()
-    let kept = ""
-    let told: Vec<sources.SharedArticle> = []
+    // An app may give its links with their titles: as many as the links, each with no other link in it. Everything
+    // is weighed together, before any text adds a link, so the order it came in decides nothing.
+    let all: Vec<Found> = []
+    let own = 0u64
+    let titles = true
     for t in texts {
         let found = detect(t)
-        let matters = found.after || (alone && found.before) || sources.shared_words_matter(found.rest) || (found.links.is_empty() && out.links.is_empty() && !found.rest.trim().is_empty())
-        if matters {
+        let matters = sources.shared_words_matter(found.rest)
+        if matters || found.before || found.after || (found.links.is_empty() && !found.rest.trim().is_empty()) {
+            own += 1
+            if matters || found.after { titles = false }
+            for a in found.links { if !out.links.contains(a) { titles = false } }
+        }
+        all.push(found)
+    }
+    let note = own > 0 && !(titles && own == out.links.len())
+    let kept = ""
+    let told: Vec<sources.SharedArticle> = []
+    for i in 0u64..all.len() {
+        // In a note even a title over its link stays, as no page is saved to bring it.
+        if note && !all[i].rest.trim().is_empty() {
             if !kept.is_empty() { kept.push("\n\n") }
-            kept.push(t.trim())
-            for a in found.links { told.push(a.clone()) }
+            kept.push(texts[i].trim())
+            for a in all[i].links { told.push(a.clone()) }
             continue
         }
-        for a in found.links { if !out.links.contains(a) { out.links.push(a.clone()) } }
+        for a in all[i].links { if !out.links.contains(a) { out.links.push(a.clone()) } }
     }
     if kept.is_empty() { return out }
     // Words worth keeping take their links with them, but for those they already have.
@@ -436,5 +449,42 @@ test "a note keeps every link once, and a longer address is another link" {
         // One text's link counts for the others too, whichever came first.
         assert sort([],["https://example.org/1",longer.clone()],none).words == "$longer\n\nhttps://example.org/1\n"
         assert sort([],["https://example.org/123",longer.clone()],none).words == "$longer\n"
+    }
+}
+test "nothing shared beside a note takes its words, in any order" {
+    provide { native.Apple,Callbacks } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let none = native.nil()
+        let (a,b,c) = ("https://a.example/1","https://b.example/2","https://c.example/3")
+        let (jo,mi) = ("Ask Jo about $a","Позвони Ми про $b")
+        assert sort([],[jo.clone(),mi.clone()],none).words == "$jo\n\n$mi\n"
+        assert sort([],[mi.clone(),jo.clone()],none).words == "$mi\n\n$jo\n"
+        for own in [jo.clone(),mi.clone()] { assert sort([c.clone()],[own.clone()],none).words == "$own\n\n$c\n" }
+        assert sort([c.clone()],[jo.clone(),mi.clone()],none).words == "$jo\n\n$mi\n\n$c\n"
+        let group1: Vec<Vec<str>> = [[a.clone(),"Call Mi"],["Call Mi",a.clone()]]
+        for texts in group1 {
+            let s = sort([],texts,none)
+            assert s.links.is_empty() && s.words == "Call Mi\n\n$a\n"
+        }
+        // One address can't have two titles, nor two addresses one.
+        assert sort([a.clone()],["Call Mi","Tides"],none).words == "Call Mi\n\nTides\n\n$a\n"
+        assert sort([a.clone(),b.clone()],["Call Mi"],none).words == "Call Mi\n\n$a\n\n$b\n"
+        // In a note a title is worth as much as the rest.
+        assert sort([],["Tides\n$a","Call Mi"],none).words == "Tides\n$a\n\nCall Mi\n"
+        assert sort([],["Call Mi","Tides\n$a"],none).words == "Call Mi\n\nTides\n$a\n"
+        // Titles that came with their links are still only titles.
+        let group2: Vec<Vec<str>> = [["Tides"],["Tides $a"],["Tides\n$a"],[a.clone(),"Tides"],["Tides",a.clone()]]
+        for texts in group2 {
+            let s = sort([a.clone()],texts,none)
+            assert s.words.is_empty() && s.links == [sources.SharedArticle { url: a.clone() }]
+        }
+        let group3: Vec<Vec<str>> = [["Tides","Pools"],["Tides $a","Pools $b"],["Pools $b","Tides"]]
+        for texts in group3 {
+            let s = sort([a.clone(),b.clone()],texts,none)
+            assert s.words.is_empty() && s.links.len() == 2
+        }
+        let titled = sort([],["Tides\n$a","Pools\n$b",c.clone()],none)
+        assert titled.words.is_empty() && titled.links.len() == 3
     }
 }
