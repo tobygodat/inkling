@@ -28,7 +28,8 @@ saves have them. A caret, edit, find or jump that reaches folded words opens
 them. A delete that would take a folded letter opens the section and takes
 nothing (`fold_allows`); the next one deletes. `fold_moved` runs while the
 storage is still being edited, so it only moves the set and notes what the edit
-reached. `fold_typed` opens that once the edit is over. Folds are forgotten when
+reached. `fold_typed` opens that once the edit is over, or `fold_undone` after an undo,
+which AppKit doesn't call an edit. Folds are forgotten when
 the draft is closed. The arrows are only drawn: VoiceOver has Fold or Open This
 Section on the iPhone, and the Mac has it in the View menu.
 
