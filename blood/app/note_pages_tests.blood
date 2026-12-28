@@ -1,0 +1,206 @@
+namespace app
+
+priv struct PageRig { dir: str, index: str, trash: str, folder: NoteRoot }
+priv fn page_rig(path: str,files: [(str,str)]) -> PageRig needs { native.Apple,std.sys.Fs } fails { std.sys.IoError } {
+    let dir = native.text(native.get(native.file(path),c"path"))
+    for part in ["Writing","Trash"] { std.sys.Fs.make_dir_all("$dir/$part")? }
+    let folder = NoteRoot { path: "$dir/Writing",identity: note_root("$dir/Writing") ?? "" }
+    for (name,body) in files { assert note_create(folder,name,body == "/",if body == "/" { "" } else { body.clone() }) }
+    let index = "$dir/index.sqlite"
+    assert note_list(index,folder).is_some() && note_catch_up(index,folder,100) == .Some(0)
+    PageRig { dir: dir.clone(),index,trash: "$dir/Trash",folder }
+}
+priv fn page_id(r: PageRig,path: str) -> str needs { native.Apple } {
+    if note_at(r.index,path) is .Some(row) { row.id.clone() } else { "" }
+}
+priv fn page_move(r: PageRig,id: str,dest: str) -> bool needs { native.Apple } {
+    let row = note_whole(r.index,id) ?? return false
+    let file = note_stat(r.folder,row.file.path) ?? return false
+    note_move_whole(r.index,r.folder,row.id,file,dest)
+}
+
+test "a first page puts the note in a folder of its name, and the note keeps its id and its words" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pages")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","Words"),("Other.md","Else")])?
+        let id = page_id(r,"Essay.md")
+        let (made,why) = note_new_inside(r.index,r.folder,id,"Untitled")
+        assert why.is_empty() && made is .Some(page) && page.file.path == "Essay/Untitled.md"
+        assert note_read(r.folder,"Essay/Essay.md") == .Some("Words") && note_absent(r.folder,"Essay.md")
+        assert note_lookup(r.index,id) is .Some(row) && row.file.path == "Essay/Essay.md"
+        assert page_id(r,"Essay") == "$id-p"
+        // A second goes beside the first, and nothing moves again.
+        assert note_new_inside(r.index,r.folder,id,"Untitled").0 is .Some(two) && two.file.path == "Essay/Untitled 2.md"
+        // Reading the folder afresh finds the same page.
+        assert note_list(r.index,r.folder).is_some() && note_holder(r.index,id) is .Some(held) && held.id == "$id-p"
+        let top = note_entries(r.index,"","",.Name)
+        assert top.len() == 2 && top[0].title == "Essay" && !top[0].folder && top[0].note == id && top[0].count == 2
+        let inside = note_entries(r.index,"Essay","",.Name)
+        assert inside.len() == 3 && inside[0].note == id
+        assert note_branches(r.index,"Essay").len() == 2 && note_branches(r.index,"").len() == 2
+        assert note_catch_up(r.index,r.folder,100) == .Some(0)
+        let found = note_entries(r.index,"","words",.Name)
+        assert found.len() == 1 && found[0].id == "$id-p"
+        // A page inside the page.
+        let deep = page_id(r,"Essay/Untitled.md")
+        assert note_new_inside(r.index,r.folder,deep,"Deeper").0 is .Some(third) && third.file.path == "Essay/Untitled/Deeper.md"
+    }
+}
+
+test "a page moves, is renamed, goes and comes back with all that is in it" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pages")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay","/"),("Essay/Essay.md","Words"),("Essay/A.md","First"),("Essay/B","/"),("Essay/B/B.md","Second"),("Essay/B/C.md","Third"),("Work","/")])?
+        let id = page_id(r,"Essay/Essay.md")
+        let c = page_id(r,"Essay/B/C.md")
+        assert page_move(r,id,"Work/Essay") && note_read(r.folder,"Work/Essay/B/C.md") == .Some("Third")
+        assert page_move(r,id,"Work/Poem")
+        assert note_read(r.folder,"Work/Poem/Poem.md") == .Some("Words") && note_intents(r.index).is_empty()
+        assert note_lookup(r.index,c) is .Some(row) && row.file.path == "Work/Poem/B/C.md"
+        // Only the case.
+        assert page_move(r,id,"Work/poem") && note_lookup(r.index,id) is .Some(cased) && cased.file.path == "Work/poem/poem.md"
+        // Not into itself.
+        assert !page_move(r,id,"Work/poem/B/poem")
+        let whole = page_id(r,"Work/poem")
+        assert note_inside_count(r.index,note_lookup(r.index,whole) ?? return) == 3
+        assert note_delete(r.index,r.folder,id,r.trash) && note_absent(r.folder,"Work/poem")
+        let gone = note_deleted(r.index)
+        assert gone.len() == 1 && gone[0].id == whole && gone[0].note == id && gone[0].excerpt == "Words"
+        // Its name was taken meanwhile.
+        assert note_create(r.folder,"Work/poem.md",false,"New") && note_list(r.index,r.folder).is_some()
+        assert note_undelete(r.index,r.folder,whole) == .Some("Work/poem 2")
+        assert note_read(r.folder,"Work/poem 2/poem 2.md") == .Some("Words") && note_read(r.folder,"Work/poem 2/B/C.md") == .Some("Third")
+        assert note_holder(r.index,id) is .Some(held) && held.file.path == "Work/poem 2"
+    }
+}
+
+test "the Trash takes a page as one, other files with it, and every text is kept" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pages")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay","/"),("Essay/Essay.md","Words"),("Essay/A.md","First"),("Else.md","Stays")])?
+        std.sys.write_text("${r.folder.path}/Essay/map.png","picture")?
+        let id = page_id(r,"Essay/Essay.md")
+        let a = page_id(r,"Essay/A.md")
+        assert note_trash_whole(r.index,r.folder,page_id(r,"Essay"),r.trash)
+        assert std.sys.Fs.read_text("${r.trash}/Essay/Essay.md")? == "Words" && std.sys.Fs.read_text("${r.trash}/Essay/map.png")? == "picture"
+        assert note_lookup(r.index,id).is_none() && note_lookup(r.index,a).is_none() && !page_id(r,"Else.md").is_empty()
+        assert note_versions(r.index,id).len() > 0 && note_versions(r.index,a).len() > 0
+    }
+}
+
+test "a rename that stopped between its two steps finishes on the next sweep" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pages")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay","/"),("Essay/Essay.md","Words"),("Essay/A.md","First")])?
+        let id = page_id(r,"Essay/Essay.md")
+        let whole = page_id(r,"Essay")
+        assert note_begin(r.index,NoteIntent { id: "page:$id",path: "Poem.md",stage: "",base: whole.clone(),body: "" })
+        assert note_move_saved(r.index,r.folder,whole,note_stat(r.folder,"Essay") ?? return,"Poem")
+        assert note_read(r.folder,"Poem/Essay.md") == .Some("Words")
+        let _ = note_sweep(r.index,r.folder)
+        assert note_read(r.folder,"Poem/Poem.md") == .Some("Words") && note_intents(r.index).is_empty()
+        // Stopped before the first step, nothing is renamed.
+        assert note_begin(r.index,NoteIntent { id: "page:$id",path: "Ode.md",stage: "",base: whole.clone(),body: "" })
+        let _ = note_sweep(r.index,r.folder)
+        assert note_read(r.folder,"Poem/Poem.md") == .Some("Words") && note_intents(r.index).is_empty()
+        assert note_lookup(r.index,id) is .Some(row) && row.file.path == "Poem/Poem.md"
+    }
+}
+
+test "a save that was stopped twice, the second time while it was taken up again, still ends" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pages")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","one\n\ntwo\n")])?
+        let id = page_id(r,"Essay.md")
+        assert note_begin(r.index,NoteIntent { id: "kept:$id",path: "Essay.md",stage: "",base: "one\n\ntwo\n",body: "one more\n\ntwo\n" })
+        assert note_begin(r.index,NoteIntent { id: id.clone(),path: "Essay.md",stage: "${r.dir}/Inkling-swap-gone",base: "one\n\ntwo\n",body: "one more\n\ntwo\n" })
+        std.sys.write_text("${r.folder.path}/Essay.md","one\n\ntwo\n\nthree\n")?
+        for _ in 0..3 { let _ = note_sweep(r.index,r.folder) }
+        let text = note_read(r.folder,"Essay.md") ?? ""
+        assert note_intents(r.index).is_empty() && text.contains("one more") && text.contains("three")
+    }
+}
+
+test "a save stopped while its new file was half written, or while another app wrote to the old one, ends with all the words" {
+    provide { native.Apple, std.sys.Host } {
+        for (staged,late) in [("",""),("one mo",""),("one\n\ntwo\n\nlate\n","late")] {
+            let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pages")?
+            defer { let _ = try temp.close() }
+            let swapped = !late.is_empty()
+            let r = page_rig(temp.path(),[("Essay.md","one\n\ntwo\n")])?
+            let id = page_id(r,"Essay.md")
+            let stage = "${r.dir}/Inkling-swap-half"
+            std.sys.write_text(stage,staged)?
+            if swapped { std.sys.write_text("${r.folder.path}/Essay.md","one more\n\ntwo\n")? }
+            assert note_begin(r.index,NoteIntent { id: id.clone(),path: "Essay.md",stage,base: "one\n\ntwo\n",body: "one more\n\ntwo\n" })
+            for _ in 0..4 { let _ = note_sweep(r.index,r.folder) }
+            let text = note_read(r.folder,"Essay.md") ?? ""
+            assert note_intents(r.index).is_empty() && text.contains("one more") && text.contains("two") && text.contains(late)
+        }
+    }
+}
+
+test "a note and a folder that share a name stay apart until the note gets a page" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pages")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","Words"),("Essay","/"),("Essay/A.md","First")])?
+        let id = page_id(r,"Essay.md")
+        let rows = note_entries(r.index,"","",.Name)
+        assert rows.len() == 2 && rows[0].folder && !rows[1].folder && note_holder(r.index,id).is_none()
+        // A folder the writer gave agent settings of its own isn't taken over.
+        let rule = agent_rule(r.index,"Essay")?
+        assert agent_set(r.index,rule,"allow")?
+        assert note_nest(r.index,r.folder,id) is .Refused { why } && note_read(r.folder,"Essay.md") == .Some("Words")
+        assert agent_set(r.index,agent_rule(r.index,"Essay")?,"parent")?
+        assert note_new_inside(r.index,r.folder,id,"B").0 is .Some(made) && made.file.path == "Essay/B.md"
+        assert note_read(r.folder,"Essay/Essay.md") == .Some("Words") && note_read(r.folder,"Essay/A.md") == .Some("First")
+    }
+}
+
+test "pages stop at the depth a listing reads, and nothing moves past it" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pages")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("P.md","Top"),("Q","/"),("Q/Q.md","Q"),("Q/R.md","R")])?
+        let id = page_id(r,"P.md")
+        let depth = 1u64
+        loop {
+            let (made,why) = note_new_inside(r.index,r.folder,id,"n${depth}")
+            let .Some(row) = made else { assert why == NOTE_TOO_DEEP; break }
+            id = row.id.clone()
+            depth += 1
+            assert depth <= NOTE_DEPTH
+        }
+        assert depth >= NOTE_DEPTH-1
+        let count = note_select(r.index,"folder=0",[])?.len()
+        assert note_list(r.index,r.folder).is_some() && note_select(r.index,"folder=0",[])?.len() == count
+        let last = note_lookup(r.index,id) ?? return
+        assert !page_move(r,page_id(r,"Q/Q.md"),"${note_above(last.file.path)}/Q") && note_read(r.folder,"Q/R.md") == .Some("R")
+    }
+}
+
+test "Finder or another app makes, moves and takes apart pages as folders" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pages")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","Words"),("Work","/")])?
+        let id = page_id(r,"Essay.md")
+        let at = r.folder.path
+        std.sys.Fs.make_dir_all("$at/Essay")?
+        std.sys.Fs.rename("$at/Essay.md","$at/Essay/Essay.md")?
+        std.sys.write_text("$at/Essay/A.md","First")?
+        assert note_list(r.index,r.folder).is_some() && note_holder(r.index,id) is .Some(held) && held.file.path == "Essay"
+        std.sys.Fs.rename("$at/Essay","$at/Work/Essay")?
+        assert note_list(r.index,r.folder).is_some() && note_holder(r.index,id) is .Some(moved) && moved.file.path == "Work/Essay"
+        // Renamed there without its words, it is a folder with a note, and nothing is lost.
+        std.sys.Fs.rename("$at/Work/Essay","$at/Work/Poem")?
+        assert note_list(r.index,r.folder).is_some() && note_holder(r.index,id).is_none()
+        assert note_lookup(r.index,id) is .Some(row) && row.file.path == "Work/Poem/Essay.md" && note_read(r.folder,row.file.path) == .Some("Words")
+    }
+}

@@ -12,11 +12,52 @@ pub fn note_child(parent: str,name: str) -> str {
     if parent.is_empty() || parent == "." { name.clone() } else { "$parent/$name" }
 }
 
+/// Shows what is in the folder at `path` the next time the tree is drawn.
+priv fn tree_unfold(db: native.Obj,index: str,path: str) needs { native.Apple } {
+    if note_at(index,path) is .Some(row) { native.set(node(db,"tree.expanded"),c"addObject:",native.string(row.id)) }
+}
+
+/// Renames an item to `arg`, or moves it into the note or folder `arg`. Returns why it couldn't, or "".
+pub fn note_rearrange(index: str,folder: NoteRoot,row: NoteRow,action: str,arg: str) -> str needs { native.Apple } {
+    let sorry = "Couldn’t change this item. Check its name, location and permissions, then try again."
+    let from = row.file.path
+    let dest = ""
+    if action == "rename" {
+        // A page's folder goes by the note's name, without ".md".
+        dest = note_child(note_above(from),if row.file.folder && note_words(index,row.id).is_some() { note_stem(arg) } else { arg.clone() })
+    } else if action == "move" {
+        let parent = ""
+        if !arg.is_empty() {
+            let there = note_lookup(index,arg) ?? return sorry
+            if there.id == row.id || there.file.path.starts_with("$from/") { return sorry }
+            match note_nest(index,folder,arg) {
+                .Ready { folder: held } => parent = held.file.path.clone(),
+                .Refused { why } => return why.clone(),
+            }
+        }
+        dest = note_child(parent,std.path.file_name(from) ?? return sorry)
+    } else { return sorry }
+    if !note_fits(index,folder,from,dest) { return NOTE_TOO_DEEP.clone() }
+    if note_move_whole(index,folder,row.id,row.file,dest) { "" } else { sorry }
+}
+
 pub fn note_organize(root: native.Obj,action: str,id: str,arg: str) -> bool needs { native.Apple,Library } {
     let db = store(root)
     let folder = note_local(db)
     let index = note_database(db)
     if arg.contains("/") { return false }
+    if action == "page" {
+        lock_index()
+        let _ = note_sweep(index,folder)
+        let (made,why) = note_new_inside(index,folder,id,note_stem(arg))
+        unlock_index()
+        let .Some(row) = made else { issue(db,why); note_schedule(root,true); return true }
+        tree_unfold(db,index,note_above(row.file.path))
+        note_schedule(root,true)
+        note_tree_reload(root)
+        note_show(root,row.id)
+        return true
+    }
     if action == "new" || action == "folder" {
         let parent = note_parent_path(folder,index,id) ?? return false
         let path = note_child(parent,arg)
@@ -32,19 +73,20 @@ pub fn note_organize(root: native.Obj,action: str,id: str,arg: str) -> bool need
     let file = note_stat(folder,row.file.path) ?? return false
     if file.identity != row.file.identity || (!file.folder && file != row.file) || note_intent(index,id).is_some() { return false }
     if action == "trash" {
-        if isolated() || !note_trash(folder,file) { return false }
-        if native.text(node(node(db,"notes.item"),"note")) == id {
+        if isolated() || !(if file.folder { note_trash_whole(index,folder,id,"") } else { note_trash(folder,file) }) { return false }
+        let open = native.text(node(node(db,"notes.item"),"note"))
+        if !open.is_empty() && (open == id || note_lookup(index,open).is_none()) {
             forget(db,"notes.item")
             go(root,0.0)
         }
+        note_tree_reload(root)
     } else {
-        let dest = if action == "rename" {
-            note_child(std.path.parent(file.path) ?? "",arg)
-        } else if action == "move" {
-            note_child(note_parent_path(folder,index,arg) ?? return false,std.path.file_name(file.path) ?? return false)
-        } else { return false }
         note_schedule_sweep(db)
-        if !note_move_saved(index,folder,id,file,dest) { return false }
+        lock_index()
+        let why = note_rearrange(index,folder,NoteRow { id: id.clone(),file: file.clone() },action,arg)
+        unlock_index()
+        if !why.is_empty() { issue(db,why); note_schedule(root,true); return true }
+        if note_lookup(index,id) is .Some(moved) { tree_unfold(db,index,note_above(moved.file.path)) }
         note_tree_reload(root)
     }
     note_schedule(root,true)
