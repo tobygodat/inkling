@@ -1,0 +1,170 @@
+namespace markup
+
+priv fn prose_all(text: str) -> Vec<ProseMark> {
+    let styler = LiveStyler.new(true)
+    prose_marks(text,styler.restyle_all(text).lines)
+}
+
+/// What is marked, as "f:very|p:was written|".
+priv fn prose_spell(text: str) -> str {
+    let out = ""
+    let at = 0u64
+    for m in prose_all(text) {
+        assert m.range.start >= at && m.range.end > m.range.start && m.range.end <= text.len()
+        assert text.is_char_boundary(m.range.start) && text.is_char_boundary(m.range.end)
+        at = m.range.end
+        out.push("${match m.habit { .Filler => "f", .Cliche => "c", .Repetition => "r", .Passive => "p" }}:${text[m.range.start..m.range.end]}|")
+    }
+    out
+}
+
+/// The first sentence marked otherwise than expected, or nothing.
+priv fn prose_wrong(cases: Vec<(str,str)>) -> str {
+    for (text,want) in cases {
+        let got = prose_spell(text)
+        if got != want { return "$text → $got, not $want" }
+    }
+    ""
+}
+
+test "fillers are marked where they lean on a word, and left where they mean something" {
+    assert prose_wrong([
+        ("It was very cold and I really wanted to go home.","f:very|f:really|"),
+        ("Actually, the train had left.","f:Actually|"),
+        ("The plan, basically, is to wait.","f:basically|"),
+        ("I just think we should go in order to see it.","f:just|f:in order to|"),
+        ("She was kind of tired.","f:kind of|"),
+        ("Honestly, I liked it. At the end of the day, it's a book.","f:Honestly|f:At the end of the day|"),
+        ("We stopped due to the fact that it rained.","f:due to the fact that|"),
+    ]) == ""
+    for clear in [
+        "This is the very house he was born in.","He took it literally.","Really?","Tea rather than coffee, or rather water.",
+        "I would rather walk.","It was a just war.","She had just left.","It is not just a book.","We ate just before noon.",
+        "It isn't quite finished.","He answered honestly and spoke frankly.","The shop shuts at the end of the day.",
+        "What kind of bird is it?","It is kind of you to ask.","A very-old joke.","They live simply.","Do you know the way?",
+        "I cannot quite agree.","He is a man rather to admire than to like.",
+    ] { assert "$clear → ${prose_spell(clear)}" == "$clear → " }
+}
+
+test "clichés are whole phrases" {
+    assert prose_wrong([
+        ("We need to think outside the box.","c:think outside the box|"),
+        ("It’s low-hanging fruit, a double-edged sword.","c:low-hanging fruit|c:a double-edged sword|"),
+        ("LAST BUT NOT LEAST, play devil’s advocate.","c:LAST BUT NOT LEAST|c:play devil’s advocate|"),
+        ("Time will tell. The box is outside. A nail hit the head. He bit a bullet; the iceberg's tip melted.",""),
+        ("He could think. Outside the box lay a hat.",""),
+    ]) == ""
+}
+
+test "passive voice is a deed done to something, not a state" {
+    assert prose_wrong([
+        ("The letter was written in haste.","p:was written|"),
+        ("Mistakes were quickly made, and it has been widely praised.","p:were quickly made|p:been widely praised|"),
+        ("He was just named.","p:was just named|"),
+        ("The bridge is being built.","p:is being built|"),
+        ("It wasn’t opened until noon.","p:wasn’t opened|"),
+        ("She was surprised by the noise.","p:was surprised|"),
+        ("It was really damaged.","p:was|f:really|p:damaged|"),
+    ]) == ""
+    for clear in [
+        "She was tired and he was excited.","I am done.","The door is closed.","It is based on a play.","He was a retired judge.",
+        "They have written a letter.","She wanted to be left alone.","There were scattered showers.","He was, he added, late.",
+        "It is indeed a hundred.","We were walking.","The shop is family owned.","He is well-read.","What it is needs work.","The page is untouched.",
+    ] { assert "$clear → ${prose_spell(clear)}" == "$clear → " }
+}
+
+test "repetition is a doubled word or an echo, not a name, a topic or grammar" {
+    assert prose_wrong([
+        ("I went to the the shop.","r:the|r:the|"),
+        ("The beautiful garden had a beautiful gate.","r:beautiful|r:beautiful|"),
+        ("The river rose. The river fell. By night the river froze.","r:river|r:river|r:river|"),
+        ("Careful plans and careful work.","r:Careful|r:careful|"),
+    ]) == ""
+    for clear in [
+        "He had had enough, and I know that that is true.","We flew to Walla Walla.","The river rose and the river fell.",
+        "There is something about something that matters.","Harold met Harold's brother and Harold laughed with Harold.",
+        "El camino largo cruza el camino, y otro camino sigue.","One 10 10 the 1000 1000 1000.","No, no, no.",
+        "The beautiful garden lay behind a wall, and over it on a long and quiet afternoon in June we saw one beautiful gate.",
+    ] { assert "$clear → ${prose_spell(clear)}" == "$clear → " }
+}
+
+test "only prose is marked, never code, syntax, addresses or quoted blocks" {
+    assert prose_wrong([
+        ("## A very good *really* plan","f:very|f:really|"),
+        ("- [ ] It was **written** ==very== well","p:was|p:written|f:very|"),
+        ("1. [very good](https://a.test/very/just \"really bad\") and [really bad][very good]","f:very|f:really|"),
+        ("The the[^very] end was[^1] written.\n\n[^1]: A very long note.","r:The|r:the|p:was|p:written|f:very|"),
+        ("Low **hanging** fruit.","c:Low|c:hanging|c:fruit|"),
+    ]) == ""
+    for clear in [
+        "Use `very good` and ``was ` written`` here.","```\nIt was written very well.\n```","~~~\nvery good","    x = very good",
+        "\tvery good","> It was written very well.","| very good | was written |\n|---|---|","![very good dog](a.png)",
+        "[id]: https://a.test/very \"very good\"","See https://a.test/was/very good.","<https://a.test/very> <b class=\"very good\">x</b>",
+        "Open /usr/very good, C:\\very good, very_good good, a@very.test good, #very good.","<!-- very good --> x","Then `very good",
+        "Mail [it](https://a.test/(very)/just really good","*[a](https://a.test/very)* and *`very good`*","Set x=very good.",
+    ] { assert "$clear → ${prose_spell(clear)}" == "$clear → " }
+}
+
+test "marks land on whole characters among accents, emoji and other scripts" {
+    assert prose_wrong([
+        ("🌿 Very good 👩‍👩‍👧 “really good” café—very nice…","f:Very|f:really|f:very|"),
+        ("今日は very good です。","f:very|"),
+        ("really\u{a0}good, vérý good, naïve naïve","f:really|r:naïve|r:naïve|"),
+        ("It was\u{2009}written 🎉🎉 the the","p:was\u{2009}written|r:the|r:the|"),
+        ("",""),("🌿",""),("\r\n\r\n",""),("a very\r\ngood one",""),
+    ]) == ""
+    // Any piece of anything is safe to read.
+    for text in ["**é** [v](ü \\` `x`` <a ![🌿][^é]: 's’ &amp; was — wri\u{301}tten very-good\t1. ]( ][","is untouched by the the kind of it’s in order to"] {
+        for a in 0u64..text.len() {
+            if !text.is_char_boundary(a) { continue }
+            for z in a..text.len()+1 { if text.is_char_boundary(z) { let _ = prose_spell(text[a..z]) } }
+        }
+    }
+}
+
+/// Drop the marks an edit touched, move the later ones, and check only the lines that were styled again.
+priv fn prose_patch(old: Vec<ProseMark>, text: str, r: LiveRestyleResult, delta: i64) -> Vec<ProseMark> {
+    let out: Vec<ProseMark> = []
+    let old_end = (r.restyled_range.end.to_i64()-delta).to_u64()
+    for m in old { if m.range.end <= r.restyled_range.start { out.push(m) } }
+    for m in prose_marks(text,r.lines) { out.push(m) }
+    if r.full_restyle { return out }
+    for m in old {
+        if m.range.start < old_end { continue }
+        out.push(ProseMark { range: ByteRange.new((m.range.start.to_i64()+delta).to_u64(),(m.range.end.to_i64()+delta).to_u64()),habit: m.habit })
+    }
+    out
+}
+
+test "checking only the restyled lines after each edit matches checking the whole draft" {
+    let text = "# A very good day\n\nThe letter was written. 🌿\n\nIt was really quite cold.\n\n- the the end\n"
+    let styler = LiveStyler.new(true)
+    let marks = prose_marks(text,styler.restyle_all(text).lines)
+    let edits: Vec<(str,str)> = [
+        ("written","very well written"),("🌿","🌿 really good 👩‍👩‍👧"),(" cold"," cold and the\nthe wind"),("the the","the"),
+        ("really quite","`really quite` very"),("- the end","```\nvery good\n```\n- the end"),("very good\n```","very good"),
+        ("```\n",""),(" very",""),
+    ]
+    for (from,to) in edits {
+        let at = text.find(from)?
+        let next = "${text[..at]}$to${text[at+from.len()..]}"
+        let delta = to.len().to_i64()-from.len().to_i64()
+        let r = styler.restyle_edited(next,ByteRange.new(at,at+to.len()),delta)
+        marks = prose_patch(marks,next,r,delta)
+        text = next
+        assert marks == prose_all(text)
+    }
+}
+
+test "a long draft is one pass, and an edit in it is one line" {
+    let part = "The old mill stood by the water, and very few people went there. A letter was written about it by hand.\n\n"
+    let text = ""
+    for _ in 0u64..500 { text.push(part) }
+    assert prose_all(text).len() == 1000
+    let styler = LiveStyler.new(true)
+    let _ = styler.restyle_all(text)
+    let at = part.len()*250+4
+    let next = "${text[..at]}really ${text[at..]}"
+    let r = styler.restyle_edited(next,ByteRange.new(at,at+7),7)
+    assert r.lines.len() == 1 && prose_marks(next,r.lines).len() == 3
+}
