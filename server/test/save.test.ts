@@ -181,7 +181,7 @@ describe("save from anywhere", () => {
     expect(pageRes.status).toBe(201);
     expect(pageRes.headers.get("content-type")).toContain("text/html");
     expect(pageRes.headers.get("cache-control")).toBe("no-store");
-    expect(await pageRes.text()).toContain("Saved to Inkling");
+    expect(await pageRes.text()).toContain("Saved to inkling");
 
     const token = await syncToken();
 
