@@ -48,3 +48,46 @@ test "a link opens at its heading or its block" {
         assert link_part_at(body,"#^abc") == .Some(body.find("A line")?) && link_part_at(body,"#One").is_none() && link_part_at(body,"").is_none()
     }
 }
+
+test "a folder typed before the name finds a note behind any number of others" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pick")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Work","/"),("Work/Été","/"),("Work/Été/Plan.md","a"),("Workshop","/"),("Workshop/Tool.md","b"),("Work/Zebra.md","c")])?
+        // Last changed long ago, and never opened, so all of these come before it.
+        let conn = note_open(r.index)?
+        note_exec(conn,"UPDATE notes SET stamp='1:1';
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<700)
+            INSERT INTO notes(id,path,parent,name,identity,stamp,folder,pending) SELECT 'many'||i,'Many '||i||'.md','','many '||i||'.md','many'||i,'1:9'||i,0,0 FROM n")?
+        let _ = native.Apple.sql_close(conn)
+        assert offered(r,"").starts_with("/Many") && offered(r,"work/zeb") == "Work/Zebra " && offered(r,"WORK/e\u{301}te\u{301}/") == "Work/Été/Plan "
+        let both = offered(r,"Work/")
+        assert both.contains("Work/Zebra ") && both.contains("Work/Été/Plan ") && !both.contains("Many") && !both.contains("Tool") && offered(r,"nowhere/").is_empty()
+        assert offered(r,"works/") == "Workshop/Tool "
+    }
+}
+
+priv fn told(found: [(str,str)]) -> str { std.text.join(link_tells(found),"; ") }
+
+test "offered notes of one name are told apart by as much of their folders as it takes" {
+    assert told([("Poem","Home/Drafts"),("Ode","Work"),("Poem","Work/Drafts")]) == "Poem · Home/Drafts; Ode; Poem · Work/Drafts"
+    assert told([("Poem",""),("Poem","Work"),("Poem","Home/Drafts")]) == "Poem · Writing; Poem · Work; Poem · Drafts"
+    assert told([("Poem","Drafts"),("Poem","Home/Drafts")]) == "Poem · Writing/Drafts; Poem · Home/Drafts"
+    assert told([("Poem",""),("Poem","Writing")]) == "Poem · Writing; Poem · Writing/Writing"
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pick")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Poem.md","a"),("Poem","/"),("Poem/Poem.md","b")])?
+        assert offered(r,"poem").contains("Poem/Poem ") && offered(r,"poem").contains("/Poem ")
+    }
+}
+
+test "a web address keeps its query and the part of the page it names" {
+    for (line,address) in [("[read](https://example.org/guide#part)","https://example.org/guide#part"),("[read](<https://example.org/guide#part>)","https://example.org/guide#part"),
+        ("[read](<https://example.org/guide?a=1&b=2>)","https://example.org/guide?a=1&b=2"),("[read](https://example.org/s?q=a%20b&n=2#top \"T\")","https://example.org/s?q=a%20b&n=2#top"),
+        ("read https://example.org/s?q=1#top.","https://example.org/s?q=1#top"),("[read](//example.org#a)","//example.org#a"),("[read](Essay.md#part)",""),("[read](#part)","")] {
+        // Within the words of the first kind, within the address of the bare one.
+        let hit = markup.link_at(line,if line.starts_with("[") { 2 } else { 8 })
+        assert hit is .Some(hit) && link_address(hit) == address
+    }
+}

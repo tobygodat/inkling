@@ -170,7 +170,7 @@ priv fn link_names(conn: u64,at: LinkTime) -> LinkNames { LinkNames { conn,at,kn
 priv fn link_named(mut names: LinkNames,key: str) -> Vec<(str,str)> needs { native.Apple } fails { NoteError } {
     if names.known.get_cloned(key) is .Some(rows) { return rows }
     let get = agent_query(names.conn,if names.at != .Now { r#"
-        SELECT m.pk AS pk,m.path AS path,m.back*2 AS late FROM moves m JOIN notes n ON n.pk=m.pk WHERE m.name=?1 AND m.planned<=?2 AND n.gone=0 AND n.folder=0
+        SELECT m.pk AS pk,m.path AS path,m.back*2+n.gone*4 AS late FROM moves m JOIN notes n ON n.pk=m.pk WHERE m.name=?1 AND m.planned<=?2 AND n.folder=0
         UNION ALL SELECT pk,path,1 FROM notes WHERE name=?1 AND gone=0 AND folder=0 AND pk NOT IN (SELECT pk FROM moves WHERE planned<=?2) ORDER BY late,pk"# }
         else { "SELECT pk,path FROM notes WHERE name=?1 AND gone=0 AND folder=0 AND ?2=?2 ORDER BY pk" },[key.clone(),if names.at == .Before { "0" } else { "1" }])?
     defer { let _ = native.Apple.sql_finalize(get) }
@@ -259,19 +259,22 @@ priv fn link_catch_up(db: str) needs { native.Apple } fails { NoteError } {
     while true {
         let conn = note_open(db)?
         defer { let _ = native.Apple.sql_close(conn) }
-        let rows: Vec<(str,str)> = []
-        {
-            let get = note_prepare(conn,"SELECT n.id,f.body FROM notes n JOIN note_fts f ON f.rowid=n.pk WHERE n.linked=0 AND n.folder=0 AND n.gone=0 AND n.pending=0 LIMIT 256")?
-            defer { let _ = native.Apple.sql_finalize(get) }
-            while note_step(get)? { rows.push((note_column(get,0)?,note_column(get,1)?)) }
-        }
-        if rows.is_empty() { return }
+        // Asked first without holding up anyone who is saving. Nearly always there is nothing to do.
+        if link_unread(conn,1)?.is_empty() { return }
         let pool = native.pool()
         defer native.Apple.pop(pool)
+        // The texts are read inside, as one saved meanwhile has had its links read from what it says now.
         note_exec(conn,"BEGIN IMMEDIATE")?
-        for (id,body) in rows { link_put(conn,id,body)? }
+        for (id,body) in link_unread(conn,256)? { link_put(conn,id,body)? }
         note_exec(conn,"COMMIT")?
     }
+}
+priv fn link_unread(conn: u64,limit: u64) -> Vec<(str,str)> needs { native.Apple } fails { NoteError } {
+    let get = note_prepare(conn,"SELECT n.id,f.body FROM notes n JOIN note_fts f ON f.rowid=n.pk WHERE n.linked=0 AND n.folder=0 AND n.gone=0 AND n.pending=0 LIMIT $limit")?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    let rows: Vec<(str,str)> = []
+    while note_step(get)? { rows.push((note_column(get,0)?,note_column(get,1)?)) }
+    rows
 }
 
 priv struct LinkRow { pk: str, target: str, wiki: bool, file: bool, was: str, now: str }
@@ -485,7 +488,8 @@ priv fn link_mend(index: str,folder: NoteRoot,id: str) -> bool needs { native.Ap
         }
         let conn = note_open(index)?
         defer { let _ = native.Apple.sql_close(conn) }
-        agent_exec(conn,"DELETE FROM fixes WHERE pk=(SELECT pk FROM notes WHERE id=?)",[id.clone()])?
+        // One for a note that was deleted waits, in case that note comes back.
+        agent_exec(conn,"DELETE FROM fixes WHERE pk=(SELECT pk FROM notes WHERE id=?) AND NOT EXISTS(SELECT 1 FROM notes t WHERE t.pk=fixes.note AND t.gone=1)",[id.clone()])?
         return changed
     }
     false
@@ -511,7 +515,7 @@ priv fn note_mend_all(index: str,folder: NoteRoot,busy: str) -> u64 needs { nati
         link_plan(conn)?
         note_exec(conn,"DELETE FROM fixes WHERE pk IN (SELECT pk FROM notes WHERE gone=1);
             DELETE FROM moves WHERE NOT EXISTS(SELECT 1 FROM notes WHERE gone=0 AND pending=1); COMMIT")?
-        let get = note_prepare(conn,"SELECT DISTINCT n.id FROM fixes f JOIN notes n ON n.pk=f.pk")?
+        let get = note_prepare(conn,"SELECT DISTINCT n.id FROM fixes f JOIN notes n ON n.pk=f.pk WHERE NOT EXISTS(SELECT 1 FROM notes t WHERE t.pk=f.note AND t.gone=1)")?
         defer { let _ = native.Apple.sql_finalize(get) }
         while note_step(get)? { ids.push(note_column(get,0)?) }
     }
@@ -526,35 +530,116 @@ priv fn note_mend_all(index: str,folder: NoteRoot,busy: str) -> u64 needs { nati
 }
 
 /// Two texts of the note at `from` put together. Where that fails only because a link was put right in a line
-/// the other side wrote in, the links are put right on both sides and it is tried again.
+/// the other side wrote in, the link is put right on both sides and it is tried again. Only a link that the index
+/// shows to have followed a move counts. One he pointed elsewhere, or that may be for either of two notes, is
+/// left as each side has it, and then both texts are kept.
 pub fn note_merge(index: str,from: str,base: str,ours: str,theirs: str) -> Option<str> needs { native.Apple } {
     if sync.merge(base,ours,theirs) is .Some(text) { return .Some(text) }
-    let swaps = link_swaps(base,ours)
-    for next in link_swaps(base,theirs) {
-        let known = for i in 0u64..swaps.len() { if swaps[i].old == next.old && swaps[i].wiki == next.wiki { break i } } else { swaps.len() }
-        if known == swaps.len() { swaps.push(next.clone()); continue }
-        let other = swaps[known].clone()
-        if other.new == next.new { continue }
-        let one = link_choice(index,from,other,next)?
-        swaps[known] = LinkSwap { new: one.clone(),..next.clone() }
-        for side in [other.new,next.new.clone()] { if side != one { swaps.push(LinkSwap { old: side.clone(),new: one.clone(),wiki: next.wiki }) } }
-    }
+    let swaps = link_agreed(index,from,link_swaps(base,ours),link_swaps(base,theirs)) ?? return .None
     if swaps.is_empty() { return .None }
     sync.merge(link_swapped(base,swaps),link_swapped(ours,swaps),link_swapped(theirs,swaps))
 }
-/// What to write where one link was changed in two ways: if both are the same note, under two names it was
-/// given apart, then the name it has. Any other two are two answers, and he has to choose.
-priv fn link_choice(index: str,from: str,a: LinkSwap,b: LinkSwap) -> Option<str> needs { native.Apple } {
-    let least = if a.new < b.new { a.new.clone() } else { b.new.clone() }
-    if link_last(a.new) == link_last(b.new) { return .Some(least) }
-    let goal = note_link_goal(index,from,link_decode(a.new,a.wiki),a.wiki)
-    if goal.is_empty() || goal != note_link_goal(index,from,link_decode(b.new,b.wiki),b.wiki) { return .None }
-    let name = note_stem((note_lookup(index,goal)?).file.path)
-    for side in [a.clone(),b.clone()] { if note_key(note_stem(link_decode(side.new,side.wiki))) == note_key(name) { return .Some(side.new.clone()) } }
-    .Some(least)
+/// The changes of both sides that only follow a move, with one way to write each link. Fails where one link was
+/// changed on both sides and they aren't surely the same note.
+priv fn link_agreed(index: str,from: str,ours: Vec<LinkSwap>,theirs: Vec<LinkSwap>) -> Vec<LinkSwap> needs { native.Apple } fails { NoteError } {
+    let out: Vec<LinkSwap> = []
+    if ours.is_empty() && theirs.is_empty() { return out }
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let past = link_past(conn,from)?
+    let now = link_names(conn,.Now)
+    for a in ours {
+        let note = link_followed(mut past,a)?
+        let two = for i in 0u64..theirs.len() { if theirs[i].old == a.old && theirs[i].wiki == a.wiki { break i } } else { theirs.len() }
+        if two == theirs.len() { if note.is_some() { out.push(a.clone()) }; continue }
+        let b = theirs[two].clone()
+        if a.new == b.new { if note.is_some() { out.push(a.clone()) }; continue }
+        // Two names it was given apart. The one it has now stays, and it is the same on every device.
+        if note.is_none() || note != link_followed(mut past,b)? { fail NoteError {} }
+        let (one,other) = if a.new < b.new { (a.new.clone(),b.new.clone()) } else { (b.new.clone(),a.new.clone()) }
+        let holds = link_find(mut now,link_decode(one,a.wiki),a.wiki,from)? is .Some(found) && note == .Some(found.pk)
+        if !holds && link_find(mut now,link_decode(other,a.wiki),a.wiki,from)? is .Some(found) && note == .Some(found.pk) { std.mem.swap(mut one,mut other) }
+        out.push(LinkSwap { old: a.old.clone(),new: one.clone(),wiki: a.wiki })
+        out.push(LinkSwap { old: other,new: one,wiki: a.wiki })
+    }
+    for b in theirs {
+        let had = for a in ours { if a.old == b.old && a.wiki == b.wiki { break true } } else { false }
+        if !had && link_followed(mut past,b)?.is_some() { out.push(b.clone()) }
+    }
+    out
+}
+
+/// Every place the index knows a note to have been, here or on the server, deleted ones too.
+priv struct LinkPast { conn: u64, from: Vec<str>, there: Map<str,Vec<(str,str)>> }
+priv fn link_past(conn: u64,from: str) -> LinkPast needs { native.Apple } fails { NoteError } {
+    let there: Map<str,Vec<(str,str)>> = Map.new()
+    let places: Vec<str> = [from.clone()]
+    {
+        let get = agent_query(conn,r#"
+            WITH RECURSIVE up(id,path,above,depth) AS (
+                SELECT id,name,parent,0 FROM remote WHERE folder=0 AND trash=''
+                UNION ALL SELECT up.id,r.name||'/'||up.path,r.parent,depth+1 FROM up JOIN remote r ON r.id=up.above WHERE up.above<>'' AND depth<48
+            ) SELECT coalesce(n.pk,'there:'||up.id),up.path,coalesce(n.gone=0 AND n.path=?1,0) FROM up LEFT JOIN notes n ON n.id=up.id WHERE up.above=''"#,[from.clone()])?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        while note_step(get)? {
+            let path = note_column(get,1)?
+            if note_column(get,2)? == "1" && !places.contains(path) { places.push(path.clone()) }
+            let key = link_key(path,false)
+            let rows = there.get_cloned(key) ?? []
+            rows.push((note_column(get,0)?,path))
+            let _ = there.insert(key,rows)
+        }
+    }
+    let get = agent_query(conn,"SELECT path FROM earlier WHERE pk=(SELECT pk FROM notes WHERE path=? AND gone=0)",[from.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    while note_step(get)? { let path = note_column(get,0)?; if !places.contains(path) { places.push(path) } }
+    LinkPast { conn,from: places,there }
+}
+/// Every note a link in this note can have been for, the ways each was found, and where those notes were.
+priv struct LinkMeant { notes: Vec<str>, ways: Vec<str>, spots: Vec<str> }
+priv fn link_add(mut all: Vec<str>,one: str) { if !all.contains(one) { all.push(one.clone()) } }
+priv fn link_meant(mut past: LinkPast,target: str,wiki: bool) -> LinkMeant needs { native.Apple } fails { NoteError } {
+    let out = LinkMeant { notes: [],ways: [],spots: [] }
+    if target.is_empty() || link_file(target,wiki) { return out }
+    let key = link_key(target,false)
+    let rows = past.there.get_cloned(key) ?? []
+    {
+        let get = agent_query(past.conn,"SELECT pk,path FROM notes WHERE name=?1 AND folder=0 UNION SELECT pk,path FROM earlier WHERE name=?1",[key])?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        while note_step(get)? { rows.push((note_column(get,0)?,note_column(get,1)?)) }
+    }
+    if !wiki || target.starts_with("./") || target.starts_with("../") {
+        for from in past.from {
+            let want = note_key(link_join(note_above(from),target) ?? continue)
+            if !want.ends_with(".md") { want.push(".md") }
+            for (pk,at) in rows { if note_key(at) == want { link_add(mut out.notes,pk); link_add(mut out.ways,"$from\0$at"); link_add(mut out.spots,at) } }
+        }
+        if !out.notes.is_empty() || target.starts_with(".") { return out }
+    }
+    let want = note_key(link_join("",target) ?? return out)
+    if !want.ends_with(".md") { want.push(".md") }
+    for (pk,at) in rows {
+        let whole = note_key(at)
+        if whole == want || whole.ends_with("/$want") { link_add(mut out.notes,pk); link_add(mut out.ways,at); link_add(mut out.spots,at) }
+    }
+    out
+}
+/// The note a changed link was for before and after, if it can only be that one, it is still here, and it or the
+/// note with the link moved in between.
+priv fn link_followed(mut past: LinkPast,swap: LinkSwap) -> Option<str> needs { native.Apple } fails { NoteError } {
+    let was = link_meant(mut past,link_decode(swap.old,swap.wiki),swap.wiki)?
+    let now = link_meant(mut past,link_decode(swap.new,swap.wiki),swap.wiki)?
+    if was.notes.len() != 1 || was.notes != now.notes { return .None }
+    let other = for way in now.ways { if !was.ways.contains(way) { break true } } else { now.ways.len() != was.ways.len() }
+    let spots = was.spots.clone()
+    for at in now.spots { link_add(mut spots,at) }
+    if !other || (spots.len() < 2 && past.from.len() < 2) { return .None }
+    let note = was.notes[0].clone()
+    let get = agent_query(past.conn,"SELECT 1 FROM notes WHERE pk=? AND gone=0",[note.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    if note_step(get)? { .Some(note) } else { .None }
 }
 priv struct LinkSwap { old: str, new: str, wiki: bool }
-priv fn link_last(raw: str) -> str { note_path_stem(if (try raw.rfind("/")) is .Ok(at) { raw[at+1..raw.len()].clone() } else { raw.clone() }) }
 priv fn link_swapped(text: str,swaps: [LinkSwap]) -> str {
     let edits: Vec<LinkEdit> = []
     for link in markup.note_links(text) {
@@ -577,21 +662,29 @@ priv fn link_swaps(base: str,side: str) -> Vec<LinkSwap> {
     for line in std.text.split_views(base,"\n") { let _ = had.insert(line.to_owned()) }
     let has: Set<str> = Set.new()
     let fresh: Map<str,Vec<str>> = Map.new()
+    // Lines alike but for their links are taken in order.
+    let many: Map<str,u64> = Map.new()
     for line in std.text.split_views(side,"\n") {
         let _ = has.insert(line.to_owned())
         if had.contains(line) || !line.contains("[") { continue }
         let (mask,targets) = link_mask(line.to_owned())
-        if !targets.is_empty() && !fresh.contains(mask) { let _ = fresh.insert(mask,targets) }
+        if targets.is_empty() { continue }
+        let n = many.get_cloned(mask) ?? 0
+        let _ = fresh.insert("$n $mask",targets)
+        let _ = many.insert(mask,n+1)
     }
     if fresh.is_empty() { return [] }
     let left: Set<str> = Set.new()
     for link in markup.note_links(side) { let _ = left.insert("${if link.kind == .Wiki { "w" } else { "m" }}${side[link.target.start..link.target.end]}") }
     let out: Vec<LinkSwap> = []
+    let used: Map<str,u64> = Map.new()
     let seen: Set<str> = Set.new()
     for line in std.text.split_views(base,"\n") {
         if has.contains(line) || !line.contains("[") { continue }
         let (mask,targets) = link_mask(line.to_owned())
-        let .Some(now) = fresh.get_cloned(mask) else { continue }
+        let turn = used.get_cloned(mask) ?? 0
+        let .Some(now) = fresh.get_cloned("$turn $mask") else { continue }
+        let _ = used.insert(mask,turn+1)
         for i in 0u64..targets.len() {
             if targets[i] == now[i] || left.contains(targets[i]) || !seen.insert(targets[i].clone()) { continue }
             out.push(LinkSwap { old: targets[i][1..].clone(),new: now[i][1..].clone(),wiki: targets[i].starts_with("w") })

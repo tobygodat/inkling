@@ -91,6 +91,8 @@ pub fn writer_mouse(move editor: native.Obj, move cmd: native.Obj, move event: n
         // Shift extends a selection, and Control brings up the menu.
         let plain = native.get(event,c"clickCount").bits() == 1 && native.get(event,c"modifierFlags").bits() & 393216 == 0
         let point = native.Apple.convert_point(editor,native.Apple.sel(c"convertPoint:fromView:"),native.Apple.dimensions(event,native.Apple.sel(c"locationInWindow")),native.nil())
+        // A quick second click on a box unticks it again. The text view would select the box instead.
+        if native.get(event,c"clickCount").bits() > 1 && native.get(event,c"modifierFlags").bits() & 393216 == 0 && writer_on_box(root,point) { writer_press(root,point); return }
         native.set(editor,c"mouseOriginal:",event)
         if plain && native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).length == 0 { writer_press(root,point) }
     }
@@ -98,6 +100,16 @@ pub fn writer_mouse(move editor: native.Obj, move cmd: native.Obj, move event: n
 
 pub fn writer_task(root: native.Obj, gesture: native.Obj) needs { native.Apple,Library,Events } {
     writer_press(root,native.Apple.point(gesture,native.Apple.sel(c"locationInView:"),node(store(root),"writer.editor")))
+}
+priv fn on_box(line: str, at: u64) -> bool { if markup.task_box(line) is .Some(range) { at >= range.start && at <= range.end } else { false } }
+/// Whether a click at `point` in the Mac's draft is on a box.
+priv fn writer_on_box(root: native.Obj, point: native.Size) -> bool needs { native.Apple } {
+    let editor = node(store(root),"writer.editor")
+    let text = native.get(native.get(editor,c"textStorage"),c"string")
+    let at = native.Apple.at(editor,native.Apple.sel(c"characterIndexForInsertionAtPoint:"),point).bits()
+    if at > native.get(text,c"length").bits() || in_code(store(root),at) { return false }
+    let line = native.Apple.range_for(text,native.Apple.sel(c"lineRangeForRange:"),native.Range { location: at,length: 0 })
+    on_box(native.text(native.Apple.substring(text,native.Apple.sel(c"substringWithRange:"),line)),at-line.location)
 }
 /// A tap or a click at `point` in the draft: it ticks a box or opens a link.
 priv fn writer_press(root: native.Obj, point: native.Size) needs { native.Apple,Library,Events } {
@@ -119,8 +131,7 @@ priv fn writer_press(root: native.Obj, point: native.Size) needs { native.Apple,
     if in_code(db,spot) { return }
     let line = native.Apple.range_for(text,native.Apple.sel(c"lineRangeForRange:"),native.Range { location: at,length: 0 })
     let source = native.text(native.Apple.substring(text,native.Apple.sel(c"substringWithRange:"),line))
-    let boxed = if markup.task_box(source) is .Some(range) { at >= line.location+range.start && at <= line.location+range.end } else { false }
-    if !boxed {
+    if !on_box(source,at-line.location) {
         if native.phone() || link_under(editor,at,point) { let _ = link_tap(root,source,markup.utf16_to_utf8(source,at-line.location)) }
         return
     }

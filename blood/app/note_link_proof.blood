@@ -9,10 +9,10 @@ priv fn proof_click(root: native.Obj,word: str) -> bool needs { native.Apple } {
     native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),place)
     let _ = native.get(editor,c"layoutSubtreeIfNeeded")
     let r = link_box(editor,place)
-    proof_press(root,native.Size { w: r.x+r.w/2.0,h: r.y+r.h/2.0 })
+    proof_press(root,native.Size { w: r.x+r.w/2.0,h: r.y+r.h/2.0 },1)
 }
 /// Presses and lets go in the editor, as the window hears of it.
-priv fn proof_press(root: native.Obj,point: native.Size) -> bool needs { native.Apple } {
+priv fn proof_press(root: native.Obj,point: native.Size,clicks: u64) -> bool needs { native.Apple } {
     let editor = node(store(root),"writer.editor")
     let win = native.get(root,c"window")
     let at = native.Apple.convert_point(editor,native.Apple.sel(c"convertPoint:toView:"),point,native.nil())
@@ -20,9 +20,11 @@ priv fn proof_press(root: native.Obj,point: native.Size) -> bool needs { native.
     let events: Vec<native.Obj> = []
     for kind in [1u64,2] {
         events.push(native.Apple.mouse(native.Apple.cls(c"NSEvent"),native.Apple.sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
-            kind,at,0,native.Apple.media_time(),native.get(win,c"windowNumber").bits().to_i64(),native.nil(),1,1,1.0f32))
+            kind,at,0,native.Apple.media_time(),native.get(win,c"windowNumber").bits().to_i64(),native.nil(),1,clicks.to_i64(),1.0f32))
     }
-    let _ = native.msg_two(app,native.Apple.sel(c"postEvent:atStart:"),events[1],native.nil())
+    // The text view waits for the button to be let go. A second click on a box never gets that far, and would
+    // leave the event for the next click to take as a drag.
+    if clicks == 1 { let _ = native.msg_two(app,native.Apple.sel(c"postEvent:atStart:"),events[1],native.nil()) }
     // The window is never in front, so it would keep a first click for itself.
     let hit = native.Apple.at(native.get(root,c"superview"),native.Apple.sel(c"hitTest:"),at)
     native.set(hit,c"mouseDown:",events[0])
@@ -61,8 +63,13 @@ priv fn links_proof(root: native.Obj,frame: native.Obj) -> u8 needs { native.App
     let body = writer_body(db) ?? return 175
     let last = native.convert_range(body,native.Range { location: body.find("tide table") ?? return 175,length: 10 },false) ?? return 175
     let r = link_box(editor,last)
-    if !proof_press(root,native.Size { w: r.x+r.w+140.0,h: r.y+r.h/2.0 }) || link_from(db) != harbour { return 176 }
+    if !proof_press(root,native.Size { w: r.x+r.w+140.0,h: r.y+r.h/2.0 },1) || link_from(db) != harbour { return 176 }
     if !proof_click(root,"kingfisher.org") || native.text(node(db,"links.opened")) != "https://kingfisher.org/a_(b)" || link_from(db) != harbour { return 177 }
+    // Each page of the web whole, with its query and the part of it.
+    for (word,address) in [("guide","https://kingfisher.org/guide#nests"),("map","https://kingfisher.org/map?at=1,2&zoom=3#north"),("list","https://kingfisher.org/list?of=birds#a_(b)")] {
+        native.put(db,"links.opened",native.string(""))
+        if !proof_click(root,word) || native.text(node(db,"links.opened")) != address || link_from(db) != harbour { return 177 }
+    }
     // One with no note asks first.
     if !proof_click(root,"Ice reports") || !native.text(node(db,"links.asked")).contains("Ice reports") || note_at(index,"Ice reports.md").is_some() { return 178 }
     dispatch(root,812)
@@ -110,5 +117,19 @@ priv fn links_proof(root: native.Obj,frame: native.Obj) -> u8 needs { native.App
     if proof_tree_item(tree,"Tides.md") == native.nil() { return 194 }
     note_command(root,"move",(note_at(index,"Tides.md") ?? return 194).id,(note_at(index,"Essays") ?? return 194).id)
     if !note_await(db) || !(note_read(folder,"The harbour in winter.md") ?? "").contains("](Essays/Tides.md)") { return 195 }
+
+    // A click on a box ticks it, a quick second one unticks it again, and the words beside it are only words.
+    note_show(root,(note_at(index,"Packing.md") ?? return 196).id)
+    if !note_await(db) || !proof_click(root,"[ ]") || !(writer_body(db) ?? "").starts_with("- [x] The [[Tides]]") { return 196 }
+    if !native.render(frame,false,"$dir/link-box.png") { return 196 }
+    let first = native.convert_range(writer_body(db) ?? return 197,native.Range { location: 2,length: 3 },false) ?? return 197
+    let mark = link_box(editor,first)
+    if !proof_press(root,native.Size { w: mark.x+mark.w/2.0,h: mark.y+mark.h/2.0 },2) || !(writer_body(db) ?? "").starts_with("- [ ] The [[Tides]]") { return 197 }
+    if native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).length != 0 { return 197 }
+    if !proof_click(root,"Boots") || !(writer_body(db) ?? "").contains("- [x] Boots") || !proof_click(root,"[x]") { return 198 }
+    let packed = "- [ ] The [[Tides]] table\n- [ ] Boots\n"
+    if writer_body(db) != .Some(packed.clone()) || !writer_leave(db) || !note_await(db) || note_read(folder,"Packing.md") != .Some(packed.clone()) { return 198 }
+    // A link in such a line still opens, and leaves its box alone.
+    if !proof_click(root,"Tides") || native.text(node(node(db,"writer.item"),"path")) != "Essays/Tides.md" || note_read(folder,"Packing.md") != .Some(packed) { return 199 }
     0
 }
