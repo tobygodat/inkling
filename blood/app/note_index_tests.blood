@@ -5,11 +5,8 @@ priv fn index_file(path: str, identity: str, stamp: str) -> NoteFile {
 }
 
 priv fn note_index(db: str, files: Vec<NoteFile>) -> bool needs { native.Apple } {
-    match note_reconcile(db,files,"",.None) ?? return false {
-        .Missing(rows) => (note_reconcile(db,files,"",.Some(rows)) ?? return false) is .Kept,
-        .Kept => true,
-        .Moved => false,
-    }
+    let before: Option<str> = .None
+    note_heed(db,files,"",mut before) || (before is .Some(_) && note_heed(db,files,"",mut before))
 }
 
 test "a note that one listing missed keeps its row, and one that two missed is gone" {
@@ -37,11 +34,62 @@ test "a note that one listing missed keeps its row, and one that two missed is g
         // One that is really gone is, and its versions are kept.
         assert note_index(db,[a.clone()])
         assert note_lookup(db,second.id).is_none() && note_lookup(db,first.id).is_some() && note_versions(db,second.id).len() == 1
-        // A file put over another takes its place at once.
+    }
+}
+
+test "a note whose path another took is looked for again before it is gone" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-taken")?
+        defer { let _ = try temp.close() }
+        let db = temp.join("index.sqlite")?
+        let (a,b,c) = (index_file("a.md","a","1"),index_file("b.md","b","1"),index_file("c.md","c","1"))
+        assert note_index(db,[a.clone(),b.clone(),c.clone()])
+        let .Some(first) = note_at(db,"a.md") else { assert false; return }
+        let .Some(second) = note_at(db,"b.md") else { assert false; return }
+        let .Some(third) = note_at(db,"c.md") else { assert false; return }
+        assert note_record(db,first,"words")
+        let (moved,over) = (index_file("moved.md","a","2"),index_file("a.md","b","2"))
+        let before: Option<str> = .None
+        assert !note_heed(db,[a.clone(),b.clone()],note_moment(db),mut before)
+        // A went where the listing had already been, and B took its name. Nothing is changed on that alone.
+        assert !note_heed(db,[over.clone(),c.clone()],note_moment(db),mut before)
+        assert note_lookup(db,first.id) is .Some(row) && row.file.path == "a.md"
+        assert note_lookup(db,second.id) is .Some(row) && row.file.path == "b.md"
+        assert note_heed(db,[over.clone(),c.clone(),moved.clone()],note_moment(db),mut before)
+        assert note_lookup(db,first.id) is .Some(row) && row.file.path == "moved.md"
+        assert note_lookup(db,second.id) is .Some(row) && row.file.path == "a.md"
+        assert note_lookup(db,third.id).is_some() && note_versions(db,first.id).len() == 1
+        // Put over it for good, the one that was there is gone once two listings say so, with its versions kept.
+        let last = index_file("moved.md","b","3")
+        before = .None
+        assert !note_heed(db,[last.clone(),c.clone()],note_moment(db),mut before) && note_lookup(db,first.id).is_some()
+        assert note_heed(db,[last,c],note_moment(db),mut before)
+        assert note_lookup(db,first.id).is_none() && note_versions(db,first.id).len() == 1
+        assert note_at(db,"moved.md") is .Some(row) && row.id == second.id
+    }
+}
+
+test "a miss still counts after another note moved, and not for a note that came back" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-moved")?
+        defer { let _ = try temp.close() }
+        let db = temp.join("index.sqlite")?
+        let (a,b) = (index_file("a.md","a","1"),index_file("b.md","b","1"))
         assert note_index(db,[a.clone(),b.clone()])
-        a.path = b.path.clone()
-        assert note_index(db,[a.clone()])
-        assert note_at(db,b.path) is .Some(row) && row.id == first.id && note_lookup(db,second.id).is_none()
+        let .Some(first) = note_at(db,"a.md") else { assert false; return }
+        let before: Option<str> = .None
+        let was = note_moment(db)
+        assert !note_heed(db,[b.clone()],was,mut before)
+        b.path = "c.md"
+        assert note_index(db,[a.clone(),b.clone()]) && note_moment(db) != was
+        // Made before that move, a listing is not used, and what was missed is still known.
+        let kept = before.clone()
+        assert !note_heed(db,[b.clone()],was,mut before) && before == kept && note_lookup(db,first.id).is_some()
+        assert note_heed(db,[b.clone()],note_moment(db),mut before) && note_lookup(db,first.id).is_none()
+        // Back as it was but for its dates, it has to be missed twice again.
+        a.stamp = "2"
+        assert note_index(db,[a.clone(),b.clone()]) && note_lookup(db,first.id).is_some()
+        assert note_heed(db,[b.clone()],note_moment(db),mut kept) && note_lookup(db,first.id).is_some()
     }
 }
 

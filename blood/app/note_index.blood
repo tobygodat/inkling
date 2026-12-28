@@ -145,11 +145,13 @@ pub fn note_moment(db: str) -> str needs { native.Apple } {
     agent_scalar(db,"SELECT moved FROM sync_state") ?? ""
 }
 
-/// What came of a listing: it is in the index, something moved during it, or it lacks these rows, as a JSON list.
+/// What came of a listing: it is in the index, something moved during it, or it lacks these notes, as a JSON list
+/// of what the index said of each. One the app has touched since is no longer the same, so an old miss can't count for it.
 priv enum NoteTally { Kept, Moved, Missing(str) }
 
 /// A file renamed while the folder is listed can be in neither place. So one listing alone, with no `before`,
-/// never says that something is gone. Only what `before` lacked too is.
+/// never says that something is gone. Only what `before` lacked too is. When another file has the path of one that
+/// is not sure to be gone, nothing is changed and the folder is listed again.
 priv fn note_reconcile(db: str, files: Vec<NoteFile>, moment: str, before: Option<str>) -> NoteTally needs { native.Apple } fails { NoteError } {
     let conn = note_open(db)?
     defer { let _ = native.Apple.sql_close(conn) }
@@ -184,19 +186,22 @@ priv fn note_reconcile(db: str, files: Vec<NoteFile>, moment: str, before: Optio
             AND EXISTS (SELECT 1 FROM agreed a WHERE a.id=notes.id AND a.trash='')
             ORDER BY pk DESC LIMIT 1
         ) WHERE pk IS NULL;"#)?
-    let lacks = note_prepare(conn,"SELECT json_group_array(pk) FROM notes WHERE gone=0 AND NOT EXISTS (SELECT 1 FROM scan WHERE scan.pk=notes.pk)")?
+    note_exec(conn,r#"
+        CREATE TEMP TABLE lacks AS SELECT pk,path,json_array(id,path,identity,stamp)||'' AS said FROM notes
+            WHERE gone=0 AND NOT EXISTS (SELECT 1 FROM scan WHERE scan.pk=notes.pk);"#)?
+    let lacks = note_prepare(conn,"SELECT json_group_array(said) FROM temp.lacks")?
     defer { let _ = native.Apple.sql_finalize(lacks) }
     if !note_step(lacks)? { fail NoteError {} }
     let missing = note_column(lacks,0)?
     if missing != "[]" {
         let .Some(twice) = before else { return .Missing(missing) }
-        let drop = note_prepare(conn,r#"
-            UPDATE notes SET gone=1,pending=1-folder
-            WHERE gone=0 AND NOT EXISTS (SELECT 1 FROM scan WHERE scan.pk=notes.pk)
-            AND (pk IN (SELECT value FROM json_each(?)) OR path IN (SELECT path FROM scan))"#)?
-        defer { let _ = native.Apple.sql_finalize(drop) }
-        note_bind(drop,1,twice)?
-        note_apply(drop)?
+        let unsure = note_prepare(conn,"DELETE FROM temp.lacks WHERE said NOT IN (SELECT value FROM json_each(?)) RETURNING path IN (SELECT path FROM scan)")?
+        defer { let _ = native.Apple.sql_finalize(unsure) }
+        note_bind(unsure,1,twice)?
+        let taken = false
+        while note_step(unsure)? { if note_column(unsure,0)? == "1" { taken = true } }
+        if taken { return .Missing(missing) }
+        note_exec(conn,"UPDATE notes SET gone=1,pending=1-folder WHERE pk IN (SELECT pk FROM temp.lacks)")?
     }
     note_exec(conn,r#"
         UPDATE notes SET gone=1 WHERE gone=0 AND EXISTS (SELECT 1 FROM scan WHERE scan.pk=notes.pk AND scan.path<>notes.path);
@@ -216,6 +221,15 @@ priv fn note_reconcile(db: str, files: Vec<NoteFile>, moment: str, before: Optio
     .Kept
 }
 
+/// Takes one listing into the index. Returns whether it is in, and otherwise what `before` is for the next.
+priv fn note_heed(db: str, files: Vec<NoteFile>, moment: str, mut before: Option<str>) -> bool needs { native.Apple } {
+    match note_reconcile(db,files,moment,before) ?? .Moved {
+        .Kept => true,
+        .Missing(rows) => { before = .Some(rows); false },
+        .Moved => false,
+    }
+}
+
 /// Puts what is in the folder now into the index. A listing that something moved during, or that lacks
 /// something known, is made again.
 pub fn note_list(db: str, folder: NoteRoot) -> Option<NoteWalk> needs { native.Apple } {
@@ -223,11 +237,7 @@ pub fn note_list(db: str, folder: NoteRoot) -> Option<NoteWalk> needs { native.A
     for _ in 0..5 {
         let moment = note_moment(db)
         let walk = note_walk(folder)?
-        match note_reconcile(db,walk.files,moment,before) ?? .Moved {
-            .Kept => return .Some(walk),
-            .Missing(rows) => before = .Some(rows),
-            .Moved => {},
-        }
+        if note_heed(db,walk.files,moment,mut before) { return .Some(walk) }
     }
     .None
 }
