@@ -1263,6 +1263,126 @@ test "the pictures of a page that went back to the queue wait with it, for that 
         assert std.sync.Shared.with_mutex(asked) { n => n } == 0
     }
 }
+/// Counts how often a picture of a page is asked for. Its site's icon is none.
+priv layer Counted(n: std.sync.Shared<std.sync.Mutex<u64>>): books.import.ImageFetcher {
+    fn fetch(url: str) -> Option<Vec<u8>> { if url.ends_with("favicon.ico") { return .None }; std.sync.Shared.with_mutex(n) { mut c => c += 1 }; .Some(dot()) }
+}
+test "a page with new pictures that can't be combined waits from the first, and one with nothing new is quiet" {
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let fetched = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move fetched)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,SingleWriter,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads),Counted(fetched) } {
+        let fresh = pier_page("").replace("/cover.png","/new-cover.png").replace("/chart.png","/new-chart.png")
+        let marked = "<p>After the chart the birds came back to the flats.</p>"
+        let less = "<p>After the chart the flats.</p>"
+        let inside = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        let sign = "<html><head><title>The pier</title></head><body><main><article><h1>The pier</h1><p>Sign in to read this article, which is only for those who have an account with us.</p><img alt='Our lighthouse' width=1600 src='/new-cover.png'><p>It takes a minute, and costs nothing at all.</p></article></body></html>"
+        // The page, and whether it waits.
+        let cases: Vec<(str,str,bool)> = [
+            ("pictures",fresh.replace(marked,less),true),
+            // It also lacks more words than an article may lose.
+            ("shorter",fresh.replace(marked,""),true),
+            ("inside",pier_page("").replace("/chart.png",inside).replace(marked,less),true),
+            ("text",pier_page("").replace("<img width=1600 src='/cover.png'>","").replace("<img alt='Its length by year' src='/chart.png'>","").replace(marked,less),false),
+            // The page he has names these, and is asked for them when he opens it.
+            ("own",pier_page("").replace(marked,less),false),
+            ("sign",sign,false),
+            ("link","",false),
+        ]
+        for (name,page,waits) in cases {
+            for end in ["retry","remove","newer","bare","stale"] {
+                if !waits && end != "retry" { continue }
+                let temp = std.r#test.TempDir.with_prefix("inkling-share-first")?
+                defer { let _ = try temp.close() }
+                let dir = std.path.join(temp.path(),"data")
+                let lib = "$dir/library"
+                let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+                let book = old_pier(lib)?
+                let id = book.id
+                let a = sources.SharedArticle { url: PIER.clone() }
+                let marks = open_library(lib)?.highlights(id)
+                let _ = q.take(a,page)?
+                std.sync.Shared.with_mutex(fetched) { mut n => n = 0 }
+                for _ in 0u64..2 {
+                    let pass = receive_pending(dir,q)?
+                    if !waits { assert pass.failures.is_empty() && !pass.rescan && q.pending()?.is_empty(); continue }
+                    assert !pass.received && !pass.rescan && pass.failures.len() == 1 && pass.failures[0].reason == APART && q.page(a) == .Some(page.clone())
+                }
+                let _ = reread_article(lib,id)
+                // What can't be used isn't asked for, and what he has stays as it is.
+                assert std.sync.Shared.with_mutex(fetched) { n => n } == 0 && !arrived(lib,id) && !std.sys.Fs.exists(returned(lib,id))?
+                assert open_library(lib)?.highlights(id) == marks && books.library.load(lib,id)?.chapters[0].text.contains("the birds came back")
+                if !waits { continue }
+                if end == "remove" {
+                    assert q.discard(a,q.version(a)?)? && q.pending()?.is_empty()
+                    open_library(lib)?.edit_highlights(id,[],marks)?
+                    let _ = reread_article(lib,id)
+                    assert !receive_pending(dir,q)?.received && pictures_in(books.library.load(lib,id)?) == 0
+                    continue
+                }
+                if end == "newer" {
+                    // Undo of the newer one gives this one back, with its page.
+                    let done = q.take(a,pier_page(HARBOR))?
+                    assert q.give_back(done)? && q.page(a) == .Some(page.clone())
+                    let _ = q.take(a,pier_page(HARBOR))?
+                    assert receive_pending(dir,q)?.received && q.pending()?.is_empty() && reread_article(lib,id)
+                    assert reads(lib,id,"harbor board")? && open_library(lib)?.highlights(id) == marks
+                    continue
+                }
+                if end == "bare" { let _ = q.take(a,"")?; assert receive_pending(dir,q)?.failures.len() == 1 && q.page(a) == .Some(page.clone()) }
+                if end == "stale" {
+                    let .Some(claim) = q.claim(a)? else { assert false; return }
+                    let _ = q.take(a,page)?
+                    assert !q.retire(claim)? && q.page(a) == .Some(page.clone())
+                }
+                open_library(lib)?.edit_highlights(id,[],marks)?
+                let pass = receive_pending(dir,q)?
+                // One that lacks too many words still can't take its place, marked or not.
+                assert pass.received == (name != "shorter") && q.has(a) == (name == "shorter")
+                let _ = reread_article(lib,id)
+                assert pictures_in(books.library.load(lib,id)?) == (if name == "shorter" { 0 } else { 2 })
+            }
+        }
+        assert std.sync.Shared.with_mutex(asked) { n => n } == 1
+    }
+}
+test "pictures he has at new addresses are nothing new, and one more beside them is" {
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        // One without a caption, so another next to it has the same place.
+        let pool = "<p><img src='/pool.png' width=800></p>"
+        // Before the first page is read, and after.
+        for settled in [false,true] {
+            for place in ["","after","beside"] {
+                let more = !place.is_empty()
+                let temp = std.r#test.TempDir.with_prefix("inkling-share-moved")?
+                defer { let _ = try temp.close() }
+                let dir = std.path.join(temp.path(),"data")
+                let lib = "$dir/library"
+                let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+                let id = old_pier(lib)?.id
+                let a = sources.SharedArticle { url: PIER.clone() }
+                let _ = q.take(a,pier_page("$KEEPER$pool"))?
+                assert (provide { Dots } { receive_pending(dir,q)? }).received
+                if settled { assert reread_article(lib,id) }
+                let next = pier_page("$KEEPER$pool").replace("/cover.png","/cover.png?signed=2").replace("/chart.png","/chart.png?signed=2").replace("/pool.png","/pool.png?signed=2").replace("After the chart the birds came back to the flats.","After the chart the flats.")
+                if place == "beside" { next = next.replace("<p><img src='/pool.png?signed=2' width=800></p>","<p><img src='/pool.png?signed=2' width=800></p><p><img src='/wide.png' width=800></p>"); assert next.contains("wide.png") }
+                if place == "after" { next = next.replace("</picture></div>","</picture></div><div class='relative overflow-hidden'><picture><img alt='Its width' src='/width.png'></picture></div>") }
+                let _ = q.take(a,next)?
+                let pass = receive_pending(dir,q)?
+                assert pass.received != more && pass.failures.len() == (if more { 1 } else { 0 }) && q.has(a) == more && !pass.rescan
+                let _ = reread_article(lib,id)
+                assert pictures_in(books.library.load(lib,id)?) == 3 && open_library(lib)?.highlights(id).len() == 1 && reads(lib,id,"brass measure")?
+            }
+        }
+    }
+}
 test "what he is told of a share that can't be combined asks him to delete nothing" {
     assert APART_SHORT.contains("saved copy is safe") && !APART_SHORT.contains("delete")
     assert APART.contains("saved copy, which is safe") && APART.contains("discards only this share") && !APART.contains("delete")

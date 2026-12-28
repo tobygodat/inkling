@@ -195,16 +195,16 @@ pub fn gather_again(dir:str,id:books.book.BookId,page:str,his:bool=true) -> Gath
             .None => true
         })
         let left=if new || lacks { Gathered.Apart } else { Gathered.Nothing }
-        let done=match importing.rebuild_article(book,page,names.view_of()) { .Ok(r) => r, .Err(_) => return left }
-        if !fits(dir,id,book,done)? { return left }
+        let done=match importing.rebuild_article(book,page,names.view_of()) { .Ok(r) => r, .Err(_) => return stays(dir,id,book,was,then,page,his,left,gone(asked,.None))? }
+        if !fits(dir,id,book,done)? { return stays(dir,id,book,was,then,page,his,left,gone(asked,.None))? }
         // Addresses this page has for pictures that wait already.
         let heirs:Vec<str>=[]
         if then is .Some((t,named)) {
             let all=names.clone()
             for i in t.images { all.push(i.name.clone()) }
             // Each of them must have its place here, as when an article is read again.
-            let next=match importing.rebuild_article(t.book,page,all.view_of()) { .Ok(r) => r, .Err(_) => return left }
-            if !next.outdoes(t,done.wanted.len()+done.images.len()<named) { return left }
+            let next=match importing.rebuild_article(t.book,page,all.view_of()) { .Ok(r) => r, .Err(_) => return stays(dir,id,book,was,then,page,his,left,gone(asked,.None))? }
+            if !next.outdoes(t,done.wanted.len()+done.images.len()<named) { return stays(dir,id,book,was,then,page,his,left,gone(asked,.None))? }
             for url in done.wanted { if !next.wanted.contains(url) { heirs.push(url.clone()) } }
         }
         for url in done.wanted {
@@ -222,18 +222,35 @@ pub fn gather_again(dir:str,id:books.book.BookId,page:str,his:bool=true) -> Gath
         defer std.sync.Shared.release_mutex(move missed)
         let read=provide { Gathering(dir,id,was.all,asked,missed) } { importing.rebuild_with_pictures(book,page,names.view_of()) }
         if std.sync.Shared.with_mutex(missed,{ n => n>0 }) { fail std.sys.IoError {kind:.WouldBlock,path:arriving(dir,id)} }
-        let got=match read { .Ok(r) => r.got.clone(), .Err(_) => return left }
+        let got=match read { .Ok(r) => r.got.clone(), .Err(_) => return stays(dir,id,book,was,then,page,his,left,gone(asked,.None))? }
         let late=false
         for url in done.wanted {
             if got.contains(url) { continue }
             // Another address that gives no picture is none to give one up for.
-            if heirs.contains(url) { return left }
+            if heirs.contains(url) { return stays(dir,id,book,was,then,page,his,left,gone(asked,.Some(got)))? }
             late=true
         }
         if got.is_empty() && done.text is .None { return .Nothing }
         if kept_again(dir,id,book,was,page,got,asked.view_of(),late)? is .Some(so) { return if so { .Ready } else { .Nothing } }
     }
     fail std.sys.IoError {kind:.WouldBlock,path:arriving(dir,id)}
+}
+/// What becomes of a page that can't take its place: `left`, or `Apart` if he shared it and it has a picture that neither the
+/// article nor the page that waits has. Nothing is asked for: that is for when it can be combined. `gone` gave none.
+priv fn stays(dir:str,id:books.book.BookId,book:books.book.Book,was:Waited,then:Option<(importing.Rebuilt,u64)>,page:str,his:bool,left:Gathered,gone:Vec<str>) -> Gathered needs { std.sys.Fs,std.sys.Random,host.Hash } fails { std.sys.IoError } {
+    if left==.Apart || !his { return left }
+    let known:Vec<str>=[]
+    if waiting_text(books.library.original_path(dir,id,.Article))? is .Some(own) { known.push(own.clone()) }
+    if then is .Some(_) && was.page is .Some(p) { known.push(p.clone()) }
+    let over=match then { .Some((t,_)) => t.book.clone(), .None => book.clone() }
+    for url in importing.adds_pictures(over,page,known.view_of()) { if !gone.contains(url) { return .Apart } }
+    .Nothing
+}
+/// The addresses that were asked and gave nothing, or no picture once `got` says which did.
+priv fn gone(asked:Vec<(str,Option<Vec<u8>>)>,got:Option<Vec<str>>) -> Vec<str> {
+    let out:Vec<str>=[]
+    for (url,bytes) in asked { if bytes is .None || (match got { .Some(g) => !g.contains(url), .None => false }) { out.push(url.clone()) } }
+    out
 }
 /// The article as what waits for it would make it, and how many pictures that page names, or none if nothing does or it can't be
 /// followed. A page he shared counts even if it lacks words he has marked since.
