@@ -20,10 +20,11 @@ pub fn note_tool(root: native.Obj,tag: u64) needs { native.Apple,Library } {
         issue(db,"Finish typing or reviewing first.")
         return
     }
+    let preview = node(db,"notes.preview")
+    if tag != 961 && preview == native.nil() { return }
     if !writer_leave(db) { return }
     if tag == 966 {
-        let preview = node(db,"notes.preview")
-        if preview == native.nil() { return }
+        if native.text(node(db,"notes.of")) != id { version_lost(root); return }
         let words = native.text(preview)
         forget(db,"notes.preview")
         writer_replace(db,words,true)
@@ -32,13 +33,15 @@ pub fn note_tool(root: native.Obj,tag: u64) needs { native.Apple,Library } {
     }
     let .Some(versions) = note_past(index,id) else { issue(db,"This note’s versions couldn’t be read. Your text hasn’t changed."); return }
     if versions.is_empty() { issue(db,"This note has no earlier versions yet."); return }
-    let pos = value(db,"notes.position").to_u64()
-    let how = value(db,"notes.compare")
+    let pos = std.num.min(1,versions.len()-1)
+    let how = 0.0
     if tag == 961 {
-        pos = 1
-        how = 0.0
         writer_spot(db,.Scrolled)
         if native.phone() { let _ = native.get(node(db,"writer.editor"),c"resignFirstResponder") }
+    } else {
+        // Another version may have been kept since, so the one shown is found again by what it is, not where it was.
+        pos = version_index(versions,native.text(node(db,"notes.seq"))) ?? { version_lost(root); return }
+        how = value(db,"notes.compare")
     }
     if tag == 964 { pos += 1 }
     if tag == 965 && pos > 0 { pos -= 1 }
@@ -58,12 +61,34 @@ pub fn note_tool(root: native.Obj,tag: u64) needs { native.Apple,Library } {
     native.put(db,"notes.changes",native.string(pack_review(core.review.Review.new(old,new))))
     save(db,"notes.drawn",0.0)
     native.put(db,"notes.preview",native.string(body))
+    native.put(db,"notes.of",native.string(id))
+    native.put(db,"notes.seq",native.string(version.seq))
     native.put(db,"notes.caption",native.string(version_when(version.date)))
     save(db,"notes.compare",how)
     save(db,"notes.position",pos.to_f64())
     save(db,"notes.total",versions.len().to_f64())
     refresh(root,false)
     if !native.phone() { native.set(native.get(root,c"window"),c"makeFirstResponder:",node(db,"notes.view")) }
+}
+
+fn version_index(versions: Vec<NoteVersion>, seq: str) -> Option<u64> {
+    for i in 0u64..versions.len() { if versions[i].seq == seq { return .Some(i) } }
+    .None
+}
+test "a version is found where it is now, or not at all" {
+    let kept: Vec<NoteVersion> = []
+    for seq in ["9","7","4"] { kept.push(NoteVersion { seq: seq.clone(),date: "" }) }
+    assert version_index(kept,"4") == .Some(2) && version_index(kept,"9") == .Some(0)
+    assert version_index(kept,"5") == .None && version_index(kept,"") == .None
+}
+
+/// The version shown is no longer one of this note's. Another in its place could be restored by mistake.
+priv fn version_lost(root: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    forget(db,"notes.preview")
+    issue(db,"That version is no longer kept. Your text hasn’t changed.")
+    refresh(root,false)
+    if !native.phone() { mac_focus_back(root) }
 }
 
 /// "2026-03-04 09:05:11 · Agent" as "4 March 2026, 09:05 · Agent".
@@ -266,6 +291,45 @@ priv fn version_fill(root: native.Obj,p: native.Palette) -> Option<u64> needs { 
     .Some(first ?? 0)
 }
 
+/// Where the Mac's controls go in a page that wide, and how tall they are: in one row, or in two where one can't hold them.
+fn version_bar(w: f64) -> (f64,Vec<(str,native.Rect)>) {
+    let one = w >= 820.0
+    let edge = if one { 24.0f64 } else { 16.0 }
+    let out: Vec<(str,native.Rect)> = []
+    let x = w-edge
+    let y = 9.0f64
+    for (key,wide) in [("notes.close",64.0f64),("notes.restore",80.0),("notes.newer",72.0),("notes.older",68.0),("notes.how",190.0)] {
+        if !one && key == "notes.newer" {
+            x = w-edge
+            y = 49.0
+        }
+        x -= wide
+        out.push((key.clone(),native.frame(if !one && key == "notes.how" { edge } else { x },y,wide,34.0)))
+        x -= 6.0
+    }
+    let room = std.f64.min(260.0,(if one { x } else { w-edge-156.0 })-edge-6.0)
+    out.push(("notes.when".clone(),native.frame(edge,8.0,room,18.0)))
+    out.push(("notes.count".clone(),native.frame(edge,27.0,room,18.0)))
+    (if one { 52.0 } else { 92.0 },out)
+}
+test "the controls over a version never touch, however narrow the window" {
+    for wide in 420u64..1500 {
+        let w = wide.to_f64()
+        let (bar,spots) = version_bar(w)
+        assert spots.len() == 7
+        for i in 0u64..7 {
+            let (_,a) = spots[i]
+            assert a.x >= 16.0 && a.x+a.w <= w-16.0 && a.y >= 0.0 && a.y+a.h < bar && a.w >= 60.0
+            for j in 0u64..i {
+                let (_,b) = spots[j]
+                assert a.x+a.w <= b.x || b.x+b.w <= a.x || a.y+a.h <= b.y || b.y+b.h <= a.y
+            }
+        }
+        // The day and the hour always fit.
+        assert spots[5].1.w >= 210.0
+    }
+}
+
 priv fn version_mac(root: native.Obj,p: native.Palette) needs { native.Apple } {
     let db = store(root)
     let pane = node(db,"notes.pane")
@@ -277,25 +341,21 @@ priv fn version_mac(root: native.Obj,p: native.Palette) needs { native.Apple } {
     let view = node(db,"notes.view")
     let scroll = node(db,"notes.scroll")
     native.set(scroll,c"setDrawsBackground:",native.nil())
-    place(scroll,0.0,52.0,w,h-118.0)
+    let (bar,spots) = version_bar(w)
+    place(scroll,0.0,bar,w,h-bar-66.0)
     native.Apple.size(view,native.Apple.sel(c"setTextContainerInset:"),native.Size { w: side,h: 36.0 })
     let first = version_fill(root,p)
     let (when,count) = (node(db,"notes.when"),node(db,"notes.count"))
     style(when,"Inter-SemiBold",13.0,p.ink)
     style(count,"Inter-Regular",12.0,p.muted)
-    place(when,24.0,8.0,260.0,18.0)
-    place(count,24.0,27.0,260.0,18.0)
     native.set(node(db,"notes.how"),c"setTitle:",native.string("${VERSION_VIEWS[value(db,"notes.compare").to_u64()]} ⌄"))
-    let x = w-24.0
-    for (key,wide) in [("notes.close",64.0f64),("notes.restore",80.0),("notes.newer",72.0),("notes.older",68.0),("notes.how",190.0)] {
-        x -= wide
-        place(node(db,key),x,9.0,wide,34.0)
-        x -= 6.0
-        shade(node(db,key),p,true)
+    for (key,r) in spots {
+        place(node(db,key),r.x,r.y,r.w,r.h)
+        if key != "notes.when" && key != "notes.count" { shade(node(db,key),p,true) }
     }
     let rule = node(db,"notes.rule")
     native.fill(rule,p.hairline,0.0)
-    place(rule,0.0,51.0,w,1.0)
+    place(rule,0.0,bar-1.0,w,1.0)
     if first is .Some(at) { version_top(db,at) }
 }
 
@@ -312,10 +372,11 @@ pub fn version_menu(root: native.Obj) needs { native.Apple,Events } {
 }
 
 /// Start at the first change, or at the top if it is on the first page.
-priv fn version_top(db: native.Obj,at: u64) needs { native.Apple } {
+pub fn version_top(db: native.Obj,at: u64) needs { native.Apple } {
     let view = node(db,"notes.view")
+    let all = native.get(native.get(view,c"textStorage"),c"length").bits()
     native.Apple.set_range(view,native.Apple.sel(c"scrollRangeToVisible:"),native.Range { location: 0,length: 0 })
-    native.Apple.set_range(view,native.Apple.sel(c"scrollRangeToVisible:"),native.Range { location: at,length: 1 })
+    native.Apple.set_range(view,native.Apple.sel(c"scrollRangeToVisible:"),native.Range { location: std.num.min(at,all),length: if at < all { 1 } else { 0 } })
 }
 
 /// The words over the page, and one sheet of paper at the foot with the rest, as a review has.
