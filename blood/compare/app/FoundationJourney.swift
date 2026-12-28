@@ -1349,7 +1349,11 @@ final class FoundationJourney: XCTestCase {
         draft.tap()
         sleep(3)
         capture("ask-draft")
-        XCTAssertTrue(app.textViews.matching(NSPredicate(format: "value CONTAINS 'vermilion trellis'")).firstMatch.isHittable)
+        // The passage is taller than the screen. The line he asked about is the one that shows.
+        let request = VNRecognizeTextRequest()
+        try VNImageRequestHandler(cgImage: XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)).perform([request])
+        let lines = (request.results ?? []).filter { $0.boundingBox.minY > 0.12 }.compactMap { $0.topCandidates(1).first?.string }
+        XCTAssertTrue(lines.contains { $0.contains("trellis") }, lines.joined(separator: "\n"))
     }
 
     @MainActor func capture(_ name: String) {
