@@ -24,11 +24,18 @@ the phrase the caret is in.
 `writer_fold.blood` is the outline and folding. `writer.folds` is a set of
 folded letters that moves with edits. TextKit asks `fold_shown` about each
 paragraph and leaves the folded ones out. They stay in the text, so undo and
-saves have them. A caret, edit or jump that reaches folded words opens them.
+saves have them. A caret, edit, find or jump that reaches folded words opens
+them. A delete that would take a folded letter opens the section and takes
+nothing (`fold_allows`); the next one deletes. `fold_moved` runs while the
+storage is still being edited, so it only moves the set and notes what the edit
+reached. `fold_typed` opens that once the edit is over. Folds are forgotten when
+the draft is closed. The arrows are only drawn: VoiceOver has Fold or Open This
+Section on the iPhone, and the Mac has it in the View menu.
 
 `note_history.blood` is the versions of a note, on both platforms. A version is
 compared with the text now or with the one before it through `core.review`.
 Restoring one keeps the text it replaces as a version.
+A version that can't be read is said so, and the page stays as it is.
 
 Actions 400–406 are documents, 410–499 review (430–453 are the format tools,
 455–458 the page's own choices, 459–463 the outline and 464–468 versions) and 500–523 Ask. Only matching

@@ -1066,6 +1066,110 @@ final class FoundationJourney: XCTestCase {
         capture("writing-titled")
     }
 
+    /// Folding by the arrows beside headings, jumping by the outline's menu, deleting under a fold with
+    /// the keyboard, and restoring a version and what it replaced.
+    @MainActor func testOutlineFoldsAndVersions() throws {
+        continueAfterFailure = false
+        let body = "# A quiet desk\n\nIt holds almost nothing.\n\n## Morning light\n\nThe lamp stays off until dusk.\n\n### The kettle\n\nIt boils while I read. ☕️\n\n## What stays\n\nA cup and a pencil."
+        for tone in ["light", "dark"] {
+            let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+            let writing = data.appending(path: "Writing")
+            try FileManager.default.createDirectory(at: writing, withIntermediateDirectories: true)
+            let file = writing.appending(path: "A quiet desk.md")
+            try body.write(to: file, atomically: true, encoding: .utf8)
+            let app = XCUIApplication()
+            app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": tone, "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+            app.launch()
+            app.buttons["tab-writing"].tap()
+            let row = app.buttons["doc-A quiet desk"]
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            row.tap()
+            let editor = app.textViews["editor"], outline = app.buttons["outline"]
+            XCTAssertTrue(editor.waitForExistence(timeout: 10))
+            sleep(1)
+            func at(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate { app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y)) }
+            XCTAssertEqual(marginArrows(app).count, 3, "an arrow beside each heading but the title")
+            capture("folds-open-\(tone)")
+
+            // A tap on an arrow folds, and doesn't bring the keyboard.
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 2, "the heading inside is folded away too")
+            XCTAssertEqual(app.keyboards.count, 0)
+            XCTAssertEqual(editor.value as? String, body)
+            capture("folds-one-\(tone)")
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 3, "a second tap opens it")
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+
+            // The menu knows what is folded, and a heading chosen in it comes out of its fold.
+            outline.tap()
+            let kettle = app.buttons.matching(NSPredicate(format: "label CONTAINS 'The kettle'")).firstMatch
+            XCTAssertTrue(kettle.waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["Open All Sections"].exists)
+            capture("folds-menu-\(tone)")
+            kettle.tap()
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 3)
+
+            // Delete at the start of the heading under a fold opens it. Only the next one deletes.
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+            at(24, marginArrows(app)[1]).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            sleep(1)
+            editor.typeText(XCUIKeyboardKey.delete.rawValue)
+            sleep(1)
+            XCTAssertEqual(editor.value as? String, body, "nothing unseen is deleted")
+            capture("folds-delete-\(tone)")
+            editor.typeText(XCUIKeyboardKey.delete.rawValue)
+            let edited = body.replacingOccurrences(of: "☕️\n\n##", with: "☕️\n##")
+            XCTAssertEqual(editor.value as? String, edited)
+            app.buttons["done-typing"].tap()
+            sleep(1)
+
+            // Restore the text from before, then what that replaced.
+            for want in [body, edited] {
+                outline.tap()
+                let versions = app.buttons["Versions…"]
+                XCTAssertTrue(versions.waitForExistence(timeout: 5))
+                versions.tap()
+                let restore = app.buttons["restore-version"]
+                XCTAssertTrue(restore.waitForExistence(timeout: 5))
+                sleep(1)
+                capture("versions-\(want == body ? "older" : "back")-\(tone)")
+                restore.tap()
+                XCTAssertTrue(restore.waitForNonExistence(timeout: 5))
+                XCTAssertEqual(editor.value as? String, want)
+                XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), want)
+            }
+            app.terminate()
+        }
+    }
+
+    /// The middle of each arrow in the page's left margin, from the top. Nothing else is drawn there.
+    @MainActor private func marginArrows(_ app: XCUIApplication) -> [CGFloat] {
+        let image = app.screenshot().image, scale = image.scale
+        guard let cg = image.cgImage else { return [] }
+        let strip = CGRect(x: 2 * scale, y: 110 * scale, width: 12 * scale, height: CGFloat(cg.height) - 210 * scale)
+        guard let part = cg.cropping(to: strip) else { return [] }
+        let (w, h) = (part.width, part.height)
+        var gray = [UInt8](repeating: 0, count: w * h)
+        gray.withUnsafeMutableBytes {
+            CGContext(data: $0.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)?
+                .draw(part, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        let paper = Int(gray[0])
+        var found: [CGFloat] = [], first = -1, last = -1
+        for y in 0..<h {
+            if (0..<w).contains(where: { abs(Int(gray[y * w + $0]) - paper) > 24 }) { if first < 0 { first = y }; last = y }
+            else if first >= 0, y - last > Int(4 * scale) { found.append(CGFloat(first + last) / 2 / scale + 110); first = -1 }
+        }
+        return found
+    }
+
     @MainActor func testPassageOpensAndReturns() {
         let app = demo()
         defer { app.terminate() }
