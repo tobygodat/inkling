@@ -243,7 +243,7 @@ final class FoundationJourney: XCTestCase {
         capture("new-left")
         app.buttons["BackButton"].firstMatch.tap()
         // He reads while the rest comes.
-        let first = app.buttons["item-Piece 67"].firstMatch
+        let first = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'item-Piece'")).firstMatch
         XCTAssertTrue(first.waitForExistence(timeout: 10))
         first.tap()
         XCTAssertTrue(app.textViews["reader"].firstMatch.waitForExistence(timeout: 10))

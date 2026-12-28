@@ -128,6 +128,7 @@ const until = async (what, seconds) => {
 
 const since = () => `${((Date.now() - began) / 1000).toFixed(1)} s`;
 steps.slow = async () => {
+  signedIn = false;
   asked = 0;
   pace = 150;
   began = Date.now();
