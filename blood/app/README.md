@@ -65,7 +65,7 @@ text or a reading list row. Reading progress is independent of tab selection.
 | account.blood, account_form.blood, oauth.blood | Serialized account operations, sync and system sign-in |
 | source_jobs.blood, source_import.blood, source_settings.blood, source_store.blood | Worker, pagination, concurrent settings, native library adapter and fixture transport |
 | source_form.blood, source_items.blood, source_actions.blood | Sources and setup, a source's items made as the page scrolls, and their commands |
-| preferences.blood, mac_settings.blood, portrait.blood | Settings screens and device-local profile portrait |
+| preferences.blood, mac_settings.blood, mac_form.blood, portrait.blood | Settings screens and device-local profile portrait |
 | article_page.blood, shared_inbox.blood, ../share | Page downloads, article repair, App Group queue and extension |
 | list.blood, list_metrics.blood, catalog.blood | Visible rows, filtering and on-disk metadata |
 | detail.blood, writer.blood, writer_model.blood | Chapter preview, native editor and document storage |
