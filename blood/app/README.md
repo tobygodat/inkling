@@ -155,6 +155,25 @@ state. The reader uses the same loader with a 6 MiB limit for previews.
 Search is a shared field. Each list stores its own query and restores
 it on tab return, including when the first view back is the reader.
 
+What is typed there is looked for in every article, book, note, draft and
+highlight. `find_index.blood` keeps their words in `Search/index.sqlite` in
+the data folder, an SQLite FTS5 index with nothing in it that isn't
+elsewhere: a damaged one, or one of another `FIND_VERSION`, is deleted and
+made again. `find_work.blood` brings it up to date on a worker after the
+library, a note or a draft changes, reading only what changed.
+`find_show.blood` puts the results in the list and opens one at its words,
+which leaves the saved reading place alone until he scrolls on.
+`find_open.blood` opens anything that isn't in the reader: `find_open_place`
+takes a `FindPlace` and brings its words into view in a draft, a note or
+imported highlights, or gives back false if the piece is gone. Back is to
+the same results as far down as they were, in the list the piece is in; a
+note's stay over the Mac's folder until the search is closed. A passage of
+the index holds many short highlights, so `find_mark` works out which
+highlight or comment a match is in from the notebook as it is now. The Mac
+proof is `INKLING_FIND_PROOF=1`, the iPhone's is
+`FoundationJourney/testSearchOpensAtTheWords`, and `INKLING_FIND_BENCH=<folder of notes>`
+writes timings to `timings.txt`.
+
 The iPhone build embeds InklingShare. Both bundles use the app's
 `InklingAppGroup` value. The build renders a shared
 entitlement file beside the unsigned products and embeds the group in

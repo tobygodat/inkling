@@ -1,0 +1,477 @@
+/// The words of search: how a text is cut into passages and words, how what he types is read, and which
+/// words around a match a row shows. Everything here is plain text in and out, so it runs on a worker.
+namespace app
+
+/// Where a word is in its text, in bytes.
+@derive(Copy,Eq,Show)
+pub struct FindSpan { start: u64, end: u64 }
+
+const LATIN: str = "aaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiiiiijjkkkllllllllllnnnnnnnnnoooooooorrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs"
+
+/// Letters written as single words, because nothing divides them: Chinese and Japanese.
+fn find_alone(c: u32) -> bool { (c >= 0x3040 && c <= 0x30FF) || (c >= 0x3400 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x3FFFF) }
+
+/// Adds a letter without its case or accents, so "Élan" is found by "elan".
+fn find_fold(mut out: str,letter: std.text.Char) {
+    let c: u32 = letter
+    if c < 128 { std.text.push_char(mut out,std.text.Char(if c >= 65 && c <= 90 { c+32 } else { c })); return }
+    if c >= 0x300 && c <= 0x36F { return }
+    let low = std.text.lower_char(letter)
+    let plain = ""
+    if low >= 0xE0 && low <= 0xFF {
+        plain = if low <= 0xE5 { "a" } else if low == 0xE6 { "ae" } else if low == 0xE7 { "c" } else if low <= 0xEB { "e" } else if low <= 0xEF { "i" }
+            else if low == 0xF0 { "d" } else if low == 0xF1 { "n" } else if low <= 0xF6 || low == 0xF8 { "o" } else if low >= 0xF9 && low <= 0xFC { "u" } else if low == 0xFD || low == 0xFF { "y" } else { "" }
+    } else if low == 0xDF { plain = "ss" }
+    else if low == 0x153 { plain = "oe" }
+    else if c >= 0x100 && c <= 0x17F { let at = (c-0x100).to_u64(); plain = LATIN[at..at+1].clone() }
+    else if c >= 0x1EA0 && c <= 0x1EF9 { plain = if c <= 0x1EB7 { "a" } else if c <= 0x1EC7 { "e" } else if c <= 0x1ECB { "i" } else if c <= 0x1EE3 { "o" } else if c <= 0x1EF1 { "u" } else { "y" } }
+    if plain.is_empty() { std.text.push_char(mut out,low) } else { out.push(plain) }
+}
+
+/// The next word at or after `from`, folded into `word`. An apostrophe inside a word joins it. The span
+/// is empty when there are no more.
+pub fn find_next(text: str,from: u64,mut word: str) -> FindSpan {
+    word = ""
+    let at = from
+    let start = text.len()
+    let end = start
+    while at < text.len() {
+        let b = text.byte(at)
+        let c: u32 = b.to_u32()
+        let whole = std.text.Char(if b < 128 { b.to_u32() } else { 32 })
+        let n = 1u64
+        if b >= 128 { let d = std.text.decode_char(text,at); let u: u32 = d.c; whole = d.c; c = u; n = d.len }
+        let letter = if c < 128 { (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) } else { core.words.alphanumeric(c) }
+        let mark = c >= 0x300 && c <= 0x36F
+        if letter && find_alone(c) {
+            if start < text.len() { break }
+            std.text.push_char(mut word,whole)
+            return FindSpan { start: at,end: at+n }
+        }
+        if letter {
+            if start == text.len() { start = at }
+            find_fold(mut word,whole)
+            end = at+n
+        } else if start < text.len() && !mark {
+            if c != 39 && c != 0x2019 { break }
+            let next = at+n
+            if next >= text.len() || end != at { break }
+            let d = std.text.decode_char(text,next)
+            if !core.words.alphanumeric(d.c) || find_alone(d.c) { break }
+            end = next
+        } else if mark && start < text.len() { end = at+n }
+        at += n
+    }
+    if start == text.len() { FindSpan { start: text.len(),end: text.len() } } else { FindSpan { start,end } }
+}
+
+/// The text as the index keeps it: its words, folded, with a space between them.
+pub fn find_words(text: str) -> str {
+    let out = std.text.Builder.new()
+    let at = 0u64
+    let word = ""
+    let first = true
+    while true {
+        let span = find_next(text,at,mut word)
+        if span.end == span.start { break }
+        if !first { out.push_byte(' ') }
+        first = false
+        out.push_str(word)
+        at = span.end
+    }
+    out.finish()
+}
+
+test "a word is found whatever its case, its accents or its apostrophe" {
+    assert find_words("Élan vital, the WHALE’s Ærø — straße!") == "elan vital the whales aero strasse"
+    assert find_words("cafe\u{0301} don't ‘quote’ Łódź Việt") == "cafe dont quote lodz viet"
+    assert find_words("读书 is reading 3.14") == "读 书 is reading 3 14"
+    assert find_words("") == "" && find_words(" … —") == ""
+    assert LATIN.len() == 128
+}
+
+// --- Passages ---
+
+const PASSAGE: u64 = 900
+const PASSAGE_MOST: u64 = 1400
+
+/// The text in passages of a few paragraphs each. A long paragraph is cut where a sentence ends, and a
+/// heading begins a passage of its own words and what follows.
+pub fn find_cut(text: str) -> Vec<FindSpan> {
+    let out: Vec<FindSpan> = []
+    let open = FindSpan { start: 0,end: 0 }
+    let at = 0u64
+    while at < text.len() {
+        let stop = text.find_from("\n\n",at) ?? text.len()
+        let block = FindSpan { start: at,end: stop }
+        at = std.num.min(text.len(),stop+2)
+        while block.start < block.end && text.byte(block.start) <= 32 { block.start += 1 }
+        while block.end > block.start && text.byte(block.end-1) <= 32 { block.end -= 1 }
+        if block.start == block.end { continue }
+        if open.end > open.start && (text.byte(block.start) == '#' || block.end-open.start > PASSAGE) { out.push(open); open = FindSpan { start: 0,end: 0 } }
+        if open.end == open.start { open.start = block.start }
+        open.end = block.end
+        while open.end-open.start > PASSAGE_MOST {
+            let cut = find_sentence(text,open.start+PASSAGE/2,open.start+PASSAGE_MOST)
+            out.push(FindSpan { start: open.start,end: cut })
+            open.start = cut
+            while open.start < open.end && text.byte(open.start) <= 32 { open.start += 1 }
+        }
+    }
+    if open.end > open.start { out.push(open) }
+    out
+}
+/// Where the last sentence that ends between two places ends, or the last word, or the last letter.
+fn find_sentence(text: str,low: u64,high: u64) -> u64 {
+    let space = 0u64
+    let i = high
+    while i > low {
+        i -= 1
+        let b = text.byte(i)
+        if b != 32 && b != 10 { continue }
+        if space == 0 { space = i }
+        let before = text.byte(i-1)
+        if before == '.' || before == '!' || before == '?' || before == 10 { return i }
+    }
+    if space > 0 { space } else { text.floor_char_boundary(high) }
+}
+
+test "passages hold all of the text, in order, and none is long" {
+    let long = ""
+    for i in 0u64..400 { long.push("Sentence $i of one long paragraph. ") }
+    let solid = "漢".repeat(3000)
+    for text in ["","\n\n\n","One.","# Title\n\nFirst.\n\nSecond.\n\n## Part\n\nThird.",long.clone(),solid.clone(),"$long\n\n$solid\n\nEnd."] {
+        let whole = ""
+        let last = 0u64
+        for s in find_cut(text) {
+            assert s.start >= last && s.end > s.start && s.end-s.start <= PASSAGE_MOST
+            last = s.end
+            whole.push(text[s.start..s.end])
+        }
+        assert whole.replace("\n","").replace(" ","") == text.replace("\n","").replace(" ","")
+    }
+    let text = "# Title\n\nFirst.\n\nSecond.\n\n## Part\n\nThird."
+    let parts = find_cut(text)
+    assert parts.len() == 2 && text[parts[1].start..parts[1].end] == "## Part\n\nThird."
+}
+
+/// A passage as it is read: without Markdown's marks, addresses and pictures.
+pub fn find_plain(raw: str) -> str {
+    let out = std.text.Builder.new()
+    let at = 0u64
+    let line = true
+    let gap = false
+    while at < raw.len() {
+        let b = raw.byte(at)
+        if line {
+            while at < raw.len() && (raw.byte(at) == '#' || raw.byte(at) == '>' || raw.byte(at) == 32) { at += 1 }
+            line = false
+            if at+1 < raw.len() && (raw.byte(at) == '-' || raw.byte(at) == '*' || raw.byte(at) == '+') && raw.byte(at+1) == 32 { at += 2 }
+            continue
+        }
+        if b == 10 || b == 32 || b == 9 || b == '|' { gap = true; line = b == 10; at += 1; continue }
+        if b == 92 && at+1 < raw.len() && raw.byte(at+1) < 128 { at += 1; b = raw.byte(at) }
+        else if b == '*' || b == 96 || (b == '_' && (at+1 == raw.len() || at == 0 || raw.byte(at+1) <= 32 || raw.byte(at-1) <= 32)) { at += 1; continue }
+        else if b == '!' && at+1 < raw.len() && raw.byte(at+1) == '[' {
+            // A picture says nothing here. What stands under it is in its title.
+            if find_link(raw,at+1) is .Some((_,end)) { at = end; gap = true; continue }
+        } else if b == '[' {
+            if at+1 < raw.len() && raw.byte(at+1) == '^' { at = std.num.min(raw.len(),(raw.find_from("]",at) ?? at)+1); continue }
+            if find_link(raw,at) is .Some((words,end)) {
+                if gap { out.push_byte(' '); gap = false }
+                out.push_str(find_plain(raw[words.start..words.end]))
+                at = end
+                continue
+            }
+        }
+        if gap { out.push_byte(' '); gap = false }
+        let n = if b < 128 { 1u64 } else { std.text.decode_char(raw,at).len }
+        out.push_str(raw[at..at+n])
+        at += n
+    }
+    out.finish().trim()
+}
+/// The words of a link that starts here, and where the link ends.
+fn find_link(raw: str,at: u64) -> Option<(FindSpan,u64)> {
+    let deep = 0u64
+    let i = at
+    while i < raw.len() && i < at+2000 {
+        let b = raw.byte(i)
+        if b == 92 { i += 2; continue }
+        if b == '[' { deep += 1 }
+        if b == ']' {
+            deep -= 1
+            if deep == 0 {
+                if i+1 >= raw.len() || raw.byte(i+1) != '(' { return .None }
+                let round = 0u64
+                let k = i+1
+                while k < raw.len() && k < i+4000 {
+                    let c = raw.byte(k)
+                    if c == 92 { k += 2; continue }
+                    if c == '(' { round += 1 }
+                    if c == ')' { round -= 1; if round == 0 { return .Some((FindSpan { start: at+1,end: i },k+1)) } }
+                    k += 1
+                }
+                return .None
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+test "a passage reads as words, without marks or addresses" {
+    assert find_plain("## The *white* whale\n\nHe saw **it** at [Nan\\]tucket](https://x.org/a_(b) \"t\").") == "The white whale He saw it at Nan]tucket."
+    assert find_plain("> quoted\n> twice\n- a snake_case name\n![A chart](images/1.png \"By me\") after[^3]") == "quoted twice a snake_case name after"
+    assert find_plain("1 \\* 2 | 3") == "1 * 2 3"
+    for odd in ["[","![","[a](","[[[[","\\","[^","_","*","[a](b\\"] { let _ = find_plain(odd) }
+}
+
+// --- What he typed ---
+
+/// One word he typed, or a few in quotes that must follow each other.
+@derive(Eq,Show,std.Json)
+pub struct FindTerm {
+    /// The word and its near forms. One of them is enough.
+    any: Vec<str> = []
+    /// The start of a word he may still be typing.
+    start: str = ""
+    /// Words in a row.
+    run: Vec<str> = []
+    typed: str = ""
+}
+pub const FIND_TERMS: u64 = 12
+
+/// Reads the words he typed. The last may be unfinished, unless something follows it.
+pub fn find_read(typed: str) -> Vec<FindTerm> {
+    let out: Vec<FindTerm> = []
+    let whole = typed.replace("“","\"").replace("”","\"")
+    let parts = whole.split("\"")
+    for p in 0u64..parts.len() {
+        let part = parts[p].clone()
+        let quoted = p%2 == 1
+        let run: Vec<str> = []
+        let at = 0u64
+        let word = ""
+        while out.len() < FIND_TERMS {
+            let span = find_next(part,at,mut word)
+            if span.end == span.start { break }
+            let last = p+1 == parts.len() && span.end == part.len()
+            // Characters of one unbroken stretch of Chinese or Japanese follow each other.
+            let alone = find_alone(std.text.decode_char(part,span.start).c)
+            if quoted || alone {
+                if !quoted && span.start != at && !run.is_empty() { out.push(find_run(run)); run = [] }
+                run.push(word.clone())
+            } else {
+                if !run.is_empty() { out.push(find_run(run)); run = [] }
+                out.push(FindTerm { any: find_forms(word),start: if last { word.clone() } else { "" },typed: word.clone() })
+            }
+            at = span.end
+        }
+        if !run.is_empty() && out.len() < FIND_TERMS { out.push(find_run(run)) }
+    }
+    while out.len() > FIND_TERMS { let _ = out.pop() ?? break }
+    out
+}
+fn find_run(run: Vec<str>) -> FindTerm {
+    if run.len() == 1 { return FindTerm { any: [run[0].clone()],typed: run[0].clone() } }
+    FindTerm { run: run.clone(),typed: std.text.join(run," ") }
+}
+/// A word, one and many of it: "whale" finds whales, "stories" finds a story.
+fn find_forms(word: str) -> Vec<str> {
+    let out: Vec<str> = [word.clone()]
+    let n = word.len()
+    if n < 3 || word.byte(n-1) < 97 || word.byte(n-1) > 122 { return out }
+    if word.ends_with("ies") && n > 4 { out.push("${word[..n-3]}y") }
+    else if word.ends_with("s") && !word.ends_with("ss") {
+        out.push(word[..n-1].clone())
+        if word.ends_with("es") && n > 4 { out.push(word[..n-2].clone()) }
+    } else {
+        out.push("${word}s")
+        if word.ends_with("y") { out.push("${word[..n-1]}ies") } else if word.ends_with("s") || word.ends_with("x") || word.ends_with("h") { out.push("${word}es") }
+    }
+    out
+}
+
+/// What the index is asked for this word.
+pub fn FindTerm.ask(t: FindTerm) -> str {
+    if !t.run.is_empty() { return "\"${std.text.join(t.run," ")}\"" }
+    let parts: Vec<str> = []
+    for w in t.any { parts.push("\"$w\"") }
+    // One or two letters begin too many words to look through.
+    if t.start.len() > 2 { parts.push("\"${t.start}\"*") }
+    "(${std.text.join(parts," OR ")})"
+}
+pub fn FindTerm.takes(t: FindTerm,word: str) -> bool { t.any.contains(word) || (t.start.len() > 2 && word.starts_with(t.start)) }
+
+test "what he types is read as words, the last one unfinished" {
+    let q = find_read("White whal")
+    assert q.len() == 2 && q[0].start == "" && q[1].start == "whal" && q[0].any.contains("whites")
+    assert q[1].ask() == "(\"whal\" OR \"whals\" OR \"whal\"*)"
+    assert find_read("whale ")[0].start == "" && find_read("stories ")[0].any.contains("story")
+    assert find_read("“white whale” sea")[0].ask() == "\"white whale\""
+    assert find_read("读书")[0].run.len() == 2
+    assert find_read("").is_empty() && find_read("\" ?! *").is_empty()
+    assert find_read("a ".repeat(500)).len() == FIND_TERMS
+    assert !find_read("of")[0].takes("offer") && find_read("off")[0].takes("offer")
+    // Nothing typed can be read as the index's own language.
+    assert find_read("NEAR(a b) OR col:x* ^y").len() == 7
+}
+
+// --- Typing mistakes ---
+
+/// How many letters differ, counting two swapped as one, up to `most`+1. With `begun`, `b` may go on.
+pub fn find_apart(a: str,b: str,most: u64,begun: bool) -> u64 {
+    let x: Vec<std.text.Char> = []
+    let y: Vec<std.text.Char> = []
+    for c in a.chars() { x.push(c) }
+    for c in b.chars() { if y.len() > x.len()+most { break }; y.push(c) }
+    if x.len() > y.len()+most || (!begun && y.len() > x.len()+most) || x.len() > 40 { return most+1 }
+    let w = y.len()+1
+    let two: Vec<u64> = Vec.filled<u64>(w,0)
+    let one: Vec<u64> = []
+    for j in 0u64..w { one.push(j) }
+    for i in 1u64..x.len()+1 {
+        let row: Vec<u64> = [i]
+        let best = i
+        for j in 1u64..w {
+            let same = x[i-1] == y[j-1]
+            let n = std.num.min(std.num.min(one[j],row[j-1])+1,one[j-1]+(if same { 0 } else { 1 }))
+            if i > 1 && j > 1 && x[i-1] == y[j-2] && x[i-2] == y[j-1] { n = std.num.min(n,two[j-2]+1) }
+            row.push(n)
+            best = std.num.min(best,n)
+        }
+        if best > most { return most+1 }
+        two = one.clone()
+        one = row.clone()
+    }
+    if !begun { return std.num.min(one[w-1],most+1) }
+    let best = most+1
+    for n in one { best = std.num.min(best,n) }
+    best
+}
+/// How many mistakes a word of this length is forgiven.
+pub fn find_forgiven(word: str) -> u64 { if word.len() < 4 { 0 } else if word.len() < 8 { 1 } else { 2 } }
+
+test "a slip of the finger is one mistake" {
+    assert find_apart("whale","whale",2,false) == 0
+    assert find_apart("whlae","whale",2,false) == 1
+    assert find_apart("wale","whale",1,false) == 1 && find_apart("whhale","whale",1,false) == 1
+    assert find_apart("whale","storm",2,false) == 3
+    assert find_apart("ambregr","ambergris",1,true) == 1 && find_apart("ambregr","ambergris",1,false) == 2
+    assert find_apart("a","abcdefghij",2,false) == 3 && find_apart("","",1,true) == 0
+}
+
+// --- The words a row shows ---
+
+/// Every place one of the words is in the text, and which word it is.
+pub fn find_hits(text: str,terms: [FindTerm]) -> Vec<(FindSpan,u64)> {
+    let out: Vec<(FindSpan,u64)> = []
+    let spans: Vec<FindSpan> = []
+    let words: Vec<str> = []
+    let at = 0u64
+    let word = ""
+    while true {
+        let span = find_next(text,at,mut word)
+        if span.end == span.start { break }
+        spans.push(span)
+        words.push(word.clone())
+        at = span.end
+    }
+    let i = 0u64
+    while i < spans.len() {
+        let took = 1u64
+        for t in 0u64..terms.len() {
+            let run = terms[t].run.len()
+            if run == 0 { if terms[t].takes(words[i]) { out.push((spans[i],t)); break }; continue }
+            if i+run > spans.len() { continue }
+            let all = for k in 0u64..run { if words[i+k] != terms[t].run[k] { break false } } else { true }
+            if all { out.push((FindSpan { start: spans[i].start,end: spans[i+run-1].end },t)); took = run; break }
+        }
+        i += took
+    }
+    out
+}
+/// A match, how much of what was asked is within reach after it, and how far that goes.
+@derive(Copy) pub struct FindSpot { span: FindSpan, said: u64, across: u64 }
+/// The match with the most of the words close after it. A long word says more than "the" does, and
+/// words side by side more than words apart.
+pub fn find_spot(text: str,terms: [FindTerm],reach: u64) -> Option<FindSpot> {
+    let hits = find_hits(text,terms)
+    let best: Option<FindSpot> = .None
+    for i in 0u64..hits.len() {
+        let seen: Vec<u64> = []
+        let (said,end) = (0u64,hits[i].0.start)
+        for k in i..hits.len() {
+            if hits[k].0.end > hits[i].0.start+reach { break }
+            if seen.contains(hits[k].1) { continue }
+            seen.push(hits[k].1)
+            said += terms[hits[k].1].typed.len()
+            end = hits[k].0.end
+        }
+        let across = end-hits[i].0.start
+        if best is .Some(b) && (said < b.said || (said == b.said && across >= b.across)) { continue }
+        best = .Some(FindSpot { span: hits[i].0,said,across })
+    }
+    best
+}
+const NEAR_BEFORE: u64 = 36
+const NEAR_ALL: u64 = 240
+/// What a row has room for after its first word.
+pub const NEAR_REACH: u64 = 60
+
+/// A few words around the best match in a text.
+pub fn find_near(text: str,terms: [FindTerm]) -> str {
+    let first = if find_spot(text,terms,NEAR_REACH) is .Some(s) { s.span.start } else { 0u64 }
+    let start = 0u64
+    if first > NEAR_BEFORE+12 {
+        // From the start of a sentence if one starts near, and of a word if not.
+        let low = text.floor_char_boundary(first-NEAR_BEFORE)
+        start = low
+        while start < first && text.byte(start) != 32 { start += 1 }
+        start = if start == first { low } else { start+1 }
+        let i = start
+        while i+1 < first { if text.byte(i) == '.' && text.byte(i+1) == 32 { start = i+2 }; i += 1 }
+    }
+    let end = text.len()
+    if end > start+NEAR_ALL {
+        let high = text.floor_char_boundary(start+NEAR_ALL)
+        end = high
+        while end > start+NEAR_ALL/2 && text.byte(end-1) != 32 { end -= 1 }
+        end = if end <= start+NEAR_ALL/2 { high } else { end-1 }
+    }
+    let lead = if start > 0 && !(start > 1 && text.byte(start-2) == '.') { "…" } else { "" }
+    "$lead${text[start..end]}${if end < text.len() { "…" } else { "" }}"
+}
+/// Which letters of a label to mark, as the label counts them.
+pub fn find_marks(text: str,terms: [FindTerm]) -> Vec<markup.Utf16Range> {
+    let marks: Vec<markup.Utf16Range> = []
+    let seen = 0u64
+    let units = 0u64
+    for (hit,_) in find_hits(text,terms) {
+        units += markup.utf16_len(text[seen..hit.start])
+        let n = markup.utf16_len(text[hit.start..hit.end])
+        marks.push(markup.Utf16Range { location: units,length: n })
+        units += n
+        seen = hit.end
+    }
+    marks
+}
+
+test "a row shows the words around the match, and marks each of them" {
+    let text = "Call me Ishmael. Some years ago, never mind how long precisely, having little money, I thought I would sail about a little and see the watery part of the world. 🌊 The whale rose, and the white whale sank. Then all was quiet, and the ship went on across the wide water."
+    let q = find_read("white whale")
+    let near = find_near(text,q.view_of())
+    let marks = find_marks(near,q.view_of())
+    assert near.contains("white whale sank.") && marks.len() == 3
+    let idx = markup.Utf16Index.build(near)
+    for m in marks { assert find_words(near[idx.to_utf8(near,m.location)..idx.to_utf8(near,m.location+m.length)]).starts_with("wh") }
+    let woods = "The cat and the dog ran over the hill to the barn by the mill, and then the two of them lay down there in the sun. I lived alone in the woods, a mile from the road."
+    assert find_near(woods,find_read("the woods").view_of()).contains("the woods, a mile")
+    let start = find_near(text,find_read("Ishmael").view_of())
+    assert start.starts_with("Call me Ishmael. Some") && start.ends_with("…") && start.len() <= NEAR_ALL+6
+    assert find_near("Nothing here",find_read("zebra").view_of()) == "Nothing here"
+    let solid = "漢".repeat(500)
+    assert find_near("$solid 読",find_read("読").view_of()).ends_with("読")
+    assert find_near("",find_read("a").view_of()) == "" && find_marks("",find_read("a").view_of()).is_empty()
+}
