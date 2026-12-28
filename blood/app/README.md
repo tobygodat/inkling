@@ -60,6 +60,7 @@ text or a reading list row. Reading progress is independent of tab selection.
 | shortcuts.blood, profile.blood, customize.blood | Pinned destinations, tab state and native pushes |
 | collections.blood, collection_proof.blood | His collections of articles and books: menus, the list while one is open, and the Mac's proof. Kept by `books/collections.blood` in `library/collections.json` |
 | voice_piece.blood, voice_queue.blood, listen_proof.blood | What is playing, apart from the page on screen: its text, the kept listening place, the sleep timer, Up Next, the strip that shows it elsewhere, and the Mac's proof. Kept by `books/listening.blood` in `library/listening.json` |
+| voice_draft.blood | A draft read back word for word: the copy that plays, the marks in the editor, the pause when he types and the sentence it goes on from |
 | voice_remote.blood, voice_session.blood | Listening from outside the app: how far a skip goes, the time and picture the lock screen and Control Center show, and shorter silences. `INKLING_SILENT_SPEECH=muted` plays in full at no volume, for a proof of these |
 | sorting.blood | Sorts new pieces into collections in the background, by the rules in `books/sorting.blood`. What it read is kept in `library/sorted.json`, which can be lost. Collections go to his other devices by `sync/collections.blood` |
 | collection.blood, scrub.blood, archive.blood | UIKit collection document, list transitions and row actions |
@@ -154,6 +155,25 @@ picture and the icon while retaining the existing archive and reading
 state. The reader uses the same loader with a 6 MiB limit for previews.
 Search is a shared field. Each list stores its own query and restores
 it on tab return, including when the first view back is the reader.
+
+What is typed there is looked for in every article, book, note, draft and
+highlight. `find_index.blood` keeps their words in `Search/index.sqlite` in
+the data folder, an SQLite FTS5 index with nothing in it that isn't
+elsewhere: a damaged one, or one of another `FIND_VERSION`, is deleted and
+made again. `find_work.blood` brings it up to date on a worker after the
+library, a note or a draft changes, reading only what changed.
+`find_show.blood` puts the results in the list and opens one at its words,
+which leaves the saved reading place alone until he scrolls on.
+`find_open.blood` opens anything that isn't in the reader: `find_open_place`
+takes a `FindPlace` and brings its words into view in a draft, a note or
+imported highlights, or gives back false if the piece is gone. Back is to
+the same results as far down as they were, in the list the piece is in; a
+note's stay over the Mac's folder until the search is closed. A passage of
+the index holds many short highlights, so `find_mark` works out which
+highlight or comment a match is in from the notebook as it is now. The Mac
+proof is `INKLING_FIND_PROOF=1`, the iPhone's is
+`FoundationJourney/testSearchOpensAtTheWords`, and `INKLING_FIND_BENCH=<folder of notes>`
+writes timings to `timings.txt`.
 
 The iPhone build embeds InklingShare. Both bundles use the app's
 `InklingAppGroup` value. The build renders a shared

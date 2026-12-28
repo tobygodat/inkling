@@ -540,3 +540,134 @@ pub fn side_beside(root: native.Obj,dir: str,place: str,notes: bool) -> u8 needs
     save(db,"account.stopped",0.0)
     0
 }
+
+/// Whether a word in a label stands out in a color of its own.
+priv fn side_marked(v: native.Obj,word: str) -> bool needs { native.Apple } {
+    let all = native.get(v,c"attributedStringValue")
+    let r = native.Apple.range_of(native.get(v,c"stringValue"),native.Apple.sel(c"localizedStandardRangeOfString:"),native.string(word))
+    if r.length == 0 || r.location > 100000 { return false }
+    let run = native.Range { location: 0,length: 0 }
+    let found = node(native.Apple.effective(all,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),r.location,mut run),"NSColor")
+    let plain = node(native.Apple.effective(all,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),if r.location == 0 { r.length } else { 0u64 },mut run),"NSColor")
+    found != native.nil() && native.send(found,c"isEqual:",plain).bits()&1 == 0
+}
+
+/// Search from each section beside the narrow list: every result is a row of 104 points with its words marked. One
+/// opened from partway down leaves the search, its words and the list's place as they were, in the section it is in.
+/// find_proof calls this, with its index made.
+pub fn side_found(root: native.Obj,frame: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let win = native.get(root,c"window")
+    let docs = core.documents.Documents.new(directory(db))
+    for i in 0u64..24 { docs.write("lit$i","# Lantern ${i+10}\n\nAt dusk the lantern on the quay was lit, and the boats came in under it one by one.") ?? return 130 }
+    // A writing folder has a search of its own. This one is over the drafts.
+    if note_enabled(db) { save(db,"notes.show",0.0) }
+    draft_items(db,directory(db))
+    sync_soon(db)
+    if !find_again(root) { return 131 }
+    let heard = native.make(c"NSMutableDictionary")
+    native.put(heard,"title",native.string("The harbour in winter, read slowly"))
+    native.put(db,"voice.item",heard)
+    side_widen(root,SIDE_LEAST)
+    for dark in [false,true] {
+        native.appearance(win,dark)
+        dispatch(root,if dark { 32 } else { 31 })
+        for (w,h) in [(1280.0f64,800.0f64),(420.0,420.0)] {
+            native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w,h })
+            for on in [0.0f64,1.0] {
+                save(db,"reader.speech",on)
+                save(db,"account.stopped",on)
+                for (from,written) in [(1u64,true),(2,true),(3,true),(1,false),(3,false)] {
+                    let words = if written { "lantern" } else { "the" }
+                    let at = "$dir/found-${if dark { "dark" } else { "light" }}-${w.to_u64()}${if on > 0.0 { "-strip-stopped" } else { "" }}-from$from-${if written { "draft" } else { "reading" }}"
+                    dispatch(root,from)
+                    save(db,"panel.overlay",1.0)
+                    if value(db,"searching") == 0.0 { dispatch(root,41) }
+                    find_type(root,words)
+                    let count = native.get(node(db,"find.items"),c"count").bits()
+                    if count < (if written { 20u64 } else { 3 }) { return 132 }
+                    if value(db,"pitch") != 104.0 { return 133 }
+                    let clip = native.get(node(db,"rows"),c"contentView")
+                    let far = bounds(node(db,"doc")).h-bounds(clip).h
+                    let down = std.f64.min(if written { 530.0 } else { 90.0 },std.f64.max(0.0,far))
+                    if written && down < 530.0 { return 134 }
+                    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: far-down })
+                    if side_foot(root,frame) != 0 { return 135 }
+                    if !native.render(frame,dark,"$at.png") { return 136 }
+                    let picked: Option<u64> = .None
+                    for slot in 0u64..value(db,"cells").to_u64() {
+                        let row = node(db,"row$slot")
+                        if value(db,"bound$slot") == 0.0 || !panel_hit(frame,row) { continue }
+                        let tag = native.get(row,c"tag").bits()
+                        if tag < 1000+FIND_ROW { return 137 }
+                        let item = find_item(db,tag-1000-FIND_ROW)
+                        if row_written(item,value(db,"tab").to_u64()) != written { continue }
+                        if written && (!side_marked(node(db,"name$slot"),words) || !side_marked(node(db,"settings.excerpt$slot"),words)) { return 138 }
+                        if bounds(row).h != 104.0 { return 139 }
+                        picked = .Some(slot)
+                    }
+                    let slot = picked ?? return 140
+                    let item = find_item(db,native.get(node(db,"row$slot"),c"tag").bits()-1000-FIND_ROW)
+                    let id = native.text(node(item,"id"))
+                    if !panel_click(frame,node(db,"row$slot")) { return 141 }
+                    if value(db,"page") != 1.0 { return 142 }
+                    if written { if value(db,"tab") != 2.0 || native.text(node(db,"writer.id")) != id { return 143 } }
+                    else if value(db,"tab") == 2.0 || !find_settled(db,id) { return 144 }
+                    let l = measure(w,h,0.0,0.0,17.0,false,SIDE_LEAST)
+                    if w < 674.0 && panel_visible(db,l) { return 145 }
+                    if !native.render(frame,dark,"$at-open.png") { return 136 }
+                    if !panel_visible(db,l) { dispatch(root,70) }
+                    if !panel_visible(db,l) { return 146 }
+                    if value(db,"searching") != 1.0 || native.text(native.get(node(db,"search"),c"stringValue")) != words { return 147 }
+                    if native.get(node(db,"find.items"),c"count").bits() != count || value(db,"pitch") != 104.0 { return 148 }
+                    if !native.render(frame,dark,"$at-back.png") { return 136 }
+                    if std.f64.abs(side_down(db)-down) > 0.5 { std.sys.write_text("$at.txt","from tab $from: was $down, now ${side_down(db)}\n") ?? {}; return 149 }
+                    if side_foot(root,frame) != 0 { return 135 }
+                    // The one that is open is marked, inside the list's edges.
+                    let marked = false
+                    for s in 0u64..value(db,"cells").to_u64() {
+                        if value(db,"bound$s") == 0.0 || !find_is_open(db,find_item(db,native.get(node(db,"row$s"),c"tag").bits()-1000-FIND_ROW)) { continue }
+                        let choice = frame_of(node(db,"settings.selection$s"))
+                        marked = choice.x == MAC_SIDE-8.0 && choice.h == 102.0 && choice.x+choice.w <= bounds(node(db,"rows")).w
+                    }
+                    if !marked { return 150 }
+                    dispatch(root,41)
+                    if value(db,"searching") != 0.0 || node(db,"find.items") != native.nil() { return 151 }
+                    if value(db,"pitch") != (if value(db,"tab") == 2.0 { 66.0 } else { measure(w,h,0.0,0.0,17.0,false,SIDE_LEAST).row }) { return 152 }
+                }
+            }
+        }
+    }
+    save(db,"reader.speech",0.0)
+    save(db,"account.stopped",0.0)
+    if note_enabled(db) { side_over(root) } else { 0 }
+}
+
+/// A note opened from the results leaves them over his folder. Search Sidebar then goes to their search, and
+/// closing it brings back the folder with the words that were in its own.
+priv fn side_over(root: native.Obj) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let win = native.get(root,c"window")
+    native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w: 1280.0,h: 800.0 })
+    dispatch(root,3)
+    note_command(root,"browse","","")
+    if value(db,"searching") == 0.0 { dispatch(root,41) }
+    let _ = proof_search(db,"Rows")
+    let rows = native.get(node(db,"tree.outline"),c"numberOfRows").bits()
+    dispatch(root,1)
+    if value(db,"searching") == 0.0 { dispatch(root,41) }
+    find_type(root,"trellis")
+    if native.text(node(find_item(db,0),"title")) != "Beds" { return 153 }
+    dispatch(root,1000+FIND_ROW)
+    proof_wait(0.3)
+    if !note_selected(db) || !find_over(db) { return 154 }
+    dispatch(root,SEARCH_OPEN)
+    if mac_focused(win) != node(db,"search") || !native.yes(node(db,"tree.search"),c"isHidden") || native.yes(node(db,"rows"),c"isHidden") { return 155 }
+    dispatch(root,41)
+    if find_over(db) || !native.text(native.get(node(db,"search"),c"stringValue")).is_empty() { return 156 }
+    if value(db,"searching") != 1.0 || native.yes(node(db,"tree.search"),c"isHidden") || native.yes(node(db,"notes.panel"),c"isHidden") { return 157 }
+    if native.text(native.get(node(db,"tree.search"),c"stringValue")) != "Rows" || native.get(node(db,"tree.outline"),c"numberOfRows").bits() != rows || !note_selected(db) { return 158 }
+    dispatch(root,41)
+    if value(db,"searching") != 0.0 || !native.text(native.get(node(db,"tree.search"),c"stringValue")).is_empty() { return 159 }
+    0
+}

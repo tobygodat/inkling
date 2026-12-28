@@ -60,6 +60,18 @@ nonisolated final class SharedPageServer: Sendable {
                     <p>See <a href="/pools">Notes from the tidal pools</a> for an example.</p>
                     </div></div><aside>Related discussions</aside></body></html>
                     """
+                case "/members":
+                    // A signed-in reader's page: the site puts the rest there after it opens. A download is cut short.
+                    body = """
+                    <html><head><title>The tide book</title></head>
+                    <body><article><h1>The tide book</h1>
+                    <p>The tide comes in twice a day, and every fisherman along this shore keeps his own book of it.
+                    Mine begins in the winter my father sold the second boat.</p>
+                    <p id="rest">Sign in to read on.</p></article>
+                    <form><input type="hidden" name="session" value="private-session-value"></form>
+                    <script>document.getElementById("rest").textContent = "The harbour was still then, and nobody had thought to measure it " +
+                    "until the engineers arrived with their poles, their patience and a brass instrument no one could name.";</script></body></html>
+                    """
                 default:
                     body = """
                     <html><head><title>Notes from the tidal pools</title></head>

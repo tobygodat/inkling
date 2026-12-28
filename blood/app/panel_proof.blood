@@ -27,9 +27,84 @@ priv fn panel_filter(frame: native.Obj, db: native.Obj, i: u64) -> bool needs { 
     true
 }
 
+priv fn panel_rows(db: native.Obj) -> u64 needs { native.Apple } { native.get(node(db,"visible"),c"count").bits() }
+/// Whether the index answered that there is nothing, and not that it couldn't look or hasn't yet.
+priv fn panel_none(db: native.Obj) -> bool needs { native.Apple } { node(db,"find.items")!=native.nil() && value(db,"find.none")==0.0 && panel_rows(db)==0 }
+/// Looks for words that are nowhere. Without an index the titles narrow at once. With one the list
+/// stands still until the answer comes, which must be the answer to the words in the field.
+priv fn panel_find(root:native.Obj,frame:native.Obj,indexed:bool,file:str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    if indexed && !find_fill_now(root) { return 101 }
+    if (value(db,"find.works")!=0.0)!=indexed { return 102 }
+    let (whole,page) = (panel_rows(db),value(db,"page"))
+    if whole==0 { return 103 }
+    let (nowhere,somewhere) = ("zzqqxv","pemberley housekeeper")
+    find_enter(root,nowhere)
+    if panel_rows(db)!=(if indexed { whole } else { 0u64 }) { return 104 }
+    if !find_answered(db,nowhere) { return 105 }
+    if panel_rows(db)!=0 || (indexed && !panel_none(db)) { return 21 }
+    if !native.render(frame,indexed,file) { return 106 }
+    if !indexed { return 0 }
+    // These are in no title, but in one book: the last word may be the start of a longer one.
+    find_enter(root,"missing needle")
+    if !find_answered(db,"missing needle") || panel_rows(db)!=1 || native.text(node(find_item(db,0),"title"))!="Pride and Prejudice" { return 117 }
+    // Typed over while the first words are looked for.
+    find_enter(root,somewhere)
+    find_ask(root)
+    if value(db,"find.looking")==0.0 { return 107 }
+    find_enter(root,nowhere)
+    if !find_answered(db,nowhere) || !panel_none(db) { return 108 }
+    // Emptied or closed before its first answer: the list is whole and stays so, and the same words
+    // can be looked for again, found and opened.
+    for closing in [false,true] {
+        dispatch(root,41)
+        dispatch(root,41)
+        find_enter(root,somewhere)
+        find_ask(root)
+        if value(db,"find.looking")==0.0 { return 107 }
+        if closing { dispatch(root,41) } else { find_enter(root,"") }
+        if panel_rows(db)!=whole { return 109 }
+        for _ in 0u64..1000 { if value(db,"find.looking")==0.0 { break }; proof_wait(0.01) }
+        if value(db,"find.looking")!=0.0 || node(db,"find.items")!=native.nil() || panel_rows(db)!=whole { return 110 }
+        if closing { dispatch(root,41) }
+        find_enter(root,somewhere)
+        if !find_answered(db,somewhere) || native.text(node(find_item(db,0),"title"))!="Pride and Prejudice" { return 111 }
+    }
+    if !panel_click(frame,node(db,"row0")) { return 118 }
+    for _ in 0u64..1000 { if node(db,"reader.model")!=native.nil() && value(node(db,"reader.model"),"reader.cited")!=0.0 { break }; proof_wait(0.01) }
+    if value(db,"tab")!=1.0 || value(db,"page")!=1.0 || native.text(node(node(db,"loaded"),"title"))!="Pride and Prejudice" || value(node(db,"reader.model"),"reader.cited")==0.0 { return 119 }
+    // The search went along to the Library. The rest starts from the Inbox again.
+    dispatch(root,41)
+    dispatch(root,20)
+    dispatch(root,1)
+    if value(db,"searching")!=0.0 || value(db,"page")!=page { return 120 }
+    if panel_rows(db)!=whole { return 121 }
+    dispatch(root,41)
+    // An answer to a search that was closed says nothing about the next one.
+    dispatch(root,41)
+    dispatch(root,41)
+    find_enter(root,nowhere)
+    let late = native.make(c"NSMutableDictionary")
+    native.put(late,"root",root)
+    native.put(late,"query",native.string(somewhere))
+    find_landed(root,late)
+    if native.text(node(db,"find.for"))==somewhere { return 112 }
+    if !find_answered(db,nowhere) || !panel_none(db) { return 113 }
+    // Back from another tab, the Inbox must not hold on to that tab's rows.
+    dispatch(root,2)
+    if panel_rows(db)==0 { return 114 }
+    dispatch(root,1)
+    if panel_rows(db)!=0 { return 115 }
+    if !find_answered(db,nowhere) || !panel_none(db) { return 116 }
+    0
+}
+
 pub fn panel_proof(root:native.Obj,frame:native.Obj,dir:str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
     let db = store(root)
     let win = native.get(root,c"window")
+    // Light has no search index and dark has one, however fast this Mac is.
+    if value(db,"find.filling")!=0.0 || value(db,"find.works")!=0.0 { return 100 }
+    save(db,"find.due",wall()+86400.0)
     for tone in 1u64..3 {
         let dark = tone==2
         let name = if dark { "dark" } else { "light" }
@@ -71,10 +146,8 @@ pub fn panel_proof(root:native.Obj,frame:native.Obj,dir:str) -> u8 needs { nativ
         if !panel_click(frame,node(db,"filter.clear")) || value(db,"filter")!=0.0 || !panel_click(frame,node(db,"row0")) || value(db,"page")!=1.0 { return 18 }
         if !panel_click(frame,node(db,"panel.search")) || value(db,"searching")!=1.0 { return 19 }
         if !native.render(frame,dark,"$dir/$name-search.png") { return 20 }
-        text(node(db,"search"),native.string("missing needle"))
-        save(db,"dirty",1.0)
-        refresh(root,false)
-        if native.get(node(db,"visible"),c"count").bits()!=0 || !native.render(frame,dark,"$dir/$name-no-results.png") { return 21 }
+        let missed = panel_find(root,frame,dark,"$dir/$name-no-results.png")
+        if missed!=0 { return missed }
         if !panel_click(frame,node(db,"panel.search")) || value(db,"searching")!=0.0 { return 22 }
         if !panel_click(frame,node(db,"add")) || value(db,"adding")!=1.0 { return 23 }
         dispatch(root,43)
