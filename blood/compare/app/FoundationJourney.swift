@@ -469,6 +469,7 @@ final class FoundationJourney: XCTestCase {
         for _ in 0..<4 { editor.swipeDown() }
         sleep(1)
         let before = editor.screenshot().image
+        // Between his last line and the foot, where a tap goes on writing.
         editor.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 330, dy: 150)).tap()
         XCTAssertTrue(keys.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Linked from"].waitForNonExistence(timeout: 3), "gone while he writes")
@@ -481,7 +482,7 @@ final class FoundationJourney: XCTestCase {
         app.buttons["done-typing"].tap()
         XCTAssertTrue(keys.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Linked from"].waitForExistence(timeout: 5))
-        XCTAssertTrue(words().contains("Quietly."))
+        XCTAssertTrue(words().hasSuffix("with it. Quietly."), words())
         sleep(1)
         let first = XCTAttachment(image: before)
         first.name = "leads-before-writing"
