@@ -1,7 +1,7 @@
 namespace app
 
-/// A draft in a real editor that hears its own edits, with this word and letter spacing.
-priv fn spaced_page(body: str, words: u64, letters: u64) -> native.Obj needs { native.Apple, Events } {
+/// A draft in a real editor that hears its own edits, with this word and letter spacing, and its marks hidden or not.
+priv fn spaced_page(body: str, words: u64, letters: u64, hide: bool) -> native.Obj needs { native.Apple, Events } {
     let cls = native.Apple.cls(c"InkWordsTest")
     if cls == native.nil() {
         cls = native.subclass(c"NSObject",c"InkWordsTest")
@@ -21,7 +21,8 @@ priv fn spaced_page(body: str, words: u64, letters: u64) -> native.Obj needs { n
     save(db,"writer.size",21.0)
     save(db,"writer.leading",1.75)
     save(db,"writer.focus",1.0)
-    native.observe(root,c"writerEdit:","NSTextStorageDidProcessEditingNotification",native.get(editor,c"textStorage"))
+    save(db,"writer.hide",if hide { 1.0 } else { 0.0 })
+    native.observe(root,c"writerEdit:","NSTextStorageWillProcessEditingNotification",native.get(editor,c"textStorage"))
     restyle(db,body)
     root
 }
@@ -40,13 +41,17 @@ priv fn spaced_wrong(db: native.Obj, step: str) -> str needs { native.Apple, Eve
     let storage = native.get(editor,c"textStorage")
     let body = native.text(native.get(storage,c"string"))
     let detail = draft_detail(db)
-    let fresh = native.get(node(store(spaced_page(body,detail.words,detail.letters)),"writer.editor"),c"textStorage")
+    let opened = store(spaced_page(body,detail.words,detail.letters,value(db,"writer.hide") == 1.0))
+    // The marks around the caret show, so it has to be in the same place.
+    native.Apple.set_range(node(opened,"writer.editor"),native.Apple.sel(c"setSelectedRange:"),native.Apple.selection(editor,native.Apple.sel(c"selectedRange")))
+    restyle(opened,body)
+    let fresh = native.get(node(opened,"writer.editor"),c"textStorage")
     if native.send(storage,c"isEqualToAttributedString:",fresh).bits() & 255 != 0 { return "" }
     "\nwords ${detail.words} letters ${detail.letters} $step in ${std.json.encode(body)}\n  now  ${spaced_kerns(storage)}\n  fresh${spaced_kerns(fresh)}"
 }
 
 priv fn spaced_typing(body: str, at: u64, words: u64, letters: u64) -> str needs { native.Apple, Events } {
-    let root = spaced_page(body,words,letters)
+    let root = spaced_page(body,words,letters,false)
     let db = store(root)
     let editor = node(db,"writer.editor")
     let window = native.make(c"NSWindow")
@@ -84,8 +89,8 @@ priv fn spaced_typing(body: str, at: u64, words: u64, letters: u64) -> str needs
 test "a space typed between words is as wide as one on a page just opened" {
     provide { Services, native.Apple, Events } {
         let wrong = ""
-        for words in [0u64,3] {
-            for letters in [0u64,2] {
+        for words in 0u64..4 {
+            for letters in 0u64..4 {
                 let pool = native.pool()
                 defer native.Apple.pop(pool)
                 wrong.push(spaced_typing("some alphabeta words",10,words,letters))
@@ -95,6 +100,16 @@ test "a space typed between words is as wide as one on a page just opened" {
         }
         assert wrong == ""
     }
+}
+
+priv fn spaced_caret(db: native.Obj, at: u64) needs { native.Apple } {
+    native.Apple.set_range(node(db,"writer.editor"),native.Apple.sel(c"setSelectedRange:"),native.Range { location: at,length: 0 })
+    style_changes(db)
+}
+
+priv fn spaced_unmark(db: native.Obj) needs { native.Apple } {
+    let storage = native.get(node(db,"writer.editor"),c"textStorage")
+    native.Apple.attributes(storage,native.Apple.sel(c"removeAttribute:range:"),native.string("test.mark"),native.Range { location: 0,length: native.get(storage,c"length").bits() })
 }
 
 /// Types `key` at the caret. True when its line was styled again, which takes the test's own mark off "far".
@@ -113,18 +128,62 @@ priv fn spaced_again(db: native.Obj, key: str) -> bool needs { native.Apple } {
     node(native.msg_two(storage,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),native.num(at),native.nil()),"test.mark") == native.nil()
 }
 
-test "only a space, and only with word spacing, has its line styled again" {
+test "with word spacing a space has its line styled again, and the letters after it do not" {
     provide { Services, native.Apple, Events } {
-        for words in [0u64,3] {
-            let pool = native.pool()
-            defer native.Apple.pop(pool)
-            let root = spaced_page("some alphabeta words, far away",words,2)
-            let db = store(root)
-            native.Apple.set_range(node(db,"writer.editor"),native.Apple.sel(c"setSelectedRange:"),native.Range { location: 10,length: 0 })
-            style_changes(db)
-            assert !spaced_again(db,"n") && spaced_again(db," ") == (words == 3)
-            assert !spaced_again(db,"e") && !spaced_again(db,"w")
-            native.set(native.get(native.Apple.cls(c"NSNotificationCenter"),c"defaultCenter"),c"removeObserver:",root)
+        for words in 0u64..4 {
+            for letters in 0u64..4 {
+                for hide in [false,true] {
+                    let pool = native.pool()
+                    defer native.Apple.pop(pool)
+                    let root = spaced_page("some alphabeta words, **two words** and far away",words,letters,hide)
+                    let db = store(root)
+                    spaced_caret(db,10)
+                    let again: Vec<bool> = []
+                    for key in ["n"," ","e","w"] { again.push(spaced_again(db,key)) }
+                    assert again == [false,words != 0,false,false]
+                    // After a space in a bold phrase, a letter comes in as prose and has to be made bold.
+                    let body = native.text(native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"string"))
+                    spaced_caret(db,(body.find("two ") ?? 0u64)+4)
+                    assert spaced_again(db,"n") && spaced_again(db,"e")
+                    spaced_unmark(db)
+                    assert spaced_wrong(db,"typed in bold") == ""
+                }
+            }
+        }
+    }
+}
+
+test "whatever is typed with word spacing, the page looks as if it had just been opened" {
+    provide { Services, native.Apple, Events } {
+        let seed = 11u64
+        for words in 1u64..4 {
+            for hide in [true,false] {
+                let pool = native.pool()
+                defer native.Apple.pop(pool)
+                let body = "# A *title* here\n\nfar **bold and wide** and *leaning over* words, `code`, [a link](x.y) on\nplain words only here\n\n- an item with ==light on== it\n> said ~~once or~~ twice\n"
+                let db = store(spaced_page(body,words,words-1,hide))
+                let editor = node(db,"writer.editor")
+                let storage = native.get(editor,c"textStorage")
+                for step in 0u64..300 {
+                    let inner = native.pool()
+                    defer native.Apple.pop(inner)
+                    seed = (seed*1103515245+12345)%2147483648
+                    let dice = seed/65536
+                    let n = native.get(storage,c"length").bits()
+                    let at = native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).location
+                    if dice%8 == 0 {
+                        // With marks hidden a click's callback comes late, so a letter can come before it.
+                        native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: (dice/8)%(n+1),length: 0 })
+                        if !hide || dice%16 == 0 { style_changes(db) }
+                        continue
+                    }
+                    let gone = if dice%8 == 1 && at > 0 { 1u64 } else { 0 }
+                    let key = if gone == 1 { "" } else { ["a","b"," ","e"," ","t"," ","*","_","=","~","#","`","]","\n","-"][(dice/8)%16].clone() }
+                    native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string(key),native.Range { location: at-gone,length: gone })
+                    style_changes(db)
+                    assert spaced_wrong(db,"step $step hide $hide typed ${std.json.encode(key)}") == ""
+                }
+            }
         }
     }
 }
