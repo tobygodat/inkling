@@ -111,10 +111,11 @@ pub fn quick_show(root: native.Obj,fresh: bool) needs { Library,native.Apple,Eve
     let page = quick_page(root)
     if page == native.nil() || directory(db).is_empty() { return }
     let own = store(page)
-    let gate = node(own,"quick.gate")
     let win = node(db,"quick.win")
     if value(db,"quick.shown") == 0.0 || fresh {
         if value(db,"quick.shown") == 1.0 && !quick_leave(root) { return }
+        // Only now: leaving can let go of the last one.
+        let gate = node(own,"quick.gate")
         let late = native.Apple.media_time()-value(db,"quick.left") > QUICK_KEEP
         let same = node(gate,"id") == native.nil() || (!quick_elsewhere(db,own) && quick_disk(gate,directory(db)) == nsstring_utf8(node(gate,"disk")))
         if fresh || late || !same { quick_clear(page) }
@@ -133,7 +134,7 @@ priv fn quick_clear(page: native.Obj) needs { native.Apple } {
     let own = store(page)
     native.put(own,"quick.gate",native.make(c"NSMutableDictionary"))
     save(own,"writer.rev",0.0)
-    for key in ["quick.failed","quick.id","quick.note"] { forget(own,key) }
+    for key in ["quick.failed","quick.failedRev","quick.savedRev","quick.commit","quick.id","quick.note"] { forget(own,key) }
     loose_set(page,"",false)
 }
 
@@ -201,7 +202,7 @@ pub fn quick_foot(page: native.Obj) needs { native.Apple } {
     let told = native.text(node(main,"quick.told"))
     let keys = quick_keys_name(main)
     let words = if !failed.is_empty() { failed } else if !told.is_empty() { told } else if choosing { "Press the keys to use, such as ⌃⌥Space" }
-        else if !blank && node(own,"quick.id") != native.nil() { "Saved in Writing" } else { "Goes to Writing" }
+        else if !blank && value(own,"writer.dirty") == 0.0 && node(own,"quick.id") != native.nil() { "Saved in Writing" } else { "Goes to Writing" }
     text(said,native.string(words))
     native.identify(said,"quick-status",words)
     style(said,"Inter-Regular",12.0,p.muted)
@@ -246,6 +247,8 @@ pub fn quick_commit(job: native.Obj) -> str needs { native.Apple,std.sys.Fs,std.
     defer unlock_index()
     let why = quick_write(job)
     let gate = node(job,"gate")
+    save(gate,"commits",value(gate,"commits")+1.0)
+    save(job,"commit",value(gate,"commits"))
     if node(gate,"id") != native.nil() { native.put(job,"id",node(gate,"id")); save(job,"note",value(gate,"note")) }
     why
 }
@@ -351,27 +354,43 @@ pub fn quick_saved(move job: native.Obj) {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         defer native.Apple.release(job)
-        let page = node(job,"page")
-        let own = store(page)
-        save(own,"writer.saving",0.0)
-        let again = value(own,"writer.savingAgain") == 1.0
-        save(own,"writer.savingAgain",0.0)
-        // A new note has taken the page since.
-        if node(own,"quick.gate") != node(job,"gate") { if again { quick_save(page) }; return }
-        quick_settled(page,job,native.text(node(job,"why")))
-        if again { quick_save(page) }
+        quick_heard(job)
     }
 }
 
+/// The background save is over: its news is taken in, and the next one starts if he typed meanwhile.
+pub fn quick_heard(job: native.Obj) needs { native.Apple,Events } {
+    let page = node(job,"page")
+    let own = store(page)
+    save(own,"writer.saving",0.0)
+    let again = value(own,"writer.savingAgain") == 1.0
+    save(own,"writer.savingAgain",0.0)
+    // A new note has taken the page since.
+    if node(own,"quick.gate") != node(job,"gate") { if again { quick_save(page) }; return }
+    quick_settled(page,job,native.text(node(job,"why")))
+    if again { quick_save(page) }
+}
+
+/// Takes in how a save went. They can be heard of in another order than they were made, so a save only speaks
+/// for its own words and those before them, and the note is where the last one to hold the lock left it.
 priv fn quick_settled(page: native.Obj,job: native.Obj,why: str) needs { native.Apple } {
     let own = store(page)
-    if node(job,"id") != native.nil() { native.put(own,"quick.id",node(job,"id")); save(own,"quick.note",value(job,"note")) }
+    let rev = value(job,"rev")
+    if node(job,"id") != native.nil() && value(job,"commit") > value(own,"quick.commit") {
+        native.put(own,"quick.id",node(job,"id"))
+        save(own,"quick.note",value(job,"note"))
+        save(own,"quick.commit",value(job,"commit"))
+    }
     if why.is_empty() {
-        forget(own,"quick.failed")
-        if value(job,"rev") >= value(own,"writer.rev") { save(own,"writer.dirty",0.0) }
+        save(own,"quick.savedRev",std.f64.max(rev,value(own,"quick.savedRev")))
+        if rev >= value(own,"quick.failedRev") { forget(own,"quick.failed") }
+        if rev >= value(own,"writer.rev") { save(own,"writer.dirty",0.0) }
         let main = store(node(own,"loose.main"))
         if value(job,"note") == 0.0 || note_syncs(main) { sync_soon(main) }
-    } else { native.put(own,"quick.failed",native.string("${save_failure(why)}. Your words are still here.")) }
+    } else if rev > value(own,"quick.savedRev") && rev >= value(own,"quick.failedRev") {
+        save(own,"quick.failedRev",rev)
+        native.put(own,"quick.failed",native.string("${save_failure(why)}. Your words are still here."))
+    }
     quick_foot(page)
 }
 
@@ -420,8 +439,10 @@ priv fn quick_leave(root: native.Obj) -> bool needs { Library,native.Apple,std.s
         quick_clear(page)
         return true
     }
+    // Dropping the note can let go of its gate.
+    let note = value(gate,"note") == 1.0
     if quick_blank(page) { quick_drop(root,page,gate) } else { quick_name(gate) }
-    if value(gate,"note") == 1.0 { note_schedule(root,true); note_schedule_sweep(db); return true }
+    if note { note_schedule(root,true); note_schedule_sweep(db); return true }
     // The new draft is first in the list. The one he has open keeps its place.
     draft_items(db,directory(db))
     let open = native.text(node(db,"writer.id"))

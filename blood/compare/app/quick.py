@@ -25,7 +25,8 @@ def run(folder):
         if folder:
             (work / "Field notes").mkdir()
             (work / "Field notes" / "Field guide.md").write_text("# Field guide\n")
-        done = subprocess.run([out / "Inkling.app/Contents/MacOS/Inkling"], env=dict(env, INKLING_DATA_DIR=str(data)), timeout=120)
+        # Zombies: a message to a freed object ends the run instead of sometimes working.
+        done = subprocess.run([out / "Inkling.app/Contents/MacOS/Inkling"], env=dict(env, INKLING_DATA_DIR=str(data), NSZombieEnabled="YES"), timeout=120)
         if len(sys.argv) > 1:
             Path(sys.argv[1]).mkdir(parents=True, exist_ok=True)
             for picture in data.glob("*.png"):
