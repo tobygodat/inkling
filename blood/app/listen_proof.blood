@@ -109,6 +109,8 @@ pub fn listen_proof(root: native.Obj, frame: native.Obj, dir: str) -> u8 needs {
         dispatch(root, 207)
         let bad = draft_listen_proof(root, frame, dark, name)
         if bad != 0 { return bad }
+        let dim = draft_light_proof(root, frame, dark, name)
+        if dim != 0 { return dim }
         let told_bad = draft_safe_proof(root, frame, dark, name)
         if told_bad != 0 { return told_bad }
         let wrong = settings_listen_proof(root, dark, name)
@@ -223,6 +225,16 @@ pub fn note_listen_proof(root: native.Obj, frame: native.Obj, dir: str) -> u8 ne
                 if i == 0 && bounds(v).w < 60.0 { return 109 }
                 past = r.w + bounds(v).w
             }
+            // There is room for the title and what is under it in every window but the smallest, with the
+            // page at its top and after it moves.
+            for y in if w >= 520.0 { [0.0f64, 220.0, 0.0] } else { [0.0f64, 0.0, 0.0] } {
+                native.Apple.size(native.get(node(db, "writer.scroll"), c"contentView"), native.Apple.sel(c"scrollToPoint:"), native.Size { w: 0.0, h: y })
+                proof_wait(0.02)
+                for key in ["writer.title", "writer.status"] {
+                    if w >= 520.0 && (native.yes(node(db, key), c"isHiddenOrHasHiddenAncestor") || bounds(node(db, key)).w < 60.0) { return 107 }
+                }
+                if w >= 520.0 && (native.Apple.d(node(db, "writer.title"), native.Apple.sel(c"alphaValue")) > 0.5) != (y > 0.0) { return 108 }
+            }
             let state = ["idle", "playing", "away"][step]
             if !native.render(frame, false, "$dir/page-listen-$state-${w.to_u64()}.png") { return 103 }
         }
@@ -295,6 +307,140 @@ priv fn told_here(db: native.Obj, kept: native.Obj, playing: bool) -> bool needs
         std.f64.abs(value(last, "playbackDuration") - markup.utf16_len(body).to_f64() / pace) < 0.5 &&
         (value(last, "MPNowPlayingInfoPropertyPlaybackRate") > 0.0) == playing && native.text(node(last, "title")) == "Draft"
 }
+/// He types in the first sentence, which fades the rest, and the letters aren't lost to it.
+priv fn draft_fades(db: native.Obj, part: str, words: str) -> bool needs { native.Apple } {
+    let heard = value(db, "reader.speech") == 1.0
+    if !draft_types(db, part, words) || (heard && !draft_pauses(db)) { return false }
+    proof_wait(0.05)
+    // Waiting there, paused, it stays as it is.
+    value(db, "writer.dim") == 1.0 && node(db, "writer.lit") != native.nil()
+}
+/// Where he is, which listening has no say in: the caret, the keyboard, the page and what he chose.
+priv fn draft_place(root: native.Obj) -> str needs { native.Apple } {
+    let db = store(root)
+    let editor = node(db, "writer.editor")
+    let at = native.text_range(editor, c"selectedRange")
+    let y = bounds(native.get(node(db, "writer.scroll"), c"contentView")).y
+    "${at.location} $y ${native.get(native.get(root, c"window"), c"firstResponder") == editor} ${value(db, "writer.fade")} ${value(db, "writer.hide")}"
+}
+priv fn draft_lit(db: native.Obj) -> bool needs { native.Apple } {
+    value(db, "reader.speech") == 1.0 && value(db, "writer.dim") == 0.0 && node(db, "writer.lit") == native.nil()
+}
+priv fn draft_find(body: str, part: str) -> u64 { markup.utf16_len(body[..(body.find(part) ?? 0)]) }
+/// The mark is over its words, on the line the writing page finds them on.
+priv fn draft_marked(db: native.Obj) -> bool needs { native.Apple } {
+    let .Some(c) = voice_load(db).cue else { return false }
+    let cue = node(db, "reader.cue")
+    let rects = voice_cue_lines(node(db, "writer.editor"), db, c.location, c.length)
+    if cue == native.nil() || rects.is_empty() { return false }
+    std.f64.abs(frame_of(cue).x - mark_bounds(rects.view_of()).x) < 1.0 && std.f64.abs(frame_of(cue).y - rects[0].y) < 1.0
+}
+/// What AppKit says just happened, for this app alone. The pointer and the keyboard stay where they are.
+priv fn proof_mouse(win: native.Obj, kind: u64) needs { native.Apple } {
+    let app = native.get(native.Apple.cls(c"NSApplication"), c"sharedApplication")
+    let event = native.Apple.mouse(native.Apple.cls(c"NSEvent"), native.Apple.sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+        kind, native.Size { w: 1.0, h: 1.0 }, 0, 0.0, native.get(win, c"windowNumber").bits(), native.nil(), 0, 1, 0.0)
+    let _ = native.msg_two(app, native.Apple.sel(c"postEvent:atStart:"), event, native.num(1))
+    let _ = native.msg_four(app, native.Apple.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"), native.num(1 << kind), native.nil(), native.string("kCFRunLoopDefaultMode"), native.num(1))
+}
+
+/// With his own sentence or paragraph lit, whichever way the voice starts or goes on brings the whole
+/// page back, and typing fades it again. With the signs hidden, a click that shows them moves the mark
+/// with its words, and Listen starts at the first line in sight.
+priv fn draft_light_proof(root: native.Obj, frame: native.Obj, dark: bool, name: str) -> u8 needs { native.Apple, native.Graphics, Library, Settings, Events, host.Secrets, std.sys.Clock, std.sys.Fs } {
+    let db = store(root)
+    let win = native.get(root, c"window")
+    let lines: Vec<str> = []
+    for who in ["Ada", "Bea", "Cleo", "Dora", "Edith", "Fern", "Greta", "Hilda", "Iris", "Jane", "Kate", "Lena"] { lines.push("**$who flew** over *the long* grey water. Then $who slept.") }
+    let body = "# A long day\n\n${std.text.join(lines, "\n\n")}"
+    dispatch(root, 3)
+    dispatch(root, 400)
+    draft_is(root, body)
+    let editor = node(db, "writer.editor")
+    let target = native.make(c"InkVoiceSession")
+    native.Apple.associate(target, native.Apple.sel(c"voiceRoot"), root, 0)
+    native.set(win, c"makeFirstResponder:", editor)
+    if value(db, "writer.hide") == 0.0 { dispatch(root, 458) }
+    for fade in [456u64, 457] {
+        for way in 0u64..7 {
+            draft_is(root, body)
+            dispatch(root, 207)
+            dispatch(root, 455)
+            dispatch(root, fade)
+            if !draft_fades(db, "grey", "gray") { return 215 }
+            native.put(db, "voice.session", target)
+            // 0 from the page's top, 1 from what he selected, 2 and 3 after an edit, 4 to 6 only paused.
+            if way == 1 { native.Apple.set_range(editor, native.Apple.sel(c"setSelectedRange:"), native.Range { location: draft_find(body, "Then Dora"), length: 9 }) }
+            if way > 1 {
+                if !listen_press(node(db, "listen")) { return 216 }
+                if way < 4 { if !draft_fades(db, "gray", "dark") { return 217 } }
+                else {
+                    let _ = native.send(target, c"remotePause:", native.nil())
+                    dispatch(root, 455)
+                    dispatch(root, fade)
+                    if value(db, "writer.dim") != 1.0 || voice_draft_stale(db) { return 218 }
+                }
+            }
+            let (was, words) = (draft_place(root), writer_body(db))
+            if way == 3 || way == 5 { let _ = native.send(target, c"remotePlay:", native.nil()) }
+            else if way == 6 { let _ = native.send(target, c"remoteToggle:", native.nil()) }
+            else if !listen_press(node(db, "listen")) { return 219 }
+            if !draft_lit(db) { return (220 + way).to_u8() }
+            if way == 1 && !draft_says(db).contains("Then Dora") { return 227 }
+            if draft_place(root) != was || writer_body(db) != words { return 228 }
+            // Further on than his sentence, which the voice has left.
+            for _ in 0u64..3 { dispatch(root, 302) }
+            if !draft_lit(db) || draft_place(root) != was || !draft_marked(db) { return 229 }
+            if way == 2 && fade == 456 {
+                proof_wait(0.3)
+                if !native.render(frame, dark, "$name-draft-light.png") { return 230 }
+            }
+            // He types again.
+            if !draft_fades(db, "slept", "dozed") { return 231 }
+            if way == 2 && fade == 456 {
+                proof_wait(0.3)
+                if !native.render(frame, dark, "$name-draft-faded.png") { return 230 }
+            }
+            reader_drop(db, "voice.session")
+        }
+    }
+    // The signs before the words being read, shown a moment after a click.
+    draft_is(root, body)
+    dispatch(root, 207)
+    native.Apple.set_range(editor, native.Apple.sel(c"setSelectedRange:"), native.Range { location: draft_find(body, "Then Dora"), length: 9 })
+    if !listen_press(node(db, "listen")) { return 232 }
+    dispatch(root, 203)
+    native.Apple.set_range(editor, native.Apple.sel(c"setSelectedRange:"), native.Range { location: 0, length: 0 })
+    proof_wait(0.4)
+    let before = frame_of(node(db, "reader.cue")).x
+    if !draft_marked(db) { return 233 }
+    proof_mouse(win, 2)
+    native.Apple.set_range(editor, native.Apple.sel(c"setSelectedRange:"), native.Range { location: draft_find(body, "Dora") + 1, length: 0 })
+    let during = frame_of(node(db, "reader.cue")).x
+    proof_wait(0.5)
+    proof_mouse(win, 5)
+    let after = frame_of(node(db, "reader.cue")).x
+    if during != before { return 234 }
+    if after < before + 10.0 || !draft_marked(db) { return 235 }
+    if !native.render(frame, dark, "$name-draft-clicked.png") { return 230 }
+    // From the first line in sight.
+    dispatch(root, 207)
+    native.Apple.set_range(editor, native.Apple.sel(c"setSelectedRange:"), native.Range { location: draft_find(body, "Fern"), length: 0 })
+    let .Some(line) = writer_line(db) else { return 236 }
+    native.Apple.size(native.get(node(db, "writer.scroll"), c"contentView"), native.Apple.sel(c"scrollToPoint:"), native.Size { w: 0.0, h: line.y + 2.0 })
+    if !listen_press(node(db, "listen")) || !draft_says(db).contains("Fern flew") { return 237 }
+    // Once it is all laid out, that is still the line.
+    let mark = frame_of(node(db, "reader.cue")).y
+    proof_wait(0.1)
+    let .Some(now) = writer_line(db) else { return 236 }
+    if !draft_marked(db) || std.f64.abs(mark - now.y) > 1.0 { return 238 }
+    dispatch(root, 207)
+    dispatch(root, 455)
+    dispatch(root, 458)
+    if native.yes(win, c"isVisible") || native.yes(win, c"isKeyWindow") { return 239 }
+    0
+}
+
 /// Paused, the system is told where each control goes, before and after he shortens the draft.
 priv fn draft_told_proof(root: native.Obj) -> u8 needs { native.Apple, Library, Settings, Events, host.Secrets, std.sys.Clock, std.sys.Fs } {
     let db = store(root)
@@ -532,6 +678,11 @@ priv fn draft_listen_proof(root: native.Obj, frame: native.Obj, dark: bool, name
     for _ in 0u64..200 { if value(db, "voice.preparing") == 0.0 { break }; proof_wait(0.02) }
     refresh(root, false)
     if !native.render(frame, dark, "$name-draft-playing.png") { return 44 }
+    // The mark stands on its words, where the writing page itself finds them.
+    let .Some(said_now) = voice_load(db).cue else { return 27 }
+    native.Apple.set_range(node(db, "writer.editor"), native.Apple.sel(c"setSelectedRange:"), native.Range { location: said_now.location, length: 0 })
+    let .Some(line) = writer_line(db) else { return 27 }
+    if std.f64.abs(frame_of(node(db, "reader.cue")).y - line.y) > 1.0 { return 27 }
     dispatch(root, 300)
     if value(db, "reader.panel") != 300.0 || !native.render(node(db, "reader.popoverView"), dark, "$name-draft-voice.png") { return 45 }
     dispatch(root, 321)

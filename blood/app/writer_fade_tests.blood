@@ -1,0 +1,126 @@
+namespace app
+
+const WIDE: u64 = 500
+const TALL: u64 = 40
+
+/// The strength of every pixel, in one line's worth of paper that far down a paragraph.
+priv fn paper(part: native.Obj, y: f64, faded: bool) -> Vec<u8> needs { native.Apple,native.Graphics } {
+    let data = native.send(native.Apple.cls(c"NSMutableData"),c"dataWithLength:",native.num(WIDE*TALL*4))
+    let space = native.Graphics.rgb()
+    defer native.Graphics.release(space)
+    let ctx = native.Graphics.bitmap(native.get(data,c"mutableBytes"),WIDE,TALL,8,WIDE*4,space,1)
+    defer native.Graphics.release(ctx)
+    native.Graphics.translate(ctx,0.0,TALL.to_f64())
+    native.Graphics.scale(ctx,1.0,-1.0)
+    native.Graphics.translate(ctx,0.0,-y)
+    let at = native.Size { w: 0.0,h: 0.0 }
+    if faded { draw_lit(part,at,ctx) } else { native.Apple.draw_fragment(part,native.Apple.sel(c"drawAtPoint:inContext:"),at,ctx) }
+    let all = native.bytes(data)
+    let out: Vec<u8> = []
+    for i in 0u64..WIDE*TALL { out.push(all[i*4+3]) }
+    out
+}
+
+/// What the light on `lit` does to the line `lit` starts in: the columns of its lit and of its faint
+/// letters, and how many pixels are neither, being lost or painted twice.
+struct Seen { y: f64, lit: Vec<u64>, faint: Vec<u64>, wrong: u64 }
+
+priv fn seen(body: str, lit: str) -> Seen needs { native.Apple,native.Graphics } { seen_line(body,lit,false) }
+
+/// The same for that line, or for the one under it.
+priv fn seen_line(body: str, lit: str, under: bool) -> Seen needs { native.Apple,native.Graphics } {
+    let root = page_of(body,0,false)
+    let db = store(root)
+    let editor = node(db,"writer.editor")
+    let _ = native.Apple.rect(editor,native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,WIDE.to_f64(),400.0))
+    let lm = native.get(editor,c"textLayoutManager")
+    native.set(lm,c"setDelegate:",root)
+    let r = native.Apple.range_of(native.get(native.get(editor,c"textStorage"),c"string"),native.Apple.sel(c"rangeOfString:"),native.string(lit))
+    save(db,"writer.dim",1.0)
+    keep_span(db,"writer.lit",r)
+    let part = fragment_at(editor,r.location)
+    native.set(lm,c"ensureLayoutForRange:",native.get(part,c"rangeInElement"))
+    let lines = native.get(part,c"textLineFragments")
+    let y = -1.0f64
+    for i in 0u64..native.get(lines,c"count").bits() {
+        let line = native.send(lines,c"objectAtIndex:",native.num(i))
+        let has = native.Apple.selection(line,native.Apple.sel(c"characterRange"))
+        if r.location >= has.location && r.location < has.location+has.length { y = native.Apple.bounds(line,native.Apple.sel(c"typographicBounds")).y }
+        else if under && y >= 0.0 { y = native.Apple.bounds(line,native.Apple.sel(c"typographicBounds")).y; break }
+    }
+    let whole = paper(part,y,false)
+    let faded = paper(part,y,true)
+    let found = Seen { y,lit: [],faint: [],wrong: 0 }
+    for i in 0u64..WIDE*TALL {
+        let (full,now) = (whole[i].to_f64(),faded[i].to_f64())
+        // Too light to tell the two apart.
+        if full < 40.0 { continue }
+        let x = i%WIDE
+        if std.f64.abs(now-full) < 6.0 { if !found.lit.contains(x) { found.lit.push(x) } }
+        else if std.f64.abs(now-full*FAINT) < 6.0 { if !found.faint.contains(x) { found.faint.push(x) } }
+        else { found.wrong += 1 }
+    }
+    found
+}
+priv fn ends(columns: Vec<u64>) -> (u64,u64) {
+    let (low,high) = (WIDE,0u64)
+    for x in columns { low = std.num.min(low,x); high = std.num.max(high,x) }
+    (low,high)
+}
+
+test "a line the light ends in is all there, however far down its paragraph" {
+    provide { native.Apple,native.Graphics } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        for before in [0u64,500] {
+            let s = seen("${std.text.repeat("Some words that take up a line of it here. ",before)}Then one more came before it all. Lit now. After it.","Lit now. ")
+            assert before == 0 || s.y > 12000.0
+            assert (before,s.wrong) == (before,0)
+            let (lit,faint) = (ends(s.lit),ends(s.faint))
+            assert s.lit.len() > 10 && s.faint.len() > 20 && lit.0 > faint.0 && lit.1 < faint.1
+        }
+    }
+}
+
+test "a line written from the right is lit where its sentence is" {
+    provide { native.Apple,native.Graphics } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let (one,two,three) = ("שלום לכם. ","זה אור. ","עוד מילה.")
+        let first = seen("$one$two$three",one)
+        assert (first.wrong,first.lit.len() > 20) == (0,true)
+        assert first.lit.len() > 20 && first.faint.len() > 20 && ends(first.lit).0 > ends(first.faint).1
+        let middle = seen("$one$two$three",two)
+        let (lit,faint) = (ends(middle.lit),ends(middle.faint))
+        assert middle.wrong == 0 && middle.lit.len() > 20 && lit.0 > faint.0 && lit.1 < faint.1
+        let last = seen("$one$two$three",three)
+        assert last.wrong == 0 && last.lit.len() > 20 && last.faint.len() > 20 && ends(last.lit).1 < ends(last.faint).0
+    }
+}
+
+test "a line with words that run both ways is lit whole, and the others stay faint" {
+    provide { native.Apple,native.Graphics } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let cases: Vec<(str,str)> = [
+            ("One is here. שלום לכם. Two is there.","One is here. "),
+            ("One is here. שלום לכם. Two is there.","שלום לכם. "),
+            ("One שלום is. לכם two זה. Three is.","לכם two זה. "),
+            ("שלום לכם. One is here. זה אור.","One is here. "),
+            ("שלום לכם. 1990 היה. זה אור.","1990 היה. "),
+        ]
+        for case in cases {
+            let s = seen(case.0,case.1)
+            assert "${case.1}: ${s.wrong} ${s.faint.len()} ${s.lit.len() > 100}" == "${case.1}: 0 0 true"
+        }
+        // Four lines or more, with the light on a sentence in the first, and then in the last.
+        let words = "שלום and some more words to take up the line. "
+        let long = "First one. ${std.text.repeat(words,8)}Last one."
+        let first = seen(long,"First one. ")
+        assert (first.wrong,first.faint.len()) == (0,0)
+        let shown = seen_line(long,"First one. ",true)
+        assert (shown.wrong,shown.lit.len()) == (0,0) && shown.faint.len() > 20
+        let last = seen(long,"Last one.")
+        assert (last.wrong,last.faint.len()) == (0,0)
+    }
+}
