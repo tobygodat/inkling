@@ -1,27 +1,52 @@
 import XCTest
 
 extension FoundationJourney {
+    /// Opens inkling with an empty library that reads what the share sheet leaves.
+    @MainActor private func shareReader(_ dir: URL, _ tone: String = "light") -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_DATA_DIR": dir.path, "INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": tone,
+                                 "INKLING_TEST_SHARE": "1", "INKLING_SNAPSHOTS": "YES"]
+        app.launch()
+        XCTAssertTrue(app.buttons["tab-inbox"].waitForExistence(timeout: 15))
+        return app
+    }
+
+    /// Picks inkling in the system's share sheet.
+    @MainActor private func pickInkling(_ host: XCUIApplication) {
+        let target = host.descendants(matching: .any).matching(NSPredicate(format: "label == 'inkling qa'")).firstMatch
+        if !target.waitForExistence(timeout: 15) {
+            let more = host.buttons.matching(NSPredicate(format: "label == 'More' AND identifier != 'MoreMenuButton'")).firstMatch
+            XCTAssertTrue(more.exists, host.debugDescription)
+            more.tap()
+        }
+        XCTAssertTrue(target.waitForExistence(timeout: 10), host.debugDescription)
+        target.tap()
+    }
+
+    /// The card says where it went, and goes by itself.
+    @MainActor private func saved(_ host: XCUIApplication, _ words: String, _ picture: String, undo: Bool = false) {
+        let card = host.staticTexts[words]
+        XCTAssertTrue(card.waitForExistence(timeout: 25), host.debugDescription)
+        capture(picture)
+        if undo { host.buttons["share-undo"].tap() }
+        XCTAssertTrue(card.waitForNonExistence(timeout: 8))
+    }
+
     @MainActor func testSafariShare() throws {
         continueAfterFailure = false
         let server = try SharedPageServer()
         defer { server.stop() }
         for _ in 0..<100 where server.port == nil { usleep(50_000) }
         let port = try XCTUnwrap(server.port)
-        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/pools"))
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/members"))
         let dir = URL(filePath: NSTemporaryDirectory()).appending(path: UUID().uuidString)
-        let app = XCUIApplication()
-        app.launchEnvironment = ["INKLING_DATA_DIR": dir.path, "INKLING_FAKE_AI": "1",
-                                 "INKLING_TEST_SHARE": "1", "INKLING_SNAPSHOTS": "YES"]
-        app.launch()
-        XCTAssertTrue(app.buttons["tab-inbox"].waitForExistence(timeout: 15))
+        let app = shareReader(dir)
         server.restore()
         let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
         XCUIDevice.shared.system.open(url)
         XCTAssertTrue(safari.wait(for: .runningForeground, timeout: 30))
-        let title = "Notes from the tidal pools"
-        let heading = safari.webViews.staticTexts[title].firstMatch
-        XCTAssertTrue(heading.waitForExistence(timeout: 45), safari.debugDescription)
-        capture("safari")
+        let title = "The tide book"
+        XCTAssertTrue(safari.webViews.staticTexts[title].firstMatch.waitForExistence(timeout: 45), safari.debugDescription)
         func tapCenter(_ element: XCUIElement) {
             let frame = element.frame
             safari.coordinate(withNormalizedOffset: .zero)
@@ -37,49 +62,77 @@ extension FoundationJourney {
             tapCenter(menu)
             if share.waitForExistence(timeout: 4) { break }
         }
-        capture("safari-menu")
         XCTAssertTrue(share.exists, safari.debugDescription)
         tapCenter(share)
-        let target = safari.descendants(matching: .any).matching(NSPredicate(format: "label == 'inkling qa'")).firstMatch
-        if !target.waitForExistence(timeout: 15) {
-            capture("safari-sheet")
-            let more = safari.buttons.matching(NSPredicate(format: "label == 'More' AND identifier != 'MoreMenuButton'")).firstMatch
-            XCTAssertTrue(more.exists, safari.debugDescription)
-            more.tap()
-        }
-        XCTAssertTrue(target.waitForExistence(timeout: 10), safari.debugDescription)
-        capture("safari-activities")
-        target.tap()
-        let save = safari.buttons["share-save"]
-        XCTAssertTrue(save.waitForExistence(timeout: 25), safari.debugDescription)
-        XCTAssertEqual(save.label, "Save to Inbox")
-        capture("safari-share")
+        // From here on only the page in front of him can give inkling its words.
         server.disconnect()
-        save.tap()
-        XCTAssertTrue(save.waitForNonExistence(timeout: 8))
+        pickInkling(safari)
+        saved(safari, "Saved to Inbox", "share-page")
+        app.activate()
+        let article = app.buttons["item-\(title)"]
+        XCTAssertTrue(article.waitForExistence(timeout: 30), app.debugDescription)
+        XCTAssertFalse(app.buttons["share-retry"].exists)
+        capture("share-page-saved")
+        let library = dir.appending(path: "library")
+        var pages = ""
+        for case let file as URL in FileManager.default.enumerator(at: library, includingPropertiesForKeys: nil)! {
+            pages += (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        }
+        XCTAssertTrue(pages.contains("brass instrument"))
+        XCTAssertFalse(pages.contains("private-session-value"))
+        XCTAssertFalse(pages.contains("getElementById"))
+    }
+
+    @MainActor func testShareEverythingElse() throws {
+        continueAfterFailure = false
+        let server = try SharedPageServer()
+        defer { server.stop() }
+        for _ in 0..<100 where server.port == nil { usleep(50_000) }
+        let port = try XCTUnwrap(server.port)
+        let dir = URL(filePath: NSTemporaryDirectory()).appending(path: UUID().uuidString)
+        let app = shareReader(dir)
+        let source = XCUIApplication(bundleIdentifier: "com.tobygodat.inkling.share-source")
+        source.launchEnvironment = ["INKLING_SHARE_URL": "http://127.0.0.1:\(port)/pools"]
+        source.launch()
+        func send(_ id: String) {
+            XCTAssertTrue(source.buttons[id].waitForExistence(timeout: 10))
+            source.buttons[id].tap()
+            pickInkling(source)
+        }
+        // Taken back, it never reaches inkling.
+        send("send-article")
+        saved(source, "Saved to Inbox", "share-undo", undo: true)
+        // Kept through a site that is down, and through closing the app.
+        let title = "Notes from the tidal pools"
+        send("send-text")
+        saved(source, "Saved to Inbox", "share-link")
         app.activate()
         let retry = app.buttons["share-retry"]
         XCTAssertTrue(retry.waitForExistence(timeout: 30), app.debugDescription)
-        capture("queued")
-        let article = app.buttons["item-\(title)"]
-        XCTAssertFalse(article.exists)
+        XCTAssertFalse(app.buttons["item-\(title)"].exists)
         app.terminate()
         app.launch()
         XCTAssertTrue(retry.waitForExistence(timeout: 30), app.debugDescription)
         server.restore()
         retry.tap()
-        XCTAssertTrue(article.waitForExistence(timeout: 30), app.debugDescription)
+        XCTAssertTrue(app.buttons["item-\(title)"].waitForExistence(timeout: 30), app.debugDescription)
         XCTAssertTrue(retry.waitForNonExistence(timeout: 5))
-        capture("retried")
-        app.terminate()
-        server.disconnect()
-        app.launch()
-        XCTAssertTrue(article.waitForExistence(timeout: 15))
-        XCTAssertFalse(retry.waitForExistence(timeout: 3))
+        source.activate()
+        send("send-several")
+        saved(source, "2 links saved to Inbox", "share-several")
+        source.activate()
+        send("send-quote")
+        saved(source, "Saved to Writing", "share-quote")
+        app.activate()
+        XCTAssertTrue(app.buttons["item-Reading the shore"].waitForExistence(timeout: 30), app.debugDescription)
         let data = try Data(contentsOf: dir.appending(path: "library/library.json"))
         let index = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let books = try XCTUnwrap(index["books"] as? [[String: Any]])
-        XCTAssertEqual(books.map { $0["title"] as? String }, [title])
-        capture("reopened")
+        XCTAssertEqual(Set(books.compactMap { $0["title"] as? String }), [title, "Reading the shore"])
+        XCTAssertEqual(books.count, 2)
+        app.buttons["tab-writing"].tap()
+        let quote = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'doc-“The water settles'")).firstMatch
+        XCTAssertTrue(quote.waitForExistence(timeout: 10), app.debugDescription)
+        capture("share-quote-saved")
     }
 }

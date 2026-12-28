@@ -181,14 +181,18 @@ priv fn settle(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.
     let title = if s.links.len() > 1 { "${s.links.len()} links saved to $place" } else { "Saved to $place" }
     let about = if s.links.is_empty() { s.words.replace("> ","").trim().split("\n")[0].clone() }
         else if !s.title.trim().is_empty() { s.title.trim() }
-        else { native.text(native.get(native.url(s.links[0].url),c"host")) }
+        else {
+            let sites: Vec<str> = []
+            for a in s.links { let site = native.text(native.get(native.url(a.url),c"host")); if !sites.contains(site) { sites.push(site) } }
+            std.text.join(sites,", ")
+        }
     native.put(db,"saved",native.string(title))
     native.put(db,"about",native.string(about))
     compose(c,"")
     native.set(native.make(c"UINotificationFeedbackGenerator"),c"notificationOccurred:",native.nil())
     native.say("$title. $about")
     // Long enough to read, or to hear with VoiceOver and find Undo.
-    leave_in(c,if native.Apple.voiceover() != 0 { 8.0 } else { 1.8 })
+    leave_in(c,if native.Apple.voiceover() != 0 { 8.0 } else { 2.4 })
 }
 priv fn leave_in(c: native.Obj,seconds: f64) needs { native.Apple } {
     native.Apple.delayed(c,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"share:"),native.nil(),seconds)
@@ -197,14 +201,24 @@ priv fn leave_in(c: native.Obj,seconds: f64) needs { native.Apple } {
 pub fn layout(move c: native.Obj,move cmd: native.Obj) {
     provide { native.Apple,Callbacks,std.sys.Host,native.CommonHash } {
         if state(c) != native.nil() {
-            let card = native.lookup(state(c),"card")
-            if card != native.nil() { position_card(c) }
+            clear_sheet(c)
+            if native.lookup(state(c),"card") != native.nil() { position_card(c) }
             return
         }
         native.Apple.associate(c,native.Apple.sel(c"inkShare"),native.make(c"NSMutableDictionary"),1)
         native.register_fonts()
         compose(c,"")
         read(c)
+    }
+}
+/// The system gives every extension a sheet that covers what is behind it. Only the card is needed.
+priv fn clear_sheet(c: native.Obj) needs { native.Apple } {
+    let v = native.get(c,c"view")
+    let none = native.get(native.Apple.cls(c"UIColor"),c"clearColor")
+    while v != native.nil() {
+        native.set(v,c"setBackgroundColor:",none)
+        native.set(v,c"setOpaque:",native.nil())
+        v = native.get(v,c"superview")
     }
 }
 // The extension host can shrink its presentation after loading an item.
@@ -250,8 +264,7 @@ priv fn compose(c: native.Obj,problem: str) needs { native.Apple } {
     if native.lookup(db,"card") == native.nil() {
         let bg = native.button(view,r,"",0,0,"Inter-Regular",16.0)
         native.set(bg,c"setAutoresizingMask:",native.num(18))
-        native.fill(bg,0,0.0)
-        let _ = native.Apple.scalar(bg,native.Apple.sel(c"setAlpha:"),0.24)
+        native.set(bg,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
         native.set(bg,c"setIsAccessibilityElement:",native.nil())
         native.wire(bg,target,600)
     }
@@ -314,7 +327,8 @@ pub fn action(move c: native.Obj,move cmd: native.Obj,move button: native.Obj) {
         native.put(db,"closed",native.number(1.0))
         let undo = button != native.nil() && native.get(button,c"tag").bits() == 602
         if undo { take_back(db) }
-        if undo || native.lookup(db,"saved") == native.nil() {
+        // Cancelled, the system's own sheet stays for another choice. Saved or taken back, he is done with it.
+        if native.lookup(db,"saved") == native.nil() {
             let error = native.msg_three(native.Apple.cls(c"NSError"),native.Apple.sel(c"errorWithDomain:code:userInfo:"),native.string("NSCocoaErrorDomain"),native.num(3072),native.nil())
             native.set(ctx,c"cancelRequestWithError:",error)
             return

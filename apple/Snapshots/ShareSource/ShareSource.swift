@@ -11,6 +11,10 @@ import SwiftUI
                         .accessibilityIdentifier("send-article")
                     ShareLink(item: "Notes from the tidal pools\n\(link)#crabs") { Text("Share as text") }
                         .accessibilityIdentifier("send-text")
+                    ShareLink(item: "“The water settles, a shell shifts, and another crab edges out.”") { Text("Share a quote") }
+                        .accessibilityIdentifier("send-quote")
+                    ShareLink(items: [url, url.deletingLastPathComponent().appending(path: "guide")]) { Text("Share two") }
+                        .accessibilityIdentifier("send-several")
                 }
             }
         }

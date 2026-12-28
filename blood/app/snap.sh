@@ -52,7 +52,7 @@ iphone)
 
   shift
   [[ $# -gt 0 ]] || set -- FoundationJourney
-  if [[ " $* " == *" FoundationJourney/testSafariShare "* ]]; then
+  if [[ " $* " == *" FoundationJourney/testS"*hare* ]]; then
     cat ../apple/Snapshots/Phone/SharedPageServer.swift share/SafariJourney.swift >> "$temp/FoundationJourney.swift"
   fi
   if [[ "$*" != *PhoneSnapshots* ]]; then
