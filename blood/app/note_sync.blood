@@ -31,12 +31,16 @@ pub fn note_sync(s: NoteSyncing) -> bool needs { native.Apple,sync.Transport } f
     let _ = note_sweep(s.index,s.folder)
     unlock_index()
     if !notes_pull(s)? { return false }
+    let typing = if s.dirty { s.open.clone() } else { "" }
     for round in 0u64..8 {
         let walk = note_list(s.index,s.folder) ?? fail NoteError {}
         let _ = note_catch_up(s.index,s.folder,walk.files.len()) ?? fail NoteError {}
         let took = notes_take(s,round)?
         let sent = notes_send(s)?
-        if !took && !sent && !note_heal_locked(s)? { break }
+        let healed = note_heal_locked(s)?
+        // Once nothing more is coming, so that what the other device put right is here first.
+        let mended = !took && note_mend_links(s.index,s.folder,typing) > 0
+        if !took && !sent && !healed && !mended { break }
     }
     true
 }
@@ -298,7 +302,7 @@ priv fn notes_add_folders(s: NoteSyncing,items: [SyncItem],round: u64) -> bool n
 
 /// Whether a note or folder here has the name, in any case, as the disk takes it.
 priv fn note_taken(index: str,parent: str,name: str) -> bool needs { native.Apple } {
-    !(note_select(index,"parent=? AND name=? LIMIT 1",[parent.clone(),books.narration.unicode.to_lowercase(name)]) ?? []).is_empty()
+    !(note_select(index,"parent=? AND name=? LIMIT 1",[parent.clone(),note_key(name)]) ?? []).is_empty()
 }
 
 /// Moves or renames an item as the server has it. One whose new name is still taken by another that is to
@@ -471,7 +475,7 @@ priv fn notes_change(s: NoteSyncing,item: SyncItem,theirs: str,base: Option<str>
     let edited = item.local.hash != item.agreed.hash
     let next = theirs.clone()
     if edited {
-        let merged: Option<str> = if base is .Some(old) { sync.merge(old,ours,theirs) } else { .None }
+        let merged: Option<str> = if base is .Some(old) { note_merge(s.index,row.file.path,old,ours,theirs) } else { .None }
         if merged is .Some(text) && text.len() <= NOTE_LIMIT { next = text }
         else {
             if !note_put_beside(s.index,s.folder,item.id,row.file.path,theirs,item.device,.Some(item.saved_at)) { return false }
@@ -479,7 +483,7 @@ priv fn notes_change(s: NoteSyncing,item: SyncItem,theirs: str,base: Option<str>
         }
     }
     if next != ours {
-        let change = DraftChange { id: "note:${item.id}",base: ours.clone(),body: next }
+        let change = DraftChange { id: "note:${item.id}",base: ours.clone(),body: next.clone() }
         if note_exchange(s.index,s.folder,item.id,file,change,if edited { .None } else { .Some(item.saved_at) }) != .Saved { return false }
     }
     let a = item.agreed.clone()
@@ -487,6 +491,7 @@ priv fn notes_change(s: NoteSyncing,item: SyncItem,theirs: str,base: Option<str>
     a.version = item.remote.version
     a.sent = ""
     notes_agree(s,item,a,.Some(theirs.clone()))?
+    link_came(s.index,item.id,row.file.path,next)?
     true
 }
 

@@ -291,6 +291,266 @@ final class FoundationJourney: XCTestCase {
         XCTAssertTrue(tides.exists)
     }
 
+    /// Notes that link to each other: opening one, the way back, names in place of the buttons, and a new note.
+    @MainActor func testLinksInNotes() throws {
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let writing = data.appending(path: "Writing")
+        try FileManager.default.createDirectory(at: writing.appending(path: "Essays"), withIntermediateDirectories: true)
+        let harbour = writing.appending(path: "The harbour in winter.md")
+        try "[[A walk at dusk]] has the light.\n\n[[Ice reports]] is still to write.\n\nIt freezes in January, and the ferries stop.\n".write(to: harbour, atomically: true, encoding: .utf8)
+        try "A kingfisher dips below the bridge.".write(to: writing.appending(path: "Essays/A walk at dusk.md"), atomically: true, encoding: .utf8)
+        try "Stone.".write(to: writing.appending(path: "Walls by the water.md"), atomically: true, encoding: .utf8)
+        func text(_ path: String) -> String { (try? String(contentsOf: writing.appending(path: path), encoding: .utf8)) ?? "" }
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        app.buttons["tab-writing"].tap()
+        let editor = app.textViews["editor"], row = app.buttons["doc-The harbour in winter"], back = app.buttons["BackButton"]
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        capture("links-note")
+        func words() -> String { editor.value as? String ?? "" }
+        func tap(_ x: CGFloat, _ y: CGFloat) { editor.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y)).tap() }
+        let first = CGPoint(x: 90, y: 36)
+
+        tap(first.x, first.y)
+        sleep(1)
+        XCTAssertTrue(words().contains("kingfisher"), words())
+        XCTAssertFalse(app.keyboards.firstMatch.exists, "opening a link leaves the keyboard down")
+        XCTAssertEqual(back.label, "The harbour in winter")
+        capture("links-opened")
+        back.tap()
+        sleep(1)
+        XCTAssertTrue(words().contains("ferries"), "back is the note the link is in")
+        XCTAssertEqual(back.label, "Writing")
+        tap(first.x, first.y)
+        sleep(1)
+        editor.swipeRight()
+        sleep(1)
+        XCTAssertTrue(words().contains("ferries"), "a swipe goes back there too")
+
+        // The end of a line is no link, so the keyboard comes up.
+        editor.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        editor.typeText("I think of [[wal")
+        let name = app.buttons["link-note-1"]
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        XCTAssertTrue(name.label.hasPrefix("A walk at dusk"), name.label)
+        sleep(1)
+        capture("links-names")
+        name.tap()
+        XCTAssertTrue(name.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["format-1"].isHittable, "the buttons are back")
+        editor.typeText(" and ")
+        app.buttons["format-6"].tap()
+        XCTAssertTrue(app.buttons["link-note-0"].waitForExistence(timeout: 5), "the Link button offers notes")
+        sleep(1)
+        capture("links-button")
+        editor.typeText("Low water")
+        let fresh = app.buttons["New note “Low water”"]
+        XCTAssertTrue(fresh.waitForExistence(timeout: 5))
+        capture("links-new")
+        fresh.tap()
+        sleep(2)
+        XCTAssertTrue(words().contains("I think of [[A walk at dusk]] and [[Low water]]"), words())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: writing.appending(path: "Low water.md").path))
+        app.buttons["done-typing"].tap()
+        sleep(1)
+
+        back.tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        app.buttons["doc-Essays"].tap()
+        let walk = app.buttons["doc-A walk at dusk"]
+        XCTAssertTrue(walk.waitForExistence(timeout: 5))
+        walk.press(forDuration: 1)
+        app.buttons["Rename…"].tap()
+        let field = app.alerts.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.buttons.firstMatch.tap()
+        field.typeText("A walk at dawn")
+        app.alerts.buttons["Rename"].tap()
+        XCTAssertTrue(app.buttons["doc-A walk at dawn"].waitForExistence(timeout: 5))
+        for _ in 0..<20 where text("The harbour in winter.md").contains("dusk") { usleep(250_000) }
+        XCTAssertTrue(text("The harbour in winter.md").hasPrefix("[[A walk at dawn]] has the light."), text("The harbour in winter.md"))
+        XCTAssertFalse(text("The harbour in winter.md").contains("dusk"))
+    }
+
+    /// Three notes of one name: told apart, scrolled to, linked, and still the right one after a rename and a new launch.
+    @MainActor func testLinksToNotesOfOneName() throws {
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let writing = data.appending(path: "Writing")
+        for (path, body) in [("Home/Drafts/Poem", "The kettle sings at home."), ("Work/Drafts/Poem", "The lift hums at work."), ("Workshop/Poem", "The plane curls the oak."), ("Reading list", "First")] {
+            let file = writing.appending(path: "\(path).md")
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try body.write(to: file, atomically: true, encoding: .utf8)
+        }
+        func text(_ path: String) -> String { (try? String(contentsOf: writing.appending(path: path), encoding: .utf8)) ?? "" }
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        app.buttons["tab-writing"].tap()
+        let editor = app.textViews["editor"], list = app.buttons["doc-Reading list"], back = app.buttons["BackButton"]
+        XCTAssertTrue(list.waitForExistence(timeout: 10))
+        list.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        func words() -> String { editor.value as? String ?? "" }
+        /// The labels VoiceOver reads, for as many names as are offered.
+        func offered() -> [String] {
+            (0..<8).compactMap { let b = app.buttons["link-note-\($0)"]; return b.exists ? b.label : nil }
+        }
+        func offer(_ query: String) {
+            editor.typeText(query)
+            XCTAssertTrue(app.buttons["link-note-0"].waitForExistence(timeout: 5))
+            sleep(1)
+        }
+        func chip(_ label: String) -> XCUIElement { app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'link-note-' AND label == %@", label)).firstMatch }
+        let screen = app.windows.firstMatch.frame
+
+        editor.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        offer(" [[Poem")
+        XCTAssertEqual(offered().sorted(), ["Poem, in Home/Drafts", "Poem, in Work/Drafts", "Poem, in Workshop"])
+        capture("twins-offered")
+        let last = app.buttons["link-note-2"], first = app.buttons["link-note-0"]
+        XCTAssertGreaterThan(last.frame.maxX, screen.maxX, "they don't fit side by side")
+        first.swipeLeft()
+        sleep(1)
+        XCTAssertTrue(last.isHittable)
+        XCTAssertLessThanOrEqual(last.frame.maxX, screen.maxX)
+        capture("twins-scrolled")
+        last.swipeRight()
+        sleep(1)
+        XCTAssertGreaterThanOrEqual(first.frame.minX, 0, "and back again")
+        XCTAssertEqual(words(), "First [[Poem", "a swipe picks nothing")
+        let work = chip("Poem, in Work/Drafts")
+        work.tap()
+        XCTAssertTrue(first.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(words(), "First [[Work/Drafts/Poem]]")
+
+        // "Work" is a folder, and "Workshop" only begins like it.
+        editor.typeText(" [[")
+        offer("Work/")
+        XCTAssertEqual(offered(), ["Poem, in Work/Drafts"], "and no new note without a name")
+        editor.typeText("Drafts/Poem")
+        sleep(1)
+        XCTAssertEqual(offered(), ["Poem, in Work/Drafts"], "nor one that is there")
+        for _ in 0..<11 { editor.typeText(XCUIKeyboardKey.delete.rawValue) }
+        capture("twins-folder")
+        for _ in 0..<5 { editor.typeText(XCUIKeyboardKey.delete.rawValue) }
+        offer("Works/")
+        XCTAssertEqual(offered(), ["Poem, in Workshop"])
+        for _ in 0..<9 { editor.typeText(XCUIKeyboardKey.delete.rawValue) }
+        app.buttons["done-typing"].tap()
+        sleep(1)
+        XCTAssertEqual(words(), "First [[Work/Drafts/Poem]]")
+
+        func open(_ body: String, _ shot: String) {
+            editor.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 150, dy: 36)).tap()
+            sleep(1)
+            XCTAssertEqual(words(), body)
+            XCTAssertEqual(back.label, "Reading list")
+            capture(shot)
+            back.tap()
+            sleep(1)
+        }
+        open("The lift hums at work.", "twins-opened")
+
+        back.tap()
+        app.buttons["doc-Work"].tap()
+        app.buttons["doc-Drafts"].tap()
+        let poem = app.buttons["doc-Poem"]
+        XCTAssertTrue(poem.waitForExistence(timeout: 5))
+        poem.press(forDuration: 1)
+        app.buttons["Rename…"].tap()
+        let field = app.alerts.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.buttons.firstMatch.tap()
+        field.typeText("Lift")
+        app.alerts.buttons["Rename"].tap()
+        XCTAssertTrue(app.buttons["doc-Lift"].waitForExistence(timeout: 5))
+        for _ in 0..<20 where text("Reading list.md").contains("Poem") { usleep(250_000) }
+        XCTAssertEqual(text("Reading list.md"), "First [[Work/Drafts/Lift]]")
+        XCTAssertEqual(text("Work/Drafts/Lift.md"), "The lift hums at work.")
+
+        app.terminate()
+        app.launch()
+        app.buttons["tab-writing"].tap()
+        XCTAssertTrue(list.waitForExistence(timeout: 10))
+        list.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        XCTAssertEqual(words(), "First [[Work/Drafts/Lift]]")
+        open("The lift hums at work.", "twins-reopened")
+
+        editor.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        offer(" [[Poem")
+        XCTAssertEqual(offered().sorted(), ["Poem, in Home/Drafts", "Poem, in Workshop"])
+        chip("Poem, in Home/Drafts").tap()
+        sleep(1)
+        XCTAssertEqual(words(), "First [[Work/Drafts/Lift]] [[Home/Drafts/Poem]]")
+        XCTAssertEqual(text("Home/Drafts/Poem.md"), "The kettle sings at home.")
+        XCTAssertEqual(text("Workshop/Poem.md"), "The plane curls the oak.")
+    }
+
+    /// Links from a note's own folder to notes there are none of yet.
+    @MainActor func testLinksThatMakeNotes() throws {
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let writing = data.appending(path: "Writing"), plan = writing.appending(path: "Work/Plan")
+        try FileManager.default.createDirectory(at: plan, withIntermediateDirectories: true)
+        try "[[./Nearby]]\n\n[[../Up]]\n\n[[Work/.]]\n".write(to: plan.appending(path: "Notes.md"), atomically: true, encoding: .utf8)
+        func files() -> [String] {
+            (FileManager.default.enumerator(atPath: writing.path)?.allObjects as? [String] ?? []).filter { !$0.hasPrefix(".") }.sorted()
+        }
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        app.buttons["tab-writing"].tap()
+        let editor = app.textViews["editor"], back = app.buttons["BackButton"], make = app.alerts.buttons["Make Note"]
+        for name in ["doc-Work", "doc-Plan", "doc-Notes"] {
+            XCTAssertTrue(app.buttons[name].waitForExistence(timeout: 10))
+            app.buttons[name].tap()
+        }
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        let words = editor.value as? String ?? ""
+        func tap(_ line: CGFloat) { editor.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 75, dy: line)).tap() }
+        func empty() -> Bool { !(editor.value as? String ?? "").contains("[[") }
+        // Each paragraph is about 43 points under the last.
+        for (line, path) in [(CGFloat(36), "Work/Plan/Nearby.md"), (79, "Work/Up.md")] {
+            let before = files()
+            tap(line)
+            XCTAssertTrue(make.waitForExistence(timeout: 5))
+            capture("makes-asked")
+            make.tap()
+            sleep(1)
+            XCTAssertEqual(files(), (before + [path]).sorted())
+            XCTAssertTrue(empty(), "the new note is open")
+            back.tap()
+            sleep(1)
+            XCTAssertEqual(editor.value as? String, words)
+            tap(line)
+            sleep(1)
+            XCTAssertFalse(make.exists, "the link has its note now")
+            XCTAssertTrue(empty())
+            back.tap()
+            sleep(1)
+        }
+        let before = files()
+        tap(122)
+        sleep(1)
+        XCTAssertFalse(make.exists)
+        XCTAssertEqual(editor.value as? String, words)
+        XCTAssertEqual(files(), before)
+        capture("makes-none")
+    }
+
     /// Run by compare/notes/phone.mjs, which has the server and the Mac's side.
     /// Driven by compare/fresh/fresh.mjs.
     @MainActor func testNewPhone() async throws {

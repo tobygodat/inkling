@@ -1,0 +1,160 @@
+namespace app
+
+priv fn offered(r: PageRig,query: str) -> str needs { native.Apple } {
+    let out = ""
+    for c in note_link_choices(r.index,query,"",9) { out.push("${c.place}/${c.name} ") }
+    out
+}
+test "the notes offered for a link, and the link written for each" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pick")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","a"),("On essays.md","b"),("My unessayed.md","c"),("Work","/"),("Work/Essay.md","d"),("Work/Café.md","e"),("C# [1].md","f"),("Tides","/"),("Tides/Tides.md","g"),("Tides/Ice.md","h")])?
+        // Of one rank the last changed comes first, and these were made in no order.
+        let conn = note_open(r.index)?
+        note_exec(conn,"UPDATE notes SET stamp='1:1'")?
+        let _ = native.Apple.sql_close(conn)
+        assert offered(r,"essay") == "/Essay Work/Essay /On essays /My unessayed " && offered(r,"ess on") == "/On essays " && offered(r,"work/e") == "Work/Essay "
+        assert offered(r,"CAFE\u{301}") == "Work/Café " && offered(r,"tid") == "/Tides " && offered(r,"ice") == "Tides/Ice " && offered(r,".md").contains("Essay") && offered(r,"nothing").is_empty()
+        assert note_link_choices(r.index,"essay",page_id(r,"Essay.md"),9)[0].place == "Work" && note_link_choices(r.index,"","",3).len() == 3
+        for (from,path,words) in [("Tides/Ice.md","Tides/Tides.md","[[Tides]]"),("Work/Café.md","Essay.md","[[Essay]]"),("Essay.md","Work/Essay.md","[[Work/Essay]]"),("Work/Café.md","C# [1].md","[C# \\[1\\]](../C%23%20[1].md)")] {
+            assert note_link_words(r.index,from,page_id(r,path)) == words
+            for link in markup.note_links(words) { assert note_link_goal(r.index,from,link_target(words,link),link.kind == .Wiki) == page_id(r,path) }
+        }
+        assert note_link_words(r.index,"Essay.md","none").is_empty()
+    }
+}
+
+test "a link with no note makes it where the link says" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pick")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Work","/"),("Work/Plan","/"),("Work/Plan/Plan.md","a"),("Essay.md","b")])?
+        for (from,target,wiki,path) in [("Work/Plan/Plan.md","Ode",true,"Work/Ode.md"),("Essay.md","work/New/Deep",true,"Work/New/Deep.md"),("Work/Plan/Plan.md","../Up.md",false,"Work/Up.md"),("Essay.md","v1.2",true,"v1.2.md")] {
+            let (made,why) = note_link_make(r.index,r.folder,from,target,wiki)
+            let .Some(row) = made else { assert why == ""; return }
+            assert row.file.path == path && linked(r,path) == "" && note_link_goal(r.index,from,target,wiki) == row.id
+        }
+        for (target,wiki) in [("../Out.md",false),(".hidden",true),("a:b",true),("Essay",true),("Work/",true),("Work/ ",false)] { assert note_link_make(r.index,r.folder,"Essay.md",target,wiki).0.is_none() }
+        assert linked(r,"Essay.md") == "b"
+    }
+}
+
+/// Every place on disk and in the index, read again from the disk.
+priv fn places(r: PageRig) -> str needs { native.Apple } {
+    let _ = note_list(r.index,r.folder)
+    agent_scalar(r.index,"SELECT group_concat(path,' ') FROM (SELECT path FROM notes WHERE gone=0 ORDER BY path)") ?? ""
+}
+
+test "the note made for a link is the one the link finds, wherever it is written" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pick")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Work","/"),("Work/Plan","/"),("Work/Plan/Plan.md","a"),("Work/Drafts","/"),("Work/Drafts/Poem.md","p"),("Essay.md","b")])?
+        for (from,words,path) in [("Work/Plan/Plan.md","[[./Nearby]]","Work/Plan/Nearby.md"),("Work/Plan/Plan.md","[[../Up]]","Work/Up.md"),("Work/Plan/Plan.md","[[../../Top]]","Top.md"),
+            ("Work/Plan/Plan.md","[[../New/Deep]]","Work/New/Deep.md"),("Work/Plan/Plan.md","[[./Gone/../Side.md]]","Work/Plan/Side.md"),("Work/Plan/Plan.md","[[Work/./Flat]]","Work/Flat.md"),
+            ("Work/Plan/Plan.md","[[Work/Rooted]]","Work/Rooted.md"),("Work/Plan/Plan.md","[[Beside]]","Work/Beside.md"),("Work/Drafts/Poem.md","[[Kept]]","Work/Drafts/Kept.md"),
+            ("Work/Plan/Plan.md","[m](./Mark.md)","Work/Plan/Mark.md"),("Work/Plan/Plan.md","[m](../Down%20here.md)","Work/Down here.md"),("Work/Plan/Plan.md","[m](/Slash.md)","Slash.md"),
+            ("Essay.md","[[./Root]]","Root.md"),("Essay.md","[[ ./Spaced ]]","Spaced.md"),("Essay.md","[[work/DRAFTS/Ode]]","Work/Drafts/Ode.md")] {
+            let before = places(r)
+            assert !before.contains(path)
+            let hit = markup.link_at(words,if words.starts_with("[[") { words.len()/2 } else { 1 })
+            let .Some(hit) = hit else { assert words == ""; return }
+            let target = link_decode(hit.target,hit.wiki)
+            let (made,why) = note_link_make(r.index,r.folder,from,target,hit.wiki)
+            let .Some(row) = made else { assert "$words $why" == ""; return }
+            assert row.file.path == path && note_link_goal(r.index,from,target,hit.wiki) == row.id && note_read(r.folder,path) == .Some("")
+            // Nothing else came but a folder on the way.
+            let strays = places(r).replace(path,"").replace("Work/New ","").replace(" ","")
+            assert strays == before.replace("Work/New ","").replace(" ","")
+        }
+    }
+}
+
+test "a link that is for no note makes nothing, not even a folder on the way" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pick")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Work","/"),("Work/Plan","/"),("Work/Plan/Plan.md","a"),("Work/Drafts","/"),("Work/Drafts/Poem.md","p"),("Essay.md","b")])?
+        let before = places(r)
+        let beside = std.sys.Fs.list(r.dir)?.len()
+        let long = "x".repeat(260)
+        for from in ["Work/Plan/Plan.md","Essay.md"] {
+            for target in [""," ",".","..","./","../","/","Work/","Work/.","Work/./","Work/Drafts/..","Work/Drafts/.. ","./.","../..","New/","New/.","New/..","../../../Out","../../../../Out","New/../../../../Out",
+                "New/.hidden",".hidden/New","New/a:b","New/a\\b","New/ .md","New/$long","New/OneDrive/Note","New/Dropbox/Note","Work/Drafts/Poem"] {
+                for wiki in [true,false] {
+                    if target == "Work/Drafts/Poem" && !wiki { continue }
+                    let (made,why) = note_link_make(r.index,r.folder,from,target,wiki)
+                    assert "$target ${made.is_none()} ${why.is_empty()}" == "$target true false" && places(r) == before
+                }
+                // The folders with names kept for other apps are only known to be no good when one is made.
+                if !target.contains("/OneDrive/") && !target.contains("/Dropbox/") { assert !note_link_fresh(r.index,from,target) }
+            }
+        }
+        // Beside the writing folder there is still only what the test put there.
+        assert std.sys.Fs.list(r.dir)?.len() == beside
+    }
+}
+
+test "a new note is offered only where the words typed find none" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pick")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Work","/"),("Work/Drafts","/"),("Work/Drafts/Poem.md","p"),("Work/Drafts/Café.md","c"),("Essay.md","b")])?
+        for (from,typed) in [("Essay.md","Work/Drafts/Poem"),("Essay.md","work/drafts/POEM "),("Essay.md","Work/Drafts/Poem.md"),("Essay.md","Work/./Drafts/Poem"),("Essay.md","Drafts/Poem"),("Essay.md","Poem"),("Essay.md","./Work/Drafts/Poem"),
+            ("Work/Drafts/Café.md","./Poem"),("Work/Drafts/Café.md","../Drafts/Poem"),("Essay.md","Cafe\u{301}"),("Essay.md","Essay"),("Essay.md","plan.pdf")] { assert "$typed ${note_link_fresh(r.index,from,typed)}" == "$typed false" }
+        for (from,typed) in [("Essay.md","Work/Drafts/Poe"),("Essay.md","Work/Poem"),("Essay.md","Home/Drafts/Poem"),("Essay.md","./Poem"),("Work/Drafts/Café.md","../Poem"),("Essay.md","Ode"),("Essay.md","v1.2")] { assert "$typed ${note_link_fresh(r.index,from,typed)}" == "$typed true" }
+    }
+}
+
+test "a link opens at its heading or its block" {
+    provide { native.Apple } {
+        let body = "# Top\n\n```\n## One\n```\n## One, two: three ##\nwords\n\nA line. ^abc\n### Été\n"
+        assert link_part_at(body,"#One, two three") == .Some(body.find("## One, two")?) && link_part_at(body,"#one-two-three") == .Some(body.find("## One, two")?)
+        assert link_part_at(body,"#Top#Été") == .Some(body.find("### Été")?) && link_part_at(body,"#%C3%89t%C3%A9") == .Some(body.find("### Été")?)
+        assert link_part_at(body,"#^abc") == .Some(body.find("A line")?) && link_part_at(body,"#One").is_none() && link_part_at(body,"").is_none()
+    }
+}
+
+test "a folder typed before the name finds a note behind any number of others" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pick")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Work","/"),("Work/Été","/"),("Work/Été/Plan.md","a"),("Workshop","/"),("Workshop/Tool.md","b"),("Work/Zebra.md","c")])?
+        // Last changed long ago, and never opened, so all of these come before it.
+        let conn = note_open(r.index)?
+        note_exec(conn,"UPDATE notes SET stamp='1:1';
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<700)
+            INSERT INTO notes(id,path,parent,name,identity,stamp,folder,pending) SELECT 'many'||i,'Many '||i||'.md','','many '||i||'.md','many'||i,'1:9'||i,0,0 FROM n")?
+        let _ = native.Apple.sql_close(conn)
+        assert offered(r,"").starts_with("/Many") && offered(r,"work/zeb") == "Work/Zebra " && offered(r,"WORK/e\u{301}te\u{301}/") == "Work/Été/Plan "
+        let both = offered(r,"Work/")
+        assert both.contains("Work/Zebra ") && both.contains("Work/Été/Plan ") && !both.contains("Many") && !both.contains("Tool") && offered(r,"nowhere/").is_empty()
+        assert offered(r,"works/") == "Workshop/Tool "
+    }
+}
+
+priv fn tells_of(found: [(str,str)]) -> str { std.text.join(link_tells(found),"; ") }
+
+test "offered notes of one name are told apart by as much of their folders as it takes" {
+    assert tells_of([("Poem","Home/Drafts"),("Ode","Work"),("Poem","Work/Drafts")]) == "Poem · Home/Drafts; Ode; Poem · Work/Drafts"
+    assert tells_of([("Poem",""),("Poem","Work"),("Poem","Home/Drafts")]) == "Poem · Writing; Poem · Work; Poem · Drafts"
+    assert tells_of([("Poem","Drafts"),("Poem","Home/Drafts")]) == "Poem · Writing/Drafts; Poem · Home/Drafts"
+    assert tells_of([("Poem",""),("Poem","Writing")]) == "Poem · Writing; Poem · Writing/Writing"
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pick")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Poem.md","a"),("Poem","/"),("Poem/Poem.md","b")])?
+        assert offered(r,"poem").contains("Poem/Poem ") && offered(r,"poem").contains("/Poem ")
+    }
+}
+
+test "a web address keeps its query and the part of the page it names" {
+    for (line,address) in [("[read](https://example.org/guide#part)","https://example.org/guide#part"),("[read](<https://example.org/guide#part>)","https://example.org/guide#part"),
+        ("[read](<https://example.org/guide?a=1&b=2>)","https://example.org/guide?a=1&b=2"),("[read](https://example.org/s?q=a%20b&n=2#top \"T\")","https://example.org/s?q=a%20b&n=2#top"),
+        ("read https://example.org/s?q=1#top.","https://example.org/s?q=1#top"),("[read](//example.org#a)","//example.org#a"),("[read](Essay.md#part)",""),("[read](#part)","")] {
+        // Within the words of the first kind, within the address of the bare one.
+        let hit = markup.link_at(line,if line.starts_with("[") { 2 } else { 8 })
+        assert hit is .Some(hit) && link_address(hit) == address
+    }
+}

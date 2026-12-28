@@ -32,6 +32,8 @@ def run(folder):
             for picture in data.glob("*.png"):
                 shutil.copy(picture, sys.argv[1])
         assert (data / "documents" / "draft.md").read_text() == "# First draft\n\nThis stays.\n"
+        if (data / "stopped").exists():
+            print((data / "stopped").read_text())
         slowest = data / "slowest"
         print(f"{'writing folder' if folder else 'drafts'}: slowest save {float(slowest.read_text()) if slowest.exists() else 0:.2f} s after typing")
         return done.returncode
