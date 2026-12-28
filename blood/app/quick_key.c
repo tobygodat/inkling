@@ -65,4 +65,9 @@ uint32_t ink_key_print(uint32_t code) {
     CFRelease(source);
     return status || count == 0 ? 0 : out[0];
 }
+#else
+void ink_key_drop(void) {}
+int32_t ink_key_take(uint32_t code, uint32_t modifiers, void *root, void (*callback)(void *)) { return -1; }
+bool ink_key_system(uint32_t code, uint32_t modifiers) { return false; }
+uint32_t ink_key_print(uint32_t code) { return 0; }
 #endif
