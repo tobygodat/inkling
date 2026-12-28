@@ -147,6 +147,7 @@ pub fn draw_lit(part: native.Obj, at: native.Size, ctx: native.Obj) needs { nati
     // Line by line, so only one the light ends in is drawn in pieces. A clip of several
     // shapes becomes a mask, and putting a paragraph's letters through one nearly doubled the drawing.
     let lines = native.get(part,c"textLineFragments")
+    let mixed: Option<bool> = .None
     for i in 0u64..native.get(lines,c"count").bits() {
         let line = native.send(lines,c"objectAtIndex:",native.num(i))
         let r = native.Apple.selection(line,native.Apple.sel(c"characterRange"))
@@ -157,12 +158,36 @@ pub fn draw_lit(part: native.Obj, at: native.Size, ctx: native.Obj) needs { nati
             draw_ink(line,spot,ctx,if a >= b { FAINT } else { 1.0 },.None)
             continue
         }
+        if mixed is .None {
+            let words = native.get(native.get(native.get(part,c"textElement"),c"attributedString"),c"string")
+            mixed = .Some(both_ways(native.text(words)))
+        }
+        // Then a sentence can be in several places on the line, so all of the line is lit.
+        if mixed == .Some(true) { draw_ink(line,spot,ctx,1.0,.None); continue }
         let sheet = native.Apple.svg_clip(ctx)
         let (low,high) = lit_edges(line,r,a-start,b-start,spot.w,sheet)
         draw_ink(line,spot,ctx,FAINT,.Some(native.frame(sheet.x,sheet.y,low-sheet.x,sheet.h)))
         draw_ink(line,spot,ctx,1.0,.Some(native.frame(low,sheet.y,high-low,sheet.h)))
         draw_ink(line,spot,ctx,FAINT,.Some(native.frame(high,sheet.y,sheet.x+sheet.w-high,sheet.h)))
     }
+}
+
+/// Whether some of the words run from the right and others, or a number, from the left.
+priv fn both_ways(words: str) -> bool {
+    let (left,right) = (false,false)
+    for c in words.chars() {
+        let hebrew = (c >= 0x590 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefe) || (c >= 0x10800 && c <= 0x10fff) || (c >= 0x1e800 && c <= 0x1efff)
+        // The digits of Arabic and Persian run from the left among letters that don't.
+        let digit = (c >= '0' && c <= '9') || (c >= 0x660 && c <= 0x669) || (c >= 0x6f0 && c <= 0x6f9)
+        if hebrew { right = true }
+        if digit || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= 0xc0 && !hebrew && !(c >= 0x2000 && c <= 0x206f)) { left = true }
+        if left && right { return true }
+    }
+    false
+}
+test "words that run both ways are told from words that run one way" {
+    for words in ["","Plain words, 1990. Café — “so”.","Русские слова.","**שלום** לכם, “זה” אור.","مرحبا. هذا نور؟"] { assert !both_ways(words) }
+    for words in ["Say שלום now.","שלום Anna.","בשנת 1990 היה.","عام ١٩٩٠ كان.","é ש"] { assert both_ways(words) }
 }
 
 /// Where the letters from `a` to `b` start and end across the sheet, on whole points so the clip stays a
