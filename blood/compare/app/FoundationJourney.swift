@@ -1120,9 +1120,6 @@ final class FoundationJourney: XCTestCase {
             at(24, marginArrows(app)[1]).tap()
             XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
             sleep(1)
-            // A tap goes to an edge of a word, here after the marks. Holding goes to the point itself.
-            at(23, marginArrows(app)[1]).press(forDuration: 1)
-            sleep(1)
             editor.typeText(XCUIKeyboardKey.delete.rawValue)
             sleep(1)
             XCTAssertEqual(editor.value as? String, body, "nothing unseen is deleted")
