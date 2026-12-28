@@ -1,0 +1,151 @@
+namespace books.collections
+
+priv fn is_in(s: Shelf, id: str, item: str) -> bool {
+    for m in s.placed() { if m.collection == id && m.item == item { return m.inside } }
+    false
+}
+priv fn sorted_in(mut s: Shelf, id: str, item: str, at: u64) {
+    s.members.push(Member { collection: id.clone(), item: item.clone(), inside: true, by_hand: false, at, why: "dough, oven" })
+}
+
+test "a collection is made once for a name, and a name is one short line" {
+    let s = Shelf {}
+    assert s.make("a", "  AI \n papers ", 10) == .Some("a")
+    assert s.make("b", "ai papers", 20) == .Some("a")
+    assert s.make("b", " \t ", 20) == .None
+    assert s.live().len() == 1 && s.live()[0].name == "AI papers"
+    assert clean_name("é".repeat(90)) == "é".repeat(60)
+    let _ = s.make("b", "Design", 30)
+    assert !s.rename("b", "AI PAPERS", 40) && s.rename("b", "design", 40)
+}
+
+test "what he took out stays out and what he added stays in, whatever sorting says and whenever" {
+    let s = Shelf {}
+    let _ = s.make("a", "Food", 1)
+    sorted_in(mut s, "a", "bread", 5)
+    assert is_in(s, "a", "bread")
+    assert s.put("a", ["bread"], false, 6) == 1
+    let other = Shelf {}
+    sorted_in(mut other, "a", "bread", 900)
+    other.members.push(Member { collection: "a", item: "soup", inside: false, by_hand: false, at: 900 })
+    assert s.put("a", ["soup"], true, 7) == 1
+    for both in [s.merge(other), other.merge(s)] {
+        assert !is_in(both, "a", "bread") && is_in(both, "a", "soup")
+    }
+}
+
+test "pressing add on something sorting put there makes it his" {
+    let s = Shelf {}
+    let _ = s.make("a", "Food", 1)
+    sorted_in(mut s, "a", "bread", 5)
+    assert s.put("a", ["bread"], true, 6) == 0
+    assert s.placed()[0].by_hand
+}
+
+test "merging shows both, keeps what he took out, and comes undone whole" {
+    let s = Shelf {}
+    for (id, name) in [("a", "Cooking"), ("b", "Food")] { let _ = s.make(id, name, 1) }
+    let _ = s.put("a", ["bread", "soup"], true, 2)
+    let _ = s.put("a", ["soup"], false, 3)
+    let _ = s.put("b", ["soup", "cake"], true, 4)
+    sorted_in(mut s, "a", "tart", 5)
+    let _ = s.put("b", ["tart"], true, 5)
+    let _ = s.put("b", ["tart"], false, 6)
+    let late = s.clone()
+    assert s.remove("a", "b", 7)
+    assert s.live().len() == 1
+    assert is_in(s, "b", "bread") && is_in(s, "b", "soup") && is_in(s, "b", "cake") && !is_in(s, "b", "tart")
+    // Another device that hadn't heard of it yet goes on adding to the old one.
+    let _ = late.put("a", ["pie"], true, 8)
+    assert is_in(s.merge(late), "b", "pie")
+    assert s.restore("a", 9)
+    assert is_in(s, "a", "bread") && !is_in(s, "b", "bread") && !is_in(s, "a", "soup")
+    assert !s.remove("a", "a", 10) && !s.remove("a", "nowhere", 10)
+}
+
+test "what he took out stays out when the collection is merged on" {
+    let s = Shelf {}
+    for id in ["a", "b", "c"] { let _ = s.make(id, "Name $id", 1) }
+    let _ = s.put("a", ["bread", "soup"], true, 2)
+    assert s.remove("a", "b", 3)
+    let _ = s.put("b", ["bread"], false, 4)
+    assert s.remove("b", "c", 5)
+    assert !is_in(s, "c", "bread") && is_in(s, "c", "soup")
+    let _ = s.put("c", ["bread"], true, 6)
+    assert is_in(s, "c", "bread")
+}
+
+test "two devices that merge two collections into each other keep one" {
+    let s = Shelf {}
+    for id in ["a", "b"] { let _ = s.make(id, "Name $id", 1); let _ = s.put(id, ["in $id"], true, 2) }
+    let (x, y) = (s.clone(), s.clone())
+    let _ = x.remove("a", "b", 5)
+    let _ = y.remove("b", "a", 6)
+    let both = x.merge(y)
+    assert both == y.merge(x) && both.live().len() == 1
+    let left = both.live()[0].id.clone()
+    assert is_in(both, left, "in a") && is_in(both, left, "in b")
+}
+
+test "a deleted collection can be brought back, and sorting never makes it again" {
+    let s = Shelf { collections: [Collection { id: "sort-food", name: "Food", made: 1 }] }
+    let other = s.clone()
+    let _ = s.remove("sort-food", "", 5)
+    assert s.live().is_empty() && s.merge(other).live().is_empty()
+    let _ = s.restore("sort-food", 6)
+    assert s.live().len() == 1
+}
+
+test "a name he gave outlives the one sorting gives" {
+    let s = Shelf { collections: [Collection { id: "sort-ai", name: "AI", made: 100 }] }
+    let other = s.clone()
+    let _ = s.rename("sort-ai", "Machines", 5)
+    assert s.merge(other).live()[0].name == "Machines" && other.merge(s).live()[0].name == "Machines"
+}
+
+/// A device doing anything at all, with a clock of its own.
+priv fn act(mut s: Shelf, mut r: std.rand.Rng) {
+    let now = r.below(40)
+    let ids = ["a", "b", "c", "sort-x"]
+    let id = ids[r.below(4)].clone()
+    let to = ids[r.below(4)].clone()
+    let item = "item ${r.below(5)}"
+    match r.below(9) {
+        0 => { let _ = s.make(id, "Name ${r.below(4)}", now) }
+        1 => { let _ = s.rename(id, "Name ${r.below(6)}", now) }
+        2 => { let _ = s.put(id, [item], true, now) }
+        3 => { let _ = s.put(id, [item], false, now) }
+        4 => { let _ = s.remove(id, "", now) }
+        5 => { let _ = s.remove(id, to, now) }
+        6 => { let _ = s.restore(id, now) }
+        7 => { let _ = s.set_sorting(if r.below(2) == 0 { "" } else { id.clone() }, r.below(2) == 0, now) }
+        _ => sorted_in(mut s, id, item, now)
+    }
+}
+test "three devices that join in any order, twice, end up with the same collections" {
+    let r = std.rand.seeded(20261227)
+    for _ in 0u64..300 {
+        let start = Shelf { collections: [Collection { id: "sort-x", name: "X", made: 1 }] }
+        for _ in 0u64..6 { act(mut start, mut r) }
+        let (a, b, c) = (start.clone(), start.clone(), start.clone())
+        for _ in 0u64..8 { act(mut a, mut r); act(mut b, mut r); act(mut c, mut r) }
+        let one = a.merge(b).merge(c)
+        assert one == c.merge(a).merge(b) && one == b.merge(c.merge(a)) && one == one.merge(one) && one == one.merge(a)
+        assert (try decode(std.bytes.of_str(encode(one)).view_of())) == .Ok(one.clone())
+    }
+}
+
+test "a file that can't be read is an error, not an empty shelf" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("library")?
+        assert load("library")? == Shelf {}
+        let s = Shelf {}
+        let _ = s.make("a", "Food", 1)
+        save("library", s)?
+        assert load("library")? == s
+        for bad in ["{", "{}", "{\"collections\":[{\"id\":\"a\"}]}", "[]"] {
+            std.sys.write_text("library/collections.json", bad)?
+            assert (try load("library")) is .Err(_)
+        }
+    }
+}

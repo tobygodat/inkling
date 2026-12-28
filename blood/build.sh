@@ -62,10 +62,21 @@ key LSApplicationCategoryType string public.app-category.productivity
 key ITSAppUsesNonExemptEncryption bool NO
 key InklingDataFolder string "$folder"
 key InklingSnapshots bool "${INKLING_SNAPSHOTS:-NO}"
+# See icon/README.md.
+icon() {
+  local partial; partial=$(mktemp -d)
+  actool "$PWD/icon/Inkling.icon" --compile "$res" --platform "$sdk" --app-icon Inkling \
+    --target-device "$1" --minimum-deployment-target 26.0 --output-partial-info-plist "$partial/icon.plist" >/dev/null
+  python3 - "$plist" "$partial/icon.plist" <<'X'
+import plistlib, sys
+base, icon = (plistlib.load(open(p, "rb")) for p in sys.argv[1:])
+with open(sys.argv[1], "wb") as f: plistlib.dump(base | icon, f, sort_keys=False)
+X
+  rm -rf "$partial"
+}
 if [[ $1 = mac ]]; then
   key LSMinimumSystemVersion string 26.0
-  cp ../icon/Inkling.icns "$res/"
-  key CFBundleIconFile string Inkling
+  icon mac
   blood build app -o "$bin/Inkling"
 else
   key MinimumOSVersion string 26.0
@@ -78,17 +89,7 @@ else
   key UIApplicationSceneManifest json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneConfigurationName":"Inkling","UISceneDelegateClassName":"InkScene"}]}}'
   cp ../apple/Inkling/PrivacyInfo.xcprivacy "$app/"
   if [[ $1 = device ]]; then key CFBundleSupportedPlatforms json '["iPhoneOS"]'; fi
-  if [[ $1 = device || $(uname) = Darwin ]]; then
-    icon=$(mktemp -d)
-    actool "$PWD/../apple/Assets.xcassets" --compile "$app" --platform "$sdk" --app-icon AppIcon \
-      --target-device iphone --minimum-deployment-target 26.0 --output-partial-info-plist "$icon/icon.plist" >/dev/null
-    python3 - "$plist" "$icon/icon.plist" <<'X'
-import plistlib, sys
-base, icon = (plistlib.load(open(p, "rb")) for p in sys.argv[1:])
-with open(sys.argv[1], "wb") as f: plistlib.dump(base | icon, f, sort_keys=False)
-X
-    rm -rf "$icon"
-  fi
+  if [[ $1 = device || $(uname) = Darwin ]]; then icon iphone; fi
   # The app and extension share the same entitlement when provisioned.
   # Keep it beside the unsigned products, outside the bundles.
   sed "s/\$(INKLING_BUNDLE_ID)/$id/g" ../apple/Inkling.entitlements > "$out/Inkling.entitlements"

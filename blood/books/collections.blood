@@ -1,0 +1,387 @@
+/// The collections an article or a book is in, kept in `collections.json` beside the index, so the
+/// index and the apps that read it stay as they are.
+///
+/// Every fact carries when it was decided and whether it was decided by hand. Two copies join by
+/// taking the stronger fact for each: his choice over sorting's, then the later one. In any order and
+/// any number of times that gives the same collections, so devices that sync end up alike.
+namespace books.collections
+
+pub const NAME_LIMIT: u64 = 60
+
+@derive(Eq, Show)
+pub struct Collection {
+    /// Random for one he made, and `sort-<subject>` for one sorting made, so two devices that both
+    /// find the same subject make one collection.
+    pub id: str
+    pub name: str
+    pub made: u64
+    /// When he named it, or 0 while it has the name sorting gave it.
+    pub named: u64 = 0
+    /// Whether new pieces go in by themselves, and when he last said so.
+    pub sorting: bool = true
+    pub sorting_at: u64 = 0
+    /// Deleted or merged away, and when that last changed.
+    pub gone: bool = false
+    pub gone_at: u64 = 0
+    /// The collection it was merged into. What is in this one then shows there.
+    pub into: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Member {
+    pub collection: str
+    pub item: str
+    /// False once he took it out, which keeps sorting from putting it back.
+    pub inside: bool
+    pub by_hand: bool
+    pub at: u64
+    /// The words sorting went by.
+    pub why: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Shelf {
+    pub collections: Vec<Collection> = []
+    pub members: Vec<Member> = []
+    /// Whether anything is sorted by itself, and when he last said so.
+    pub sorting: bool = true
+    pub sorting_at: u64 = 0
+}
+
+priv fn later_name(a: Collection, b: Collection) -> bool {
+    a.named > b.named || (a.named == b.named && a.name > b.name)
+}
+/// Of two facts from the same moment the one that keeps more wins.
+priv fn later_gone(a: Collection, b: Collection) -> bool {
+    a.gone_at > b.gone_at || (a.gone_at == b.gone_at && ((!a.gone && b.gone) || (a.gone == b.gone && a.into > b.into)))
+}
+priv fn joined(a: Collection, b: Collection) -> Collection {
+    let name = if later_name(b, a) { b } else { a }
+    let sort = if b.sorting_at > a.sorting_at || (b.sorting_at == a.sorting_at && !b.sorting) { b } else { a }
+    let gone = if later_gone(b, a) { b } else { a }
+    Collection {
+        id: a.id.clone(),
+        name: name.name.clone(),
+        made: std.num.min(a.made, b.made),
+        named: name.named,
+        sorting: sort.sorting,
+        sorting_at: sort.sorting_at,
+        gone: gone.gone,
+        gone_at: gone.gone_at,
+        into: gone.into.clone(),
+    }
+}
+priv fn stronger(a: Member, b: Member) -> bool {
+    if a.by_hand != b.by_hand { return a.by_hand }
+    if a.at != b.at { return a.at > b.at }
+    if a.inside != b.inside { return a.inside }
+    a.why > b.why
+}
+/// By collection and piece, the stronger first, so that keeping the first of each settles them.
+priv fn settled(move all: Vec<Member>) -> Vec<Member> {
+    all.sort_by { (a: Member, b: Member) -> Ordering =>
+        let by = a.collection.cmp(b.collection)
+        if by is .Equal { by = a.item.cmp(b.item) }
+        if !(by is .Equal) { by } else if stronger(a, b) { .Less } else if stronger(b, a) { .Greater } else { .Equal }
+    }
+    let out: Vec<Member> = []
+    for m in all {
+        let last = out.len()
+        if last > 0 { if out[last-1].collection == m.collection && out[last-1].item == m.item { continue } }
+        out.push(m.clone())
+    }
+    out
+}
+
+pub fn Shelf.merge(a: Shelf, other: Shelf) -> Shelf {
+    let sort = if other.sorting_at > a.sorting_at || (other.sorting_at == a.sorting_at && !other.sorting) { other } else { a }
+    let out = Shelf { sorting: sort.sorting, sorting_at: sort.sorting_at }
+    let members: Vec<Member> = []
+    for side in [a.clone(), other.clone()] {
+        for c in side.collections {
+            if out.find(c.id) is .Some(i) { out.collections[i] = joined(out.collections[i], c) } else { out.collections.push(c.clone()) }
+        }
+        for m in side.members { members.push(m.clone()) }
+    }
+    out.collections.sort_by { (a: Collection, b: Collection) -> Ordering => a.id.cmp(b.id) }
+    out.members = settled(members)
+    out
+}
+
+pub fn Shelf.find(s: Shelf, id: str) -> Option<u64> {
+    for i in 0u64..s.collections.len() { if s.collections[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Where what is in this collection shows: itself, the one it was merged into, or nowhere once deleted.
+/// Two merged into each other on two devices would leave neither, so the first of such a ring stays.
+pub fn Shelf.home(s: Shelf, id: str) -> Option<str> {
+    let at = id.clone()
+    let passed: Vec<str> = []
+    while true {
+        let c = s.collections[s.find(at)?].clone()
+        if !c.gone { return .Some(at) }
+        if c.into.is_empty() { return .None }
+        if passed.contains(at) {
+            let first = at.clone()
+            let from = passed.find_index { p => p == at } ?? 0
+            for i in from..passed.len() { if passed[i] < first { first = passed[i].clone() } }
+            return .Some(first)
+        }
+        passed.push(at.clone())
+        at = c.into.clone()
+    }
+    .None
+}
+
+/// The collections there are, by name.
+pub fn Shelf.live(s: Shelf) -> Vec<Collection> {
+    let out: Vec<Collection> = []
+    for c in s.collections { if s.home(c.id) == .Some(c.id.clone()) { out.push(c.clone()) } }
+    out.sort_by { (a: Collection, b: Collection) -> Ordering =>
+        let by = std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name))
+        if by is .Equal { a.id.cmp(b.id) } else { by }
+    }
+    out
+}
+
+/// What decides whether each piece is where, with everything merged away counted where it went.
+/// Being taken out of a collection that is gone says nothing about the one it went into, but what
+/// came to it from another it had taken in stays out on the way.
+pub fn Shelf.placed(s: Shelf) -> Vec<Member> {
+    let homes: Vec<Option<str>> = []
+    for c in s.collections { homes.push(s.home(c.id)) }
+    let all: Vec<Member> = []
+    let taken: Vec<Member> = []
+    for m in s.members { if !m.inside { if s.find(m.collection) is .Some(i) { if s.collections[i].gone { taken.push(m.clone()) } } } }
+    for m in s.members {
+        let .Some(i) = s.find(m.collection) else { continue }
+        let .Some(to) = homes[i].clone() else { continue }
+        if to != m.collection && (!m.inside || s.stopped(m, to, taken)) { continue }
+        let here = m.clone()
+        here.collection = to
+        all.push(here)
+    }
+    settled(all)
+}
+/// Whether a piece was taken out of a collection between its own and where that ended up.
+priv fn Shelf.stopped(s: Shelf, m: Member, home: str, taken: [Member]) -> bool {
+    if taken.is_empty() { return false }
+    let at = m.collection.clone()
+    for _ in 0u64..s.collections.len() {
+        let .Some(i) = s.find(at) else { return false }
+        at = s.collections[i].into.clone()
+        if at.is_empty() || at == home || at == m.collection { return false }
+        for t in taken { if t.collection == at && t.item == m.item && stronger(t, m) { return true } }
+    }
+    false
+}
+
+/// A time later than anything decided here, even when another device's clock is ahead.
+pub fn Shelf.next(s: Shelf, now: u64) -> u64 {
+    let last = s.sorting_at
+    for c in s.collections { for at in [c.made, c.named, c.sorting_at, c.gone_at] { last = std.num.max(last, at) } }
+    for m in s.members { last = std.num.max(last, m.at) }
+    if now > last { now } else if last < std.u64.MAX { last+1 } else { last }
+}
+
+/// A name as it is kept: one line, without spaces at its ends.
+pub fn clean_name(name: str) -> str {
+    let out = ""
+    let count = 0u64
+    let gap = false
+    for c in name.chars() {
+        if c <= 32 || c == 127 || c == 160 || c == 8232 || c == 8233 { gap = !out.is_empty(); continue }
+        if count >= NAME_LIMIT { break }
+        if gap { out.push(" "); count += 1; gap = false }
+        std.text.push_char(mut out, c)
+        count += 1
+    }
+    out
+}
+
+pub fn Shelf.named(s: Shelf, name: str) -> Option<str> {
+    let wanted = std.text.ascii_lower_str(clean_name(name))
+    for c in s.live() { if std.text.ascii_lower_str(c.name) == wanted { return .Some(c.id.clone()) } }
+    .None
+}
+
+/// Makes a collection by hand, or gives the one that already has this name.
+pub fn Shelf.make(mut s: Shelf, id: str, name: str, now: u64) -> Option<str> {
+    let clean = clean_name(name)
+    if clean.is_empty() { return .None }
+    if s.named(clean) is .Some(have) { return .Some(have) }
+    let at = s.next(now)
+    s.collections.push(Collection { id: id.clone(), name: clean, made: at, named: at })
+    .Some(id.clone())
+}
+pub fn Shelf.rename(mut s: Shelf, id: str, name: str, now: u64) -> bool {
+    let clean = clean_name(name)
+    let .Some(i) = s.find(id) else { return false }
+    if clean.is_empty() { return false }
+    if s.named(clean) is .Some(have) { if have != id { return false } }
+    let at = s.next(now)
+    s.collections[i].name = clean
+    s.collections[i].named = at
+    true
+}
+/// Puts pieces in or takes them out by hand. Returns how many weren't there already.
+pub fn Shelf.put(mut s: Shelf, id: str, items: [str], inside: bool, now: u64) -> u64 {
+    if s.home(id) != .Some(id.clone()) { return 0 }
+    let at = s.next(now)
+    let placed = s.placed()
+    let changed = 0u64
+    for item in items {
+        let was = false
+        let hand = false
+        for m in placed { if m.collection == id && m.item == item { was = m.inside; hand = m.by_hand; break } }
+        if was == inside && (hand || !inside) { continue }
+        if was != inside { changed += 1 }
+        let mine = Member { collection: id.clone(), item: item.clone(), inside, by_hand: true, at }
+        let have = s.members.find_index { m => m.collection == id && m.item == item }
+        if have is .Some(i) { s.members[i] = mine } else { s.members.push(mine) }
+    }
+    changed
+}
+/// Deletes a collection, or merges it into another. Nothing in it is touched.
+pub fn Shelf.remove(mut s: Shelf, id: str, into: str, now: u64) -> bool {
+    let .Some(i) = s.find(id) else { return false }
+    if id == into || (!into.is_empty() && s.home(into) != .Some(into.clone())) { return false }
+    let at = s.next(now)
+    s.collections[i].gone = true
+    s.collections[i].gone_at = at
+    s.collections[i].into = into.clone()
+    true
+}
+/// Brings back one deleted or merged away, with all that was in it.
+pub fn Shelf.restore(mut s: Shelf, id: str, now: u64) -> bool {
+    let .Some(i) = s.find(id) else { return false }
+    let at = s.next(now)
+    s.collections[i].gone = false
+    s.collections[i].gone_at = at
+    s.collections[i].into = ""
+    true
+}
+/// Whether sorting may add to this collection, or to any when `id` is empty.
+pub fn Shelf.set_sorting(mut s: Shelf, id: str, on: bool, now: u64) -> bool {
+    let at = s.next(now)
+    if id.is_empty() { s.sorting = on; s.sorting_at = at; return true }
+    let .Some(i) = s.find(id) else { return false }
+    s.collections[i].sorting = on
+    s.collections[i].sorting_at = at
+    true
+}
+
+// --- The file ---
+
+pub fn path(dir: str) -> str { std.path.join(dir, "collections.json") }
+
+priv const LIMIT: u64 = 200_000
+
+pub fn encode(s: Shelf) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_bool("sorting", s.sorting)
+    w.field_u64("sorting_at", s.sorting_at)
+    w.key("collections")
+    w.begin_array()
+    for c in s.collections {
+        w.begin_object()
+        w.field_str("id", c.id)
+        w.field_str("name", c.name)
+        w.field_u64("made", c.made)
+        w.field_u64("named", c.named)
+        w.field_bool("sorting", c.sorting)
+        w.field_u64("sorting_at", c.sorting_at)
+        w.field_bool("gone", c.gone)
+        w.field_u64("gone_at", c.gone_at)
+        w.field_str("into", c.into)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("members")
+    w.begin_array()
+    for m in s.members {
+        w.begin_object()
+        w.field_str("collection", m.collection)
+        w.field_str("item", m.item)
+        w.field_bool("inside", m.inside)
+        w.field_bool("by_hand", m.by_hand)
+        w.field_u64("at", m.at)
+        w.field_str("why", m.why)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn read_collection(cur: std.json.Cursor) -> Collection fails { std.json.Bad } {
+    let c = Collection { id: "", name: "", made: 0 }
+    let fields = cur
+    while fields.next_field()? is .Some(f) {
+        if f.key_eq("id") { c.id = f.value.as_str()? }
+        else if f.key_eq("name") { c.name = f.value.as_str()? }
+        else if f.key_eq("made") { c.made = f.value.as_u64()? }
+        else if f.key_eq("named") { c.named = f.value.as_u64()? }
+        else if f.key_eq("sorting") { c.sorting = f.value.as_bool()? }
+        else if f.key_eq("sorting_at") { c.sorting_at = f.value.as_u64()? }
+        else if f.key_eq("gone") { c.gone = f.value.as_bool()? }
+        else if f.key_eq("gone_at") { c.gone_at = f.value.as_u64()? }
+        else if f.key_eq("into") { c.into = f.value.as_str()? }
+    }
+    if c.id.is_empty() || c.name.is_empty() { fail books.book.json_bad(cur.offset(), "collection") }
+    c
+}
+priv fn read_member(cur: std.json.Cursor) -> Member fails { std.json.Bad } {
+    let m = Member { collection: "", item: "", inside: false, by_hand: false, at: 0 }
+    let fields = cur
+    while fields.next_field()? is .Some(f) {
+        if f.key_eq("collection") { m.collection = f.value.as_str()? }
+        else if f.key_eq("item") { m.item = f.value.as_str()? }
+        else if f.key_eq("inside") { m.inside = f.value.as_bool()? }
+        else if f.key_eq("by_hand") { m.by_hand = f.value.as_bool()? }
+        else if f.key_eq("at") { m.at = f.value.as_u64()? }
+        else if f.key_eq("why") { m.why = f.value.as_str()? }
+    }
+    if m.collection.is_empty() || m.item.is_empty() { fail books.book.json_bad(cur.offset(), "member") }
+    m
+}
+pub fn decode(bytes: [u8]) -> Shelf fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    let out = Shelf {}
+    let found = false
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("sorting") { out.sorting = f.value.as_bool()? }
+        else if f.key_eq("sorting_at") { out.sorting_at = f.value.as_u64()? }
+        else if f.key_eq("collections") {
+            found = true
+            let list = f.value
+            while list.next_elem()? is .Some(e) {
+                if out.collections.len() >= LIMIT { fail books.book.json_bad(e.offset(), "collections") }
+                out.collections.push(read_collection(e)?)
+            }
+        } else if f.key_eq("members") {
+            let list = f.value
+            while list.next_elem()? is .Some(e) {
+                if out.members.len() >= LIMIT { fail books.book.json_bad(e.offset(), "members") }
+                out.members.push(read_member(e)?)
+            }
+        }
+    }
+    if !found || !cur.at_end() { fail books.book.json_bad(cur.offset(), "collections") }
+    out
+}
+
+/// No file is an empty shelf. One that can't be read fails, so nothing is ever saved over it.
+pub fn load(dir: str) -> Shelf needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = path(dir)
+    if !std.sys.Fs.exists(at)? { return Shelf {} }
+    let bytes = std.sys.Fs.read(at)?
+    decode(bytes.view_of()) ?? fail std.sys.IoError { kind: .Invalid, path: at }
+}
+pub fn save(dir: str, s: Shelf) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = encode(s)
+    books.library.write_atomic(path(dir), std.bytes.of_str(text).view_of())?
+}

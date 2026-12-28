@@ -4,6 +4,7 @@ sdks=${SWIFT_SDKS:-${XDG_CONFIG_HOME:-$HOME/.config}/swiftpm/swift-sdks}/darwin.
 swift=$(dirname "$(readlink -f "$(command -v swift)")")
 sdk_path() { echo "$sdks/Developer/Platforms/$1.platform/Developer/SDKs/$1.sdk"; }
 [[ -d $(sdk_path MacOSX) ]] || { echo "no Darwin SDK in $sdks" >&2; exit 1; }
+command -v rsvg-convert >/dev/null || { echo "install librsvg: actool draws the icon with its rsvg-convert" >&2; exit 1; }
 export BLOOD_MACOSX_SDK=$(sdk_path MacOSX) BLOOD_IOS_SDK=$(sdk_path iPhoneOS) BLOOD_IOS_SIMULATOR_SDK=$(sdk_path iPhoneSimulator)
 shims=$(mktemp -d)
 trap 'rm -rf "$shims"' EXIT

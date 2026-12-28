@@ -33,7 +33,7 @@ REVIEWED_UPDATERS = {
     "6eb2321d7cd2718eb491030b7d25519de735e06b3f8bbbfcbb0e1cb9edfb5687": "a5367c7d",
     "948f425615651bd3c6fc2cf209ba06fb739035b63f287fd3c7f554c099663571": "fff13614",
     "e9625910dd92074ab35b6af277c229bc6e88b5debadf8096e7fa485bd3f23bf1": "e87aad6c",
-    "ea175546b1695eee06773509bf6bf34f6e7cb411f3fd0586ebfd7e748a8f7fb5": "cc30c9b7",
+    "446ad5c474ffdd9f77da5fe2281549c329f8b163e54e0de7b5f06d774da7746a": "83008adc",
 }
 PARTS = ("Inkling.app", "inkling-mcp", "older")
 STORES = ("Inkling", "InklingVoices", "InklingBookAudio")
