@@ -1,0 +1,324 @@
+/// The outline of a draft: a list of its headings to jump by, and headings whose sections fold.
+/// TextKit is told to leave folded paragraphs out. They stay in the text, so undo and saves have them.
+namespace app
+
+/// The letters folded away. They move with the text as it is edited.
+priv fn folds(db: native.Obj) -> native.Obj needs { native.Apple } {
+    let set = node(db,"writer.folds")
+    if set == native.nil() { set = native.make(c"NSMutableIndexSet"); native.put(db,"writer.folds",set) }
+    set
+}
+
+pub fn folded_any(db: native.Obj) -> bool needs { native.Apple } {
+    let set = node(db,"writer.folds")
+    set != native.nil() && native.get(set,c"count").bits() > 0
+}
+
+priv fn folded_in(db: native.Obj, r: native.Range) -> bool needs { native.Apple } {
+    folded_any(db) && r.length > 0 && native.Apple.substring(node(db,"writer.folds"),native.Apple.sel(c"intersectsIndexesInRange:"),r).bits() & 255 != 0
+}
+
+@c_fn("ink_fold_shown")
+pub fn fold_shown(move root: native.Obj, move cmd: native.Obj, move manager: native.Obj, move element: native.Obj, options: u64) -> bool {
+    provide { native.Apple } {
+        let db = store(root)
+        if db == native.nil() || !folded_any(db) { return true }
+        let start = native.get(native.get(manager,c"documentRange"),c"location")
+        let at = native.msg_two(manager,native.Apple.sel(c"offsetFromLocation:toLocation:"),start,native.get(native.get(element,c"elementRange"),c"location"))
+        native.send(node(db,"writer.folds"),c"containsIndex:",at).bits() & 255 == 0
+    }
+}
+
+pub fn fold_mount(root: native.Obj, editor: native.Obj) needs { native.Apple } {
+    let _ = native.method(native.Apple.object_class(root),c"textContentManager:shouldEnumerateTextElement:options:",native.Apple.fold_shown(),c"B@:@@Q")
+    native.set(native.get(native.get(editor,c"textLayoutManager"),c"textContentManager"),c"setDelegate:",root)
+}
+
+/// Have TextKit ask again about these paragraphs. No letter changes.
+priv fn fold_draw(db: native.Obj, r: native.Range) needs { native.Apple } {
+    let storage = native.get(node(db,"writer.editor"),c"textStorage")
+    let n = native.get(storage,c"length").bits()
+    if r.location >= n { return }
+    let _ = native.get(storage,c"beginEditing")
+    native.Apple.storage_edited(storage,native.Apple.sel(c"edited:range:changeInLength:"),1,native.Range { location: r.location,length: std.num.min(r.length,n-r.location) },0)
+    let _ = native.get(storage,c"endEditing")
+}
+
+/// A heading of the open draft in the text's own units: its line, and what is under it.
+priv struct FoldHead { level: u8, title: str, line: native.Range, body: native.Range }
+
+priv fn fold_heads(db: native.Obj) -> Vec<FoldHead> needs { native.Apple } {
+    let out: Vec<FoldHead> = []
+    let body = writer_body(db) ?? return out
+    let index = markup.Utf16Index.build(body)
+    for h in markup.outline(body) {
+        let line = index.range_to_utf16(body,h.line)
+        let under = index.range_to_utf16(body,markup.ByteRange.new(h.line.end,h.end))
+        out.push(FoldHead { level: h.level,title: h.title.clone(),line: native.Range { location: line.location,length: line.length },
+            body: native.Range { location: under.location,length: under.length } })
+    }
+    out
+}
+
+priv fn fold_set(db: native.Obj, h: FoldHead, away: bool) needs { native.Apple } {
+    if h.body.length == 0 { return }
+    native.Apple.set_range(folds(db),native.Apple.sel(if away { c"addIndexesInRange:" } else { c"removeIndexesInRange:" }),h.body)
+    if away {
+        // The caret is never in words that can't be seen.
+        let editor = node(db,"writer.editor")
+        let sel = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+        if sel.location+sel.length > h.body.location && sel.location < h.body.location+h.body.length {
+            native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: h.body.location-1,length: 0 })
+        }
+    }
+    fold_draw(db,native.Range { location: h.line.location,length: h.line.length+h.body.length })
+}
+
+/// Fold or open the section whose heading is at that letter. Returns whether there was one.
+pub fn fold_turn(db: native.Obj, at: u64) -> bool needs { native.Apple } {
+    for h in fold_heads(db) {
+        if h.line.location != at { continue }
+        if h.body.length == 0 { return false }
+        let (_,folded) = fold_state(db,h.line.location,h.body.location,h.level.to_u64())
+        let away = !folded
+        fold_set(db,h,away)
+        native.say(if away { "Section folded" } else { "Section opened" })
+        return true
+    }
+    false
+}
+
+/// Words that are about to be edited or selected come back.
+pub fn fold_open(db: native.Obj, r: native.Range) needs { native.Apple } {
+    if !folded_any(db) { return }
+    let look = native.Range { location: r.location,length: std.num.max(r.length,1) }
+    if !folded_in(db,look) { return }
+    let string = native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"string")
+    let n = native.get(string,c"length").bits()
+    // A heading that shows ends what is folded over it, so only the section in question opens.
+    let from = line_span(string,look).location
+    let to = std.num.min(n,look.location+look.length)
+    while from > 0 && folded_in(db,native.Range { location: from-1,length: 1 }) { from = line_span(string,native.Range { location: from-1,length: 0 }).location }
+    while to < n && folded_in(db,native.Range { location: to,length: 1 }) { let line = line_span(string,native.Range { location: to,length: 0 }); to = line.location+line.length }
+    let run = native.Range { location: from,length: to-from }
+    native.Apple.set_range(folds(db),native.Apple.sel(c"removeIndexesInRange:"),run)
+    // The heading over it draws its arrow again.
+    let above = if from == 0 { 0 } else { line_span(string,native.Range { location: from-1,length: 0 }).location }
+    fold_draw(db,native.Range { location: above,length: to-above })
+}
+
+/// A new line under a folded heading is written into its section, so the section opens.
+pub fn fold_typed(db: native.Obj) needs { native.Apple } {
+    if !folded_any(db) { return }
+    let editor = node(db,"writer.editor")
+    let string = native.get(native.get(editor,c"textStorage"),c"string")
+    let line = line_span(string,native.Apple.selection(editor,native.Apple.sel(c"selectedRange")))
+    let next = native.Range { location: line.location+line.length,length: 1 }
+    if !folded_in(db,next) { return }
+    let words = native.text(native.Apple.substring(string,native.Apple.sel(c"substringWithRange:"),line))
+    if markup.outline(words).is_empty() { fold_open(db,next) }
+}
+
+/// After an edit: nothing stays folded without a heading over it.
+pub fn fold_check(db: native.Obj) needs { native.Apple } {
+    if !folded_any(db) { return }
+    let kept = native.make(c"NSMutableIndexSet")
+    for h in fold_heads(db) { if h.body.length > 0 { native.Apple.set_range(kept,native.Apple.sel(c"addIndexesInRange:"),h.body) } }
+    if native.send(kept,c"containsIndexes:",node(db,"writer.folds")).bits() & 255 == 0 { fold_all(db,false) }
+}
+
+pub fn fold_all(db: native.Obj, away: bool) needs { native.Apple } {
+    let all = native.Range { location: 0,length: native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"length").bits() }
+    if !away {
+        if !folded_any(db) { return }
+        let _ = native.get(node(db,"writer.folds"),c"removeAllIndexes")
+        fold_draw(db,all)
+        return
+    }
+    for h in fold_heads(db) { if h.line.location > 0 { fold_set(db,h,true) } }
+}
+
+/// Whether anything is under the heading that ends at `end`, and whether it is folded.
+priv fn fold_state(db: native.Obj, start: u64, end: u64, level: u64) -> (bool,bool) needs { native.Apple } {
+    // The draft's own title would fold all of it.
+    if start == 0 { return (false,false) }
+    let string = native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"string")
+    let n = native.get(string,c"length").bits()
+    let at = end
+    let away = false
+    for _ in 0u64..8 {
+        if at >= n { return (away,away) }
+        if folded_in(db,native.Range { location: at,length: 1 }) { away = true }
+        let line = line_span(string,native.Range { location: at,length: 0 })
+        let words = native.text(native.Apple.substring(string,native.Apple.sel(c"substringWithRange:"),line))
+        if words.trim().is_empty() { at = line.location+line.length; continue }
+        let hashes = 0u64
+        while hashes < words.len() && words.byte(hashes) == '#' { hashes += 1 }
+        let next = hashes > 0 && hashes <= level && hashes < words.len() && words.byte(hashes) == ' '
+        return (!next || away,away)
+    }
+    (true,away)
+}
+
+/// How far left of a heading its arrow is.
+priv const FOLD_LEFT: f64 = 15.0
+
+/// A small arrow in the margin: down over an open section, to the right on a folded one.
+@c_fn("ink_draw_heading")
+pub fn draw_heading(move part: native.Obj, move cmd: native.Obj, move at: native.Size, move ctx: native.Obj) {
+    provide { native.Apple,native.Graphics } {
+        draw_lit(part,at,ctx)
+        let lm = native.get(part,c"textLayoutManager")
+        let root = native.get(lm,c"delegate")
+        let db = store(root)
+        if db == native.nil() || node(db,"writer.editor") == native.nil() || native.get(node(db,"writer.editor"),c"textLayoutManager") != lm { return }
+        let range = native.get(part,c"rangeInElement")
+        let gap = native.Apple.sel(c"offsetFromLocation:toLocation:")
+        let start = native.msg_two(lm,gap,native.get(native.get(lm,c"documentRange"),c"location"),native.get(range,c"location")).bits()
+        let end = start+native.msg_two(lm,gap,native.get(range,c"location"),native.get(range,c"endLocation")).bits()
+        let level = native.get(native.Apple.associated(part,native.Apple.sel(c"headLevel")),c"unsignedLongLongValue").bits()
+        let (any,away) = fold_state(db,start,end,level)
+        let first = native.get(native.get(part,c"textLineFragments"),c"firstObject")
+        if !any || first == native.nil() { return }
+        let box = native.Apple.bounds(first,native.Apple.sel(c"typographicBounds"))
+        let (x,y) = (at.w-FOLD_LEFT,at.h+box.y+box.h/2.0+1.0)
+        native.Graphics.save_state(ctx)
+        native.Graphics.alpha(ctx,if away { 1.0 } else if value(db,"writer.dim") == 1.0 { 0.2 } else { 0.45 })
+        native.Graphics.stroke_color(ctx,native.get(native.color(writer_palette(db).muted),c"CGColor"))
+        native.Graphics.line_width(ctx,1.5)
+        native.Graphics.line_cap(ctx,1)
+        native.Graphics.line_join(ctx,1)
+        if away {
+            native.Graphics.move_to(ctx,x-1.75,y-3.5); native.Graphics.line_to(ctx,x+1.75,y); native.Graphics.line_to(ctx,x-1.75,y+3.5)
+        } else {
+            native.Graphics.move_to(ctx,x-3.5,y-1.75); native.Graphics.line_to(ctx,x,y+1.75); native.Graphics.line_to(ctx,x+3.5,y-1.75)
+        }
+        native.Graphics.stroke(ctx)
+        native.Graphics.restore_state(ctx)
+    }
+}
+
+/// The heading whose arrow is at that point of the page.
+pub fn fold_hit(db: native.Obj, point: native.Size) -> Option<u64> needs { native.Apple } {
+    if value(db,"tab") != 2.0 || value(db,"review.active") != 0.0 || node(db,"writer.disk") == native.nil() { return .None }
+    let editor = node(db,"writer.editor")
+    let (left,top) = if native.phone() { let r = native.Apple.bounds(editor,native.Apple.sel(c"textContainerInset")); (r.y,r.x) }
+        else { let o = native.Apple.dimensions(editor,native.Apple.sel(c"textContainerOrigin")); (o.w,o.h) }
+    if point.w >= left-2.0 || point.w < left-FOLD_LEFT-(if native.phone() { 22.0 } else { 11.0 }) { return .None }
+    let lm = native.get(editor,c"textLayoutManager")
+    let part = native.Apple.at(lm,native.Apple.sel(c"textLayoutFragmentForPosition:"),native.Size { w: 4.0,h: point.h-top })
+    if part == native.nil() { return .None }
+    let level = native.Apple.associated(part,native.Apple.sel(c"headLevel"))
+    if level == native.nil() { return .None }
+    let range = native.get(part,c"rangeInElement")
+    let gap = native.Apple.sel(c"offsetFromLocation:toLocation:")
+    let start = native.msg_two(lm,gap,native.get(native.get(lm,c"documentRange"),c"location"),native.get(range,c"location")).bits()
+    let end = start+native.msg_two(lm,gap,native.get(range,c"location"),native.get(range,c"endLocation")).bits()
+    let (any,_) = fold_state(db,start,end,native.get(level,c"unsignedLongLongValue").bits())
+    if any { .Some(start) } else { .None }
+}
+
+/// Bring a heading to the top of the page. On the Mac, and while typing, the caret goes with it.
+pub fn outline_jump(root: native.Obj, at: u64) needs { native.Apple } {
+    let db = store(root)
+    let editor = node(db,"writer.editor")
+    let string = native.get(native.get(editor,c"textStorage"),c"string")
+    if at >= native.get(string,c"length").bits() { return }
+    fold_open(db,native.Range { location: at,length: 1 })
+    let line = line_span(string,native.Range { location: at,length: 0 })
+    if !native.phone() || value(db,"writer.focus") == 1.0 {
+        let words = native.text(native.Apple.substring(string,native.Apple.sel(c"substringWithRange:"),line))
+        native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: line.location+line.length-(if words.ends_with("\n") { 1u64 } else { 0u64 }),length: 0 })
+        if !native.phone() { native.set(native.get(root,c"window"),c"makeFirstResponder:",editor) }
+    }
+    writer_show(db,at,28.0)
+    writer_spot(db,.Scrolled)
+}
+
+/// 459 lists the headings. 460 folds or opens the section the caret is in, 461 folds all, 462 opens
+/// all, and 463 jumps to the chosen heading.
+pub fn outline_action(root: native.Obj, tag: u64) needs { native.Apple } {
+    let db = store(root)
+    if value(db,"tab") != 2.0 || node(db,"writer.disk") == native.nil() || value(db,"review.active") != 0.0 { return }
+    if tag == 459 { if !native.phone() { outline_popup(root) }; return }
+    if tag == 461 || tag == 462 { fold_all(db,tag == 461); return }
+    if tag == 463 {
+        let to = native.text(node(db,if native.phone() { "profile.item" } else { "writer.jump" }))
+        for key in ["profile.item","writer.jump"] { forget(db,key) }
+        let at = std.num.parse_u64(to) ?? return
+        outline_jump(root,at)
+        return
+    }
+    let sel = native.Apple.selection(node(db,"writer.editor"),native.Apple.sel(c"selectedRange"))
+    let found: Option<u64> = .None
+    for h in fold_heads(db) {
+        if h.line.location > sel.location { break }
+        if h.line.location > 0 && h.body.length > 0 { found = .Some(h.line.location) }
+    }
+    if found is .Some(at) { let _ = fold_turn(db,at) }
+}
+
+priv fn outline_menu(root: native.Obj) -> native.Obj needs { native.Apple } {
+    let db = store(root)
+    let menu = native.make(c"NSMenu")
+    native.set(menu,c"setAutoenablesItems:",native.nil())
+    let heads = fold_heads(db)
+    let top = 6u64
+    for h in heads { top = std.num.min(top,h.level.to_u64()) }
+    let body = writer_body(db) ?? ""
+    let here: Option<u64> = .None
+    if selected_bytes(node(db,"writer.editor"),body) is .Some(r) { here = markup.outline_at(markup.outline(body),r.start) }
+    let i = 0u64
+    for h in heads {
+        command(menu,root,if h.title.is_empty() { "Untitled" } else { h.title.clone() },"",463,false)
+        let item = native.get(native.get(menu,c"itemArray"),c"lastObject")
+        native.set(item,c"setIndentationLevel:",native.num(h.level.to_u64()-top))
+        native.Apple.associate(item,native.Apple.sel(c"writerJump"),native.string("${h.line.location}"),1)
+        if here == .Some(i) { native.set(item,c"setState:",native.num(1)) }
+        i += 1
+    }
+    if i == 0 { command(menu,root,"Headings are listed here","",0,false) }
+    menu
+}
+
+/// The iPhone's button lists the same headings. Made again once the draft or what is folded changed.
+pub fn outline_phone(root: native.Obj) needs { native.Apple,Events } {
+    let db = store(root)
+    if value(db,"tab") != 2.0 || value(db,"writer.focus") == 1.0 || node(db,"writer.disk") == native.nil() { return }
+    let key = "${native.text(node(db,"writer.id"))} ${value(db,"writer.rev")} ${value(db,"writer.epoch")} ${native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"length").bits()} ${if folded_any(db) { "folded" } else { "open" }}"
+    if native.text(node(db,"writer.outlineKey")) == key { return }
+    native.put(db,"writer.outlineKey",native.string(key))
+    let heads = fold_heads(db)
+    let items = native.make(c"NSMutableArray")
+    let top = 6u64
+    let any = false
+    for h in heads { top = std.num.min(top,h.level.to_u64()); if h.line.location > 0 && h.body.length > 0 { any = true } }
+    for h in heads {
+        let title = if h.title.is_empty() { "Untitled" } else { h.title.clone() }
+        for _ in top..h.level.to_u64() { title = "\u{2003}$title" }
+        with(offer(root,items,title,"",463),c"inkItem",native.string("${h.line.location}"))
+    }
+    if any {
+        let last = native.make(c"NSMutableArray")
+        if folded_any(db) { let _ = offer(root,last,"Open All Sections","rectangle.expand.vertical",462) }
+        else { let _ = offer(root,last,"Fold All Sections","rectangle.compress.vertical",461) }
+        group(items,"","",1,last)
+    }
+    let b = native.get(node(db,"writer.outline"),c"customView")
+    native.set(b,c"setShowsMenuAsPrimaryAction:",native.num(1))
+    native.set(b,c"setMenu:",native.send(native.Apple.cls(c"UIMenu"),c"menuWithChildren:",items))
+    let none = heads.is_empty()
+    native.set(b,c"setEnabled:",native.num(if none { 0 } else { 1 }))
+    alpha(b,if none { native.OPACITY_DISABLED } else { 1.0 })
+}
+
+priv fn outline_popup(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let menu = outline_menu(root)
+    native.put(db,"writer.outlineMenu",menu)
+    if native.snapshots() { return }
+    let b = node(db,"writer.outline")
+    native.hold_down(b,true)
+    let _ = native.Apple.show_menu(menu,native.Apple.sel(c"popUpMenuPositioningItem:atLocation:inView:"),native.nil(),native.Size { w: 0.0,h: bounds(b).h+4.0 },b)
+    native.hold_down(b,false)
+}
