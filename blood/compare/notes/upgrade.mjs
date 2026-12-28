@@ -44,12 +44,14 @@ try {
   await a.settle();
   // Written and not sent yet, so there is a text both had to merge from.
   fs.appendFileSync(a.at("Other.md"), "Not sent.\n");
-  w.faults = () => "request";
-  await a.sync();
+  // It hears from the server, reads the note, and is then cut off.
+  let asked = 0;
+  w.faults = () => ((asked += 1) > 1 ? "request" : null);
+  assert.notEqual((await a.sync()).code, 0);
   w.faults = () => null;
   const was = held(a);
   assert.equal(was.version, 4);
-  assert.ok(was.history.length > 3 && was.agreed.length > 2 && was.remote.length > 2 && was.bases.length === 1, JSON.stringify(Object.entries(was).map(([k, v]) => [k, v.length])));
+  assert.ok(was.history.length > 3 && was.agreed.length > 2 && was.remote.length > 2 && was.bases.some((r) => r.body.endsWith("Line 3.\n")) && was.history.some((r) => r.body.endsWith("Not sent.\n")), JSON.stringify(Object.entries(was).map(([k, v]) => [k, v.length])));
   const tree = a.tree();
   step("made by the old app, with versions, what the server has and a text not sent yet");
 
