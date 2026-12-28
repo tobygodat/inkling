@@ -16,7 +16,7 @@ priv const QUICK_FOOT: f64 = 44.0
 
 pub fn quick_tag(tag: u64) -> bool { tag >= QUICK && tag <= QUICK_OFF }
 
-pub fn quick_action(root: native.Obj,tag: u64) needs { Services,Library,Settings,native.Apple,Events,LooseEvents,std.sys.Fs,std.sys.Clock,host.Secrets } {
+pub fn quick_action(root: native.Obj,tag: u64) needs { Library,Settings,native.Apple,Events,std.sys.Fs,std.sys.Clock,host.Secrets } {
     let db = store(root)
     if tag == QUICK { quick_show(root,false) }
     if tag == QUICK_NEW { quick_show(root,true) }
@@ -30,7 +30,7 @@ pub fn quick_action(root: native.Obj,tag: u64) needs { Services,Library,Settings
     if tag == QUICK_OFF { quick_forget(root) }
 }
 
-priv fn quick_page(root: native.Obj) -> native.Obj needs { native.Apple,LooseEvents } {
+priv fn quick_page(root: native.Obj) -> native.Obj needs { native.Apple,Events } {
     let db = store(root)
     let page = node(db,"quick.page")
     if page != native.nil() { return page }
@@ -41,8 +41,8 @@ priv fn quick_page(root: native.Obj) -> native.Obj needs { native.Apple,LooseEve
         let keys = native.send(native.Apple.cls(c"NSPanel"),c"instanceMethodForSelector:",native.Apple.sel(c"performKeyEquivalent:"))
         let _ = native.Apple.method(cls,native.Apple.sel(c"inkSend:"),sends.bits(),c"v@:@")
         let _ = native.Apple.method(cls,native.Apple.sel(c"inkKey:"),keys.bits(),c"B@:@")
-        if !native.method(cls,c"sendEvent:",LooseEvents.send(),c"v@:@") || !native.method(cls,c"cancelOperation:",LooseEvents.send(),c"v@:@") ||
-            !native.method(cls,c"performKeyEquivalent:",LooseEvents.key(),c"B@:@") || !native.method(cls,c"canBecomeKeyWindow",LooseEvents.yes(),c"B@:") {
+        if !native.method(cls,c"sendEvent:",Events.quick_send(),c"v@:@") || !native.method(cls,c"cancelOperation:",Events.quick_send(),c"v@:@") ||
+            !native.method(cls,c"performKeyEquivalent:",Events.quick_key(),c"B@:@") || !native.method(cls,c"canBecomeKeyWindow",Events.always(),c"B@:") {
             native.Apple.discard(cls)
             return native.nil()
         }
@@ -104,7 +104,7 @@ priv fn quick_disk(gate: native.Obj,dir: str) -> Option<str> needs { native.Appl
     .Some(core.documents.Documents.new(dir).read(id) ?? return .None)
 }
 
-pub fn quick_show(root: native.Obj,fresh: bool) needs { Library,native.Apple,LooseEvents,std.sys.Fs,std.sys.Clock } {
+pub fn quick_show(root: native.Obj,fresh: bool) needs { Library,native.Apple,Events,std.sys.Fs,std.sys.Clock } {
     let db = store(root)
     let page = quick_page(root)
     if page == native.nil() || directory(db).is_empty() { return }
@@ -137,7 +137,7 @@ priv fn quick_clear(page: native.Obj) needs { native.Apple } {
 
 /// Where a sheet of this size goes on a screen: where he last put it there, or else in the middle and high up.
 pub fn quick_spot(screen: native.Rect,size: native.Size,moved: Option<native.Size>) -> native.Rect {
-    let (rx,ry) = if moved is .Some(at) { (clamp(at.w),clamp(at.h)) } else { (0.5,0.72) }
+    let (rx,ry): (f64,f64) = if moved is .Some(at) { (clamp(at.w),clamp(at.h)) } else { (0.5,0.72) }
     let (w,h) = (std.f64.min(size.w,screen.w),std.f64.min(size.h,screen.h))
     native.frame(screen.x+std.f64.floor((screen.w-w)*rx),screen.y+std.f64.floor((screen.h-h)*ry),w,h)
 }
@@ -167,7 +167,7 @@ priv fn quick_put(root: native.Obj,win: native.Obj) needs { native.Apple } {
     if value(prefs,"inkling.quickWide") > 0.0 { size.w = value(prefs,"inkling.quickWide"); size.h = value(prefs,"inkling.quickTall") }
     let moved: Option<native.Size> = if node(prefs,"inkling.quickAcross") == native.nil() { .None } else { .Some(native.Size { w: value(prefs,"inkling.quickAcross"),h: value(prefs,"inkling.quickUp") }) }
     let r = quick_spot(native.Apple.bounds(screen,native.Apple.sel(c"visibleFrame")),native.Size { w: size.w,h: size.h },moved)
-    let _ = native.Apple.replace_frame(win,native.Apple.sel(c"setFrame:display:"),r,true)
+    native.Apple.replace_frame(win,native.Apple.sel(c"setFrame:display:"),r,true)
     native.put(store(root),"quick.placed",native.string("${r.x} ${r.y} ${r.w} ${r.h}"))
 }
 
@@ -203,7 +203,7 @@ pub fn quick_foot(page: native.Obj) needs { native.Apple } {
     text(said,native.string(words))
     native.identify(said,"quick-status",words)
     style(said,"Inter-Regular",12.0,p.muted)
-    let name = if choosing { "Cancel" } else if keys.is_empty() { "Choose a shortcut…" } else { keys }
+    let name = if choosing { "Cancel" } else if keys.is_empty() { "Choose a shortcut…" } else { keys.clone() }
     hidden(open,blank || choosing)
     hidden(choose,!blank && !choosing)
     native.identify(open,"quick-open","Open in inkling")
@@ -308,28 +308,28 @@ priv fn quick_name(gate: native.Obj) needs { native.Apple } {
     }
 }
 
-pub fn quick_save(page: native.Obj) needs { native.Apple,LooseEvents } {
+pub fn quick_save(page: native.Obj) needs { native.Apple,Events } {
     let own = store(page)
     if value(own,"writer.dirty") == 0.0 { return }
     if value(own,"writer.saving") == 1.0 { save(own,"writer.savingAgain",1.0); return }
     save(own,"writer.saving",1.0)
-    native.Apple.post(native.Apple.background(0,0),native.Apple.retain(quick_job(page)),LooseEvents.worker())
+    native.Apple.post(native.Apple.background(0,0),native.Apple.retain(quick_job(page)),Events.quick_worker())
 }
 
 @c_fn("ink_quick_worker")
 pub fn quick_worker(move job: native.Obj) {
-    provide { Services,native.Apple,LooseEvents } {
+    provide { Services,native.Apple,Events } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         defer native.Apple.release(job)
         native.put(job,"why",native.string(quick_commit(job)))
-        native.post(job,LooseEvents.saved())
+        native.post(job,Events.quick_saved())
     }
 }
 
 @c_fn("ink_quick_saved")
 pub fn quick_saved(move job: native.Obj) {
-    provide { Services,native.Apple,LooseEvents } {
+    provide { Services,native.Apple,Events } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         defer native.Apple.release(job)
@@ -399,7 +399,7 @@ priv fn quick_drop(root: native.Obj,page: native.Obj,gate: native.Obj) needs { n
     lock_index()
     let gone = if value(gate,"note") == 1.0 {
         let row = note_lookup(note_database(gate),id)
-        let file = if row is .Some(r) { note_stat(note_local(gate),r.file.path) } else { .None }
+        let file: Option<NoteFile> = if row is .Some(r) { note_stat(note_local(gate),r.file.path) } else { .None }
         if file is .Some(f) { !isolated() && note_trash(note_local(gate),f) } else { false }
     } else { (try core.documents.Documents.new(dir).remove(id)) is .Ok(_) }
     unlock_index()
@@ -417,9 +417,6 @@ pub fn quick_hide(root: native.Obj) -> bool needs { Library,native.Apple,std.sys
     native.set(node(db,"quick.win"),c"orderOut:",native.nil())
     true
 }
-
-/// Command-W asks the window to close. It is only ever put away.
-pub fn quick_closed(page: native.Obj) needs { Library,native.Apple,std.sys.Fs,std.sys.Clock } { let _ = quick_hide(node(store(page),"loose.main")) }
 
 /// He may have opened this note in inkling's own window meanwhile. Two pages of one note would fork it.
 pub fn quick_front(page: native.Obj) needs { Library,native.Apple,std.sys.Fs,std.sys.Clock } {

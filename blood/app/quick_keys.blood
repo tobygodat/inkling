@@ -49,16 +49,16 @@ test "only keys that no app needs for itself can be the shortcut" {
     for bad in ["","49","49:1","x:0","400:0","49:786432:1"] { assert Keys.read(bad) == .None }
 }
 
-priv fn key_word(code: u64) -> str needs { LooseEvents } {
+priv fn key_word(code: u64) -> str needs { Events } {
     let f = function_key(code)
     if f > 0 { return "F$f" }
     let known = match code { 49 => "Space", 36 => "↩", 48 => "⇥", 51 => "⌫", 117 => "⌦", 76 => "⌅", 123 => "←", 124 => "→", 125 => "↓", 126 => "↑", 115 => "↖", 119 => "↘", 116 => "⇞", 121 => "⇟", _ => "" }
     if !known.is_empty() { return known }
     let out = ""
-    std.text.push_char(mut out,LooseEvents.key_print(code.to_u32()))
+    if std.text.Char.check(Events.key_print(code.to_u32())) is .Some(c) { std.text.push_char(mut out,c) }
     std.text.upper(out)
 }
-pub fn keys_name(k: Keys) -> str needs { LooseEvents } {
+pub fn keys_name(k: Keys) -> str needs { Events } {
     let out = ""
     for (flag,mark) in [(CONTROL,"⌃"),(OPTION,"⌥"),(SHIFT,"⇧"),(COMMAND,"⌘")] { if k.flags & flag != 0 { out.push(mark) } }
     out.push(key_word(k.code))
@@ -77,27 +77,26 @@ priv fn keys_rival(k: Keys) -> str needs { native.Apple } {
         if id == own { continue }
         let open = native.send(native.Apple.cls(c"NSRunningApplication"),c"runningApplicationsWithBundleIdentifier:",native.string(id))
         if native.get(open,c"count").bits() == 0 { continue }
-        let theirs = native.send(native.Apple.auto(native.get(native.Apple.cls(c"NSUserDefaults"),c"alloc")),c"init",native.nil())
-        let domain = native.send(theirs,c"persistentDomainForName:",native.string(id))
+        let domain = native.send(native.preferences(),c"persistentDomainForName:",native.string(id))
         if Keys.read(native.text(node(domain,KEYS))) == .Some(k) { return if id.ends_with(".blood") { "inkling blood" } else { "inkling" } }
     }
     ""
 }
 
-priv fn keys_take(root: native.Obj,k: Keys) -> bool needs { native.Apple,LooseEvents } {
+priv fn keys_take(root: native.Obj,k: Keys) -> bool needs { native.Apple,Events } {
     let carbon = 0u64
     for (flag,mask) in [(COMMAND,256u64),(SHIFT,512),(OPTION,2048),(CONTROL,4096)] { if k.flags & flag != 0 { carbon |= mask } }
     if isolated() { return true }
-    LooseEvents.key_take(k.code.to_u32(),carbon.to_u32(),root,LooseEvents.pressed()) == 0
+    Events.key_take(k.code.to_u32(),carbon.to_u32(),root,Events.quick_pressed()) == 0
 }
-priv fn keys_system(k: Keys) -> bool needs { LooseEvents } {
+priv fn keys_system(k: Keys) -> bool needs { Events } {
     let carbon = 0u64
     for (flag,mask) in [(COMMAND,256u64),(SHIFT,512),(OPTION,2048),(CONTROL,4096)] { if k.flags & flag != 0 { carbon |= mask } }
-    LooseEvents.key_system(k.code.to_u32(),carbon.to_u32())
+    Events.key_system(k.code.to_u32(),carbon.to_u32())
 }
 
 /// At launch, and again when another app quits, since that may have been the one with the keys.
-pub fn quick_listen(root: native.Obj) needs { native.Apple,LooseEvents } {
+pub fn quick_listen(root: native.Obj) needs { native.Apple,Events } {
     let db = store(root)
     let .Some(k) = keys_chosen() else { return }
     if value(db,"quick.listening") == 1.0 { return }
@@ -108,18 +107,18 @@ pub fn quick_listen(root: native.Obj) needs { native.Apple,LooseEvents } {
     quick_menu(db)
 }
 
-priv fn keys_taken(k: Keys) -> str needs { native.Apple,LooseEvents } {
+priv fn keys_taken(k: Keys) -> str needs { native.Apple,Events } {
     let rival = keys_rival(k)
     "${if rival.is_empty() { "Another app" } else { rival }} already answers ${keys_name(k)}"
 }
 
 /// The keys he pressed after Choose a shortcut.
-pub fn quick_pick(root: native.Obj,k: Keys) needs { native.Apple,LooseEvents } {
+pub fn quick_pick(root: native.Obj,k: Keys) needs { native.Apple,Events } {
     let db = store(root)
     let why = keys_refused(k)
     if why.is_empty() && keys_system(k) { why = "macOS already answers ${keys_name(k)}" }
     if why.is_empty() {
-        LooseEvents.key_drop()
+        Events.key_drop()
         save(db,"quick.listening",0.0)
         if !keys_take(root,k) {
             why = keys_taken(k)
@@ -136,9 +135,9 @@ pub fn quick_pick(root: native.Obj,k: Keys) needs { native.Apple,LooseEvents } {
     quick_foot(node(db,"quick.page"))
 }
 
-pub fn quick_forget(root: native.Obj) needs { native.Apple,LooseEvents } {
+pub fn quick_forget(root: native.Obj) needs { native.Apple,Events } {
     let db = store(root)
-    LooseEvents.key_drop()
+    Events.key_drop()
     if !isolated() { native.set(native.preferences(),c"removeObjectForKey:",native.string(KEYS)) }
     save(db,"quick.listening",0.0)
     save(db,"quick.choosing",0.0)
@@ -169,7 +168,7 @@ pub fn quick_menus(file: native.Obj,root: native.Obj) needs { native.Apple } {
 
 @c_fn("ink_quick_pressed")
 pub fn quick_pressed(move root: native.Obj) {
-    provide { Services,native.Apple,Events,LooseEvents } {
+    provide { Services,native.Apple,Events } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         let db = store(root)
@@ -180,7 +179,7 @@ pub fn quick_pressed(move root: native.Obj) {
 }
 
 /// True when the key was taken for the shortcut being chosen.
-priv fn quick_hears(win: native.Obj,event: native.Obj) -> bool needs { native.Apple,LooseEvents } {
+priv fn quick_hears(win: native.Obj,event: native.Obj) -> bool needs { native.Apple,Events } {
     let root = node(store(native.get(win,c"contentView")),"loose.main")
     if value(store(root),"quick.choosing") != 1.0 || native.get(event,c"type").bits() != 10 { return false }
     let flags = native.get(event,c"modifierFlags").bits() & (SHIFT|CONTROL|OPTION|COMMAND)
@@ -193,8 +192,9 @@ priv fn quick_hears(win: native.Obj,event: native.Obj) -> bool needs { native.Ap
 
 @c_fn("ink_quick_key")
 pub fn quick_key(move win: native.Obj,move cmd: native.Obj,move event: native.Obj) -> bool {
-    provide { Services,native.Apple,LooseEvents } {
+    provide { Services,native.Apple,Events } {
         if cmd == native.Apple.sel(c"windowShouldClose:") {
+            // Command-W. It is only ever put away.
             if loose_quick(win) { let _ = quick_hide(node(store(win),"loose.main")); return false }
             return true
         }
@@ -204,7 +204,7 @@ pub fn quick_key(move win: native.Obj,move cmd: native.Obj,move event: native.Ob
 
 @c_fn("ink_quick_send")
 pub fn quick_send(move win: native.Obj,move cmd: native.Obj,move event: native.Obj) {
-    provide { Services,native.Apple,LooseEvents } {
+    provide { Services,native.Apple,Events } {
         if cmd == native.Apple.sel(c"cancelOperation:") { let _ = quick_hide(node(store(native.get(win,c"contentView")),"loose.main")); return }
         if !quick_hears(win,event) { native.set(win,c"inkSend:",event) }
     }

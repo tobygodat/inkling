@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #if TARGET_OS_OSX
+#include <Block.h>
 #include <Carbon/Carbon.h>
 
 static EventHotKeyRef held;
@@ -65,7 +66,12 @@ uint32_t ink_key_print(uint32_t code) {
     CFRelease(source);
     return status || count == 0 ? 0 : out[0];
 }
+// A document opened, or why it couldn't be.
+void *ink_file_block(void (*call)(void *, void *)) {
+    return Block_copy(^(void *document, bool already, void *error){ call(document, error); });
+}
 #else
+void *ink_file_block(void (*call)(void *, void *)) { return 0; }
 void ink_key_drop(void) {}
 int32_t ink_key_take(uint32_t code, uint32_t modifiers, void *root, void (*callback)(void *)) { return -1; }
 bool ink_key_system(uint32_t code, uint32_t modifiers) { return false; }

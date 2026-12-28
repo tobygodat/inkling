@@ -74,6 +74,9 @@ X
 }
 if [[ $1 = mac ]]; then
   key LSMinimumSystemVersion string 26.0
+  # Markdown files open in place from Finder. Alternate leaves the app he already opens them with alone.
+  key CFBundleDocumentTypes json '[{"CFBundleTypeName":"Markdown","CFBundleTypeRole":"Editor","LSHandlerRank":"Alternate","LSItemContentTypes":["net.daringfireball.markdown"],"NSDocumentClass":"InkFile"}]'
+  key UTImportedTypeDeclarations json '[{"UTTypeIdentifier":"net.daringfireball.markdown","UTTypeDescription":"Markdown","UTTypeConformsTo":["public.plain-text"],"UTTypeTagSpecification":{"public.filename-extension":["md","markdown","mdown","mkd"]}}]'
   icon mac
   blood build app -o "$bin/Inkling"
 else

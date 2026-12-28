@@ -5,17 +5,22 @@ namespace app
 /// AppKit's own document does the saving: as he types, keeping the file's permissions, tags and earlier
 /// versions, and asking when another app has changed it. The file never enters the library. One that is
 /// already a note or a draft of his opens as that instead, so it has one page and not two.
-pub fn file_class() needs { native.Apple,LooseEvents } {
+pub fn file_class() needs { native.Apple,Events } {
     if native.Apple.cls(c"InkFile") != native.nil() { return }
     let cls = native.subclass(c"NSDocument",c"InkFile")
-    if !native.method(cls,c"readFromData:ofType:error:",LooseEvents.file_read(),c"B@:@@^@") ||
-        !native.method(cls,c"dataOfType:error:",LooseEvents.file_data(),c"@@:@^@") ||
-        !native.method(cls,c"makeWindowControllers",LooseEvents.file_window(),c"v@:") ||
-        !native.method(native.Apple.object_class(cls),c"autosavesInPlace",LooseEvents.yes(),c"B@:") {
+    if !native.method(cls,c"readFromData:ofType:error:",Events.file_read(),c"B@:@@^@") ||
+        !native.method(cls,c"dataOfType:error:",Events.file_data(),c"@@:@^@") ||
+        !native.method(cls,c"makeWindowControllers",Events.file_window(),c"v@:") ||
+        !native.method(native.Apple.object_class(cls),c"autosavesInPlace",Events.always(),c"B@:") {
         native.Apple.discard(cls)
         return
     }
     native.Apple.register(cls)
+}
+
+/// The app opens files itself, and starts with its own window rather than an empty document.
+pub fn file_methods(cls: native.Obj) -> bool needs { native.Apple,Events } {
+    native.method(cls,c"application:openURLs:",Events.file_open(),c"v@:@@") && native.method(cls,c"applicationShouldOpenUntitledFile:",Events.never(),c"B@:@")
 }
 
 pub struct FileText { body: str, mark: bool, returns: bool }
@@ -34,17 +39,17 @@ pub fn file_bytes(body: str,mark: bool,returns: bool) -> str {
 }
 test "a file that wasn't changed goes back byte for byte" {
     for raw in ["","# A\n\nb\n","\u{FEFF}# A\r\nb\r\n","a\r\nb\nc","no end 🌊","nul \0 inside\n"] {
-        let t = file_text(raw.to_bytes())?
+        let .Some(t) = file_text(std.bytes.of_str(raw)) else { assert false; return }
         assert file_bytes(t.body,t.mark,t.returns) == raw
     }
-    let t = file_text("one\r\ntwo\r\n".to_bytes())?
+    let .Some(t) = file_text(std.bytes.of_str("one\r\ntwo\r\n")) else { assert false; return }
     assert file_bytes("${t.body}three\n",t.mark,t.returns) == "one\r\ntwo\r\nthree\r\n"
     assert file_text([255u8,254,65,0]).is_none()
 }
 
 @c_fn("ink_file_read")
 pub fn file_read(move doc: native.Obj,move cmd: native.Obj,move data: native.Obj,move kind: native.Obj,error: u64) -> bool {
-    provide { native.Apple,LooseEvents } {
+    provide { native.Apple,Events } {
         let .Some(t) = file_text(native.bytes(data)) else {
             if error != 0 {
                 let info = native.make(c"NSMutableDictionary")
@@ -71,7 +76,7 @@ pub fn file_read(move doc: native.Obj,move cmd: native.Obj,move data: native.Obj
 
 @c_fn("ink_file_data")
 pub fn file_data(move doc: native.Obj,move cmd: native.Obj,move kind: native.Obj,error: u64) -> native.Obj {
-    provide { native.Apple,LooseEvents } {
+    provide { native.Apple,Events } {
         let db = store(doc)
         let page = node(db,"page")
         let body = if page == native.nil() { nsstring_utf8(node(db,"body")) } else { writer_body(store(page)) }
@@ -82,7 +87,7 @@ pub fn file_data(move doc: native.Obj,move cmd: native.Obj,move kind: native.Obj
 
 @c_fn("ink_file_window")
 pub fn file_window(move doc: native.Obj,move cmd: native.Obj) {
-    provide { Services,native.Apple,LooseEvents } {
+    provide { Services,native.Apple,Events } {
         let main = native.get(native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication"),c"delegate")
         let win = window(760.0,820.0)
         native.set(win,c"setStyleMask:",native.num(32783))
@@ -92,8 +97,7 @@ pub fn file_window(move doc: native.Obj,move cmd: native.Obj) {
         let page = loose_page(main,"file",760.0,820.0,0.0)
         native.set(win,c"setContentView:",page)
         let own = store(page)
-        // The document lives as long as its window, and holds the page.
-        save(own,"file.doc",0.0)
+        // Not kept: the document keeps the page.
         native.Apple.associate(page,native.Apple.sel(c"inkFile"),doc,0)
         let db = store(doc)
         native.put(db,"page",page)
@@ -113,20 +117,27 @@ pub fn file_edited(page: native.Obj) needs { native.Apple } {
 /// Finder, `open` and a file dropped on the Dock icon.
 @c_fn("ink_file_open")
 pub fn file_open(move root: native.Obj,move cmd: native.Obj,move app: native.Obj,move urls: native.Obj) {
-    provide { Services,native.Apple,Events,LooseEvents } {
+    provide { Services,native.Apple,Events } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         for i in 0u64..native.get(urls,c"count").bits() {
             let url = native.send(urls,c"objectAtIndex:",native.num(i))
             if !native.yes(url,c"isFileURL") { continue }
             if file_known(root,note_real(native.text(native.get(url,c"path")))) { continue }
-            let _ = native.msg_three(native.get(native.Apple.cls(c"NSDocumentController"),c"sharedDocumentController"),native.Apple.sel(c"openDocumentWithContentsOfURL:display:completionHandler:"),url,native.num(1),native.Apple.auto(native.Apple.pair_block(native.nil(),LooseEvents.event())))
+            let _ = native.msg_three(native.get(native.Apple.cls(c"NSDocumentController"),c"sharedDocumentController"),native.Apple.sel(c"openDocumentWithContentsOfURL:display:completionHandler:"),url,native.num(1),native.Apple.auto(Events.file_block(Events.file_opened())))
         }
     }
 }
 
+@c_fn("ink_file_opened")
+pub fn file_opened(move doc: native.Obj,move error: native.Obj) {
+    provide { native.Apple } {
+        if doc == native.nil() && error != native.nil() && !isolated() { let _ = native.send(native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication"),c"presentError:",error) }
+    }
+}
+
 /// Opens a file that is a note or a draft already as what it is.
-pub fn file_known(root: native.Obj,path: str) -> bool needs { Services,Library,Settings,native.Apple,Events,LooseEvents,std.sys.Fs,std.sys.Clock,host.Secrets } {
+pub fn file_known(root: native.Obj,path: str) -> bool needs { Library,Settings,native.Apple,Events,std.sys.Fs,std.sys.Clock,host.Secrets } {
     let db = store(root)
     let folder = native.text(node(db,"notes.path"))
     if note_enabled(db) && !folder.is_empty() && path.starts_with("$folder/") {
