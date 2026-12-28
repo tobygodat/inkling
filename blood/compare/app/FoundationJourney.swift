@@ -469,6 +469,7 @@ final class FoundationJourney: XCTestCase {
     }
 
     @MainActor func testSearchInTheThreeLists() {
+        continueAfterFailure = false
         let app = XCUIApplication()
         let fixtures = ProcessInfo.processInfo.environment["INKLING_FIXTURES"] ?? ""
         app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": "light", "INKLING_DEMO": "bundled",
@@ -486,38 +487,43 @@ final class FoundationJourney: XCTestCase {
         XCTAssertEqual(walking.frame.minY, before.minY, accuracy: 0.5)
         XCTAssertTrue(idlers.exists)
         XCTAssertFalse(clear.exists && clear.isHittable)
-        field.typeText("wal")
+
+        // Every list searches everything, by any word inside it. A row shows the words around what it found.
+        let austen = app.buttons["item-Pride and Prejudice"]
+        field.typeText("pemberley housekeeper")
+        XCTAssertTrue(austen.waitForExistence(timeout: 30))
+        XCTAssertTrue(austen.label.lowercased().contains("housekeeper"), "a row shows where: \(austen.label)")
         XCTAssertTrue(idlers.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(walking.exists)
-        XCTAssertTrue(emerson.label.contains("Ralph Waldo Emerson"), "a row found by its author names the author")
-        capture("search-found")
+        capture("search-inside")
         clear.tap()
         XCTAssertTrue(idlers.waitForExistence(timeout: 5))
 
-        // Found only in its first lines, a row shows the words around it.
         field.typeText("admonition")
         XCTAssertTrue(walking.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(emerson.label.contains("admonition"), "a row found by its excerpt shows where: \(emerson.label)")
-        capture("search-excerpt")
+        XCTAssertTrue(emerson.label.contains("admonition"), "\(emerson.label)")
         clear.tap()
-        XCTAssertTrue(idlers.waitForExistence(timeout: 5))
-
-        // What the Inbox doesn't have, the Library may.
-        field.typeText("pride")
-        let elsewhere = app.buttons["search-elsewhere"]
-        XCTAssertTrue(elsewhere.waitForExistence(timeout: 5))
-        capture("search-elsewhere")
-        elsewhere.tap()
-        let austen = app.buttons["item-Pride and Prejudice"]
+        field.typeText("the woods")
         XCTAssertTrue(austen.waitForExistence(timeout: 5))
-        XCTAssertEqual(field.value as? String, "pride")
-        XCTAssertFalse(app.buttons["item-Walden"].exists)
+        sleep(1)
+        capture("search-found")
+        clear.tap()
+        field.typeText("zzqqxv")
+        XCTAssertTrue(app.staticTexts["No Results for “zzqqxv”"].waitForExistence(timeout: 5))
+        capture("search-none")
+        clear.tap()
+
+        // A slip is forgiven. A book opens at the words, in its own list, and Back is to the results.
+        field.typeText("pemberly housekeeper")
+        XCTAssertTrue(austen.waitForExistence(timeout: 5))
         austen.tap()
         XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
-        sleep(1)
+        sleep(2)
+        capture("search-opened")
         app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 38, dy: 84)).tap()
         XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5), "the words are still there after a book")
-        XCTAssertEqual(field.value as? String, "pride")
+        XCTAssertEqual(field.value as? String, "pemberly housekeeper")
+        XCTAssertTrue(austen.exists)
+        XCTAssertFalse(app.buttons["item-Walden"].exists)
         close.tap()
         XCTAssertTrue(app.buttons["item-Walden"].waitForExistence(timeout: 5))
         XCTAssertFalse(field.exists)
@@ -525,12 +531,21 @@ final class FoundationJourney: XCTestCase {
         XCTAssertTrue(idlers.waitForExistence(timeout: 5))
         XCTAssertFalse(field.exists, "the search went to the Library")
 
-        app.buttons["tab-writing"].tap()
+        // A draft is found from any list too, and opens in Writing.
         app.buttons["list-search"].tap()
         XCTAssertTrue(field.waitForExistence(timeout: 5))
-        field.typeText("desk")
-        XCTAssertTrue(app.buttons["doc-On Keeping a Quiet Desk"].waitForExistence(timeout: 5))
-        capture("search-writing")
+        field.typeText("quiet desk")
+        let desk = app.buttons["doc-On Keeping a Quiet Desk"]
+        XCTAssertTrue(desk.waitForExistence(timeout: 5))
+        sleep(1)
+        capture("search-draft")
+        desk.tap()
+        XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
+        sleep(2)
+        capture("search-draft-opened")
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 38, dy: 84)).tap()
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(field.value as? String, "quiet desk")
         close.tap()
         XCTAssertTrue(field.waitForNonExistence(timeout: 5))
     }
