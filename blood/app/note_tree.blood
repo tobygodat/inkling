@@ -11,6 +11,7 @@ pub extern service TreeEvents {
     @c_symbol("ink_tree_command") fn command() -> std.ffi.CFn<fn(move native.Obj,move native.Obj,move native.Obj,move native.Obj,move native.Obj) -> bool>;
     @c_symbol("ink_tree_drag") fn drag() -> std.ffi.CFn<fn(move native.Obj,move native.Obj,move native.Obj,move native.Obj) -> native.Obj>;
     @c_symbol("ink_tree_drop") fn drop() -> std.ffi.CFn<fn(move native.Obj,move native.Obj,move native.Obj,move native.Obj,move native.Obj,u64) -> u64>;
+    @c_symbol("ink_agent_focus") fn focus() -> std.ffi.CFn<fn(move native.Obj,move native.Obj) -> bool>;
     @c_symbol("ink_tree_accept") fn accept() -> std.ffi.CFn<fn(move native.Obj,move native.Obj,move native.Obj,move native.Obj,move native.Obj,u64) -> bool>;
 }
 
@@ -19,6 +20,11 @@ pub fn tree_class() -> bool needs { native.Apple, TreeEvents } {
     let line = native.subclass(c"NSTableRowView",c"InkTreeRow")
     if line == native.nil() || !native.method(line,c"drawSelectionInRect:",TreeEvents.wash(),c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}") { return false }
     native.Apple.register(line)
+    let choice = native.Apple.create(native.Apple.cls(c"NSButton"),c"InkAgentChoice",0)
+    let take = native.send(native.Apple.cls(c"NSButton"),c"instanceMethodForSelector:",native.Apple.sel(c"becomeFirstResponder"))
+    if choice == native.nil() || !native.Apple.method(choice,native.Apple.sel(c"inkBecomeFirstResponder"),take.bits(),c"B@:") ||
+        !native.method(choice,c"becomeFirstResponder",TreeEvents.focus(),c"B@:") { return false }
+    native.Apple.register(choice)
     let cls = native.subclass(c"NSOutlineView",c"InkNoteOutline")
     if cls == native.nil() { return false }
     let keys = native.send(native.Apple.cls(c"NSOutlineView"),c"instanceMethodForSelector:",native.Apple.sel(c"keyDown:"))
@@ -35,7 +41,7 @@ pub fn tree_class() -> bool needs { native.Apple, TreeEvents } {
         native.Apple.discard(cls)
         return false
     }
-    for name in [c"keyDown:",c"outlineViewItemDidExpand:",c"outlineViewItemDidCollapse:",c"outlineViewSelectionDidChange:",c"treeSearch:",c"treeAction:",c"menuNeedsUpdate:"] {
+    for name in [c"keyDown:",c"outlineViewItemDidExpand:",c"outlineViewItemDidCollapse:",c"outlineViewSelectionDidChange:",c"treeSearch:",c"treeAction:",c"menuNeedsUpdate:",c"agentScroll:"] {
         if !native.method(cls,name,TreeEvents.event(),c"v@:@") { native.Apple.discard(cls); return false }
     }
     native.Apple.register(cls)
@@ -329,12 +335,24 @@ priv fn tree_place_menu(db: native.Obj) needs { native.Apple } {
     let _ = native.Apple.show_menu(menu,native.Apple.sel(c"popUpMenuPositioningItem:atLocation:inView:"),native.nil(),native.Size { w: 0.0,h: -high-4.0 },b)
 }
 
+@c_fn("ink_agent_focus")
+pub fn agent_focus(move b: native.Obj,move cmd: native.Obj) -> bool {
+    provide { native.Apple } {
+        let took = native.yes(b,c"inkBecomeFirstResponder")
+        // Under the pointer nothing moves.
+        let event = native.get(native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication"),c"currentEvent")
+        if took && (event == native.nil() || native.get(event,c"type").bits() != 1) { agent_follow(b) }
+        took
+    }
+}
+
 @c_fn("ink_tree_event")
 pub fn tree_event(move outline: native.Obj,move cmd: native.Obj,move sender: native.Obj) {
     provide { Services, native.Apple, Events } {
         let root = tree_root(outline)
         let db = store(root)
         if cmd == native.Apple.sel(c"outlineViewSelectionDidChange:") { tree_selected(db); return }
+        if cmd == native.Apple.sel(c"agentScroll:") { agent_scrolled(db); return }
         if cmd == native.Apple.sel(c"outlineViewItemDidExpand:") || cmd == native.Apple.sel(c"outlineViewItemDidCollapse:") {
             let key = node(node(native.get(sender,c"userInfo"),"NSObject"),"key")
             let expanded = node(db,"tree.expanded")

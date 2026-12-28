@@ -37,11 +37,24 @@ priv fn side_fits(root: native.Obj,frame: native.Obj) -> u8 needs { native.Apple
         // It opens at its top, however far down it was left.
         let clip = bounds(native.get(scroll,c"contentView"))
         if std.f64.abs(clip.y+clip.h-bounds(node(db,"agent.panel")).h) > 0.5 { return 13 }
+        // What is cut off there is never one of the choices, and a line and an arrow say there is more.
+        let more = clip.y > 0.5
+        for key in ["edge","more"] { if native.yes(node(db,"agent.$key"),c"isHidden") == more { return 14 } }
+        if more {
+            for key in ["title","source","read","change","only","ask","allow"] {
+                let f = frame_of(node(db,"agent.$key"))
+                if f.y < clip.y-0.5 && f.y+f.h > clip.y+0.5 { return 15 }
+            }
+            let edge = frame_of(node(db,"agent.edge"))
+            if edge.y+edge.h > area.y+0.5 || edge.y < copy.y+copy.h+4.0 { return 16 }
+        }
         for key in ["title","read","only","ask","allow","detail"] {
             let v = node(db,"agent.$key")
             let _ = native.Apple.rect(v,native.Apple.sel(c"scrollRectToVisible:"),bounds(v))
             if !panel_hit(frame,v) { return 9 }
         }
+        native.Apple.size(native.get(scroll,c"contentView"),native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: 0.0 })
+        for key in ["edge","more"] { if !native.yes(node(db,"agent.$key"),c"isHidden") { return 17 } }
     } else if node(db,"tree.mode") != native.nil() {
         let form = frame_of(node(db,"tree.form"))
         if form.y+form.h > tree.y+0.5 || form.y < TREE_FOOT-0.5 { return 10 }
@@ -181,7 +194,22 @@ priv fn side_search(root: native.Obj,frame: native.Obj) -> u8 needs { native.App
     0
 }
 
-/// `step` is "keep" to drag the edge and look over the sidebar, or "again" for the width in another launch.
+/// Where Tab goes among the agents' settings is walked by compare/app/access.m, with ACCESS_STEPS from side.py.
+priv fn side_keys(root: native.Obj) -> u8 needs { native.Apple,Library } {
+    let db = store(root)
+    let film = native.Apple.cls(c"InkFilm")
+    if film == native.nil() { return 57 }
+    tree_select(node(db,"tree.outline"),native.num(1))
+    // A folder with a rule of its own can also go back to its parent's, so every control takes the keyboard.
+    agent_toggle(root)
+    native.set(node(db,"tree.outline"),c"treeAction:",node(db,"agent.read"))
+    if !native.yes(node(db,"agent.parent"),c"isEnabled") { return 58 }
+    agent_toggle(root)
+    native.set(film,c"run:",db)
+    0
+}
+
+/// `step` is "keep" to drag the edge and look over the sidebar, "keys" for the walk, or "again" for the width in another launch.
 pub fn side_proof(root: native.Obj,frame: native.Obj,step: str,suite: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
     let db = store(root)
     if !suite.starts_with("com.tobygodat.inkling.noteproof.side.") { return 50 }
@@ -189,8 +217,9 @@ pub fn side_proof(root: native.Obj,frame: native.Obj,step: str,suite: str) -> u8
     save(db,"panel.width",0.0)
     refresh(root,false)
     let grip = node(db,"panel.grip")
+    if step != "keep" && bounds(node(db,"panel")).w != SIDE_LEAST { return 51 }
+    if step == "keys" { return side_keys(root) }
     if step == "again" {
-        if bounds(node(db,"panel")).w != SIDE_LEAST { return 51 }
         // Two clicks and VoiceOver end the same way as a drag, so the width they leave is kept too.
         if native.Apple.sel(c"accessibilityPerformIncrement") == native.nil() || native.get(grip,c"accessibilityPerformIncrement").bits() & 1 == 0 { return 52 }
         if value(side_suite(suite),"inkling.sidebarWidth") != SIDE_LEAST+20.0 { return 53 }
