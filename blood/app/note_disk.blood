@@ -265,7 +265,16 @@ pub fn note_discard_stage(stage: str, expected: str) -> bool needs { native.Appl
         if !slot.name.starts_with("Inkling-swap-") { return false }
         let info = note_info(slot.dir.fd,slot.name) ?? return false
         if note_contents(slot) != .Some(expected.clone()) || !note_still_staged(stage,slot,info) { return false }
+        note_forget_trade(stage)
         native.Apple.note_unlink(slot.dir.fd,std.ffi.CStr.from_str(slot.name) ?? return false,0) == 0
+    }
+}
+/// Once the index has the new file, which one it was needn't be kept.
+priv fn note_forget_trade(stage: str) needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let slot = note_stage("$stage.id") ?? return
+        defer { let _ = native.Apple.note_close(slot.dir.fd) }
+        if slot.name.starts_with("Inkling-swap-") { let _ = native.Apple.note_unlink(slot.dir.fd,std.ffi.CStr.from_str(slot.name) ?? return,0) }
     }
 }
 
@@ -379,6 +388,30 @@ pub fn note_move(root: NoteRoot, file: NoteFile, dest: str) -> bool needs { nati
             native.Apple.note_flush(target.dir.fd) == 0 && native.Apple.note_flush(source.dir.fd) == 0
     }
 }
+/// Trades a note's file for the staged one. Another file can take the name in the last moment. It is put back.
+priv fn note_trade(source: NoteSlot, target: NoteSlot, old: str, new: str) -> bool needs { native.Apple, std.mem.Arena } {
+    let from = std.ffi.CStr.from_str(source.name) ?? return false
+    let to = std.ffi.CStr.from_str(target.name) ?? return false
+    if !native.Apple.note_rename(source.dir.fd, from, target.dir.fd, to, true) { return false }
+    if note_info(target.dir.fd, target.name) is .Some(info) && note_identity(target.dir.volume, info) == old { return true }
+    if note_info(source.dir.fd, source.name) is .Some(info) && note_identity(source.dir.volume, info) == new {
+        let _ = native.Apple.note_rename(source.dir.fd, from, target.dir.fd, to, true)
+    }
+    false
+}
+/// Which file is at a stage now and which was made for it. They differ once the two have traded places.
+priv fn note_traded(stage: str) -> Option<(str,str)> needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let slot = note_stage(stage)?
+        defer { let _ = native.Apple.note_close(slot.dir.fd) }
+        let info = note_info(slot.dir.fd, slot.name)?
+        let old = note_identity(slot.dir.volume, info)
+        let new = note_contents(NoteSlot { dir: slot.dir.clone(),name: "${slot.name}.id" })?
+        if new.is_empty() || new == old { return .None }
+        .Some((old,new))
+    }
+}
+
 /// `saved_at` is as in `note_write_new`, for a text another device wrote.
 pub fn note_swap(root: NoteRoot, file: NoteFile, body: str, stage: str, saved_at: Option<u64> = .None) -> bool needs { native.Apple } {
     provide { std.mem.Arena } {
@@ -403,12 +436,18 @@ pub fn note_swap(root: NoteRoot, file: NoteFile, body: str, stage: str, saved_at
         if next < 0 { return false }
         defer { let _ = native.Apple.note_close(next) }
         if !note_write_all(next, body) || !native.Apple.note_permissions(fd, next) ||
-            (saved_at is .Some(ms) && !native.Apple.note_date(next, ms)) ||
-            !native.Apple.note_sync(next) || native.Apple.note_flush(target.dir.fd) != 0 { return false }
+            (saved_at is .Some(ms) && !native.Apple.note_date(next, ms)) { return false }
+        // Which file the new text is in has to be known after the two trade places, even if inkling stops right then.
+        let ours = note_identity(target.dir.volume, note_info(next, "") ?? return false)
+        let slip = native.Apple.note_file(target.dir.fd, std.ffi.CStr.from_str("${target.name}.id") ?? return false, true, true)
+        if slip < 0 { return false }
+        let written = note_write_all(slip, ours) && native.Apple.note_flush(slip) == 0
+        let _ = native.Apple.note_close(slip)
+        if !written || !native.Apple.note_sync(next) || native.Apple.note_flush(target.dir.fd) != 0 { return false }
         let staged = note_info(next, "") ?? return false
         if !note_still_staged(stage, target, staged) || !note_still_here(root, file.path, source) ||
             note_info(source.dir.fd, source.name) != .Some(info) { return false }
-        if !native.Apple.note_rename(source.dir.fd, from, target.dir.fd, to, true) { return false }
+        if !note_trade(source, target, file.identity, ours) { return false }
         let saved = native.Apple.note_flush(source.dir.fd)
         let displaced = native.Apple.note_flush(target.dir.fd)
         saved == 0 && displaced == 0 && native.Apple.note_sync(next)

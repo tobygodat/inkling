@@ -150,3 +150,96 @@ test "a file is found by its identity through renames, and not once it is outsid
         assert note_where(NoteRoot { path: f.folder.path.clone(),identity: "other:1:1:1" },row.file.identity) is .Unsure
     }
 }
+
+test "a save that has traded files is the note's wherever its file went, finished, stopped or listed in between" {
+    provide { std.sys.Host,native.Apple } {
+        for kind in ["still","moved","fresh","known","traded"] {
+            for then in ["finished","stopped","listed","read"] {
+                let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-own")?
+                defer { let _ = try temp.close() }
+                let f = own_rig(temp.path(),kind == "known" || kind == "traded")?
+                let dir = f.folder.path
+                let .Some(row) = note_at(f.index,"a.md") else { assert false; return }
+                let other = note_at(f.index,"c.md")
+                let intent = NoteIntent { id: row.id.clone(),path: "a.md",stage: temp.join("Inkling-swap-test")?,base: "First note",body: "First note edited" }
+                assert note_begin(f.index,intent) && note_swap(f.folder,row.file,intent.body,intent.stage)
+                if kind != "still" { std.sys.Fs.rename("$dir/a.md","$dir/b.md")? }
+                if kind == "fresh" { std.sys.write_text("$dir/a.md","Different note")? }
+                if kind == "known" || kind == "traded" { std.sys.Fs.rename("$dir/c.md","$dir/a.md")? }
+                if kind == "traded" { std.sys.Fs.rename("$dir/b.md","$dir/c.md")? }
+                let place = if kind == "still" { "a.md" } else if kind == "traded" { "c.md" } else { "b.md" }
+                if then == "listed" { assert note_list(f.index,f.folder).is_some() && note_catch_up(f.index,f.folder,10) == .Some(0) }
+                if then == "read" {
+                    let seen = own_words(f,row)
+                    assert seen == .Some("First note edited") || (kind == "traded" && seen.is_none())
+                }
+                if then != "stopped" {
+                    let done = note_complete(f.index,f.folder,intent)
+                    assert done == .Saved || (kind == "traded" && done == .Conflict)
+                }
+                // Twice, as the app does: what is stopped partway is finished, and the replaced file let go.
+                for _ in 0..3 { let _ = note_sweep(f.index,f.folder) }
+                assert note_intents(f.index).is_empty() && !std.sys.Fs.exists(intent.stage)? && !std.sys.Fs.exists("${intent.stage}.id")?
+                assert note_list(f.index,f.folder).is_some() && note_catch_up(f.index,f.folder,10) == .Some(0)
+                assert note_lookup(f.index,row.id) is .Some(now) && now.file.path == place
+                assert note_read(f.folder,place) == .Some("First note edited")
+                // A listing records the new words first, and finishing the save then records both again.
+                let past = own_history(f.index,row.id)
+                assert past == ["First note edited","First note"] || (then == "listed" && past == ["First note edited","First note","First note edited","First note"])
+                assert note_walk(f.folder) is .Some(walk) && walk.files.len() == (if kind == "still" || kind == "moved" { 1 } else { 2 })
+                if kind == "still" || kind == "moved" { continue }
+                assert note_read(f.folder,"a.md") == .Some("Different note")
+                let .Some(second) = note_at(f.index,"a.md") else { assert false; return }
+                assert second.id != row.id && own_history(f.index,second.id) == ["Different note"]
+                if other is .Some(was) { assert second.id == was.id }
+            }
+        }
+    }
+}
+
+test "what another app writes to the replaced file, or puts in place of the new one, is kept" {
+    provide { std.sys.Host,native.Apple } {
+        for how in ["late","anew"] {
+            let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-own")?
+            defer { let _ = try temp.close() }
+            let f = own_rig(temp.path(),false)?
+            let dir = f.folder.path
+            let .Some(row) = note_at(f.index,"a.md") else { assert false; return }
+            let intent = NoteIntent { id: row.id.clone(),path: "a.md",stage: temp.join("Inkling-swap-test")?,base: "First note",body: "First note edited" }
+            assert note_begin(f.index,intent) && note_swap(f.folder,row.file,intent.body,intent.stage)
+            if how == "late" { std.sys.write_text(intent.stage,"Written late")? } else {
+                std.sys.write_text("$dir/a.new","Saved anew")?
+                std.sys.Fs.rename("$dir/a.new","$dir/a.md")?
+            }
+            assert note_complete(f.index,f.folder,intent) == .Conflict
+            for _ in 0..3 { let _ = note_sweep(f.index,f.folder) }
+            assert note_intents(f.index).is_empty() && note_list(f.index,f.folder).is_some()
+            assert note_lookup(f.index,row.id) is .Some(now) && now.file.path == "a.md"
+            let all: Vec<str> = []
+            let .Some(walk) = note_walk(f.folder) else { assert false; return }
+            for file in walk.files { all.push(note_read(f.folder,file.path) ?? "") }
+            assert all.len() == 2 && all.contains("First note edited") && all.contains(if how == "late" { "Written late" } else { "Saved anew" })
+        }
+    }
+}
+
+test "a file that took the name as the two traded places is put back" {
+    provide { std.sys.Host,native.Apple,std.mem.Arena } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-own")?
+        defer { let _ = try temp.close() }
+        let f = own_rig(temp.path(),true)?
+        let stage = temp.join("Inkling-swap-test")?
+        std.sys.write_text(stage,"New words")?
+        let .Some(a) = note_stat(f.folder,"a.md") else { assert false; return }
+        let .Some(source) = note_slot(f.folder,"c.md") else { assert false; return }
+        defer { let _ = native.Apple.note_close(source.dir.fd) }
+        let .Some(target) = note_stage(stage) else { assert false; return }
+        defer { let _ = native.Apple.note_close(target.dir.fd) }
+        let .Some(info) = note_info(target.dir.fd,target.name) else { assert false; return }
+        // The name now has c's file where a's was checked for.
+        assert !note_trade(source,target,a.identity,note_identity(target.dir.volume,info))
+        assert note_read(f.folder,"c.md") == .Some("Different note") && std.sys.Fs.read_text(stage)? == "New words"
+        assert note_trade(source,target,(note_stat(f.folder,"c.md") ?? a).identity,note_identity(target.dir.volume,info))
+        assert note_read(f.folder,"c.md") == .Some("New words") && std.sys.Fs.read_text(stage)? == "Different note"
+    }
+}

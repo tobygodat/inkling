@@ -7,7 +7,8 @@ namespace app
 /// one, and is never read as this note. `.None` also when that can't be told, for a listing to sort out.
 pub fn note_own(index: str,folder: NoteRoot,row: NoteRow) -> Option<(NoteFile,str)> needs { native.Apple } {
     let at = row.file.path.clone()
-    for _ in 0..3 {
+    let row = row.clone()
+    for _ in 0..4 {
         let found = note_text(folder,at)
         if found is .Some((file,_)) && file.identity == row.file.identity { return found }
         match note_where(folder,row.file.identity) {
@@ -22,6 +23,7 @@ pub fn note_own(index: str,folder: NoteRoot,row: NoteRow) -> Option<(NoteFile,st
                 at = file.path.clone()
             },
             .Gone => {
+                if note_settled(index,row.id) ?? return .None { row = note_lookup(index,row.id)?; at = row.file.path.clone(); continue }
                 let (file,body) = found?
                 if note_of_another(index,row.id,file.identity) ?? true { return .None }
                 let _ = note_update(index,NoteRow { id: row.id.clone(),file: file.clone() },body)
@@ -31,6 +33,30 @@ pub fn note_own(index: str,folder: NoteRoot,row: NoteRow) -> Option<(NoteFile,st
         }
     }
     .None
+}
+
+/// A save trades the note's file for a new one, and only then can say so in the index. What finds the index in between,
+/// after a stop too, has to know the new file first, or it would take whatever has the note's old name.
+/// Returns whether anything was unsaid. `id` is one note, or empty for all.
+priv fn note_settle(conn: u64,id: str) -> bool needs { native.Apple } fails { NoteError } {
+    let query = note_prepare(conn,"SELECT id,stage FROM intents WHERE stage<>'' AND instr(id,':')=0 AND (?1='' OR id=?1)")?
+    defer { let _ = native.Apple.sql_finalize(query) }
+    note_bind(query,1,id)?
+    let found: Vec<(str,str)> = []
+    while note_step(query)? { found.push((note_column(query,0)?,note_column(query,1)?)) }
+    let any = false
+    for (note,stage) in found {
+        let .Some((old,new)) = note_traded(stage) else { continue }
+        agent_exec(conn,r#"UPDATE notes SET identity=?3,stamp='',pending=1 WHERE id=?1 AND identity=?2 AND folder=0
+            AND NOT EXISTS(SELECT 1 FROM notes WHERE identity=?3)"#,[note.clone(),old,new])?
+        if native.Apple.sql_changes(conn) == 1 { any = true }
+    }
+    any
+}
+priv fn note_settled(index: str,id: str) -> bool needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    note_settle(conn,id)?
 }
 
 /// Whether the index knows this file as another note, one that was deleted too.

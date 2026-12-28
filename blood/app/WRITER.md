@@ -45,6 +45,11 @@ be renamed and another take its name before the folder is listed. `note_own`
 follows the note's own file by its identity, and takes a new file for the note
 only if its own is no longer in the folder.
 
+A save trades the note's file for a staged one, and the index learns of it only
+afterwards. `note_swap` first writes the new file's identity beside the staged
+one, in `<stage>.id`. If the app stops, or the note is renamed or listed before
+the index is told, `note_settle` reads it and gives the note its new file.
+
 Actions 400–406 are documents, 410–499 review (430–453 are the format tools,
 455–458 the page's own choices, 459–463 the outline and 464–468 versions) and 500–523 Ask. Only matching
 worker replies reach the UI. Review edits remain separate until confirmed.

@@ -22,11 +22,14 @@ priv fn note_stage_path(index: str, folder: NoteRoot) -> Option<str> needs { nat
 }
 
 priv fn note_retire(index: str, intent: NoteIntent) -> bool needs { native.Apple } {
+    let _ = note_settled(index,intent.id) ?? return false
     let late = NoteIntent {
         id: "retired:${intent.id}:${note_uuid()}", path: intent.path.clone(), stage: intent.stage.clone(),
         base: intent.base.clone(),body: ""
     }
-    note_begin(index,late) && note_finish(index,intent.id)
+    if !note_begin(index,late) || !note_finish(index,intent.id) { return false }
+    note_forget_trade(intent.stage)
+    true
 }
 
 /// Finishes what was stopped partway. Returns whether something still waits, as for a folder that is away.
@@ -72,6 +75,7 @@ priv fn note_trim(index: str,folder: NoteRoot,id: str) needs { native.Apple } {
 
 /// Takes up a save that was stopped while it replaced the file.
 priv fn note_reopen(index: str,folder: NoteRoot,intent: NoteIntent) -> bool needs { native.Apple } {
+    let _ = note_settled(index,intent.id) ?? return false
     if !note_preserve(index,intent.id,intent.body) { return false }
     if !intent.stage.is_empty() && note_displaced(intent.stage) is .Some(staged) {
         // What was only half written there is the start of our own text.
@@ -164,7 +168,10 @@ priv fn note_bring_back(index: str,folder: NoteRoot,id: str,path: str,body: str)
 pub fn note_complete(index: str,folder: NoteRoot,intent: NoteIntent) -> NoteSave needs { native.Apple } {
     let displaced = note_displaced(intent.stage) ?? return .Failed
     if !note_preserve(index,intent.id,displaced) || !note_preserve(index,intent.id,intent.body) { return .Failed }
-    let (file,current) = note_text(folder,intent.path) ?? return .Conflict
+    let _ = note_settled(index,intent.id) ?? return .Failed
+    let row = note_lookup(index,intent.id) ?? return .Failed
+    // By now it can have been renamed, and another file have its name.
+    let (file,current) = note_own(index,folder,row) ?? return .Conflict
     if !note_update(index,NoteRow { id: intent.id.clone(),file },current) { return .Failed }
     if displaced != intent.base || current != intent.body { return .Conflict }
     if note_retire(index,intent) { .Saved } else { .Failed }
