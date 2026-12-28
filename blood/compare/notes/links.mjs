@@ -1,10 +1,10 @@
 // Links between notes that move on one device while they are written on another.
-//   node links.mjs
+//   node links.mjs          With MAC=1 the Mac app itself puts them right, as compare/app/note_links.py builds it.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Device, world } from "./world.mjs";
+import { Device, MacApp, world } from "./world.mjs";
 
 /** The note a link in the note at `from` is for, as Obsidian has it, read apart from the app's own code. */
 export function goal(tree, from, link) {
@@ -19,7 +19,7 @@ export function goal(tree, from, link) {
   return all.find((n) => n.toLowerCase() === want) ?? all.sort((a, b) => a.length - b.length)[0];
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) await run();
+if (process.argv[1] === fileURLToPath(import.meta.url)) await (process.env.MAC ? app() : run());
 
 async function run() {
   const tmp = fs.mkdtempSync("/private/tmp/inkling-notes.");
@@ -75,6 +75,52 @@ async function run() {
     assert.deepEqual(a.tree(), { "Else.md": "One [e](Essay/Essay.md).\n", Essay: null, "Essay/Essay.md": "Words, [o](../Else.md).\n", "Essay/First.md": "" });
     step("a first page here while the note it links to was renamed there");
     fs.rmSync(tmp, { recursive: true });
+  } finally {
+    await w.stop();
+  }
+}
+
+/** Each time only the Mac has seen the link, so nothing else can have put it right. */
+async function app() {
+  const tmp = fs.mkdtempSync("/private/tmp/inkling-notes.");
+  const w = await world(tmp);
+  const mac = new MacApp(w, tmp, "mac");
+  const phone = new Device(w, tmp, "phone", "iPhone");
+  const launch = async (mode) => assert.equal((await mac.sync({ mode })).code, 0);
+  const step = (name) => console.log("ok:", name);
+  try {
+    fs.writeFileSync(mac.at("Essay.md"), "Words.\n");
+    fs.writeFileSync(mac.at("Other.md"), "One [[Essay]] and [e](Essay.md).\n");
+    await launch("off");
+    fs.renameSync(mac.at("Essay.md"), mac.at("Poem.md"));
+    await launch("off");
+    assert.equal(mac.tree()["Other.md"], "One [[Poem]] and [e](Poem.md).\n");
+    step("renamed in Finder while the app was closed, with no sync");
+
+    await launch("on");
+    await phone.settle();
+    assert.deepEqual(phone.tree(), mac.tree());
+    assert.equal((await phone.change("rename", "Poem.md", "Song")).code, 0);
+    await phone.settle();
+    fs.writeFileSync(mac.at("Late.md"), "Late [[Poem]] and [p](Poem.md).\n");
+    await launch("on");
+    assert.equal(mac.tree()["Late.md"], "Late [[Song]] and [p](Song.md).\n");
+    step("renamed on the phone, linked from a note only the Mac has");
+
+    await phone.settle();
+    assert.equal((await phone.change("page", "Song.md", "First")).code, 0);
+    await phone.settle();
+    fs.writeFileSync(mac.at("Later.md"), "Later [[Song]] and [s](Song.md).\n");
+    await launch("on");
+    assert.equal(mac.tree()["Later.md"], "Later [[Song]] and [s](Song/Song.md).\n");
+    await phone.settle();
+    await launch("on");
+    assert.deepEqual(phone.tree(), mac.tree());
+    step("given its first page on the phone, linked from a note only the Mac has");
+    fs.rmSync(tmp, { recursive: true });
+  } catch (e) {
+    console.log("in", tmp, mac.tree());
+    throw e;
   } finally {
     await w.stop();
   }

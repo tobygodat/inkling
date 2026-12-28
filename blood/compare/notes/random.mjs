@@ -198,7 +198,7 @@ async function run(seed) {
       // written, and the note then moved and saved as another file, before any sync looked.
       const seen = new Map();
       for (const d of devices) {
-        const db = new DatabaseSync(d.index, { readOnly: true });
+        const db = new DatabaseSync(d.indexed(), { readOnly: true });
         for (const { id, body } of db.prepare("SELECT id, body FROM history").all()) {
           if (own(body)) twice.set(own(body), (twice.get(own(body)) ?? new Set()).add(id));
         }
