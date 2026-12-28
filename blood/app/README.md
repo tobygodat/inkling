@@ -194,6 +194,10 @@ picture's record, stays as it was made.
 - `compare/app/notes.py`, `note_pages.py` and `agents.py` prove Writing's
   folder, with the `com.tobygodat.inkling.noteproof` bundle ID and made-up
   notes under `/private/tmp`.
+- `compare/app/side.py` proves the Mac's sidebar at 234 pt and in windows down
+  to 420 by 420, with Agents and a new note open, then Search Sidebar and the
+  width kept between two launches. The width goes in a preferences domain the
+  script makes and deletes. Its pictures land in `out/notes/side`.
 - `compare/app/compare.sh` runs Swift/Blood travel, dock and folding
   comparisons, checks the demo against Swift and exercises missing artwork
   offline. The portable driver uses a test hash. The app uses CommonCrypto.

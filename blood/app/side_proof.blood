@@ -1,0 +1,208 @@
+namespace app
+
+/// Another view, or the edge of what scrolls, must not cover any of it.
+priv fn side_clear(frame: native.Obj,db: native.Obj,keys: [str]) -> bool needs { native.Apple } {
+    for key in keys { if !panel_hit(frame,node(db,key)) { return false } }
+    true
+}
+
+/// A preferences domain of the proof's own, by the name the script gives it. The app's is never opened.
+priv fn side_suite(name: str) -> native.Obj needs { native.Apple } {
+    native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSUserDefaults"),c"alloc"),c"initWithSuiteName:",native.string(name)))
+}
+
+/// What the agents' settings and a question about a note leave of a small sidebar.
+priv fn side_fits(root: native.Obj,frame: native.Obj) -> u8 needs { native.Apple } {
+    let db = store(root)
+    let parent = node(db,"notes.panel")
+    let all = bounds(parent).h
+    let tree = frame_of(node(db,"tree.scroll"))
+    if value(db,"searching") == 1.0 && !panel_hit(frame,node(db,"tree.search")) { return 1 }
+    if !panel_hit(frame,node(db,"tree.place")) { return 2 }
+    // Frames here count from the foot.
+    if tree.h < 52.0 || tree.y+tree.h > all+0.5 { return 3 }
+    for key in ["tree.new","tree.folder"] { if native.yes(node(db,key),c"isEnabled") { return 4 } }
+    if value(db,"agent.panelOpen") == 1.0 {
+        let scroll = node(db,"agent.scroll")
+        let area = frame_of(scroll)
+        let (copy,done) = (frame_of(node(db,"agent.copy")),frame_of(node(db,"agent.done")))
+        if copy.x+copy.w+8.0 > done.x || done.x+done.w > bounds(parent).w-MAC_SIDE+0.5 { return 5 }
+        if native.Apple.dimensions(native.get(node(db,"agent.copy"),c"attributedTitle"),native.Apple.sel(c"size")).w > copy.w { return 6 }
+        for key in ["source","change"] {
+            let v = node(db,"agent.$key")
+            if native.Apple.dimensions(native.get(v,c"attributedStringValue"),native.Apple.sel(c"size")).w+4.0 > bounds(v).w { return 12 }
+        }
+        if area.y+area.h > tree.y+0.5 || area.y < copy.y+copy.h || copy.y < TREE_FOOT { return 7 }
+        if !side_clear(frame,db,["agent.copy","agent.done"]) { return 8 }
+        // It opens at its top, however far down it was left.
+        let clip = bounds(native.get(scroll,c"contentView"))
+        if std.f64.abs(clip.y+clip.h-bounds(node(db,"agent.panel")).h) > 0.5 { return 13 }
+        for key in ["title","read","only","ask","allow","detail"] {
+            let v = node(db,"agent.$key")
+            let _ = native.Apple.rect(v,native.Apple.sel(c"scrollRectToVisible:"),bounds(v))
+            if !panel_hit(frame,v) { return 9 }
+        }
+    } else if node(db,"tree.mode") != native.nil() {
+        let form = frame_of(node(db,"tree.form"))
+        if form.y+form.h > tree.y+0.5 || form.y < TREE_FOOT-0.5 { return 10 }
+        if !side_clear(frame,db,["tree.name","tree.cancel","tree.confirm"]) { return 11 }
+    }
+    0
+}
+
+priv fn side_sizes(root: native.Obj,frame: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let win = native.get(root,c"window")
+    let tree = node(db,"tree.outline")
+    for (tone,name) in [(31u64,"light"),(32,"dark")] {
+        native.appearance(win,tone == 32)
+        dispatch(root,tone)
+        for (w,h) in [(1280.0f64,800.0f64),(700.0,420.0),(520.0,420.0),(420.0,420.0)] {
+            native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w,h })
+            refresh(root,false)
+            for query in ["","walk"] {
+                if (value(db,"searching") == 1.0) != !query.is_empty() { dispatch(root,41) }
+                if !query.is_empty() { let _ = proof_search(db,query) }
+                let shot = "$dir/side-$name-${w.to_u64()}x${h.to_u64()}${if query.is_empty() { "" } else { "-search" }}"
+                tree_select(tree,native.num(1))
+                agent_toggle(root)
+                refresh(root,false)
+                if !native.render(frame,tone == 32,"$shot-agents.png") { return 60 }
+                let bad = side_fits(root,frame)
+                if bad != 0 { return 60+bad }
+                agent_toggle(root)
+                if !native.yes(node(db,"tree.new"),c"isEnabled") { return 77 }
+                tree_begin(db,"new",native.nil())
+                refresh(root,false)
+                if !native.render(frame,tone == 32,"$shot-new.png") { return 60 }
+                bad = side_fits(root,frame)
+                if bad != 0 { return 60+bad }
+                tree_cancel(db)
+                refresh(root,false)
+                if !native.yes(node(db,"tree.new"),c"isEnabled") || !native.yes(node(db,"tree.folder"),c"isEnabled") { return 78 }
+            }
+            dispatch(root,41)
+        }
+    }
+    native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w: 1280.0,h: 800.0 })
+    dispatch(root,31)
+    0
+}
+
+/// The search is up, has the keyboard, and still says `words`.
+priv fn side_asks(root: native.Obj,frame: native.Obj,words: str) -> bool needs { native.Apple } {
+    let db = store(root)
+    let field = search_field(db)
+    value(db,"panel.shown") == 1.0 && value(db,"searching") == 1.0 && panel_hit(frame,field) &&
+        mac_focused(native.get(root,c"window")) == field && native.text(native.get(field,c"stringValue")) == words
+}
+
+/// Chooses the command as the menu bar does.
+priv fn side_press(item: native.Obj) needs { native.Apple } {
+    let menu = native.get(item,c"menu")
+    native.set(menu,c"performActionForItemAtIndex:",native.send(menu,c"indexOfItem:",item))
+}
+
+priv fn side_search(root: native.Obj,frame: native.Obj) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let tree = node(db,"tree.outline")
+    let item = native.nil()
+    let bar = native.get(native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication"),c"mainMenu")
+    for i in 0u64..native.get(bar,c"numberOfItems").bits() {
+        let found = native.send(native.get(native.send(bar,c"itemAtIndex:",native.num(i)),c"submenu"),c"itemWithTag:",native.num(SEARCH_OPEN))
+        if found != native.nil() { item = found }
+    }
+    if native.text(native.get(item,c"title")) != "Search Sidebar" || native.text(native.get(item,c"keyEquivalent")) != "f" { return 80 }
+    for width in [1280.0f64,520.0] {
+        native.Apple.size(native.get(root,c"window"),native.Apple.sel(c"setContentSize:"),native.Size { w: width,h: 800.0 })
+        refresh(root,false)
+        side_press(item)
+        if !side_asks(root,frame,"") { return 81 }
+        let first = native.text(node(proof_search(db,"kingfisher"),"id"))
+        let rows = native.get(tree,c"numberOfRows").bits()
+        // Again while it is open, and again with the sidebar hidden.
+        side_press(item)
+        if !side_asks(root,frame,"kingfisher") { return 82 }
+        dispatch(root,70)
+        if value(db,"panel.shown") != 0.0 { return 83 }
+        side_press(item)
+        if !side_asks(root,frame,"kingfisher") { return 84 }
+        // And over the note a result opened.
+        tree_select(tree,native.nil())
+        native.set(tree,c"treeAction:",tree)
+        if value(db,"page") != 1.0 || value(db,"panel.shown") != 0.0 { return 85 }
+        native.set(native.get(root,c"window"),c"makeFirstResponder:",node(db,"writer.editor"))
+        for _ in 0u64..2 {
+            side_press(item)
+            if !side_asks(root,frame,"kingfisher") { return 86 }
+        }
+        if native.get(tree,c"numberOfRows").bits() != rows || native.text(node(native.send(tree,c"itemAtRow:",native.nil()),"id")) != first { return 87 }
+        // The button and Escape both close it, and the folder is whole again.
+        for by_key in [false,true] {
+            if by_key { side_press(item); let _ = proof_search(db,"kingfisher"); native.set(root,c"cancelOperation:",native.nil()) }
+            else if !panel_click(frame,node(db,"panel.search")) { return 89 }
+            if value(db,"searching") != 0.0 || !native.text(native.get(node(db,"tree.search"),c"stringValue")).is_empty() || native.get(tree,c"numberOfRows").bits() <= rows { return 90 }
+        }
+        dispatch(root,20)
+        if value(db,"panel.shown") != 1.0 { return 91 }
+    }
+    native.Apple.size(native.get(root,c"window"),native.Apple.sel(c"setContentSize:"),native.Size { w: 1280.0,h: 800.0 })
+    // The folder's words are never on the drafts, and are in view again with the folder.
+    side_press(item)
+    let _ = proof_search(db,"kingfisher")
+    let rows = native.get(tree,c"numberOfRows").bits()
+    note_command(root,"drafts","","")
+    if value(db,"searching") != 0.0 || !native.text(native.get(node(db,"search"),c"stringValue")).is_empty() { return 92 }
+    side_press(item)
+    if !side_asks(root,frame,"") { return 93 }
+    text(node(db,"search"),native.string("no such draft"))
+    save(db,"dirty",1.0)
+    refresh(root,false)
+    if native.get(node(db,"visible"),c"count").bits() != 0 { return 94 }
+    note_command(root,"browse","","")
+    if value(db,"searching") != 1.0 || !panel_hit(frame,node(db,"tree.search")) || native.get(tree,c"numberOfRows").bits() != rows { return 95 }
+    if !panel_click(frame,node(db,"panel.search")) { return 89 }
+    note_command(root,"drafts","","")
+    if value(db,"searching") != 1.0 || !panel_hit(frame,node(db,"search")) || native.text(native.get(node(db,"search"),c"stringValue")) != "no such draft" { return 96 }
+    if !panel_click(frame,node(db,"panel.search")) { return 89 }
+    if native.get(node(db,"visible"),c"count").bits() == 0 { return 97 }
+    // A new draft leaves the folder with its search open. It still says so when the folder is back.
+    note_command(root,"browse","","")
+    side_press(item)
+    let _ = proof_search(db,"kingfisher")
+    dispatch(root,400)
+    note_command(root,"browse","","")
+    if value(db,"searching") != 1.0 || !panel_hit(frame,node(db,"tree.search")) { return 98 }
+    // Another section and back.
+    dispatch(root,1)
+    if value(db,"searching") != 0.0 { return 99 }
+    dispatch(root,3)
+    if value(db,"searching") != 1.0 || !panel_hit(frame,node(db,"tree.search")) || !panel_click(frame,node(db,"panel.search")) { return 100 }
+    0
+}
+
+/// `step` is "keep" to drag the edge and look over the sidebar, or "again" for the width in another launch.
+pub fn side_proof(root: native.Obj,frame: native.Obj,step: str,suite: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    if !suite.starts_with("com.tobygodat.inkling.noteproof.side.") { return 50 }
+    native.put(db,"panel.prefs",side_suite(suite))
+    save(db,"panel.width",0.0)
+    refresh(root,false)
+    let grip = node(db,"panel.grip")
+    if step == "again" {
+        if bounds(node(db,"panel")).w != SIDE_LEAST { return 51 }
+        // Two clicks and VoiceOver end the same way as a drag, so the width they leave is kept too.
+        if native.Apple.sel(c"accessibilityPerformIncrement") == native.nil() || native.get(grip,c"accessibilityPerformIncrement").bits() & 1 == 0 { return 52 }
+        if value(side_suite(suite),"inkling.sidebarWidth") != SIDE_LEAST+20.0 { return 53 }
+        return 0
+    }
+    if bounds(node(db,"panel")).w != SIDE_WIDE { return 54 }
+    let _ = native.get(grip,c"resetCursorRects")
+    side_widen(root,120.0)
+    if node(side_suite(suite),"inkling.sidebarWidth") != native.nil() { return 55 }
+    native.set(grip,c"mouseUp:",native.nil())
+    if value(side_suite(suite),"inkling.sidebarWidth") != SIDE_LEAST || bounds(node(db,"panel")).w != SIDE_LEAST { return 56 }
+    let bad = side_sizes(root,frame,directory(db))
+    if bad != 0 { return bad }
+    side_search(root,frame)
+}
