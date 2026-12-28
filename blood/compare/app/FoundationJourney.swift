@@ -1634,6 +1634,201 @@ final class FoundationJourney: XCTestCase {
         capture("writing-titled")
     }
 
+    /// Folding by the arrows beside headings, jumping by the outline's menu, deleting under a fold with
+    /// the keyboard, and restoring a version and what it replaced.
+    @MainActor func testOutlineFoldsAndVersions() throws {
+        continueAfterFailure = false
+        let body = "# A quiet desk\n\nIt holds almost nothing.\n\n## Morning light\n\nThe lamp stays off until dusk.\n\n### The kettle\n\nIt boils while I read. ☕️\n\n## What stays\n\nA cup and a pencil."
+        for tone in ["light", "dark"] {
+            let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+            let writing = data.appending(path: "Writing")
+            try FileManager.default.createDirectory(at: writing, withIntermediateDirectories: true)
+            let file = writing.appending(path: "A quiet desk.md")
+            try body.write(to: file, atomically: true, encoding: .utf8)
+            let app = XCUIApplication()
+            app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": tone, "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+            app.launch()
+            app.buttons["tab-writing"].tap()
+            let row = app.buttons["doc-A quiet desk"]
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            row.tap()
+            let editor = app.textViews["editor"], outline = app.buttons["outline"]
+            XCTAssertTrue(editor.waitForExistence(timeout: 10))
+            sleep(1)
+            func at(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate { app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y)) }
+            XCTAssertEqual(marginArrows(app).count, 3, "an arrow beside each heading but the title")
+            capture("folds-open-\(tone)")
+
+            // A tap on an arrow folds, and doesn't bring the keyboard.
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 2, "the heading inside is folded away too")
+            XCTAssertEqual(app.keyboards.count, 0)
+            XCTAssertEqual(editor.value as? String, body)
+            capture("folds-one-\(tone)")
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 3, "a second tap opens it")
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+
+            // The menu knows what is folded, and a heading chosen in it comes out of its fold.
+            outline.tap()
+            let kettle = app.buttons.matching(NSPredicate(format: "label CONTAINS 'The kettle'")).firstMatch
+            XCTAssertTrue(kettle.waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["Open All Sections"].exists)
+            capture("folds-menu-\(tone)")
+            kettle.tap()
+            sleep(1)
+            // The heading comes to the top, which puts the one over it out of sight.
+            capture("folds-jump-\(tone)")
+            editor.swipeDown()
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 3)
+
+            // Find reaches words that are folded away, and opens the section they are in.
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 2)
+            at(200, marginArrows(app)[1]).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            let find = app.searchFields.firstMatch
+            app.typeKey("f", modifierFlags: .command)
+            // Once the app has been opened a second time, the simulator spends the first hardware key on
+            // putting the on-screen keyboard away. It does so with or without folds, and the next key arrives.
+            if !find.waitForExistence(timeout: 5) { app.typeKey("f", modifierFlags: .command) }
+            XCTAssertTrue(find.waitForExistence(timeout: 5))
+            find.typeText("boils while\n")
+            sleep(1)
+            capture("folds-find-\(tone)")
+            app.buttons["find.doneButton"].tap()
+            XCTAssertTrue(find.waitForNonExistence(timeout: 5))
+            if app.buttons["done-typing"].exists { app.buttons["done-typing"].tap() }
+            sleep(1)
+            // It scrolled to the words, which can put the first heading out of sight.
+            editor.swipeDown()
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 3, "the section found in is open")
+            XCTAssertEqual(editor.value as? String, body)
+
+            // Delete at the start of the heading under a fold opens it. Only the next one deletes.
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+            at(24, marginArrows(app)[1]).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            sleep(1)
+            editor.typeText(XCUIKeyboardKey.delete.rawValue)
+            sleep(1)
+            XCTAssertEqual(editor.value as? String, body, "nothing unseen is deleted")
+            capture("folds-delete-\(tone)")
+            editor.typeText(XCUIKeyboardKey.delete.rawValue)
+            let edited = body.replacingOccurrences(of: "☕️\n\n##", with: "☕️\n##")
+            XCTAssertEqual(editor.value as? String, edited)
+            app.buttons["done-typing"].tap()
+            sleep(1)
+
+            // Restore the text from before, then what that replaced.
+            for want in [body, edited] {
+                outline.tap()
+                let versions = app.buttons["Versions…"]
+                XCTAssertTrue(versions.waitForExistence(timeout: 5))
+                versions.tap()
+                let restore = app.buttons["restore-version"]
+                XCTAssertTrue(restore.waitForExistence(timeout: 5))
+                sleep(1)
+                capture("versions-\(want == body ? "older" : "back")-\(tone)")
+                restore.tap()
+                XCTAssertTrue(restore.waitForNonExistence(timeout: 5))
+                XCTAssertEqual(editor.value as? String, want)
+                XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), want)
+            }
+            app.terminate()
+        }
+    }
+
+    /// What leads to a note stays right under the last line that shows as its sections fold, and leaves an older version alone.
+    @MainActor func testNoteLeadsUnderFolds() throws {
+        continueAfterFailure = false
+        let light = String(repeating: "The lamp stays off until dusk, and the window does the rest.\n\n", count: 12)
+        let body = "# A quiet desk\n\nIt holds almost nothing.\n\n## Morning light\n\n\(light)## What stays\n\n\(light)A cup and a pencil."
+        for tone in ["light", "dark"] {
+            let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+            let writing = data.appending(path: "Writing")
+            try FileManager.default.createDirectory(at: writing, withIntermediateDirectories: true)
+            try body.write(to: writing.appending(path: "A quiet desk.md"), atomically: true, encoding: .utf8)
+            try "# Letters\n\n## To Maya\n\n\(light)I am at [[A quiet desk]] again.\n\n\(light)".write(to: writing.appending(path: "Letters.md"), atomically: true, encoding: .utf8)
+            let app = XCUIApplication()
+            app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": tone, "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+            app.launch()
+            app.buttons["tab-writing"].tap()
+            let row = app.buttons["doc-A quiet desk"]
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            row.tap()
+            let editor = app.textViews["editor"], outline = app.buttons["outline"], head = app.staticTexts["Linked from"], linked = app.buttons["linked-Letters"]
+            func choose(_ name: String) {
+                outline.tap()
+                let item = app.buttons[name]
+                XCTAssertTrue(item.waitForExistence(timeout: 5), name)
+                item.tap()
+                sleep(1)
+            }
+            XCTAssertTrue(head.waitForExistence(timeout: 10))
+            sleep(1)
+            let open = head.frame.minY
+            XCTAssertGreaterThan(open, app.frame.height)
+            XCTAssertFalse(app.buttons["retry-draft"].exists, "VoiceOver finds only what shows")
+            choose("Fold All Sections")
+            let arrows = marginArrows(app)
+            XCTAssertEqual(arrows.count, 2)
+            let folded = head.frame.minY
+            XCTAssertTrue((60...110).contains(folded - arrows[1]), "right under the last heading: \(folded) \(arrows)")
+            XCTAssertTrue(linked.isHittable)
+            capture("leads-folded-\(tone)")
+
+            // One section opens and moves it down, and folds and brings it back.
+            let last = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 8, dy: arrows[1]))
+            last.tap()
+            sleep(1)
+            XCTAssertGreaterThan(head.frame.minY, folded + 300)
+            last.tap()
+            sleep(1)
+            XCTAssertEqual(head.frame.minY, folded, accuracy: 2)
+
+            // A row opens its note at the place, and Back has this one folded as it was.
+            linked.tap()
+            XCTAssertTrue(app.staticTexts["Linked from"].waitForNonExistence(timeout: 5))
+            sleep(1)
+            XCTAssertTrue((editor.value as? String ?? "").contains("I am at"))
+            capture("leads-folded-row-\(tone)")
+            app.buttons["BackButton"].tap()
+            XCTAssertTrue(linked.waitForExistence(timeout: 5))
+            sleep(1)
+            XCTAssertEqual(head.frame.minY, folded, accuracy: 2, "folded as it was left")
+            choose("Open All Sections")
+            XCTAssertEqual(head.frame.minY, open, accuracy: 2)
+
+            // An older version covers the page and what leads to it.
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 200, dy: marginArrows(app)[0])).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            editor.typeText(" again")
+            app.buttons["done-typing"].tap()
+            sleep(1)
+            choose("Fold All Sections")
+            let before = head.frame.minY
+            choose("Versions…")
+            XCTAssertTrue(app.buttons["restore-version"].waitForExistence(timeout: 5))
+            XCTAssertFalse(head.exists)
+            XCTAssertFalse(linked.exists)
+            capture("leads-version-\(tone)")
+            app.buttons["close-versions"].tap()
+            XCTAssertTrue(head.waitForExistence(timeout: 5))
+            sleep(1)
+            XCTAssertEqual(head.frame.minY, before, accuracy: 2)
+            XCTAssertFalse(app.buttons["restore-version"].exists, "VoiceOver finds only what shows")
+            app.terminate()
+        }
+    }
+
     /// Fills Up Next from the menus, listens with every page closed, and answers where to listen from.
     @MainActor func testListening() {
         for tone in ["light", "dark"] {
@@ -1716,6 +1911,27 @@ final class FoundationJourney: XCTestCase {
             shoot("there")
             app.terminate()
         }
+    }
+
+    /// The middle of each arrow in the page's left margin, from the top. Nothing else is drawn there.
+    @MainActor private func marginArrows(_ app: XCUIApplication) -> [CGFloat] {
+        let image = app.screenshot().image, scale = image.scale
+        guard let cg = image.cgImage else { return [] }
+        let strip = CGRect(x: 2 * scale, y: 110 * scale, width: 12 * scale, height: CGFloat(cg.height) - 210 * scale)
+        guard let part = cg.cropping(to: strip) else { return [] }
+        let (w, h) = (part.width, part.height)
+        var gray = [UInt8](repeating: 0, count: w * h)
+        gray.withUnsafeMutableBytes {
+            CGContext(data: $0.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)?
+                .draw(part, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        let paper = Int(gray[0])
+        var found: [CGFloat] = [], first = -1, last = -1
+        for y in 0..<h {
+            if (0..<w).contains(where: { abs(Int(gray[y * w + $0]) - paper) > 24 }) { if first < 0 { first = y }; last = y }
+            else if first >= 0, y - last > Int(4 * scale) { found.append(CGFloat(first + last) / 2 / scale + 110); first = -1 }
+        }
+        return found
     }
 
     /// Settings for listening, then a book played in full at no volume. A simulator never draws the

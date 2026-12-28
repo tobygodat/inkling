@@ -21,7 +21,8 @@ def run(work, mode):
                                        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"},
                        timeout=20, check=True)
 
-    if mode == "checkout":
+    checkout = mode.startswith("checkout")
+    if checkout:
         git("init", "-q")
         paper.write_bytes(b"edited")
         for i in range(1000):
@@ -43,11 +44,20 @@ def run(work, mode):
             while not (data / "ready").exists():
                 assert app.poll() is None and time.monotonic() < end, (mode, app.returncode)
                 time.sleep(.005)
-            if mode == "checkout":
+            if checkout:
                 git("checkout", "--", ".")
                 assert app.wait(20) == 0, (mode, app.returncode)
-                assert paper.read_text() == "original朝"
-                assert (vault / "Paper, edited in another app.md").read_bytes() == b"edited"
+                beside = vault / "Paper, edited in another app.md"
+                if mode == "checkout":
+                    assert paper.read_text() == "original朝"
+                    assert beside.read_bytes() == b"edited"
+                else:
+                    # The letter was saved before git replaced the file, so git's text stands and the letter is a version.
+                    assert paper.read_bytes() == b"edited" and not beside.exists()
+                    with sqlite3.connect(next((data / "Folders").glob("*.sqlite"))) as db:
+                        kept = [body for body, in db.execute(
+                            "SELECT h.body FROM history h JOIN notes n ON n.id=h.id WHERE n.path='Paper.md'")]
+                        assert "original朝" in kept and "original" in kept, kept
                 for i in range(1000):
                     assert (vault / f"P{i}.md").read_text() == f"checkedout {i}\n"
             elif mode == "late":
@@ -79,6 +89,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="inkling-notes.", dir="/private/tmp") as tmp:
         work = Path(tmp)
         subprocess.run([root / "build.sh", "mac"], cwd=root, env=dict(env, INKLING_DATA_DIR=str(work / "Data")), check=True)
-        for case in ("disconnect", "before", "after", "agent", "late", "checkout"):
+        for case in ("disconnect", "before", "after", "agent", "late", "checkout", "checkout-saved"):
             (work / case).mkdir()
             run(work / case, case)

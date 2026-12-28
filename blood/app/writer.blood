@@ -8,6 +8,7 @@ pub fn writer_mount(root: native.Obj) needs { native.Apple } {
     let editor = native.send(writer_class(),c"textViewUsingTextLayoutManager:",native.num(1))
     native.put(db,"writer.editor",editor)
     quote_layout(root,editor)
+    fold_mount(root,editor)
     native.identify(editor,"editor","Editor")
     native.set(editor,c"setSelectable:",native.num(1))
     let container = native.get(editor,c"textContainer")
@@ -45,6 +46,7 @@ pub fn writer_mount(root: native.Obj) needs { native.Apple } {
         native.set(done,c"setHidesSharedBackground:",native.num(1))
         native.put(db,"writer.done",done)
         native.put(db,"writer.look",bar_button(root,"writing-appearance","Appearance","textformat.size",21))
+        native.put(db,"writer.outline",bar_button(root,"outline","Outline","list.bullet",459))
         native.put(db,"writer.inside",bar_button(root,"new-page-inside","New Page Inside","doc.badge.plus",162))
     } else {
         let scroll = native.view(.Scroll,native.frame(0.0,0.0,400.0,400.0))
@@ -70,6 +72,7 @@ pub fn writer_mount(root: native.Obj) needs { native.Apple } {
         native.set(clip,c"setPostsBoundsChangedNotifications:",native.num(1))
         native.observe(root,c"writerScrolled:","NSViewBoundsDidChangeNotification",clip)
         let _ = label(db,node(db,"detail"),"writer.title","")
+        let _ = button(root,node(db,"detail"),"writer.outline","",459)
     }
     let placeholder = label(db,page,"writer.placeholder","Start writing…")
     if native.phone() {
@@ -96,6 +99,16 @@ pub fn writer_mount(root: native.Obj) needs { native.Apple } {
         native.set(tap,c"setDelegate:",root)
         native.put(db,"writer.tap",tap)
         native.set(editor,c"addGestureRecognizer:",tap)
+        let _ = native.method(native.Apple.object_class(root),c"gestureRecognizer:shouldReceiveTouch:",native.Apple.fold_touch(),c"B@:@@")
+        let fold = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UITapGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"writerTask:")))
+        native.put(db,"writer.foldTap",fold)
+        native.set(fold,c"setDelegate:",root)
+        let others = native.get(editor,c"gestureRecognizers")
+        for i in 0u64..native.get(others,c"count").bits() {
+            let other = native.send(others,c"objectAtIndex:",native.num(i))
+            if native.send(other,c"isKindOfClass:",native.Apple.cls(c"UITapGestureRecognizer")).bits() & 255 != 0 { native.set(other,c"requireGestureRecognizerToFail:",fold) }
+        }
+        native.set(editor,c"addGestureRecognizer:",fold)
     }
     // Not DidProcessEditing: by then AppKit has stretched the edited range over the whole paragraph.
     native.observe(root,c"writerEdit:","NSTextStorageWillProcessEditingNotification",native.get(editor,c"textStorage"))
@@ -221,6 +234,7 @@ pub fn writer_dirty(root: native.Obj) needs { native.Apple } {
 /// off the main thread; ignore stale replies after newer edits or a save.
 pub fn writer_count(root: native.Obj) needs { native.Apple, Events } {
     let db = store(root)
+    fold_check(db)
     if value(db,"writer.dirty") == 0.0 { return }
     let snap = writer_snapshot(db)
     if snap == native.nil() { return }
@@ -475,6 +489,8 @@ pub fn writer_event(root: native.Obj, cmd: native.Obj) needs { Library,native.Ap
     let early = typed && cmd == native.Apple.sel(c"textViewDidChangeSelection:")
     save(db,"writer.due",if early { 1.0 } else { 0.0 })
     let resting = if native.phone() { native.Apple.dimensions(editor,native.Apple.sel(c"contentOffset")) } else { native.Size { w: 0.0,h: 0.0 } }
+    if !early && !composing(editor) { fold_open(db,native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))) }
+    if typed && !early && !composing(editor) { fold_typed(db) }
     if !composing(editor) { writer_restyle(root,typed) }
     voice_draft_tend(db)
     if native.phone() && !ended { writer_tool_state(db) }
@@ -533,6 +549,7 @@ pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.
     save(db,"writer.countGen",value(db,"writer.countGen")+1.0)
     let editor = node(db,"writer.editor")
     save(db,"writer.styling",1.0)
+    for key in ["writer.folds","writer.reached"] { forget(db,key) }
     native.set(editor,if native.phone() { c"setText:" } else { c"setString:" },native.string(body))
     let _ = native.get(native.get(editor,c"undoManager"),c"removeAllActions")
     native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: 0,length: 0 })
@@ -632,6 +649,7 @@ pub fn writer_nav(db: native.Obj, item: native.Obj, page: bool) needs { native.A
         native.set(right,c"addObject:",node(db,key))
         if heard && node(db,"voice.bar") != native.nil() { native.set(right,c"addObject:",node(db,"voice.bar")) }
         if !writing && note_browsing(db) { native.set(right,c"addObject:",node(db,"writer.inside")) }
+        if !writing { native.set(right,c"addObject:",node(db,"writer.outline")) }
         native.set(item,c"setRightBarButtonItems:",right)
     }
 }
@@ -953,6 +971,7 @@ pub fn writer_undo(root: native.Obj, notification: native.Obj) needs { native.Ap
     if value(db,"foot.undoing") == 1.0 { save(db,"foot.undoing",0.0); return }
     if node(db,"writer.disk") == native.nil() || composing(editor) || value(db,"writer.styling") != 0.0 { return }
     writer_dirty(root)
+    fold_undone(db)
     style_changes(db)
     writer_tool_state(db)
 }

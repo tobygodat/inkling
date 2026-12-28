@@ -25,6 +25,13 @@ with tempfile.TemporaryDirectory(prefix="inkling-notes.", dir="/private/tmp") as
     (vault / "Plans for spring.md").write_text("Finish **A walk at dusk** and send it to Maya before the clocks change.")
     (vault / "Tides.md").write_text("# Tides\n\n" + "The water comes back twice a day, whatever else happens.\n\n" * 80)
     (vault / "Long.md").write_text("# Long\n\n" + "".join(f"{n}. " + "The path goes on along the bank, past the lock. " * (n % 7 + 1) + "\n\n" for n in range(600)))
+    for name, times in (("Walks", 6), ("Trek", 90)):
+        north = "North of the river there is only the path, and the reeds beside it.\n\n" * times * 3
+        south = "South of it the road begins, and with it the noise.\n\n" * times
+        (vault / f"{name}.md").write_text(f"# {name}\n\nWhere I went.\n\n## North\n\n{north}### The lock\n\n{north}## South\n\n{south}"
+                                          + ("On the way back I took one of the [[Ferries]].\n\n" if name == "Walks" else "") + f"{south}The last of it.")
+        (vault / f"Way to {name}.md").write_text(f"All of it is in [[{name}]].")
+    (vault / "Ferries.md").write_text("They stop in January.")
     (vault / "Days").mkdir()
     (vault / "Way.md").write_text("All of it is in [[Long]].")
     for n in range(50):

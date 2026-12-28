@@ -78,10 +78,9 @@ priv fn note_incremental(job: native.Obj,folder: NoteRoot,index: str) -> bool ne
     for i in 0u64..n {
         let path = native.text(native.send(paths,c"objectAtIndex:",native.num(i)))
         let row = note_at(index,path) ?? return false
-        let file = note_stat(folder,path) ?? return false
-        if file.folder { return false }
-        let body = note_read(folder,path) ?? return false
-        if !note_update(index,NoteRow { id: row.id,file },body) { return false }
+        let (file,body) = note_own(index,folder,row) ?? return false
+        // Another file may have this path now, which only a listing knows what to do with.
+        if file.path != path || !note_update(index,NoteRow { id: row.id,file },body) { return false }
     }
     true
 }
@@ -95,6 +94,8 @@ priv fn note_rebuild(job: native.Obj,folder: NoteRoot,index: str) -> bool needs 
     save(job,"listing",0.0)
     let unread = note_catch_up(index,folder,walk.files.len()) ?? return false
     save(job,"skipped",(walk.skipped+unread).to_f64())
+    // A note that kept changing is read in a scan of its own. The others are in.
+    save(job,"again",if note_waiting(index) ?? return false { 1.0 } else { 0.0 })
     true
 }
 
@@ -134,15 +135,22 @@ pub fn note_scanned(move job: native.Obj) {
             if node(job,"skipped") != native.nil() { save(db,"notes.skipped",value(job,"skipped")) }
             let skipped = value(db,"notes.skipped").to_u64()
             note_status(db,if !ok { "Folder or history unavailable. Reconnect." } else if skipped > 0 { "$skipped unsupported" } else { "" })
-            if value(db,"notes.deferred") == 1.0 {
+            let again = ok && value(job,"again") == 1.0
+            if value(db,"notes.deferred") == 1.0 || again {
                 save(db,"notes.deferred",0.0)
-                note_schedule(root,false)
+                note_schedule(root,again)
             }
         }
         if note_selected(db) { note_refresh(root) }
         if value(job,"listing") != 1.0 { foot_ask(root,true) }
         if native.phone() { note_phone_changed(root) } else if note_browsing(db) { note_tree_reload(root) }
     }
+}
+
+priv fn note_named(item: native.Obj,path: str) needs { native.Apple } {
+    if path == native.text(node(item,"path")) { return }
+    native.put(item,"path",native.string(path))
+    native.put(item,"title",native.get(native.string(path),c"lastPathComponent"))
 }
 
 /// Where the caret goes in a text that changed elsewhere, so that it stays by the words it was by.
@@ -168,10 +176,7 @@ pub fn note_refresh(root: native.Obj) needs { native.Apple,Library } {
     let folder = note_local(db)
     let id = native.text(node(item,"note"))
     let row = note_lookup(index,id)
-    if row is .Some(latest) && latest.file.path != native.text(node(item,"path")) {
-        native.put(item,"path",native.string(latest.file.path))
-        native.put(item,"title",native.get(native.string(latest.file.path),c"lastPathComponent"))
-    }
+    if row is .Some(latest) { note_named(item,latest.file.path) }
     let editor = node(db,"writer.editor")
     if value(db,"writer.dirty") != 0.0 || composing(editor) || value(db,"review.active") != 0.0 || node(db,"ask.token") != native.nil() { return }
     if row.is_none() && value(db,"notes.queued") == 0.0 && node(db,"notes.scanning") == native.nil() &&
@@ -181,7 +186,9 @@ pub fn note_refresh(root: native.Obj) needs { native.Apple,Library } {
         go(root,0.0)
         return
     }
-    let body = note_read(folder,native.text(node(item,"path"))) ?? return
+    let .Some(known) = row else { return }
+    let (file,body) = note_own(index,folder,known) ?? return
+    note_named(item,file.path)
     if body == native.text(node(db,"writer.disk")) { return }
     if !note_preserve(index,id,body) { unsaved(db,"Couldn’t keep a copy of this version first, so nothing was changed."); return }
     let before = native.text(node(db,"writer.disk"))

@@ -218,7 +218,7 @@ pub fn note_listen_proof(root: native.Obj, frame: native.Obj, dir: str) -> u8 ne
             refresh(root, false)
             proof_wait(0.05)
             let past = 0.0f64
-            let bar = ["writer.title", "notes.inside", "notes.history", "voice.follow", "voice.prev", "listen", "voice.next", "voice.settings", "appearance"]
+            let bar = ["writer.title", "notes.inside", "notes.history", "voice.follow", "voice.prev", "listen", "voice.next", "voice.settings", "writer.outline", "appearance"]
             for i in 0u64..bar.len() {
                 let v = node(db, bar[i])
                 if v == native.nil() || native.yes(v, c"isHiddenOrHasHiddenAncestor") { continue }
@@ -227,6 +227,8 @@ pub fn note_listen_proof(root: native.Obj, frame: native.Obj, dir: str) -> u8 ne
                 if i == 0 && bounds(v).w < 60.0 { return 109 }
                 past = r.w + bounds(v).w
             }
+            // Outline is there wherever the title still has room beside it.
+            if w >= 640.0 && native.yes(node(db, "writer.outline"), c"isHiddenOrHasHiddenAncestor") { return 100 }
             // There is room for the title and what is under it in every window but the smallest, with the
             // page at its top and after it moves.
             for y in if w >= 520.0 { [0.0f64, 220.0, 0.0] } else { [0.0f64, 0.0, 0.0] } {
@@ -658,6 +660,71 @@ priv fn draft_safe_proof(root: native.Obj, frame: native.Obj, dark: bool, name: 
 
 priv fn draft_says(db: native.Obj) -> str needs { native.Apple } { native.text(node(node(db, "voice.curSeg"), "spoken")) }
 
+/// A click on a heading's arrow while its section is read: it folds, and nothing else happens. The voice goes on
+/// without a mark, which is back once the section is open or the way back to the words is pressed. And over a
+/// draft that isn't in a folder nothing in the bar lies over anything else, however small the window.
+priv fn folded_listen_proof(root: native.Obj, frame: native.Obj, name: str) -> u8 needs { native.Apple, native.Graphics, Library, Settings, Events, host.Secrets, std.sys.Clock, std.sys.Fs } {
+    let db = store(root)
+    let win = native.get(root, c"window")
+    let editor = node(db, "writer.editor")
+    let words = "# Quiet\n\nOne here.\n\n## Morning\n\nThe kettle sings.\n\nThe window is open.\n\n## Evening\n\nLast words."
+    writer_replace(db, words, true)
+    if !draft_pauses(db) { return 82 }
+    dispatch(root, 207)
+    let size = bounds(native.get(win, c"contentView"))
+    for step in 0u64..3 {
+        if step == 1 {
+            if !listen_press(node(db, "listen")) { return 83 }
+            for _ in 0u64..12 { if draft_says(db).contains("kettle") { break }; dispatch(root, 302) }
+            if value(db, "reader.speech") != 1.0 || !draft_says(db).contains("kettle") { return 83 }
+            dispatch(root, 311)
+        }
+        if step == 2 { voice_hand(root) }
+        for w in [1280.0f64, 900.0, 720.0, 640.0, 520.0, 420.0] {
+            native.Apple.size(win, native.Apple.sel(c"setContentSize:"), native.Size { w, h: 540.0 })
+            refresh(root, false)
+            proof_wait(0.05)
+            let past = 0.0f64
+            for key in ["writer.title", "voice.follow", "voice.prev", "listen", "voice.next", "voice.settings", "writer.outline", "appearance"] {
+                let v = node(db, key)
+                if v == native.nil() || native.yes(v, c"isHiddenOrHasHiddenAncestor") {
+                    let due = if key == "writer.outline" { w >= 640.0 } else if key.starts_with("voice.") { step > 0 && key != "voice.follow" } else { w >= 520.0 }
+                    if due { return 84 }
+                    continue
+                }
+                let r = native.Apple.convert_point(v, native.Apple.sel(c"convertPoint:toView:"), native.Size { w: 0.0, h: 0.0 }, native.nil())
+                if r.w < past - 0.5 || r.w + bounds(v).w > w { return 85 }
+                past = r.w + bounds(v).w
+            }
+            if !native.render(frame, false, "$name-$step-${w.to_u64()}.png") { return 86 }
+        }
+    }
+    native.Apple.size(win, native.Apple.sel(c"setContentSize:"), native.Size { w: size.w, h: size.h })
+    refresh(root, false)
+    dispatch(root, 303)
+    if node(db, "reader.cue") == native.nil() { return 87 }
+    let caret = native.Range { location: 3, length: 0 }
+    native.Apple.set_range(editor, native.Apple.sel(c"setSelectedRange:"), caret)
+    let head = native.convert_range(words, native.Range { location: words.find("## Morning") ?? 0, length: 10 }, false) ?? return 88
+    let here = native.convert_range(words, native.Range { location: words.find("The kettle") ?? 0, length: 3 }, false) ?? return 88
+    for turn in 0u64..3 {
+        let r = link_box(editor, head)
+        let edge = native.Apple.dimensions(editor, native.Apple.sel(c"textContainerOrigin")).w
+        let _ = proof_press(root, native.Size { w: edge - 15.0, h: r.y + r.h / 2.0 }, 2)
+        let away = turn != 1
+        if folded_in(db, here) != away || (node(db, "reader.cue") == native.nil()) != away { return (89 + turn).to_u8() }
+        // The click was the arrow's alone.
+        if native.Apple.selection(editor, native.Apple.sel(c"selectedRange")) != caret || !native.text(node(db, "writer.pressed")).is_empty() { return 92 }
+        if writer_body(db) != .Some(words.clone()) || voice_draft_stale(db) || !voice_draft_here(db) { return 93 }
+        if turn == 0 && !native.render(frame, false, "$name.png") { return 86 }
+    }
+    dispatch(root, 303)
+    if folded_in(db, here) || node(db, "reader.cue") == native.nil() || voice_draft_stale(db) { return 94 }
+    let .Some(cue) = voice_load(db).cue else { return 95 }
+    if std.f64.abs(frame_of(node(db, "reader.cue")).y - link_box(editor, native.Range { location: cue.location, length: 1 }).y) > 4.0 { return 95 }
+    0
+}
+
 /// Hears a draft, corrects a word in it, goes on from there and leaves. Up Next stays as it was.
 priv fn draft_listen_proof(root: native.Obj, frame: native.Obj, dark: bool, name: str) -> u8 needs { native.Apple, native.Graphics, Library, Settings, Events, host.Secrets, std.sys.Clock, std.sys.Fs } {
     let db = store(root)
@@ -700,6 +767,10 @@ priv fn draft_listen_proof(root: native.Obj, frame: native.Obj, dark: bool, name
     if !native.render(frame, dark, "$name-draft-typed.png") { return 47 }
     if !listen_press(node(db, "listen")) || value(db, "reader.speech") != 1.0 { return 48 }
     if value(db, "reader.segment") != at.to_f64() || !draft_says(db).contains("zz") || node(db, "reader.cue") == native.nil() { return 49 }
+    writer_replace(db, before, true)
+    if !draft_pauses(db) { return 50 }
+    let folded = folded_listen_proof(root, frame, "$name-folded")
+    if folded != 0 { return folded }
     writer_replace(db, before, true)
     if !draft_pauses(db) { return 50 }
     dispatch(root, 203)

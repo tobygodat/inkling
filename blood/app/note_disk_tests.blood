@@ -227,3 +227,48 @@ test "note disk sends only files and genuinely empty folders to a simulated Tras
         assert std.sys.Fs.exists("$trash/folder")?
     }
 }
+
+test "a folder that changed since it was looked at is still listed, and another in its place is not" {
+    provide { std.sys.Host, native.Apple, std.mem.Arena } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-note-disk")?
+        defer { let _ = try temp.close() }
+        let path = temp.join("Writing")?
+        std.sys.Fs.make_dir_all("$path/Essays")?
+        let .Some(dir) = note_directory(path, "", false) else { assert false; return }
+        defer { let _ = native.Apple.note_close(dir.fd) }
+        let .Some(seen) = note_info(dir.fd, "Essays") else { assert false; return }
+        std.sys.write_text("$path/Essays/one.md", "one")?
+        std.sys.Fs.rename("$path/Essays/one.md", "$path/Essays/two.md")?
+        assert note_info(dir.fd, "Essays") != .Some(seen)
+        let .Some(child) = note_subdir(dir, "Essays", seen) else { assert false; return }
+        let _ = native.Apple.note_close(child.fd)
+        std.sys.Fs.rename("$path/Essays", "$path/Old")?
+        std.sys.Fs.create_dir_mode("$path/Essays", 0o700)?
+        assert note_subdir(dir, "Essays", seen) is .None
+    }
+}
+
+test "listing a folder keeps a moved note, and lets one go that was written over" {
+    provide { std.sys.Host, native.Apple } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-note-disk")?
+        defer { let _ = try temp.close() }
+        let path = temp.join("Writing")?
+        std.sys.Fs.make_dir_all("$path/Essays")?
+        for name in ["a", "b", "c"] { std.sys.write_text("$path/Essays/$name.md", name)? }
+        let root = NoteRoot { path: path.clone(), identity: note_root(path) ?? "" }
+        let index = temp.join("index.sqlite")?
+        assert note_list(index, root).is_some()
+        let .Some(a) = note_at(index, "Essays/a.md") else { assert false; return }
+        let .Some(b) = note_at(index, "Essays/b.md") else { assert false; return }
+        let .Some(c) = note_at(index, "Essays/c.md") else { assert false; return }
+        std.sys.Fs.rename("$path/Essays/a.md", "$path/moved.md")?
+        std.sys.Fs.rename("$path/Essays/b.md", "$path/Essays/a.md")?
+        assert note_list(index, root).is_some()
+        assert note_lookup(index, a.id) is .Some(row) && row.file.path == "moved.md"
+        assert note_lookup(index, b.id) is .Some(row) && row.file.path == "Essays/a.md"
+        std.sys.Fs.rename("$path/Essays/c.md", "$path/moved.md")?
+        assert note_list(index, root).is_some()
+        assert note_lookup(index, a.id).is_none()
+        assert note_lookup(index, c.id) is .Some(row) && row.file.path == "moved.md"
+    }
+}
