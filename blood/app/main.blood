@@ -69,6 +69,8 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
             return
         }
         if cmd == native.Apple.sel(c"reviewTapped:") { review_tapped(root,sender); return }
+        if cmd == native.Apple.sel(c"writerScrolled:") { writer_mac_scrolled(store(root)); return }
+        if cmd == native.Apple.sel(c"writerReveal:") { writer_reveal(store(root)); voice_draft_tend(store(root)); return }
         if cmd == native.Apple.sel(c"writerTask:") { writer_task(root,sender); return }
         if cmd == native.Apple.sel(c"writerKey:") {
             let id = native.get(sender,c"propertyList")
@@ -99,8 +101,8 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
                     writer_event(root,cmd)
                     // The tabs go as the keyboard comes, not once it is there.
                     if native.phone() && (cmd == native.Apple.sel(c"textViewDidBeginEditing:") || cmd == native.Apple.sel(c"textViewDidEndEditing:")) { refresh(root,false) }
-                    // Back in the draft, so the panel floating over it is done.
-                    if !native.phone() && value(db,"panel.overlay")==1.0 && value(db,"layout")==0.0 && value(db,"writer.styling")==0.0 &&
+                    // Back in the draft, so the panel floating over it is done. It is still first as it lets go, to the search in that panel.
+                    if !native.phone() && cmd != native.Apple.sel(c"textDidEndEditing:") && value(db,"panel.overlay")==1.0 && value(db,"layout")==0.0 && value(db,"writer.styling")==0.0 &&
                         native.get(native.get(view,c"window"),c"firstResponder")==view {
                         save(db,"panel.overlay",0.0)
                         refresh(root,false)
@@ -206,6 +208,15 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
         redraw(root)
         return
     }
+    if !native.phone() {
+        if quick_tag(tag) { quick_action(root,tag); return }
+        // The menus act on the window in front, which can be a page of its own.
+        let page = loose_front()
+        if page != native.nil() {
+            if tag >= 430 && tag <= 453 { writer_tool(store(page),tag-430); return }
+            if tag == 400 && loose_quick(page) { quick_action(root,QUICK+1); return }
+        }
+    }
     if tag >= 430 && tag <= 453 { writer_tool(db,tag-430); return }
     if native.phone() && tag >= 900 && tag <= 951 { reorder_tools(db,tag); return }
     if !native.phone() && (tag>=1000 || tag<=3 || tag==20 || tag==400 || (tag>=10 && tag<=12)) {
@@ -216,6 +227,15 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
     if voice_queue_tag(tag) { voice_outside(root,tag); return }
     // Up Next can be open over a draft, and its buttons are the voice panel's.
     if tag>=320 && tag<368 && value(db,"reader.panel")==300.0 && value(db,"voice.alone")==1.0 { reader_voice_action(root,tag); refresh(root,false); return }
+    if value(db,"tab")==2.0 && voice_draft_open(db) && (tag==203 || tag==207 || (tag>=300 && tag<=305)) && !reader_pinned(db) {
+        // A click on the button of an open popover has closed it already.
+        if tag==300 && !native.phone() && reader_mac_dispatch(root,tag) { return }
+        reader_voice_action(root,tag)
+        refresh(root,false)
+        return
+    }
+    // The voice and its speed, from the Mac's Settings.
+    if !native.phone() && (tag==326 || tag==327 || tag==331) && value(db,"reader.panel")!=300.0 { reader_voice_action(root,tag); refresh(root,false); return }
     if tag==COLLECT { collection_act(root,native.text(node(db,"profile.value"))); return }
     if tag==COLLECT_MENU { collection_popup(root); return }
     if tag==COLLECT_ITEMS { collection_act(root,"pick"); return }
@@ -236,8 +256,15 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
             refresh(root,false)
             return
         }
+        if tag >= TREE_MENU && tag < TREE_MENU+TREE_ACTIONS.len() { if tree_can(db,TREE_ACTIONS[tag-TREE_MENU].0) { tree_begin(db,TREE_ACTIONS[tag-TREE_MENU].0,tree_selection(node(db,"tree.outline"))) }; return }
         if tag >= 961 && tag <= 969 && note_enabled(db) { note_tool(root,tag); return }
-        if note_browsing(db) && (tag>=1000 || (tag>=10 && tag<=12) || tag==404 || tag==405) { return }
+        // With the words cleared, the list under the search is the drafts.
+        if find_over(db) && note_browsing(db) && tag>=1000 && tag<1000+FIND_ROW {
+            if !writer_leave(db) { return }
+            forget(db,"notes.item")
+            save(db,"notes.show",0.0)
+        }
+        if note_browsing(db) && ((tag>=1000 && !(tag>=1000+FIND_ROW && find_over(db))) || (tag>=10 && tag<=12) || tag==404 || tag==405) { return }
         if tag==400 && value(db,"notes.show")==1.0 {
             if !writer_leave(db) { return }
             forget(db,"notes.item")
@@ -260,6 +287,7 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
         if tag==521 { let _ = mac_refocus(node(db,"ask.transcript"),chosen) }
         return
     }
+    if tag >= 455 && tag <= 458 { writer_look_action(root,tag); refresh(root,false); if route(root)=="writing" { redraw(root) }; return }
     if tag >= 410 && tag < 500 { review_action(db,tag); refresh(root,false); return }
     if tag==FIND_HERE { find_here(root); return }
     if tag==406 { search_clear(root); return }
@@ -295,13 +323,16 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
     if native.phone() && tag>=50 && tag<55 { filter_tap(root,tag); return }
     if native.phone() && (tag==44 || tag==46 || tag==49 || (tag>=89 && tag<98) || is_source(tag)) { chip_change(root,tag); return }
     if tag==41 && native.phone() { search_change(root); return }
+    if tag==SEARCH_OPEN && !native.phone() { search_reveal(root); return }
     if tag==42 && !native.phone() { mac_filter(root); return }
     if filter_action(db,tag) {
         refresh(root,false)
         if tag == 41 && value(db,"searching") == 1.0 {
-            if native.phone() { let _ = native.get(node(db,"search"),c"becomeFirstResponder") }
-            else { native.set(native.get(root,c"window"),c"makeFirstResponder:",node(db,"search")) }
-        } else if tag == 41 && !native.phone() { mac_focus_back(root) }
+            if native.phone() { let _ = native.get(node(db,"search"),c"becomeFirstResponder") } else { search_reveal(root) }
+        } else if tag == 41 && !native.phone() {
+            if note_browsing(db) { note_tree_reload(root) }
+            mac_focus_back(root)
+        }
         return
     }
     if tag == 70 {
@@ -342,13 +373,14 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
         if cls != native.nil() {
             if !native.method(cls,c"notesChanged:",Events.event(),c"v@:@") { return native.nil() }
             if !native.method(cls,c"notesSweep:",Events.event(),c"v@:@") { return native.nil() }
-            for selector in [c"pressDown:",c"pressUp:",c"warmRows:",c"readPicture:",c"showPicture:",c"writerEdit:",c"writerCount:",c"writerSave:",c"providerChanged:",c"commitModel:",c"modelEnded:",c"profileSearch:",c"rowSwipe:",c"sheetDrag:",c"linkChanged:",c"sourceChanged:",c"itemSearch:",c"accountTick:",c"accountActive:",c"accountInactive:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"askChanged:",c"menuNeedsUpdate:",c"showIssue:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"findLook:",c"scrolled:",c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:", c"sightChanged:", c"keyboardFrame:"] {
+            for selector in [c"pressDown:",c"pressUp:",c"warmRows:",c"readPicture:",c"showPicture:",c"writerEdit:",c"writerCount:",c"writerSave:",c"writerReveal:",c"writerScrolled:",c"providerChanged:",c"commitModel:",c"modelEnded:",c"profileSearch:",c"rowSwipe:",c"sheetDrag:",c"linkChanged:",c"sourceChanged:",c"itemSearch:",c"accountTick:",c"accountActive:",c"accountInactive:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"askChanged:",c"menuNeedsUpdate:",c"showIssue:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"findLook:",c"scrolled:",c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:", c"sightChanged:", c"keyboardFrame:"] {
                 if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
             }
             if !native.phone() && !native.method(cls,c"textView:doCommandBySelector:",Events.review_command(),c"B@:@:") { return native.nil() }
             if !native.method(cls,if native.phone() { c"traitCollectionDidChange:" } else { c"viewDidChangeEffectiveAppearance" },Events.appearance(),c"v@:") { return native.nil() }
             if !native.phone() && !native.method(cls,c"applicationShouldHandleReopen:hasVisibleWindows:",Events.reopen(),c"B@:@B") { return native.nil() }
             if !native.phone() && (!native.method(cls,c"applicationShouldTerminate:",Events.writer_close(),c"Q@:@") || !native.method(cls,c"windowShouldClose:",Events.writer_close(),c"B@:@")) { return native.nil() }
+            if !native.phone() && !file_methods(cls) { return native.nil() }
             if !native.phone() && !native.method(cls,c"windowWillReturnUndoManager:",Events.writer_history(),c"@@:@") { return native.nil() }
             if !native.method(cls,c"writerTask:",Events.event(),c"v@:@") ||
                 !native.method(cls,c"writerKey:",Events.event(),c"v@:@") ||

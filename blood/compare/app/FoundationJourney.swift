@@ -790,6 +790,58 @@ final class FoundationJourney: XCTestCase {
         }
     }
 
+    /// Back from a result is to the same rows where they were, in whichever list the piece belongs to: an
+    /// article from the Inbox it was looked for in, then a book and a draft that are in other lists.
+    @MainActor func testSearchKeepsItsRows() throws {
+        continueAfterFailure = false
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let documents = data.appending(path: "documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        for i in 10..<34 {
+            try "Lantern \(i)\n\nAt dusk the lantern on the quay was lit, and the boats came in under it one by one.".write(to: documents.appending(path: "lit\(i).md"), atomically: true, encoding: .utf8)
+        }
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled",
+                                 "INKLING_FIXTURES": ProcessInfo.processInfo.environment["INKLING_FIXTURES"] ?? "", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        let field = app.textFields["list-search"], rows = app.collectionViews.firstMatch
+        XCTAssertTrue(app.buttons["list-search"].waitForExistence(timeout: 15))
+        let lanterns = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'doc-Lantern'"))
+        for name in ["item-An Apology for Idlers", "item-Walden", "doc-Lantern"] {
+            app.buttons["tab-inbox"].tap()
+            XCTAssertTrue(app.buttons["list-search"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+            app.buttons["list-search"].tap()
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            field.typeText("the")
+            XCTAssertTrue(lanterns.firstMatch.waitForExistence(timeout: 30))
+            sleep(1)
+            // A slow drag, let go at rest, until the row is clear of the bar and the keyboard. All three are too far down to be there at first.
+            let middle = app.frame.height * 0.2 ... app.frame.height * 0.55
+            var row = app.buttons[name], turns = 0
+            repeat {
+                rows.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.62)).press(forDuration: 0.05, thenDragTo: rows.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)), withVelocity: .slow, thenHoldForDuration: 0.3)
+                turns += 1
+                if name == "doc-Lantern" { row = lanterns.allElementsBoundByIndex.first { $0.isHittable && middle.contains($0.frame.midY) } ?? row }
+            } while turns < 12 && !(row.exists && row.isHittable && middle.contains(row.frame.midY))
+            XCTAssertTrue(row.exists && row.isHittable, "\(name) is among the results")
+            let id = row.identifier, before = row.frame
+            capture("search-rows-\(name)")
+            row.tap()
+            XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
+            sleep(2)
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 38, dy: 84)).tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            sleep(1)
+            capture("search-rows-back-\(name)")
+            XCTAssertEqual(field.value as? String, "the")
+            XCTAssertTrue(app.buttons[id].exists, "\(id) is still in sight")
+            XCTAssertEqual(app.buttons[id].frame.minY, before.minY, accuracy: 1, "\(id) is where it was")
+            app.buttons["close-search"].tap()
+            XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+        }
+    }
+
     /// Finds words far into a book, one after another, with the page following.
     /// What the screen shows between two heights, read from its picture. Asking for elements takes
     /// half a minute with a whole book open, and gives its words whether or not they are in sight.
@@ -1325,6 +1377,51 @@ final class FoundationJourney: XCTestCase {
             tap(app.buttons["listen"].firstMatch)
             XCTAssertTrue(app.buttons["stop-listening"].wait(for: \.isHittable, toEqual: true, timeout: 10))
             shoot("playing")
+            app.terminate()
+        }
+    }
+
+    /// A draft is read back, a tap into it pauses, and Play beside Done goes on from the words he typed.
+    @MainActor func testListeningDraft() {
+        for tone in ["light", "dark"] {
+            let app = demo(tone)
+            @MainActor func tap(_ button: XCUIElement, line: UInt = #line) {
+                XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 10), "\(button)", line: line)
+                button.tap()
+            }
+            @MainActor func shoot(_ name: String) { sleep(1); capture("draft-\(tone)-\(name)") }
+            tap(app.buttons["tab-writing"])
+            tap(app.buttons["doc-On Keeping a Quiet Desk"])
+            let listen = app.buttons["listen"].firstMatch
+            XCTAssertTrue(listen.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            shoot("page")
+            listen.tap()
+            tap(app.buttons["next-sentence"])
+            tap(app.buttons["next-sentence"])
+            shoot("playing")
+            tap(app.buttons["voice-settings"].firstMatch)
+            XCTAssertTrue(app.buttons["voice-skips"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            shoot("voice")
+            tap(app.buttons["close-voice-settings"])
+            let editor = app.textViews["editor"]
+            editor.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap()
+            XCTAssertTrue(app.buttons["done-typing"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["pause-listening"].exists)
+            XCTAssertTrue(app.buttons["resume-listening"].firstMatch.isHittable)
+            editor.typeText("zz")
+            shoot("typed")
+            tap(app.buttons["resume-listening"].firstMatch)
+            XCTAssertTrue(app.buttons["pause-listening"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            shoot("again")
+            tap(app.buttons["pause-listening"])
+            shoot("paused")
+            tap(app.buttons["stop-listening"])
+            XCTAssertTrue(app.buttons["listen"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            tap(app.buttons["listen"].firstMatch)
+            tap(app.buttons["BackButton"].firstMatch)
+            sleep(1)
+            XCTAssertFalse(app.buttons["strip-pause"].exists)
+            shoot("left")
             app.terminate()
         }
     }

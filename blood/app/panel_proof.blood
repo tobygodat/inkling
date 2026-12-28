@@ -2,11 +2,15 @@ namespace app
 
 /// The window is never ordered onto the desktop. Hit-test from its titlebar
 /// frame so another view covering a working target/action fails the proof.
-priv fn panel_click(frame: native.Obj, b: native.Obj) -> bool needs { native.Apple } {
+priv fn panel_hit(frame: native.Obj, b: native.Obj) -> bool needs { native.Apple } {
     if b==native.nil() || native.get(b,c"isHiddenOrHasHiddenAncestor").bits()!=0 { return false }
     let center = native.Apple.convert_point(b,native.Apple.sel(c"convertPoint:toView:"),native.Size { w:bounds(b).w/2.0,h:bounds(b).h/2.0 },native.nil())
     let hit = native.Apple.at(frame,native.Apple.sel(c"hitTest:"),center)
     if hit!=b && native.send(hit,c"isDescendantOf:",b).bits()==0 { return false }
+    true
+}
+priv fn panel_click(frame: native.Obj, b: native.Obj) -> bool needs { native.Apple } {
+    if !panel_hit(frame,b) { return false }
     native.msg_two(b,native.Apple.sel(c"sendAction:to:"),native.get(b,c"action"),native.get(b,c"target")).bits()!=0
 }
 
@@ -21,6 +25,146 @@ priv fn panel_filter(frame: native.Obj, db: native.Obj, i: u64) -> bool needs { 
     if native.text(native.get(item,c"title"))!=filter_name(value(db,"tab")==1.0,i) { return false }
     native.set(menu,c"performActionForItemAtIndex:",native.num(i))
     true
+}
+
+/// Every font is on this Mac with a bold and an italic of its own, and the type rows change what the page is set in and take it back.
+priv fn type_proof(root:native.Obj) -> bool needs { native.Apple,Library,std.sys.Fs } {
+    let db = store(root)
+    let seen: Vec<str> = []
+    for face in type_faces() {
+        let plain = reader_face_font(face,false,false,17.0)
+        let family = native.text(native.get(plain,c"familyName"))
+        if family.is_empty() || seen.contains(family) { return false }
+        seen.push(family)
+        if native.yes_to(plain,c"isEqual:",reader_face_font(face,true,false,17.0)) || native.yes_to(plain,c"isEqual:",reader_face_font(face,false,true,17.0)) { return false }
+    }
+    let wide = value(db,"reader.width")
+    for tag in [TYPE_FACE+1,TYPE_WEIGHT+1,TYPE_PARAGRAPHS+1,TYPE_LETTERS+1,TYPE_WORDS+1,TYPE_ALIGN+1,TYPE_WIDE] { mac_type(root,tag) }
+    let d = reading_detail(db)
+    if native.text(node(db,"reader.face"))!="Literata" || value(db,"reader.width")!=wide+40.0 { return false }
+    if d.weight!=1 || d.paragraphs!=2 || d.letters!=1 || d.words!=1 || d.alignment!=1 { return false }
+    for tag in [TYPE_FACE,TYPE_WEIGHT,TYPE_PARAGRAPHS,TYPE_LETTERS,TYPE_WORDS,TYPE_ALIGN,TYPE_WIDE-1] { mac_type(root,tag) }
+    let after = reading_detail(db)
+    after.weight==0 && after.paragraphs==1 && after.letters==0 && after.words==0 && after.alignment==0 &&
+        value(db,"reader.width")==wide && native.text(node(db,"reader.face"))=="Source Serif 4"
+}
+
+priv fn proof_button(view: native.Obj,id: str) -> native.Obj needs { native.Apple } {
+    let parts = native.get(view,c"subviews")
+    for i in 0u64..native.get(parts,c"count").bits() {
+        let v = native.send(parts,c"objectAtIndex:",native.num(i))
+        if native.text(native.get(v,c"accessibilityIdentifier")) == id { return v }
+        let found = proof_button(v,id)
+        if found != native.nil() { return found }
+    }
+    native.nil()
+}
+/// The width as it is in the file, before reading it could put it right.
+priv fn width_saved(db: native.Obj,writing: bool) -> f64 needs { native.Apple,std.sys.Fs } {
+    let top = std.json.Cursor.new(core.files.read("${directory(db)}/settings.json") ?? return 0.0)
+    let look = if writing { top.field("appearance") ?? return 0.0 } else { (top.field("reading") ?? return 0.0).field("look") ?? return 0.0 }
+    look.f64_or("page_width",0.0) ?? 0.0
+}
+/// Page width stops at both ends, on Reading, on Writing and in the reader, and is the same once read back.
+priv fn width_proof(root: native.Obj) -> bool needs { native.Apple,Events,Library,std.sys.Fs,host.Secrets } {
+    let db = store(root)
+    let dir = directory(db)
+    let before = core.files.read("$dir/settings.json") ?? r#"{"provider":"Claude"}"#
+    let (low,high) = (core.appearance.NARROWEST.to_f64(),core.appearance.WIDEST.to_f64())
+    for writing in [false,true] {
+        let section = if writing { "writing" } else { "reading" }
+        settings_open(root,if writing { "writing" } else { "appearance" })
+        for up in [true,false] {
+            let end = if up { high } else { low }
+            for _ in 0u64..16 { mac_type(root,if up { TYPE_WIDE } else { TYPE_WIDE-1 }) }
+            if width_saved(db,writing) != end { return false }
+            load_settings(db,dir)
+            redraw(root)
+            if value(db,"settings.$section.width") != end { return false }
+            let body = node(db,"settings.body")
+            let (on,back) = if up { ("width-1","width-0") } else { ("width-0","width-1") }
+            let (stopped,open) = (proof_button(body,on),proof_button(body,back))
+            if stopped == native.nil() || native.yes(stopped,c"isEnabled") || !native.yes(open,c"isEnabled") { return false }
+            let _ = native.send(stopped,c"performClick:",native.nil())
+            if width_saved(db,writing) != end { return false }
+            let _ = native.send(open,c"performClick:",native.nil())
+            if width_saved(db,writing) != (if up { end-40.0 } else { end+40.0 }) { return false }
+        }
+    }
+    for tag in [239u64,238] {
+        for _ in 0u64..16 { if !Library.reader_change(db,tag) { return false } }
+        let end = if tag == 239 { high } else { low }
+        if width_saved(db,false) != end { return false }
+        load_settings(db,dir)
+        if value(db,"reader.width") != end { return false }
+    }
+    core.files.ordered(core.files.Destination { dir: dir.clone(),leaf: "settings.json",temp: "settings.tmp" },before) ?? return false
+    load_settings(db,dir)
+    settings_open(root,"appearance")
+    true
+}
+
+/// Scrolls to a control in Settings and hit-tests its middle, so one that is cut off, covered or gone fails.
+priv fn settings_reach(db: native.Obj,id: str) -> bool needs { native.Apple } {
+    let b = proof_button(node(db,"settings.body"),id)
+    if b == native.nil() || native.get(b,c"isHiddenOrHasHiddenAncestor").bits() != 0 { return false }
+    let _ = native.Apple.rect(b,native.Apple.sel(c"scrollRectToVisible:"),bounds(b))
+    let center = native.Apple.convert_point(b,native.Apple.sel(c"convertPoint:toView:"),native.Size { w: bounds(b).w/2.0,h: bounds(b).h/2.0 },native.nil())
+    let hit = native.Apple.at(native.get(node(db,"preferences"),c"superview"),native.Apple.sel(c"hitTest:"),center)
+    hit == b || native.yes_to(hit,c"isDescendantOf:",b)
+}
+/// The names, headings and notes down the left of a Settings page, each under the one before and all on the page.
+priv fn settings_words(db: native.Obj) -> Option<Vec<str>> needs { native.Apple } {
+    let doc = native.get(native.Apple.associated(node(db,"settings.body"),native.Apple.sel(c"inkScroll")),c"documentView")
+    let out: Vec<str> = []
+    let above = bounds(doc).h
+    let parts = native.get(doc,c"subviews")
+    for i in 0u64..native.get(parts,c"count").bits() {
+        let v = native.send(parts,c"objectAtIndex:",native.num(i))
+        if !is_a(v,c"NSTextField") || frame_of(v).x != MAC_TEXT { continue }
+        let words = native.text(native.get(v,c"stringValue"))
+        if words.is_empty() { continue }
+        let r = frame_of(v)
+        if r.y+r.h > above+0.5 || r.y < 0.0 { return .None }
+        above = r.y
+        out.push(words)
+    }
+    .Some(out)
+}
+/// Writing's page is taller than the window. Every row is there and can be reached, with justified type or not and
+/// with a shortcut chosen or not, and building the page again leaves it scrolled where it was.
+priv fn writing_page_proof(root: native.Obj,dark: bool,name: str) -> u8 needs { native.Apple,native.Graphics,Events,Library,std.sys.Fs,host.Secrets } {
+    let db = store(root)
+    let shell = native.get(node(db,"preferences"),c"superview")
+    let hyphens = "Justified text uses automatic hyphenation."
+    settings_open(root,"writing")
+    for (align,keys) in [(0u64,""),(1,""),(1,"⌃⌥N"),(0,"⌃⌥N")] {
+        if keys.is_empty() { forget(db,"quick.keys") } else { native.put(db,"quick.keys",native.string(keys)) }
+        mac_type(root,TYPE_ALIGN+align)
+        let want = ["Font","Size","Line height","Page width","Weight","Spacing","Paragraphs","Letters","Words","Alignment"].to_vec()
+        if align == 1 { want.push(hyphens.clone()) }
+        for words in ["Quick note","Shortcut from any app","Open inkling at login","The shortcut works while inkling is open."] { want.push(words.clone()) }
+        if settings_words(db) != .Some(want) { return 122 }
+        let ids = ["face","step-0-0","width-0","width-1","settings.option-${TYPE_WEIGHT}","paragraphs-1","letters-1","words-1","settings.option-${TYPE_ALIGN+1}","quick-keys","open-at-login"].to_vec()
+        if !keys.is_empty() { ids.push("quick-keys-off") }
+        for id in ids { if !settings_reach(db,id) { return 123 } }
+        if keys.is_empty() && proof_button(node(db,"settings.body"),"quick-keys-off") != native.nil() { return 124 }
+        // Built again from the bottom, the last switch is still where he left it.
+        if !settings_reach(db,"open-at-login") { return 125 }
+        let left = mac_scrolled(node(db,"settings.body"))
+        redraw(root)
+        if left <= 0.0 || std.f64.abs(mac_scrolled(node(db,"settings.body"))-left) > 0.5 { return 126 }
+        let scroll = native.Apple.associated(node(db,"settings.body"),native.Apple.sel(c"inkScroll"))
+        native.Apple.size(native.get(scroll,c"contentView"),native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: 0.0 })
+        if !native.render(shell,dark,"$name-writing-end-$align-${if keys.is_empty() { "none" } else { "keys" }}.png") { return 127 }
+    }
+    forget(db,"quick.keys")
+    settings_open(root,"appearance")
+    let .Some(reading) = settings_words(db) else { return 128 }
+    if reading.contains("Quick note") { return 129 }
+    for words in ["App","Light or dark","List density","Progress line while reading"] { if !reading.contains(words) { return 129 } }
+    if !settings_reach(db,"reader-progress") { return 130 }
+    0
 }
 
 priv fn panel_rows(db: native.Obj) -> u64 needs { native.Apple } { native.get(node(db,"visible"),c"count").bits() }
@@ -116,6 +260,10 @@ pub fn panel_proof(root:native.Obj,frame:native.Obj,dir:str) -> u8 needs { nativ
             if !native.render(shell,dark,"$dir/$name-$key.png") { return 47 }
         }
         settings_open(root,"appearance")
+        if !type_proof(root) { return 51 }
+        if !width_proof(root) { return 52 }
+        let page = writing_page_proof(root,dark,"$dir/$name")
+        if page != 0 { return page }
         dispatch(root,10)
         // The rows' pictures come from a worker.
         proof_wait(0.1)

@@ -55,6 +55,18 @@ pub fn find_rows_ready(db: native.Obj,tab: u64) -> bool needs { native.Apple } {
     save(db,"dirty",0.0)
     true
 }
+/// Whether the list is about to draw the results it shows already, so that it can stay where it is.
+pub fn find_stays(db: native.Obj,tab: u64) -> bool needs { native.Apple } {
+    let items = node(db,"find.items")
+    items != native.nil() && items == node(db,"find.shown") && value(db,"find.shownTab") == tab.to_f64() && !find_query(db).is_empty()
+}
+pub fn find_stood(db: native.Obj,tab: u64) needs { native.Apple } {
+    if node(db,"find.items") == native.nil() { forget(db,"find.shown"); return }
+    native.put(db,"find.shown",node(db,"find.items"))
+    save(db,"find.shownTab",tab.to_f64())
+}
+/// A note opened from the results leaves them in the Mac's list, where his folder would be, until the search is closed.
+pub fn find_over(db: native.Obj) -> bool needs { native.Apple } { !native.phone() && value(db,"searching") == 1.0 && value(db,"find.over") == 1.0 }
 priv fn find_clear(db: native.Obj) needs { native.Apple } {
     let items = node(db,"find.items")
     for i in 0u64..native.get(items,c"count").bits() {
@@ -229,6 +241,7 @@ pub fn find_open_row(root: native.Obj,i: u64) needs { host.Secrets,std.sys.Clock
     if !hit.key.starts_with("marks:") {
         if !writer_leave(db) { return }
         find_carry(root,2)
+        save(db,"find.over",if hit.key.starts_with("note:") { 1.0 } else { 0.0 })
     }
     let _ = find_open_place(root,p)
 }
@@ -239,6 +252,12 @@ priv fn find_aim(db: native.Obj,item: native.Obj,h: FindShown) needs { native.Ap
     native.put(item,"ask.passage",native.string(std.json.encode(c)))
     reader_drop(db,"reader.key")
 }
+/// How far down to draw results brought from another tab, whose list may start higher or lower, so that they stay where they were.
+pub fn find_brought(db: native.Obj,offset: f64) -> f64 needs { native.Apple } {
+    let was = value(db,"find.start")
+    save(db,"find.start",0.0)
+    if was > 0.0 && offset > 0.0 { offset+value(db,"start")-was } else { offset }
+}
 priv fn find_carry(root: native.Obj,to: u64) needs { native.Apple,Library,Settings } {
     let db = store(root)
     let from = value(db,"tab").to_u64()
@@ -247,7 +266,13 @@ priv fn find_carry(root: native.Obj,to: u64) needs { native.Apple,Library,Settin
     native.put(db,"query$to",native.string(query))
     save(db,"searching$to",1.0)
     save(db,"page$to",0.0)
+    // The results are the same list there, as far down as they are here. The Mac counts from the foot.
+    let scroll = node(db,"rows")
+    save(db,"offset$to",if native.phone() { native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h }
+        else { bounds(node(db,"doc")).h-bounds(scroll).h-bounds(native.get(scroll,c"contentView")).y })
+    save(db,"find.start",value(db,"start"))
     switch_tab(root,to+1)
+    save(db,"offset$from",0.0)
     save(db,"searching$from",0.0)
     forget(db,"query$from")
 }

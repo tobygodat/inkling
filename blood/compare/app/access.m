@@ -69,7 +69,8 @@ static BOOL seen(NSView *v) {
     if (v.hiddenOrHasHiddenAncestor) return NO;
     for (NSView *p = v; p; p = p.superview) if (p.alphaValue==0) return NO;
     NSRect r = [v convertRect:v.bounds toView:nil];
-    return NSIntersectsRect(r,v.window.contentView.superview.bounds);
+    // What a scroll view has clipped away is not on screen either.
+    return !NSIsEmptyRect(v.visibleRect) && NSIntersectsRect(r,v.window.contentView.superview.bounds);
 }
 static NSString *who(NSResponder *r) {
     if ([r isKindOfClass:NSTextView.class] && [(NSTextView *)r isFieldEditor]) r = (id)[(NSTextView *)r delegate];
@@ -156,6 +157,31 @@ static void answer(Class c, SEL s, BOOL yes) {
             // As NSApplication does: key equivalents have the first say.
             if (![stage performKeyEquivalent:e]) [stage sendEvent:e];
             fprintf(out,"%s -> %s\n",name.UTF8String,who(stage.firstResponder).UTF8String);
+        } else if ([verb isEqual:@"size"]) {
+            NSArray *wide = [name componentsSeparatedByString:@"x"];
+            [stage setContentSize:NSMakeSize([wide[0] doubleValue],[wide[1] doubleValue])];
+        } else if ([verb isEqual:@"set"]) {
+            // As it would stand, without what makes it so.
+            store[name] = @([part[2] doubleValue]);
+        } else if ([verb isEqual:@"pick"]) {
+            NSMenuItem *m = db[name];
+            [m.menu performActionForItemAtIndex:[m.menu indexOfItem:m]];
+        } else if ([verb isEqual:@"reach"]) {
+            // The key itself, as many times as it says or until it gets to the control it names, and how much of
+            // what then has the keyboard is on screen. AppKit sends the move to the key window, which this stands in for.
+            for (NSString *front in @[@"keyWindow",@"mainWindow"]) method_setImplementation(class_getInstanceMethod(NSApplication.class,NSSelectorFromString(front)),imp_implementationWithBlock(^(id app) { return stage; }));
+            NSArray *k = keys[name];
+            int times = [part[2] intValue];
+            for (int i = 0; i<(times ?: 30) && (times || stage.firstResponder!=db[part[2]]); i++) {
+                NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:[name isEqual:@"backtab"] ? NSEventModifierFlagShift : 0 timestamp:0 windowNumber:stage.windowNumber context:nil characters:k[0] charactersIgnoringModifiers:k[0] isARepeat:NO keyCode:[k[1] intValue]];
+                if (![stage performKeyEquivalent:e]) [stage sendEvent:e];
+                NSResponder *r = stage.firstResponder;
+                NSView *v = [r isKindOfClass:NSView.class] ? (id)r : nil;
+                BOOL whole = v && !v.hiddenOrHasHiddenAncestor && NSContainsRect(NSInsetRect(v.visibleRect,-0.5,-0.5),v.bounds);
+                NSView *frame = stage.contentView.superview;
+                NSView *hit = whole ? [frame hitTest:[v convertPoint:NSMakePoint(NSMidX(v.bounds),NSMidY(v.bounds)) toView:nil]] : nil;
+                fprintf(out,"   %s %s %s\n",name.UTF8String,who(r).UTF8String,whole && [hit isDescendantOf:v] ? "whole" : "PART");
+            }
         } else if ([verb isEqual:@"type"]) {
             NSTextField *f = db[name];
             f.stringValue = [part[2] stringByReplacingOccurrencesOfString:@"_" withString:@" "];

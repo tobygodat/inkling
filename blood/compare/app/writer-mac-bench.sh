@@ -17,7 +17,7 @@ timeout 1000 apple/core.sh
 mkdir -p target/fixtures
 MACOSX_DEPLOYMENT_TARGET=26.0 timeout 420 cargo run -q -p inkling-books --profile ci --target aarch64-apple-darwin --example walden -- target/fixtures/walden.epub
 timeout 420 books/fetch-fixtures.sh
-(cd blood; blood pkg fetch && ./build.sh mac)
+app=$(blood/compare/app/mac-build.sh)
 xcodegen generate --spec apple/project.yml --project apple --quiet
 opts=(-project apple/Inkling.xcodeproj -scheme MacSnapshots -destination platform=macOS -derivedDataPath "$PWD/target/apple" CODE_SIGNING_ALLOWED=NO)
 timeout 550 xcodebuild build-for-testing "${opts[@]}" -quiet
@@ -31,7 +31,7 @@ round() {
   else
     local dir
     dir=$(mktemp -d)
-    INKLING_DATA_DIR="$dir" INKLING_DEMO=bundled INKLING_WRITER_PROOF=1 INKLING_WRITER_BENCH=1 timeout 80 blood/out/mac/Inkling.app/Contents/MacOS/Inkling || status=$?
+    INKLING_DATA_DIR="$dir" INKLING_DEMO=bundled INKLING_WRITER_PROOF=1 INKLING_WRITER_BENCH=1 timeout 80 python3 -B blood/compare/app/mac_proof.py "$app" || status=$?
     cp "$dir/mac-typing.txt" "$samples"
   fi
   sort -n "$samples" | awk -v app="$test" -v n="$n" '{t[NR]=$1} END { print app,n,"samples",NR,"median",t[int((NR+1)/2)],"worst",t[NR],"us"; if(NR!=50)exit 1 }'

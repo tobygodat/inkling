@@ -135,6 +135,11 @@ pub fn writer_proof(root: native.Obj, frame: native.Obj, env: native.Obj) -> u8 
     if native.text(node(db,"writer.id")) != new_id || writer_body(db) != .Some("# Scratchpad\n\nSaved through core.") { return 50 }
     dispatch(root,400)
     if native.text(node(db,"writer.id")) == "quiet-desk" { return 36 }
+    let report = ""
+    let undone = writer_replay(db,undo_steps(),true,mut report)
+    let _ = native.msg_two(native.data(report),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/undo.txt"),native.num(1))
+    if undone != 0 { return undone }
+    dispatch(root,400)
     let trace = native.text(node(env,"INKLING_WRITER_TRACE"))
     if !trace.is_empty() {
         if !compare_contexts(db,"$trace.contexts") { return 57 }
@@ -150,10 +155,61 @@ pub fn writer_proof(root: native.Obj, frame: native.Obj, env: native.Obj) -> u8 
 }
 
 @derive(std.Json)
-struct WriterStep { op: u64,fragment: str,expected: str }
+pub struct WriterStep { op: u64,fragment: str,expected: str }
 priv fn native_trace(db: native.Obj, trace: str) -> u8 needs { Library,native.Apple } {
     let data = native.send(native.Apple.cls(c"NSData"),c"dataWithContentsOfFile:",native.string(trace))
     let steps = std.json.decode<Vec<WriterStep>>(std.text.from_utf8_lossy(native.bytes(data))) ?? return 37
+    let report = ""
+    let result = writer_replay(db,steps,true,mut report)
+    let _ = native.msg_two(native.data(report),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/trace.txt"),native.num(1))
+    result
+}
+
+/// What the shipping app can't check, because accepting a suggestion there forgets what came before.
+pub fn undo_steps() -> Vec<WriterStep> {
+    [
+        WriterStep { op: 0,fragment: "One",expected: "One" },
+        WriterStep { op: 0,fragment: " two",expected: "One two" },
+        WriterStep { op: 1,fragment: "漢",expected: "One two漢" },
+        WriterStep { op: 2,fragment: " three",expected: "One two漢 three" },
+        WriterStep { op: 3,fragment: " no",expected: "One two漢 three" },
+        WriterStep { op: 0,fragment: " five",expected: "One two漢 three five" },
+        WriterStep { op: 4,fragment: "",expected: "One two漢 three" },
+        WriterStep { op: 4,fragment: "",expected: "One two漢" },
+        WriterStep { op: 4,fragment: "",expected: "One two" },
+        WriterStep { op: 4,fragment: "",expected: "One" },
+        WriterStep { op: 4,fragment: "",expected: "" },
+        WriterStep { op: 5,fragment: "",expected: "One" },
+        WriterStep { op: 5,fragment: "",expected: "One two" },
+        WriterStep { op: 5,fragment: "",expected: "One two漢" },
+        WriterStep { op: 5,fragment: "",expected: "One two漢 three" },
+        // A suggestion turned down changes nothing, so there is still something to redo.
+        WriterStep { op: 3,fragment: " no",expected: "One two漢 three" },
+        WriterStep { op: 5,fragment: "",expected: "One two漢 three five" },
+        WriterStep { op: 2,fragment: "!",expected: "One two漢 three five!" },
+        WriterStep { op: 2,fragment: "?",expected: "One two漢 three five!?" },
+        WriterStep { op: 4,fragment: "",expected: "One two漢 three five!" },
+        WriterStep { op: 1,fragment: "川",expected: "One two漢 three five!川" },
+        WriterStep { op: 4,fragment: "",expected: "One two漢 three five!" },
+        WriterStep { op: 4,fragment: "",expected: "One two漢 three five" },
+        WriterStep { op: 5,fragment: "",expected: "One two漢 three five!" },
+    ]
+}
+
+/// AppKit ends an event when the run loop comes round, and Undo takes back a whole event. Edits made
+/// without that in between are one edit to it, whatever groups are opened inside.
+priv fn end_event(manager: native.Obj) -> bool needs { native.Apple } {
+    for _ in 0u64..500 {
+        proof_wait(0.001)
+        if native.get(manager,c"groupingLevel").bits() == 0 { return true }
+    }
+    false
+}
+
+/// Types, composes (1), accepts (2), turns down (3), undoes (4) and redoes (5) in the open draft, and
+/// compares the page and the file with the words expected after each. `apart` makes each step an event
+/// of its own, as it is when he does it. Only the test of this replay leaves it out.
+pub fn writer_replay(db: native.Obj, steps: Vec<WriterStep>, apart: bool, mut report: str) -> u8 needs { Library,native.Apple } {
     let editor = node(db,"writer.editor")
     let manager = native.get(editor,c"undoManager")
     if manager == native.nil() || steps.is_empty() { return 38 }
@@ -162,6 +218,7 @@ priv fn native_trace(db: native.Obj, trace: str) -> u8 needs { Library,native.Ap
     let seen = 0u64
     let bad = 0u64
     let composed = 0u64
+    if apart && !end_event(manager) { return 65 }
     for step in steps {
         let pool = native.pool()
         defer native.Apple.pop(pool)
@@ -169,8 +226,9 @@ priv fn native_trace(db: native.Obj, trace: str) -> u8 needs { Library,native.Ap
         let original = writer_body(db) ?? return 39
         let range = native.Range { location: native.get(native.get(editor,c"textStorage"),c"length").bits(),length: 0 }
         native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),range)
-        if step.op == 4 {
-            let _ = native.get(manager,c"undo")
+        if step.op == 4 || step.op == 5 {
+            // As the menu does, through the window.
+            native.set(native.get(editor,c"window"),if step.op == 4 { c"undo:" } else { c"redo:" },native.nil())
         } else if step.op == 2 || step.op == 3 {
             let .Some(review) = core.review.alternatives(original,original.len(),original.len(),[step.fragment.clone()]) else { return 40 }
             native.put(db,"review.session",native.string(pack_review(review)))
@@ -179,19 +237,20 @@ priv fn native_trace(db: native.Obj, trace: str) -> u8 needs { Library,native.Ap
             review_action(db,if step.op == 2 { 412 } else { 411 })
         } else {
             let _ = native.get(editor,c"breakUndoCoalescing")
-            let _ = native.get(manager,c"beginUndoGrouping")
             if step.op == 1 {
                 native.Apple.marked(editor,native.Apple.sel(c"setMarkedText:selectedRange:replacementRange:"),native.string("かん"),native.Range { location: 2,length: 0 },range)
-                if composing(editor) { composed += 1 }
                 if native.text(node(db,"writer.disk")) != original {
                     bad += 1
                     detail.push("\n$seen provisional checkpoint expected ${std.json.encode(original)} got ${std.json.encode(native.text(node(db,"writer.disk")))} dirty ${value(db,"writer.dirty")}")
                 }
+                // The words are chosen with a later key.
+                if apart && !end_event(manager) { return 65 }
+                if composing(editor) { composed += 1 }
             }
             let dest = if step.op == 1 { native.Apple.selection(editor,native.Apple.sel(c"markedRange")) } else { range }
             native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string(step.fragment),dest)
-            let _ = native.get(manager,c"endUndoGrouping")
         }
+        if apart && !end_event(manager) { return 65 }
         if !writer_flush(db) { return 56 }
         let path = "${directory(db)}/documents/${native.text(node(db,"writer.id"))}.md"
         let disk = native.send(native.Apple.cls(c"NSData"),c"dataWithContentsOfFile:",native.string(path))
@@ -199,12 +258,11 @@ priv fn native_trace(db: native.Obj, trace: str) -> u8 needs { Library,native.Ap
         let live = writer_body(db) ?? return 51
         if disk == native.nil() || saved != step.expected || live != step.expected {
             bad += 1
-            detail.push("\n$seen op ${step.op} marked ${composing(editor)} dirty ${value(db,"writer.dirty")} undo ${native.get(manager,c"canUndo").bits()} expected ${std.json.encode(step.expected)} live ${std.json.encode(live)} saved ${std.json.encode(saved)}")
+            detail.push("\n$seen op ${step.op} marked ${composing(editor)} dirty ${value(db,"writer.dirty")} undo ${native.get(manager,c"canUndo").bits() & 255} expected ${std.json.encode(step.expected)} live ${std.json.encode(live)} saved ${std.json.encode(saved)}")
         }
         if bad > 0 && first == 0 { first = seen }
     }
-    let summary = "Native TextKit disk comparisons ${steps.len()}, marked compositions $composed, mismatches $bad (first $first)$detail"
-    let _ = native.msg_two(native.data(summary),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/trace.txt"),native.num(1))
+    report = "Native TextKit disk comparisons ${steps.len()}, marked compositions $composed, mismatches $bad (first $first)$detail"
     if bad == 0 && composed > 0 { 0 } else { 41 }
 }
 
