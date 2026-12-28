@@ -1,6 +1,5 @@
 // What the Mac and iPhone apps call with a token for the `/v1` resource and the `sync` scope.
-// Books follow the reader's model (tobygodat/ios-reader, crates/reader-core/src/sync.rs): a book's id is the hash
-// of its file and books are only added; a position carries when it changed, and the later wins.
+// Books are only added, and a book's id is the hash of its file. The later of two positions wins.
 // A document carries a version the server counts up on every write it takes, and a write names the
 // version it was made on (`base`): a write on an older base is refused with what the server has, so
 // no save replaces one it hasn't seen. The device keeps both copies then (sync/src/documents.rs).
@@ -8,6 +7,7 @@
 
 import { insufficientScope, type OAuthResourceContext } from "@cloudflare/workers-oauth-provider";
 import { z } from "zod";
+import { serveCollections } from "./collections";
 import { getDocument, listDocuments, putDocument } from "./documents";
 import type { Env, Owner } from "./env";
 import { followFeed, listFeeds, unfollowFeed } from "./feeds";
@@ -80,6 +80,8 @@ export async function serveSync(request: Request, env: Env, ctx: OAuthResourceCo
 
     if (method === "GET") return getFile(env, `cover/${m[1]}`);
   }
+
+  if (pathname === "/v1/collections") return serveCollections(request, env);
 
   if (pathname === "/v1/documents" && method === "GET") return listDocuments(env);
 

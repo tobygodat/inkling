@@ -107,7 +107,7 @@ function* bound<Row>(rows: Row[]): Generator<string> {
 }
 
 /** Never between the two halves of one character. */
-function* parts(text: string): Generator<string> {
+export function* parts(text: string): Generator<string> {
   let at = 0;
 
   while (at < text.length || at === 0) {
