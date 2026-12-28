@@ -142,6 +142,60 @@ test "the sleep timer pauses, starting again steps back, and the end of a chapte
     }
 }
 
+test "an iPhone is kept awake only while a voice is on its way" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-queue")?
+        defer { let _ = try temp.close() }
+        let root = queue_root(temp.path())?
+        let db = store(root)
+        // Asked to wait, it waits without the time, before its text is there and after.
+        voice_start_entry(root, piece("one"), true)
+        assert value(db, "reader.speech") == 2.0 && value(db, "voice.awake") == 0.0
+        arrives(root)
+        assert node(db, "voice.curSeg") != native.nil() && value(db, "reader.speech") == 2.0 && value(db, "voice.awake") == 0.0
+        // Play asks for it, and the first word gives it back.
+        voice_carry_on(root)
+        assert value(db, "voice.preparing") == 1.0 && value(db, "voice.awake") != 0.0
+        hears(root)
+        assert value(db, "reader.speech") == 1.0 && value(db, "voice.awake") == 0.0
+        // Paused before its text has come, and again before its first take has.
+        voice_start_entry(root, piece("two"), false)
+        assert node(db, "voice.loading") != native.nil() && value(db, "voice.awake") != 0.0
+        voice_pause(root)
+        assert value(db, "voice.awake") == 0.0
+        arrives(root)
+        assert value(db, "reader.speech") == 2.0 && value(db, "voice.awake") == 0.0
+        voice_carry_on(root)
+        assert value(db, "voice.preparing") == 1.0 && value(db, "voice.awake") != 0.0
+        voice_pause(root)
+        assert value(db, "voice.awake") == 0.0
+        // The time runs out on the second sentence of a piece he had begun.
+        voice_start_entry(root, piece("one"), false)
+        let _ = says(root)
+        hears(root)
+        voice_pause(root)
+        voice_start_entry(root, piece("one"), false)
+        arrives(root)
+        assert value(db, "voice.preparing") == 1.0 && value(db, "voice.awake") != 0.0
+        voice_out_of_time(root)
+        assert value(db, "reader.speech") == 2.0 && value(db, "voice.awake") == 0.0
+        assert listening(db).place("one") is .Some(p) && p.at == 15
+        // The end of a piece with the timer on it: the next one waits, and nothing is held open.
+        for e in [piece("one"), piece("two")] { assert voice_listening(db, .Add(e.clone())) }
+        voice_carry_on(root)
+        hears(root)
+        voice_sleep_set(root, -1.0)
+        let _ = says(root)
+        assert voice_item_id(db) == "two" && value(db, "reader.speech") == 2.0 && value(db, "voice.awake") == 0.0
+        arrives(root)
+        assert value(db, "reader.speech") == 2.0 && value(db, "voice.awake") == 0.0
+        voice_queue_action(root, 370)
+        assert value(db, "voice.awake") == 0.0
+    }
+}
+
 test "a damaged file is left as it is, and listening still works" {
     provide { Services, native.Apple } {
         let pool = native.pool()

@@ -317,9 +317,9 @@ pub fn voice_start_entry(root: native.Obj, e: books.listening.Entry, held: bool)
     native.put(db, "voice.root", root)
     save(db, "reader.speech", if held { 2.0 } else { 1.0 })
     voice_session_open(root, native.text(node(item, "title")))
+    if held { voice_may_sleep(db) } else { voice_stay_awake(root) }
     if there { voice_piece_ready(root, open); return }
     save(db, "voice.preparing", 1.0)
-    voice_stay_awake(root, true)
     let ready = node(db, "voice.readied")
     if ready != native.nil() && native.text(node(ready, "voice.for")) == e.item {
         ready = native.Apple.auto(native.Apple.retain(ready))
@@ -455,16 +455,35 @@ pub fn voice_look_ahead(root: native.Obj) needs { native.Apple, Library } {
     native.put(db, "voice.readied", voice_typeset(root, voice_find(db, next.item)))
 }
 
-/// Between two pieces an iPhone in a pocket has no sound to stay awake for.
-pub fn voice_stay_awake(root: native.Obj, on: bool) needs { native.Apple } {
-    if !native.phone() || voice_silent() { return }
+/// Between two pieces an iPhone in a pocket has no sound to stay awake for. It asks for time only while
+/// a voice is on its way, and gives it back at the first word, or as soon as nothing is.
+pub fn voice_stay_awake(root: native.Obj) needs { native.Apple, Library } {
     let db = store(root)
+    if value(db, "voice.awake") != 0.0 { return }
+    if !native.phone() || voice_silent() { save(db, "voice.awake", 1.0); return }
     let app = native.get(native.Apple.cls(c"UIApplication"), c"sharedApplication")
+    save(db, "voice.awake", native.msg_two(app, native.Apple.sel(c"beginBackgroundTaskWithName:expirationHandler:"), native.string("Next piece"), Library.voice_time_up(root)).bits().to_f64())
+}
+pub fn voice_may_sleep(db: native.Obj) needs { native.Apple } {
     let task = value(db, "voice.awake").to_u64()
-    if on == (task != 0) { return }
-    if on { save(db, "voice.awake", native.msg_two(app, native.Apple.sel(c"beginBackgroundTaskWithName:expirationHandler:"), native.string("Next piece"), native.nil()).bits().to_f64()); return }
+    if task == 0 { return }
     save(db, "voice.awake", 0.0)
-    native.set(app, c"endBackgroundTask:", native.num(task))
+    if !native.phone() || voice_silent() { return }
+    native.set(native.get(native.Apple.cls(c"UIApplication"), c"sharedApplication"), c"endBackgroundTask:", native.num(task))
+}
+/// The voice didn't come in the time iOS gave. It waits, paused at its place, for him to press Play.
+pub fn voice_out_of_time(root: native.Obj) needs { native.Apple, Library } {
+    voice_pause(root)
+    voice_may_sleep(store(root))
+}
+@c_fn("ink_voice_time_up")
+pub fn voice_time_up_cb(move root: native.Obj) {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        voice_out_of_time(root)
+        refresh(root, false)
+    }
 }
 
 /// The library was read again. A piece taken out of it stops.
