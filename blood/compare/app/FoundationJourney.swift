@@ -1218,7 +1218,7 @@ final class FoundationJourney: XCTestCase {
     /// Asks the whole library, reads what was sent, and lets Ask into his drafts.
     @MainActor func testAskTheLibrary() {
         continueAfterFailure = false
-        let app = demo()
+        let app = demo(ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light")
         defer { app.terminate() }
         let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
         let inbox = app.buttons["tab-inbox"]
