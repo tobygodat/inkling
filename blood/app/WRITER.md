@@ -30,7 +30,9 @@ nothing (`fold_allows`); the next one deletes. `fold_moved` runs while the
 storage is still being edited, so it only moves the set and notes what the edit
 reached. `fold_typed` opens that once the edit is over, or `fold_undone` after an undo,
 which AppKit doesn't call an edit. Folds are forgotten when
-the draft is closed. The arrows are only drawn: VoiceOver has Fold or Open This
+the draft is closed, but Back from a link or a row folds the page as it was left.
+TextKit counts folded words in the page's height, so `foot_folded` sets the
+Mac's page after a fold and `foot_tall` whenever AppKit changes it. The arrows are only drawn: VoiceOver has Fold or Open This
 Section on the iPhone, and the Mac has it in the View menu.
 On the Mac one `mouseDown:`, `writer_mouse`, takes every press on the page: an arrow
 first, then a second click on a box, and only then the text view's own click.
@@ -107,6 +109,10 @@ the iPhone a notice offers Undo for six seconds, or twenty with VoiceOver.
 There the foot hides while the keyboard is up, and opening a row leaves the
 keyboard down. A tap between the last line and the foot goes on writing.
 
+Where the text ends in a fold, the foot is under the last line that shows. A row
+whose place is folded away opens that section. The foot is hidden while an older
+version is shown.
+
 *Link* returns a `NoteMade`: the link as written, his words, the place and a
 sum of the text. While the sum holds, Undo goes to that place. Otherwise the
 words around it must be found once in the note, and the link there must be
@@ -120,7 +126,8 @@ same of the name. Neither writes over a file that differs from what
 was just read.
 
 `python3 compare/app/note_leads.py` proves it on the Mac, `note_leads_speed.py`
-times it among 20,000 notes, and `testNoteLeads` is the iPhone's journey.
+times it among 20,000 notes, and `testNoteLeads` and `testNoteLeadsUnderFolds`
+are the iPhone's journeys.
 
 ## The quick note and opened files
 

@@ -1742,6 +1742,87 @@ final class FoundationJourney: XCTestCase {
         }
     }
 
+    /// What leads to a note stays right under the last line that shows as its sections fold, and leaves an older version alone.
+    @MainActor func testNoteLeadsUnderFolds() throws {
+        continueAfterFailure = false
+        let light = String(repeating: "The lamp stays off until dusk, and the window does the rest.\n\n", count: 12)
+        let body = "# A quiet desk\n\nIt holds almost nothing.\n\n## Morning light\n\n\(light)## What stays\n\n\(light)A cup and a pencil."
+        for tone in ["light", "dark"] {
+            let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+            let writing = data.appending(path: "Writing")
+            try FileManager.default.createDirectory(at: writing, withIntermediateDirectories: true)
+            try body.write(to: writing.appending(path: "A quiet desk.md"), atomically: true, encoding: .utf8)
+            try "# Letters\n\n## To Maya\n\n\(light)I am at [[A quiet desk]] again.\n\n\(light)".write(to: writing.appending(path: "Letters.md"), atomically: true, encoding: .utf8)
+            let app = XCUIApplication()
+            app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": tone, "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+            app.launch()
+            app.buttons["tab-writing"].tap()
+            let row = app.buttons["doc-A quiet desk"]
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            row.tap()
+            let editor = app.textViews["editor"], outline = app.buttons["outline"], head = app.staticTexts["Linked from"], linked = app.buttons["linked-Letters"]
+            func choose(_ name: String) {
+                outline.tap()
+                let item = app.buttons[name]
+                XCTAssertTrue(item.waitForExistence(timeout: 5), name)
+                item.tap()
+                sleep(1)
+            }
+            XCTAssertTrue(head.waitForExistence(timeout: 10))
+            sleep(1)
+            let open = head.frame.minY
+            XCTAssertGreaterThan(open, app.frame.height)
+            choose("Fold All Sections")
+            let arrows = marginArrows(app)
+            XCTAssertEqual(arrows.count, 2)
+            let folded = head.frame.minY
+            XCTAssertTrue((60...110).contains(folded - arrows[1]), "right under the last heading: \(folded) \(arrows)")
+            XCTAssertTrue(linked.isHittable)
+            capture("leads-folded-\(tone)")
+
+            // One section opens and moves it down, and folds and brings it back.
+            let last = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 8, dy: arrows[1]))
+            last.tap()
+            sleep(1)
+            XCTAssertGreaterThan(head.frame.minY, folded + 300)
+            last.tap()
+            sleep(1)
+            XCTAssertEqual(head.frame.minY, folded, accuracy: 2)
+
+            // A row opens its note at the place, and Back has this one folded as it was.
+            linked.tap()
+            XCTAssertTrue(app.staticTexts["Linked from"].waitForNonExistence(timeout: 5))
+            sleep(1)
+            XCTAssertTrue((editor.value as? String ?? "").contains("I am at"))
+            capture("leads-folded-row-\(tone)")
+            app.buttons["BackButton"].tap()
+            XCTAssertTrue(linked.waitForExistence(timeout: 5))
+            sleep(1)
+            XCTAssertEqual(head.frame.minY, folded, accuracy: 2, "folded as it was left")
+            choose("Open All Sections")
+            XCTAssertEqual(head.frame.minY, open, accuracy: 2)
+
+            // An older version covers the page and what leads to it.
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 200, dy: marginArrows(app)[0])).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            editor.typeText(" again")
+            app.buttons["done-typing"].tap()
+            sleep(1)
+            choose("Fold All Sections")
+            let before = head.frame.minY
+            choose("Versions…")
+            XCTAssertTrue(app.buttons["restore-version"].waitForExistence(timeout: 5))
+            XCTAssertFalse(head.exists)
+            XCTAssertFalse(linked.exists)
+            capture("leads-version-\(tone)")
+            app.buttons["close-versions"].tap()
+            XCTAssertTrue(head.waitForExistence(timeout: 5))
+            sleep(1)
+            XCTAssertEqual(head.frame.minY, before, accuracy: 2)
+            app.terminate()
+        }
+    }
+
     /// Fills Up Next from the menus, listens with every page closed, and answers where to listen from.
     @MainActor func testListening() {
         for tone in ["light", "dark"] {

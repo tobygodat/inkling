@@ -80,7 +80,7 @@ priv fn leads_measured(db: native.Obj) -> (bool,str) needs { native.Apple } {
     let end = link_box(editor,native.Range { location: length,length: 0 })
     let foot = frame_of(node(db,"foot.view"))
     let ok = std.f64.abs(foot.y-FOOT_GAP-(end.y+end.h)) < 24.0 && foot.y+foot.h <= bounds(editor).h+1.0
-    (ok,"foot ${foot.y} ${foot.h}, last line ${end.y} ${end.h}, page ${bounds(editor).h}, words end ${foot_words_end(editor)}")
+    (ok,"foot ${foot.y} ${foot.h}, last line ${end.y} ${end.h}, page ${bounds(editor).h}, words end ${foot_words_end(db)}")
 }
 
 /// Says what was in the way when a step fails.
@@ -226,9 +226,104 @@ priv fn leads_proof(root: native.Obj,frame: native.Obj) -> u8 needs { native.App
     // Renamed, it has the same notes under it, and they say its new name.
     note_command(root,"rename",tides,"High water.md")
     if !note_await(db) || !leads_until(db,"foot.links","High water") || value(db,"foot.linked") != 50.0 { return 212 }
+    let folded = leads_folds(root,frame)
+    if folded != 0 { return folded }
     // A draft that isn't one of the notes has nothing under it.
     dispatch(root,400)
     if note_selected(db) || !leads_open(db,0) { return 213 }
+    0
+}
+/// Whether the foot is right under the line with these words, and the page ends where it should.
+priv fn leads_under(db: native.Obj,words: str) -> bool needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let body = writer_body(db) ?? return false
+    let at = native.convert_range(body,native.Range { location: body.find(words) ?? return false,length: words.len() },false) ?? return false
+    // A line that isn't on the page has no box.
+    native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),at)
+    let _ = native.get(editor,c"layoutSubtreeIfNeeded")
+    let (line,foot,inset) = (link_box(editor,at),frame_of(node(db,"foot.view")),native.Apple.dimensions(editor,native.Apple.sel(c"textContainerInset")).h)
+    let (gap,high) = (foot.y-line.y-line.h,std.f64.max(native.Apple.dimensions(editor,native.Apple.sel(c"minSize")).h,foot_words_end(db)+inset*2.0))
+    let shows = native.get(node(db,"foot.view"),c"isHidden").bits() & 1 == 0
+    native.put(db,"proof.place",native.string("under $words: gap $gap, foot ${foot.y} ${foot.h}, line ${line.y} ${line.h}, page ${bounds(editor).h} for $high"))
+    shows && gap >= FOOT_GAP-1.0 && gap < FOOT_GAP+24.0 && std.f64.abs(bounds(editor).h-high) < 2.0 && foot.y+foot.h <= bounds(editor).h+1.0
+}
+/// What leads to a note, where its sections fold and while an older version of it is shown.
+priv fn leads_folds(root: native.Obj,frame: native.Obj) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    let dir = directory(db)
+    let index = note_database(db)
+    let editor = node(db,"writer.editor")
+    // One that is set whole, and one so long that only its end is.
+    for path in ["Walks.md","Trek.md"] {
+        note_show(root,(note_at(index,path) ?? return 230).id)
+        if !leads_shown(root,1,0) { return 230 }
+        for _ in 0u64..4 { leads_foot(db); proof_wait(0.1) }
+        if !leads_under(db,"The last of it.") { return 231 }
+        let body = writer_body(db) ?? return 231
+        let south = native.convert_range(body,native.Range { location: body.find("## South") ?? return 231,length: 0 },false) ?? return 231
+        let open = frame_of(node(db,"foot.view")).y
+        if !fold_turn(db,south.location) { return 232 }
+        proof_wait(0.1)
+        if !leads_under(db,"South") || frame_of(node(db,"foot.view")).y > open-200.0 { return 233 }
+        leads_foot(db)
+        proof_wait(0.1)
+        if !leads_under(db,"South") || !native.render(frame,false,"$dir/leads-fold-last.png") { return 234 }
+        fold_all(db,true)
+        proof_wait(0.1)
+        if !leads_under(db,"South") { return 235 }
+        let all = frame_of(node(db,"foot.view")).y
+        if all > 700.0 || !native.render(frame,false,"$dir/leads-fold-all.png") || !native.render(frame,true,"$dir/leads-fold-all-dark.png") { return 236 }
+        // A press on it goes where it is drawn, and Back has the page folded as it was left.
+        if !leads_press(root,"linked-Way to ${note_stem(path)}") { return 237 }
+        let left = value(db,"proof.top")
+        dispatch(root,810)
+        if !folded_any(db) || std.f64.abs(leads_top(db)-left) > 1.0 { return 238 }
+        if !leads_shown(root,1,0) { return 239 }
+        proof_wait(0.1)
+        if !leads_under(db,"South") || std.f64.abs(leads_top(db)-left) > 1.0 { return 240 }
+        fold_all(db,false)
+        for _ in 0u64..4 { leads_foot(db); proof_wait(0.1) }
+        // How long the lines far above are in the long one is a guess, which can change.
+        if !leads_under(db,"The last of it.") || (path == "Walks.md" && std.f64.abs(frame_of(node(db,"foot.view")).y-open) > 1.0) { return 241 }
+    }
+    // A row whose place was folded away when its note was left, and one folded on the page itself.
+    let walks = (note_at(index,"Walks.md") ?? return 242).id.clone()
+    note_show(root,walks)
+    fold_all(db,true)
+    note_show(root,(note_at(index,"Ferries.md") ?? return 242).id)
+    if !leads_shown(root,1,1) || !leads_press(root,"linked-Walks") || link_from(db) != walks { return 242 }
+    if !leads_seen(db,"[[Ferries]]") { return 243 }
+    if !leads_shown(root,1,0) { return 244 }
+    fold_all(db,true)
+    let body = writer_body(db) ?? return 244
+    let place = native.convert_range(body,native.Range { location: body.find("[[Ferries]]") ?? return 244,length: 0 },false) ?? return 244
+    foot_reach(db,place)
+    proof_wait(0.1)
+    if !leads_seen(db,"[[Ferries]]") || !native.render(frame,false,"$dir/leads-fold-row.png") { return 244 }
+    // An older version covers the page, and what leads to it with it. Folded or not, it is there again after.
+    fold_all(db,false)
+    proof_type(editor,"\n\nOne line more.",false)
+    if !writer_leave(db) || !note_await(db) || !leads_shown(root,1,0) { return 245 }
+    for away in [false,true] {
+        fold_all(db,away)
+        leads_foot(db)
+        proof_wait(0.1)
+        let was = frame_of(node(db,"foot.view"))
+        dispatch(root,961)
+        for tag in [464u64,465,466] {
+            dispatch(root,tag)
+            // What leads to it can change meanwhile, and doesn't come up over it.
+            foot_ask(root,true)
+            proof_wait(0.2)
+            if node(db,"notes.preview") == native.nil() || native.get(node(db,"foot.view"),c"isHidden").bits() & 1 == 0 { return 246 }
+        }
+        if !native.render(frame,false,"$dir/leads-version.png") { return 246 }
+        if !panel_click(frame,node(db,"notes.close")) || node(db,"notes.preview") != native.nil() { return 247 }
+        proof_wait(0.1)
+        let now = frame_of(node(db,"foot.view"))
+        if !leads_under(db,if away { "South" } else { "One line more." }) || std.f64.abs(now.y-was.y) > 1.0 { return 248 }
+    }
+    fold_all(db,false)
     0
 }
 /// Whether the first few rows of one kind have these words in them.

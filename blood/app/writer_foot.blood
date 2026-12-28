@@ -113,7 +113,7 @@ pub fn writer_insets(db: native.Obj) needs { native.Apple } {
         native.Apple.size(editor,native.Apple.sel(c"setTextContainerInset:"),native.Size { w: side,h: next })
         // The page is as long as that at once, so that a place far down it can be scrolled to.
         if now.h != next {
-            let high = std.f64.max(native.Apple.dimensions(editor,native.Apple.sel(c"minSize")).h,foot_words_end(editor)+next*2.0)
+            let high = std.f64.max(native.Apple.dimensions(editor,native.Apple.sel(c"minSize")).h,foot_words_end(db)+next*2.0)
             native.Apple.size(editor,native.Apple.sel(c"setFrameSize:"),native.Size { w: bounds(editor).w,h: high })
         }
     }
@@ -292,18 +292,22 @@ priv fn foot_words(row: native.Obj,size: f64,p: native.Palette) -> native.Obj ne
 /// How far down the last line ends. New colors and sizes leave TextKit knowing only the lines it has set again, so
 /// it is asked to finish first. In a long note it sets just the end, and says when the rest makes the page taller.
 priv const FOOT_WHOLE: u64 = 20000
-priv fn foot_words_end(editor: native.Obj) -> f64 needs { native.Apple } {
+priv fn foot_words_end(db: native.Obj) -> f64 needs { native.Apple } {
+    let editor = node(db,"writer.editor")
     let lm = native.get(editor,c"textLayoutManager")
-    let all = native.get(lm,c"documentRange")
-    if native.get(native.get(editor,c"textStorage"),c"length").bits() > FOOT_WHOLE {
-        all = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSTextRange"),c"alloc"),c"initWithLocation:",native.get(all,c"endLocation")))
+    let whole = native.get(lm,c"documentRange")
+    let (length,step) = (native.get(native.get(editor,c"textStorage"),c"length").bits(),native.Apple.sel(c"locationFromLocation:withOffset:"))
+    // Where the text ends in a fold, the last line is the last that shows.
+    let last = fold_last(db) ?? length-std.num.min(length,1)
+    let at = if length == 0 { native.nil() } else { native.msg_two(lm,step,native.get(whole,c"location"),native.num(last)) }
+    let all = whole
+    if length > FOOT_WHOLE {
+        all = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSTextRange"),c"alloc"),native.Apple.sel(c"initWithLocation:endLocation:"),at,native.get(whole,c"endLocation")))
     }
     native.set(lm,c"ensureLayoutForRange:",all)
     // The layout's own size can be a guess long after its lines are set, so it is the last of them that says.
-    let end = native.get(native.get(lm,c"documentRange"),c"endLocation")
-    let at = native.msg_two(lm,native.Apple.sel(c"locationFromLocation:withOffset:"),end,native.num(18446744073709551615))
-    let last = if at == native.nil() { at } else { native.send(lm,c"textLayoutFragmentForLocation:",at) }
-    let line = native.Apple.bounds(if last == native.nil() { lm } else { last },native.Apple.sel(if last == native.nil() { c"usageBoundsForTextContainer" } else { c"layoutFragmentFrame" }))
+    let part = if at == native.nil() { at } else { native.send(lm,c"textLayoutFragmentForLocation:",at) }
+    let line = native.Apple.bounds(if part == native.nil() { lm } else { part },native.Apple.sel(if part == native.nil() { c"usageBoundsForTextContainer" } else { c"layoutFragmentFrame" }))
     line.y+line.h
 }
 
@@ -312,27 +316,63 @@ pub fn foot_dim(db: native.Obj) needs { native.Apple } {
     if value(db,"foot.on") == 1.0 { alpha(node(db,"foot.view"),if value(db,"writer.dim") == 1.0 { FAINT } else { 1.0 }) }
 }
 
-/// Under the last line, wherever that is now. On the iPhone it is gone while he writes.
+/// Under the last line, wherever that is now. On the iPhone it is gone while he writes, and on both while an older version is shown.
 pub fn foot_place(db: native.Obj) needs { native.Apple } {
     if value(db,"foot.on") != 1.0 { return }
-    let editor = node(db,"writer.editor")
     let foot = node(db,"foot.view")
-    let y = (if native.phone() { 20.0+value(db,"notes.stripRoom") } else { MAC_PAGE_TOP })+foot_words_end(editor)+FOOT_GAP
+    let y = (if native.phone() { 20.0+value(db,"notes.stripRoom") } else { MAC_PAGE_TOP })+foot_words_end(db)+FOOT_GAP
     let r = frame_of(foot)
     if std.f64.abs(r.y-y) > 0.25 || std.f64.abs(r.x-foot_side(db)) > 0.25 {
         let _ = native.Apple.rect(foot,native.Apple.sel(c"setFrame:"),native.frame(foot_side(db),y,r.w,r.h))
     }
     let was = native.get(foot,c"isHidden").bits() & 1 != 0
-    let now = (native.phone() && value(db,"writer.focus") == 1.0) || value(db,"review.active") != 0.0
+    let now = (native.phone() && value(db,"writer.focus") == 1.0) || value(db,"review.active") != 0.0 || node(db,"notes.preview") != native.nil()
     if was == now { return }
     hidden(foot,now)
     foot_spoken(db)
     if !now { native.fade(foot,native.INKLINGMOTION_REDUCEDDURATION) }
 }
 
+/// AppKit made the page longer or shorter. With words folded away it counts wrong, and does so at every layout.
+pub fn foot_tall(db: native.Obj) needs { native.Apple } {
+    if value(db,"foot.sizing") == 1.0 { return }
+    if folded_any(db) { foot_page(db) }
+    foot_place(db)
+}
+/// After a fold. The lines in sight are set first, as TextKit has the ones under them too high until then.
+pub fn foot_folded(db: native.Obj) needs { native.Apple } {
+    let seen = native.get(native.get(node(db,"writer.editor"),c"textLayoutManager"),c"textViewportLayoutController")
+    save(db,"foot.sizing",1.0)
+    // Again if what he was looking at was folded away, as other lines are in sight then.
+    for _ in 0u64..2 {
+        let _ = native.get(seen,c"layoutViewport")
+        if !foot_page(db) { break }
+    }
+    save(db,"foot.sizing",0.0)
+    foot_place(db)
+}
+/// Ends the Mac's page where the words that show do. Returns whether that moved it.
+priv fn foot_page(db: native.Obj) -> bool needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let scroll = node(db,"writer.scroll")
+    if native.phone() || scroll == native.nil() { return false }
+    let busy = value(db,"foot.sizing")
+    save(db,"foot.sizing",1.0)
+    defer save(db,"foot.sizing",busy)
+    let high = std.f64.max(native.Apple.dimensions(editor,native.Apple.sel(c"minSize")).h,foot_words_end(db)+native.Apple.dimensions(editor,native.Apple.sel(c"textContainerInset")).h*2.0)
+    if std.f64.abs(bounds(editor).h-high) > 0.5 { native.Apple.size(editor,native.Apple.sel(c"setFrameSize:"),native.Size { w: bounds(editor).w,h: high }) }
+    let clip = native.get(scroll,c"contentView")
+    let end = std.f64.max(0.0,bounds(editor).h-bounds(clip).h)
+    if bounds(clip).y <= end { return false }
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: end })
+    native.set(scroll,c"reflectScrolledClipView:",clip)
+    true
+}
+
 /// Puts a place in the note on the page, and leaves a page that shows it already where it is.
 priv fn foot_reach(db: native.Obj,place: native.Range) needs { native.Apple } {
     let editor = node(db,"writer.editor")
+    fold_open(db,place)
     let (line,top,high) = if native.phone() {
         let _ = native.get(editor,c"layoutIfNeeded")
         let at = native.msg_two(editor,native.Apple.sel(c"positionFromPosition:offset:"),native.get(editor,c"beginningOfDocument"),native.num(place.location))

@@ -14,6 +14,31 @@ pub fn folded_any(db: native.Obj) -> bool needs { native.Apple } {
     set != native.nil() && native.get(set,c"count").bits() > 0
 }
 
+/// Where the last letter that shows is, if the text ends in a fold.
+pub fn fold_last(db: native.Obj) -> Option<u64> needs { native.Apple } {
+    let n = native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"length").bits()
+    if n == 0 || !folded_in(db,native.Range { location: n-1,length: 1 }) { return .None }
+    let shown = native.make(c"NSMutableIndexSet")
+    native.Apple.set_range(shown,native.Apple.sel(c"addIndexesInRange:"),native.Range { location: 0,length: n })
+    native.set(shown,c"removeIndexes:",node(db,"writer.folds"))
+    if native.get(shown,c"count").bits() == 0 { .None } else { .Some(native.get(shown,c"lastIndex").bits()) }
+}
+
+/// What is folded, for Back to find the page as it was left.
+pub fn fold_spot(db: native.Obj, spot: native.Obj) needs { native.Apple } {
+    if !folded_any(db) { return }
+    native.put(spot,"writer.folds",native.Apple.auto(native.get(node(db,"writer.folds"),c"mutableCopy")))
+    native.put(spot,"fold.words",native.string(writer_body(db) ?? ""))
+}
+/// Folds it again, unless the words have changed since.
+pub fn fold_return(db: native.Obj, spot: native.Obj) needs { native.Apple } {
+    let set = node(spot,"writer.folds")
+    if set == native.nil() || writer_body(db) != .Some(native.text(node(spot,"fold.words"))) { return }
+    native.put(db,"writer.folds",set)
+    fold_draw(db,native.Range { location: 0,length: native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"length").bits() })
+    foot_folded(db)
+}
+
 priv fn folded_in(db: native.Obj, r: native.Range) -> bool needs { native.Apple } {
     folded_any(db) && r.length > 0 && native.Apple.substring(node(db,"writer.folds"),native.Apple.sel(c"intersectsIndexesInRange:"),r).bits() & 255 != 0
 }
@@ -104,6 +129,7 @@ pub fn fold_turn(db: native.Obj, at: u64) -> bool needs { native.Apple } {
         fold_set(db,h,away)
         // What is being read may have moved, gone or come back.
         voice_draft_tend(db)
+        foot_folded(db)
         native.say(if away { "Section folded" } else { "Section opened" })
         return true
     }
@@ -127,6 +153,7 @@ pub fn fold_open(db: native.Obj, r: native.Range) needs { native.Apple } {
     // The heading over it draws its arrow again.
     let above = if from == 0 { 0 } else { line_span(string,native.Range { location: from-1,length: 0 }).location }
     fold_draw(db,native.Range { location: above,length: to-above })
+    foot_folded(db)
 }
 
 /// Before the words in `r` give way to `text`. False when the edit has to wait: deleting back into a
@@ -227,6 +254,7 @@ pub fn fold_all(db: native.Obj, away: bool) needs { native.Apple } {
         fold_draw(db,all)
     } else { for h in fold_heads(db) { if h.line.location > 0 { fold_set(db,h,true) } } }
     voice_draft_tend(db)
+    foot_folded(db)
 }
 
 /// Whether anything is under the heading that ends at `end`, and whether it is folded.

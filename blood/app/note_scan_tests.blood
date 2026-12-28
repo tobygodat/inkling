@@ -129,43 +129,47 @@ priv layer ScanServer(sent: std.sync.Shared<std.sync.Mutex<ScanSent>>): sync.Tra
     }
 }
 
-test "a sync waits for a note that is still changing, and never sends it as it was" {
+/// A sync of a note that goes on changing for `held` listings. The eighth is the last that is made.
+priv fn scan_held(held: u64) needs { native.Apple,std.sys.Fs } fails { NoteError, sync.Error, std.sys.IoError } {
     let sent = std.sync.Shared.new_mutex(ScanSent {})
     defer std.sync.Shared.release_mutex(move sent)
-    provide { std.sys.Host,native.Apple,ScanServer(sent) } {
-        // How many listings the note goes on changing for. The eighth is the last that is made.
-        for held in [0u64,1,3,7,8,100] {
-            let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-scan")?
-            defer { let _ = try temp.close() }
-            let path = temp.join("Writing")?
-            std.sys.Fs.make_dir_all(path)?
-            std.sys.write_text("$path/a.md","Silverfox")?
-            std.sys.write_text("$path/b.md","Bluebell")?
-            let folder = NoteRoot { path: path.clone(),identity: note_root(path) ?? "" }
-            let index = temp.join("index.sqlite")?
-            let work = NoteSyncing { index: index.clone(),folder,api: sync.Api.new("https://notes.example","t"),device: "Mac",trash: "",open: "",dirty: false }
-            assert note_sync(work)?
-            let .Some(a) = note_at(index,"a.md") else { assert false; return }
-            let .Some(b) = note_at(index,"b.md") else { assert false; return }
-            std.sync.Shared.with_mutex(sent) { mut s => s.posts = [] }
-            std.sys.write_text("$path/a.md","Silverfox runs")?
-            // The first note is one that every listing finds changed, and so it counts them.
-            assert scan_sql(index,"CREATE TABLE listed(n INTEGER); INSERT INTO listed VALUES(0);
-                CREATE TRIGGER again AFTER UPDATE OF stamp ON notes WHEN NEW.id='${b.id}' BEGIN UPDATE listed SET n=n+1; UPDATE notes SET stamp='again' WHERE pk=NEW.pk; END;
-                CREATE TRIGGER hold BEFORE UPDATE OF preview ON notes WHEN NEW.id='${a.id}' AND (SELECT n FROM listed)<=$held BEGIN SELECT RAISE(IGNORE); END;
-                UPDATE notes SET stamp='before' WHERE id='${b.id}'; UPDATE listed SET n=0")?
-            let done = try { note_sync(work)? } catch { NoteError {} => false, _ => ? }
-            let posts = std.sync.Shared.with_mutex(sent) { mut s => s.posts.clone() }
-            assert done == (held < 8)
-            if done {
-                assert posts.len() == 1 && posts[0].contains("Silverfox runs") && !posts[0].contains("Bluebell")
-                assert !note_waiting(index)? && own_history(index,a.id) == ["Silverfox runs","Silverfox"]
-            } else {
-                assert posts.is_empty() && note_waiting(index)? && own_history(index,a.id) == ["Silverfox"]
-                // Once it settles, the next sync has it.
-                assert scan_sql(index,"DROP TRIGGER hold; DROP TRIGGER again")? && note_sync(work)?
-                assert std.sync.Shared.with_mutex(sent) { mut s => s.posts.len() == 1 && s.posts[0].contains("Silverfox runs") }
-            }
+    provide { ScanServer(sent) } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-scan")?
+        defer { let _ = try temp.close() }
+        let path = temp.join("Writing")?
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.write_text("$path/a.md","Silverfox")?
+        std.sys.write_text("$path/b.md","Bluebell")?
+        let folder = NoteRoot { path: path.clone(),identity: note_root(path) ?? "" }
+        let index = temp.join("index.sqlite")?
+        let work = NoteSyncing { index: index.clone(),folder,api: sync.Api.new("https://notes.example","t"),device: "Mac",trash: "",open: "",dirty: false }
+        assert note_sync(work)?
+        let .Some(a) = note_at(index,"a.md") else { assert false; return }
+        let .Some(b) = note_at(index,"b.md") else { assert false; return }
+        std.sync.Shared.with_mutex(sent) { mut s => s.posts = [] }
+        std.sys.write_text("$path/a.md","Silverfox runs")?
+        // The first note is one that every listing finds changed, and so it counts them.
+        assert scan_sql(index,"CREATE TABLE listed(n INTEGER); INSERT INTO listed VALUES(0);
+            CREATE TRIGGER again AFTER UPDATE OF stamp ON notes WHEN NEW.id='${b.id}' BEGIN UPDATE listed SET n=n+1; UPDATE notes SET stamp='again' WHERE pk=NEW.pk; END;
+            CREATE TRIGGER hold BEFORE UPDATE OF preview ON notes WHEN NEW.id='${a.id}' AND (SELECT n FROM listed)<=$held BEGIN SELECT RAISE(IGNORE); END;
+            UPDATE notes SET stamp='before' WHERE id='${b.id}'; UPDATE listed SET n=0")?
+        let done = try { note_sync(work)? } catch { NoteError {} => false, _ => ? }
+        let posts = std.sync.Shared.with_mutex(sent) { mut s => s.posts.clone() }
+        assert done == (held < 8)
+        if done {
+            assert posts.len() == 1 && posts[0].contains("Silverfox runs") && !posts[0].contains("Bluebell")
+            assert !note_waiting(index)? && own_history(index,a.id) == ["Silverfox runs","Silverfox"]
+        } else {
+            assert posts.is_empty() && note_waiting(index)? && own_history(index,a.id) == ["Silverfox"]
+            // Once it settles, the next sync has it.
+            assert scan_sql(index,"DROP TRIGGER hold; DROP TRIGGER again")? && note_sync(work)?
+            assert std.sync.Shared.with_mutex(sent) { mut s => s.posts.len() == 1 && s.posts[0].contains("Silverfox runs") }
         }
     }
 }
+test "a sync sends a note that has stopped changing" { provide { native.Apple,std.sys.Host } { scan_held(0)? } }
+test "a sync waits for a note that changes during one listing" { provide { native.Apple,std.sys.Host } { scan_held(1)? } }
+test "a sync waits for a note that changes during three listings" { provide { native.Apple,std.sys.Host } { scan_held(3)? } }
+test "a sync waits for a note that changes until the last listing" { provide { native.Apple,std.sys.Host } { scan_held(7)? } }
+test "a sync never sends a note that changed during every listing" { provide { native.Apple,std.sys.Host } { scan_held(8)? } }
+test "a sync never sends a note that goes on changing after the last listing" { provide { native.Apple,std.sys.Host } { scan_held(100)? } }
