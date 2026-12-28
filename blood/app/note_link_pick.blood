@@ -29,16 +29,69 @@ priv fn link_choices(index: str,query: str,but: str,limit: u64) -> Vec<LinkChoic
     }
     let conn = note_open(index)?
     defer { let _ = native.Apple.sql_close(conn) }
-    let get = agent_query(conn,"SELECT id,path FROM (SELECT id,path,visit,stamp,substr(name,1,length(name)-3) AS stem FROM notes WHERE gone=0 AND folder=0 AND name LIKE '%.md')
+    if !folder.is_empty() {
+        // Folders compare as the disk compares them, which SQLite can't. So they are found first. One of just
+        // that name is meant before those it only begins.
+        let parents: Vec<str> = []
+        let whole = false
+        let all = note_prepare(conn,"SELECT DISTINCT parent FROM notes WHERE gone=0 AND folder=0")?
+        defer { let _ = native.Apple.sql_finalize(all) }
+        while note_step(all)? {
+            let parent = note_column(all,0)?
+            let key = "/${note_key(parent)}/"
+            if !key.contains("/$folder") { continue }
+            if key.contains("/$folder/") { whole = true }
+            parents.push(parent)
+        }
+        let inside = std.json.Writer.new()
+        inside.begin_array()
+        for parent in parents { if !whole || "/${note_key(parent)}/".contains("/$folder/") { inside.str(parent) } }
+        inside.end_array()
+        args.push(inside.finish())
+        clause.push(" AND parent IN (SELECT value FROM json_each(?${args.len()}))")
+    }
+    let get = agent_query(conn,"SELECT id,path FROM (SELECT id,path,parent,visit,stamp,substr(name,1,length(name)-3) AS stem FROM notes WHERE gone=0 AND folder=0 AND name LIKE '%.md')
         WHERE id<>?2$clause ORDER BY CASE WHEN ?1='' THEN 0 WHEN stem=?1 THEN 0 WHEN instr(stem,?1)=1 THEN 1 WHEN instr(' '||stem,' '||?1)>0 THEN 2 WHEN instr(stem,?1)>0 THEN 3 ELSE 4 END,
-        visit DESC,CAST(substr(stamp,instr(stamp,':')+1) AS INTEGER) DESC,length(stem),stem,path LIMIT ${if folder.is_empty() { limit } else { 500 }}",args)?
+        visit DESC,CAST(substr(stamp,instr(stamp,':')+1) AS INTEGER) DESC,length(stem),stem,path LIMIT $limit",args)?
     defer { let _ = native.Apple.sql_finalize(get) }
+    let paths: Vec<str> = []
     let out: Vec<LinkChoice> = []
-    while out.len() < limit && note_step(get)? {
+    while note_step(get)? {
         let path = note_column(get,1)?
-        let place = link_place(path)
-        if !folder.is_empty() && !"/${note_key(note_above(path))}".contains("/$folder") { continue }
-        out.push(LinkChoice { id: note_column(get,0)?,name: note_stem(path),place })
+        out.push(LinkChoice { id: note_column(get,0)?,name: note_stem(path),place: link_place(path) })
+        paths.push(path)
+    }
+    // "Poem.md" beside "Poem/Poem.md": the second then says its own folder.
+    for i in 0u64..out.len() {
+        let same = for j in 0u64..out.len() { if j != i && out[j].name == out[i].name && link_place(paths[j]) == link_place(paths[i]) { break true } } else { false }
+        if same { out[i].place = note_above(paths[i]) }
+    }
+    out
+}
+
+/// What each offered note is called where there is only room for its name. Those of one name get as much of the
+/// end of their folders as tells them apart.
+priv fn link_tells(found: [(str,str)]) -> Vec<str> {
+    let ways: Vec<Vec<str>> = []
+    for (_,place) in found {
+        let way: Vec<str> = ["Writing"]
+        for part in std.text.split_views(place,"/") { if !part.is_empty() { way.push(part.to_owned()) } }
+        ways.push(way)
+    }
+    let out: Vec<str> = []
+    for i in 0u64..found.len() {
+        let need = 0u64
+        for j in 0u64..found.len() {
+            if j == i || found[j].0 != found[i].0 { continue }
+            let same = 0u64
+            while same < ways[i].len() && same < ways[j].len() && ways[i][ways[i].len()-1-same] == ways[j][ways[j].len()-1-same] { same += 1 }
+            need = std.num.max(need,same+1)
+        }
+        if need == 0 { out.push(found[i].0.clone()); continue }
+        let least = ways[i].len()-std.num.min(need,ways[i].len())
+        let say: Vec<str> = []
+        for k in least..ways[i].len() { say.push(ways[i][k].clone()) }
+        out.push("${found[i].0} · ${std.text.join(say,"/")}")
     }
     out
 }

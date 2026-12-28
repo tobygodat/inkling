@@ -15,8 +15,8 @@ pub fn link_tap(root: native.Obj,line: str,column: u64) -> bool needs { native.A
     let db = store(root)
     let hit = markup.link_at(line,column) ?? return false
     if !hit.wiki {
-        let raw = if hit.target.starts_with("<") && hit.target.ends_with(">") { hit.target[1..hit.target.len()-1].clone() } else { hit.target.clone() }
-        if link_web(raw) { link_out(db,raw); return true }
+        let address = link_address(hit)
+        if !address.is_empty() { link_out(db,address); return true }
     }
     let target = link_decode(hit.target,hit.wiki)
     if target.is_empty() {
@@ -33,6 +33,12 @@ pub fn link_tap(root: native.Obj,line: str,column: u64) -> bool needs { native.A
     if link_file(target,hit.wiki) { issue(db,"This link is for a file, not a note. inkling opens notes and web pages. Nothing was changed."); return true }
     link_ask(root,target,hit.wiki)
     true
+}
+
+/// The whole web address of a link, with what it says after "#", or "" for one that isn't for the web.
+priv fn link_address(hit: markup.LinkHit) -> str {
+    let raw = if hit.target.starts_with("<") && hit.target.ends_with(">") { hit.target[1..hit.target.len()-1].clone() } else { hit.target.clone() }
+    if link_web(raw) { "$raw${hit.part}" } else { "" }
 }
 
 /// Opens a web page in his browser, or anything else in the app its address belongs to. Never a file or a script.
@@ -437,6 +443,9 @@ priv fn link_names_draw(root: native.Obj,came: bool) needs { native.Apple } {
         }
     }
     let x = 10.0
+    let found: Vec<(str,str)> = []
+    for i in 0u64..native.get(node(db,"links.rows"),c"count").bits() { let row = link_row(db,i); found.push((native.text(node(row,"name")),native.text(node(row,"place")))) }
+    let tells = link_tells(found)
     let size = std.f64.min(19.0,native.scaled_size(15.0))
     for i in 0u64..LINK_ROWS+1 {
         let b = node(db,"links.row$i")
@@ -446,16 +455,14 @@ priv fn link_names_draw(root: native.Obj,came: bool) needs { native.Apple } {
         let fresh = row == native.nil()
         let title = if fresh { "New note “${native.text(node(db,"links.query")).trim()}”" } else { native.text(node(row,"name")) }
         let place_name = native.text(node(row,"place"))
-        // Two of one name are told apart by their folders.
-        let twin = false
-        for j in 0u64..link_count(db) { if j != i && !fresh && native.text(node(link_row(db,j),"name")) == title { twin = true } }
-        let shown = if twin { "$title · ${if place_name.is_empty() { "Writing" } else { std.path.file_name(place_name) ?? place_name }}" } else { title.clone() }
+        let shown = if fresh { title.clone() } else { tells[i].clone() }
         let _ = native.msg_two(b,native.Apple.sel(c"setTitle:forState:"),native.string(shown),native.nil())
         let _ = native.msg_two(b,native.Apple.sel(c"setTitleColor:forState:"),native.color(if fresh { native.navigation(p) } else { p.ink }),native.nil())
         native.set(native.get(b,c"titleLabel"),c"setFont:",measured_font("Inter-Medium",size))
         native.fill(b,if fresh { p.ground } else { p.segment },10.0)
         native.identify(b,"link-note-$i",if place_name.is_empty() { title } else { "$title, in $place_name" })
-        let wide = std.f64.min(240.0,native.Apple.dimensions(b,native.Apple.sel(c"intrinsicContentSize")).w+24.0)
+        // One told apart by its folders has room for them.
+        let wide = std.f64.min(if shown == title { 240.0 } else { 420.0 },native.Apple.dimensions(b,native.Apple.sel(c"intrinsicContentSize")).w+24.0)
         place(b,x,6.0,wide,36.0)
         x += wide+8.0
     }

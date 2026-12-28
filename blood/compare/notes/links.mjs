@@ -74,6 +74,26 @@ async function run() {
     await meet();
     assert.deepEqual(a.tree(), { "Else.md": "One [e](Essay/Essay.md).\n", Essay: null, "Essay/Essay.md": "Words, [o](../Else.md).\n", "Essay/First.md": "" });
     step("a first page here while the note it links to was renamed there");
+
+    // Where the links can't be for one note, nobody chooses for him: both texts stay, on both devices.
+    const both = async (what, files, move, line, mine, theirs) => {
+      for (const [one, two] of [[mine, theirs], [theirs, mine]]) {
+        await start({ ...files, "Other.md": `${line}\n` });
+        if (move) await did(a, "rename", ...move);
+        fs.writeFileSync(a.at("Other.md"), `${one}\n`);
+        fs.writeFileSync(b.at("Other.md"), `${two}\n`);
+        await meet();
+        const kept = Object.entries(a.tree()).filter(([p]) => p.startsWith("Other")).map(([, text]) => text);
+        assert.deepEqual(kept.sort(), [`${mine}\n`, `${theirs}\n`].sort(), what);
+      }
+      step(`both kept: ${what}`);
+    };
+    const poems = { "Essay.md": "Words.\n", "Home/Poem.md": "Of home.\n", "Work/Poem.md": "Of work.\n" };
+    await both("one link pointed at two notes of one name", poems, null, "One [[Essay]] two.", "One [[Home/Poem]] two.", "One [[Work/Poem]] two.");
+    await both("the same after the note it was for was renamed", poems, ["Essay.md", "Ode"], "One [[Essay]] two.", "One [[Home/Poem]] two.", "One [[Work/Poem]] two.");
+    await both("links to notes there are none of", poems, null, "One [[Essay]] two.", "One [[A/Gone]] two.", "One [[B/Gone]] two.");
+    await both("a link to two pages of the web", poems, null, "[r](https://example.org/docs) a", "[r](https://a.example/docs) a", "[r](https://b.example/docs) a");
+    await both("a link pointed elsewhere where the other wrote", poems, null, "One [[Essay]] two.", "One [[Work/Poem]] two.", "One [[Essay]] and two.");
     fs.rmSync(tmp, { recursive: true });
   } finally {
     await w.stop();

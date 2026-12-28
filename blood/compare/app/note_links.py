@@ -17,7 +17,8 @@ with tempfile.TemporaryDirectory(prefix="inkling-notes.", dir="/private/tmp") as
     (vault / "Essays" / "A walk at dusk.md").write_text("# A walk at dusk\n\nA kingfisher dips below the bridge.")
     (vault / "The harbour in winter.md").write_text(
         "# The harbour in winter\n\nIt freezes in January, and the ferries stop. I wrote about the light in [[A walk at dusk]], and the hours are in the "
-        "[tide table](Tides.md)\n\nThe bird book is at https://kingfisher.org/a_(b), and the depths go in [[Ice reports]].")
+        "[tide table](Tides.md)\n\nThe bird book is at https://kingfisher.org/a_(b), and the depths go in [[Ice reports]].\n\n"
+        "See its [guide](https://kingfisher.org/guide#nests), [map](https://kingfisher.org/map?at=1,2&zoom=3#north) and [list](<https://kingfisher.org/list?of=birds#a_(b)>).")
     (vault / "Tides.md").write_text("Four by the tide table.")
     (vault / "Packing.md").write_text("- [ ] The [[Tides]] table\n- [x] Boots\n")
     (vault / "Walls by the water.md").write_text("Stone.")

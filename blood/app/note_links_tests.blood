@@ -162,15 +162,116 @@ test "a note put back where its folder is gone keeps its links" {
     }
 }
 
-test "a link put right in a line he wrote in too is no conflict, and two answers to one link are" {
-    provide { native.Apple } {
-    let base = "One [[Essay]] two.\n\nEnd.\n"
-    assert note_merge("","",base,"One [[Essay]] and two.\n\nEnd.\n","One [[Poem]] two.\n\nEnd.\n") == .Some("One [[Poem]] and two.\n\nEnd.\n")
-    assert note_merge("","",base,"One [[Poem]] two.\n\nEnd.\n","One [[Essay]] and [[Essay]].\n\nEnd.\n") == .Some("One [[Poem]] and [[Poem]].\n\nEnd.\n")
-    let two = note_merge("","",base,"One [[Poem]] two.\n\nEnd.\n","One [[Work/Poem]] two.\n\nEnd.\n")
-    assert two == .Some("One [[Poem]] two.\n\nEnd.\n") && two == note_merge("","",base,"One [[Work/Poem]] two.\n\nEnd.\n","One [[Poem]] two.\n\nEnd.\n")
-    assert note_merge("","",base,"One [[Poem]] two.\n\nEnd.\n","One [[Song]] two.\n\nEnd.\n").is_none()
-    assert note_merge("","",base,"One [[Essay]] 2.\n\nEnd.\n","One [[Essay]] too.\n\nEnd.\n").is_none()
+/// One line, put together in both orders. Says so where the order matters.
+priv fn joined(r: PageRig,base: str,ours: str,theirs: str) -> str needs { native.Apple } {
+    let (a,b,c) = ("$base\n\nEnd.\n","$ours\n\nEnd.\n","$theirs\n\nEnd.\n")
+    let one = note_merge(r.index,"Other.md",a,b,c) ?? "both kept"
+    if one != (note_merge(r.index,"Other.md",a,c,b) ?? "both kept") { return "not the same both ways" }
+    one.replace("\n\nEnd.\n","")
+}
+
+test "a link that followed a rename is no conflict with words he wrote in its line" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","e"),("Other.md","o"),("Ice.md","i"),("Work","/")])?
+        assert joined(r,"One [[Essay]] two.","One [[Poem]] two.","One [[Essay]] and two.") == "both kept"
+        assert page_move(r,page_id(r,"Essay.md"),"Poem.md")
+        assert joined(r,"One [[Essay]] two.","One [[Poem]] two.","One [[Essay]] and two.") == "One [[Poem]] and two."
+        assert joined(r,"One [[Essay#A|b]] [e](Essay.md).","One [[Poem#A|b]] [e](Poem.md).","One [[Essay#A|b]] [e](Essay.md)!") == "One [[Poem#A|b]] [e](Poem.md)!"
+        // The same note twice, and once more in what he wrote.
+        assert joined(r,"[[Essay]] [[Essay]] a","[[Poem]] [[Poem]] a","[[Essay]] [[Essay]] a [[Essay]]") == "[[Poem]] [[Poem]] a [[Poem]]"
+        // Two names it was given apart: the one it has now.
+        assert page_move(r,page_id(r,"Poem.md"),"Song.md")
+        assert joined(r,"One [[Essay]] two.","One [[Poem]] two.","One [[Song]] two.") == "One [[Song]] two."
+        assert joined(r,"One [[Essay]] two.","One [[Poem]] 2.","One [[Song]] too.") == "both kept"
+        // A new folder, for a Markdown link. Then the note with the link moves instead.
+        assert page_move(r,page_id(r,"Ice.md"),"Work/Ice.md")
+        assert joined(r,"An [i](Ice.md).","An [i](Work/Ice.md).","An [i](Ice.md)!") == "An [i](Work/Ice.md)!"
+        let other = page_id(r,"Other.md")
+        assert page_move(r,other,"Work/Other.md")
+        assert note_merge(r.index,"Work/Other.md","A [s](Song.md).\n","A [s](../Song.md).\n","A [s](Song.md)!\n") == .Some("A [s](../Song.md)!\n")
+        assert note_merge("","","[[Essay]] a\n","[[Poem]] a\n","[[Essay]] b\n").is_none()
+    }
+}
+
+test "a link he pointed elsewhere, or that may be for either of two notes, is never decided for him" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","e"),("Other.md","o"),("Home","/"),("Work","/"),("Home/Poem.md","h"),("Work/Poem.md","w"),("Song.md","s"),("Old","/"),("Old/Tide.md","t")])?
+        assert page_id(r,"Home/Poem.md") != page_id(r,"Work/Poem.md")
+        for renamed in [false,true] {
+            // With a rename of the note the link was for, neither of these is where it went.
+            if renamed { assert page_move(r,page_id(r,"Essay.md"),"Ode.md") }
+            assert joined(r,"One [[Essay]] two.","One [[Home/Poem]] two.","One [[Work/Poem]] two.") == "both kept"
+            assert joined(r,"One [e](Essay.md) two.","One [e](Home/Poem.md) two.","One [e](Work/Poem.md) two.") == "both kept"
+            // One hand on the link and the other on the words.
+            for to in ["Song","Home/Poem","Work/Poem","Poem","Nowhere"] { assert joined(r,"One [[Essay]] two.","One [[$to]] two.","One [[Essay]] and two.") == "both kept" }
+            // No such notes.
+            assert joined(r,"One [[Essay]] two.","One [[A/Gone]] two.","One [[B/Gone]] two.") == "both kept" && joined(r,"One [[Lost]] two.","One [[Gone]] two.","One [[Lost]] and two.") == "both kept"
+            // The web, and a file.
+            assert joined(r,"[read](https://example.org/docs) a","[read](https://a.example/docs) a","[read](https://b.example/docs) a") == "both kept"
+            assert joined(r,"[read](https://a.example/docs) a","[read](https://b.example/docs) a","[read](https://a.example/docs) b") == "both kept"
+            assert joined(r,"[p](A/p.png) a","[p](B/p.png) a","[p](C/p.png) a") == "both kept"
+        }
+        // It went to Ode here, and he pointed it at Song there.
+        assert joined(r,"One [[Essay]] two.","One [[Ode]] two.","One [[Song]] two.") == "both kept"
+        // Of two links to it, the one he pointed elsewhere stays there, and the one he left alone follows the note.
+        assert joined(r,"[[Essay]] [[Essay]] a","[[Ode]] [[Ode]] a","[[Essay]] [[Song]] a") == "[[Ode]] [[Song]] a"
+        // The name was another note's too, though that one is deleted or only on the server by now.
+        assert note_create(r.folder,"Work/Essay.md",false,"x") && note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0)
+        assert note_delete(r.index,r.folder,page_id(r,"Work/Essay.md"),r.trash)
+        assert joined(r,"One [[Essay]] two.","One [[Ode]] two.","One [[Essay]] and two.") == "both kept"
+        assert page_move(r,page_id(r,"Old/Tide.md"),"Ebb.md") && joined(r,"A [[Tide]] b","A [[Ebb]] b","A [[Tide]] c") == "A [[Ebb]] c"
+        let conn = note_open(r.index)?
+        note_exec(conn,"INSERT INTO remote VALUES('f','','Far',1,1,'',0,'','','','',0,0),('n','f','Tide.md',0,1,'',0,'','','','',0,0)")?
+        let _ = native.Apple.sql_close(conn)
+        assert joined(r,"A [[Tide]] b","A [[Ebb]] b","A [[Tide]] c") == "both kept"
+    }
+}
+
+test "lines alike but for their links each keep their own" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("A.md","a"),("B.md","b"),("Other.md","o")])?
+        assert page_move(r,page_id(r,"A.md"),"C.md") && page_move(r,page_id(r,"B.md"),"D.md")
+        assert joined(r,"- [[A]]\n- [[B]]","- [[C]]\n- [[D]]","- [[A]]\n- [[B]] b") == "- [[C]]\n- [[D]] b"
+        // Names that went round: nobody can say from the text which one a link is for.
+        assert page_move(r,page_id(r,"C.md"),"B.md")
+        assert joined(r,"- [[A]]\n- [[B]]","- [[B]]\n- [[D]]","- [[A]]\n- [[B]] b") == "both kept"
+    }
+}
+
+/// Long enough for another thread to have come to a lock. Were it ever too short, the test would only prove less.
+priv fn let_it_wait() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(400)) }
+
+test "a note saved while its links are first read keeps the links it was saved with" {
+    provide { native.Apple, std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Old.md","o"),("New.md","n"),("Other.md","[[Old]]")])?
+        let id = page_id(r,"Other.md")
+        let conn = note_open(r.index)?
+        defer { let _ = native.Apple.sql_close(conn) }
+        note_exec(conn,"UPDATE notes SET linked=0")?
+        // A save that has begun holds the index. What reads the links comes meanwhile and has to wait for it.
+        note_exec(conn,"BEGIN IMMEDIATE")?
+        let index = r.index.clone()
+        scope {
+            let reading = fork { link_catch_up(index) ?? () }
+            let_it_wait()
+            let saved = try {
+                agent_exec(conn,"UPDATE note_fts SET body='[[New]]' WHERE rowid=(SELECT pk FROM notes WHERE id=?)",[id.clone()])?
+                link_put(conn,id,"[[New]]")?
+                note_exec(conn,"COMMIT")?
+                true
+            } catch { NoteError {} => false }
+            std.tasks.Task.join_ok(move reading)
+            assert saved
+        }
+        assert agent_scalar(r.index,"SELECT group_concat(target) FROM links") == .Some("New") && agent_scalar(r.index,"SELECT count(*) FROM notes WHERE linked=0 AND folder=0") == .Some("0")
     }
 }
 
@@ -185,5 +286,67 @@ test "an index from before links reads them from the texts it has" {
         let _ = native.Apple.sql_close(conn)
         assert page_move(r,page_id(r,"Essay.md"),"Poem.md") && mended(r) == 1 && linked(r,"Other.md") == "[[Poem]]"
         assert note_versions(r.index,page_id(r,"Other.md")).len() == 2
+    }
+}
+
+/// Opens an index without bringing it up, as the app would.
+priv fn raw_open(index: str) -> u64 needs { native.Apple } fails { NoteError } {
+    let conn = 0u64
+    provide { std.mem.Arena } {
+        if native.Apple.sql_open(std.ffi.CStr.from_str(index) ?? fail NoteError {},mut conn,0x01000006,0) != 0 { fail NoteError {} }
+    }
+    conn
+}
+/// Everything an index holds but what the links brought, one line for each row.
+priv fn held(index: str) -> Vec<str> needs { native.Apple } fails { NoteError } {
+    let conn = raw_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let out: Vec<str> = []
+    for table in ["notes","note_fts","history","intents","agreed","remote","bases","sync_state","agent_state","agent_rules","suggestions","agent_write"] {
+        let columns = ""
+        {
+            let get = note_prepare(conn,"SELECT group_concat('quote(\"'||name||'\")','||char(44)||') FROM pragma_table_info('$table') WHERE name<>'linked'")?
+            defer { let _ = native.Apple.sql_finalize(get) }
+            assert note_step(get)?
+            columns = note_column(get,0)?
+        }
+        let rows = note_prepare(conn,"SELECT rowid||','||$columns FROM $table ORDER BY rowid")?
+        defer { let _ = native.Apple.sql_finalize(rows) }
+        let count = out.len()
+        while note_step(rows)? { out.push("$table ${note_column(rows,0)?}") }
+        // Every kind of thing is there to lose.
+        assert out.len() > count
+    }
+    out
+}
+
+test "an index from before links keeps every version, id and mark of the sync when it is brought up and opened again" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","e"),("Other.md","[[Essay]] and ü's"),("Work","/"),("Work/Poem.md","p"),("Gone.md","g")])?
+        assert note_delete(r.index,r.folder,page_id(r,"Gone.md"),r.trash)
+        let (essay,other) = (page_id(r,"Essay.md"),page_id(r,"Other.md"))
+        let conn = note_open(r.index)?
+        for body in ["One","Two\n[[Essay]]","Three"] { agent_exec(conn,"INSERT INTO history(id,date,body,bytes,actor) VALUES(?,'2026-12-01 10:00:00',?,9,'Claude')",[other.clone(),body.clone()])? }
+        for id in [essay,other.clone()] {
+            agent_exec(conn,"INSERT INTO agreed VALUES(?,'','Essay.md',0,7,'h7','1','','','a')",[id.clone()])?
+            agent_exec(conn,"INSERT INTO remote VALUES(?,'','Essay.md',0,8,'h8',12,'iPhone','1','0','',0,1)",[id.clone()])?
+            agent_exec(conn,"INSERT INTO bases VALUES(?,'What both had')",[id.clone()])?
+            agent_exec(conn,"INSERT INTO intents VALUES(?,'Other.md','written','a','b')",[id.clone()])?
+            agent_exec(conn,"INSERT INTO agent_rules VALUES(?,'i',1,2)",[id.clone()])?
+            agent_exec(conn,"INSERT INTO suggestions VALUES(?,'{}')",[id.clone()])?
+            agent_exec(conn,"INSERT INTO agent_write VALUES(?1,?1,'b',3,'Claude')",[id.clone()])?
+        }
+        note_exec(conn,"UPDATE sync_state SET cursor='41.7'")?
+        note_exec(conn,r#"DROP TRIGGER link_moved; DROP TRIGGER link_lost; DROP TABLE links; DROP TABLE moves; DROP TABLE fixes; DROP TABLE earlier;
+            DROP INDEX note_named; DROP INDEX note_unlinked; ALTER TABLE notes DROP COLUMN linked; PRAGMA user_version=4;"#)?
+        let _ = native.Apple.sql_close(conn)
+        let before = held(r.index)?
+        assert agent_scalar(r.index,"PRAGMA user_version") == .Some("5") && held(r.index)? == before
+        link_catch_up(r.index)?
+        assert agent_scalar(r.index,"SELECT group_concat(target) FROM links") == .Some("Essay") && held(r.index)? == before
+        assert agent_scalar(r.index,"PRAGMA integrity_check") == .Some("ok") && held(r.index)? == before
+        assert note_versions(r.index,other).len() == 4 && page_id(r,"Other.md") == other && note_read(r.folder,"Other.md") == .Some("[[Essay]] and ü's")
     }
 }
