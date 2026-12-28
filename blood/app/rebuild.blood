@@ -18,8 +18,10 @@ pub fn reread_article(dir:str,id:books.book.BookId) -> bool needs { IndexGuard,s
             .Changed(so) => { if !kept { arrival_used(dir,id,was,was.all.whole) }; return so }
             .Refused(_,so) => {
                 if kept { return so }
+                // He can have marked words that the page he shared lacks since it was taken in. It stays if it says more.
+                let more=match was.page { .Some(p) => says_more(dir,id,p), .None => false }
+                if !more { arrival_used(dir,id,was,was.page is .None) }
                 // What he has can still gain what its own page holds.
-                arrival_used(dir,id,was,was.page is .None)
                 if so || books.library.settled(dir,id) { return so }
             }
             .Later(so) => return so
@@ -328,7 +330,14 @@ pub fn reread_work(move job:native.Obj) {
                 native.put(result,"file",native.string(books.library.text_stamp(dir,e.id)))
             }
         }
-        if !id.is_empty() && value(job,"fetch")==0.0 { native.put(result,"read",native.string(id)) }
+        if !id.is_empty() && value(job,"fetch")==0.0 {
+            native.put(result,"read",native.string(id))
+            let key=books.book.BookId.new(id)
+            if share_enabled() && arrived(dir,key) && !recorded(home,id) {
+                let path=native.text(native.get(native.group(),c"path"))
+                if !path.is_empty() && (share_again(dir,key,sources.SharedArticleQueue.new("$path/PendingArticles")) ?? false) { save(result,"shared",1.0) }
+            }
+        }
         native.post(result,Events.reread_done())
     }
 }
@@ -338,6 +347,8 @@ pub fn reread_done(move result:native.Obj) {
         defer native.Apple.release(result)
         let root=node(result,"root")
         let db=store(root)
+        // A page went back to what he shared, so he is told.
+        if value(result,"shared")!=0.0 { request_import(root,"receive") }
         if node(result,"todo")!=native.nil() { native.put(db,"reread.todo",node(result,"todo")) }
         if node(result,"left")!=native.nil() {
             native.put(db,"reread.left",node(result,"left"))

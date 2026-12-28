@@ -102,6 +102,14 @@ pub layer Waiting(dir:str,id:books.book.BookId,all:Arrivals,missed:std.sync.Shar
     }
 }
 
+/// The same for a page that doesn't wait yet, whose own pictures were just `asked` for.
+priv layer Gathering(dir:str,id:books.book.BookId,all:Arrivals,asked:Vec<(str,Option<Vec<u8>>)>,missed:std.sync.Shared<std.sync.Mutex<u64>>): books.import.ImageFetcher needs { std.sys.Fs } {
+    fn fetch(url:str) -> Option<Vec<u8>> {
+        for (u,got) in asked { if u==url && got is .Some(bytes) { return .Some(bytes.clone()) } }
+        provide { Waiting(dir,id,all,missed) } { books.import.ImageFetcher.fetch(url) }
+    }
+}
+
 /// Asks for the pictures of its page an article lacks. Returns whether it is ready to be read again.
 pub fn gather_missing(dir:str,id:books.book.BookId) -> bool needs { IndexGuard,PictureSite,std.sys.Fs,std.sys.Clock,std.sys.Random,host.Hash } {
     if arrived(dir,id) { return true }
@@ -178,8 +186,9 @@ pub fn gather_again(dir:str,id:books.book.BookId,page:str,his:bool=true) -> Gath
         let book=books.library.load(dir,id)?
         let names=picture_names(dir,id)?
         let then=standing(dir,id,book,was,names.view_of())?
-        let base=match then { .Some((t,_)) => t.book.clone(), .None => book.clone() }
-        let left=if importing.adds_words(base,page,his) { Gathered.Apart } else { Gathered.Nothing }
+        // Words are new only if neither the article nor the page that waits has them.
+        let new=importing.adds_words(book,page,his) && (match then { .Some((t,_)) => importing.adds_words(t.book,page,his), .None => true })
+        let left=if new { Gathered.Apart } else { Gathered.Nothing }
         let done=match importing.rebuild_article(book,page,names.view_of()) { .Ok(r) => r, .Err(_) => return left }
         if !fits(dir,id,book,done)? { return left }
         // Addresses this page has for pictures that wait already.
@@ -192,41 +201,77 @@ pub fn gather_again(dir:str,id:books.book.BookId,page:str,his:bool=true) -> Gath
             if !next.outdoes(t,done.wanted.len()+done.images.len()<named) { return left }
             for url in done.wanted { if !next.wanted.contains(url) { heirs.push(url.clone()) } }
         }
-        let (late,some)=(false,false)
         for url in done.wanted {
             let here=for a in was.all.all { if a.url==url && !a.file.is_empty() && std.sys.Fs.exists("${arriving(dir,id)}/${a.file}")? { break true } } else { false }
-            if here { some=true; continue }
+            if here { continue }
             let known=for (u,_) in asked { if u==url { break true } } else { false }
             if !known {
                 let got:Option<Vec<u8>>=if (std.sys.Clock.now()-began)/1000000>ARRIVAL_TIME { .None } else { books.import.ImageFetcher.fetch(url) }
                 asked.push((url.clone(),move got))
             }
-            let came=for (u,got) in asked { if u==url && got is .Some(_) { break true } } else { false }
-            // Another address that gives nothing is no picture to give one up for.
-            if !came && heirs.contains(url) { return left }
-            if came { some=true } else { late=true }
         }
-        if !some && done.text is .None { return .Nothing }
-        if kept_again(dir,id,book,was,page,done.wanted,asked.view_of(),late)? is .Some(so) { return if so { .Ready } else { .Nothing } }
+        // What came is a picture only if the importer keeps it, so the page is read here as it will be then.
+        let missed=std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move missed)
+        let read=provide { Gathering(dir,id,was.all,asked,missed) } { importing.rebuild_with_pictures(book,page,names.view_of()) }
+        if std.sync.Shared.with_mutex(missed,{ n => n>0 }) { fail std.sys.IoError {kind:.WouldBlock,path:arriving(dir,id)} }
+        let got=match read { .Ok(r) => r.got.clone(), .Err(_) => return left }
+        let late=false
+        for url in done.wanted {
+            if got.contains(url) { continue }
+            // Another address that gives no picture is none to give one up for.
+            if heirs.contains(url) { return left }
+            late=true
+        }
+        if got.is_empty() && done.text is .None { return .Nothing }
+        if kept_again(dir,id,book,was,page,got,asked.view_of(),late)? is .Some(so) { return if so { .Ready } else { .Nothing } }
     }
     fail std.sys.IoError {kind:.WouldBlock,path:arriving(dir,id)}
 }
-/// The article as what waits for it will make it, and how many pictures that page names, or none if nothing does or it couldn't be used.
+/// The article as what waits for it would make it, and how many pictures that page names, or none if nothing does or it can't be
+/// followed. A page he shared counts even if it lacks words he has marked since.
 priv fn standing(dir:str,id:books.book.BookId,book:books.book.Book,was:Waited,names:[str]) -> Option<(importing.Rebuilt,u64)> needs { std.sys.Fs,std.sys.Random,host.Hash } fails { std.sys.IoError } {
     if !was.ready { return .None }
     // Without a page, they are pictures for the one he has.
     let page=match was.page { .Some(p) => p.clone(), .None => waiting_text(books.library.original_path(dir,id,.Article))? ?? return .None }
+    let then=match read_waiting(dir,id,book,was,page,names)? { .Ok(r) => r, .Err(_) => return .None }
+    if was.page is .None && !fits(dir,id,book,then)? { return .None }
+    let named=match importing.rebuild_article(book,page,names) { .Ok(r) => r.wanted.len()+r.images.len(), .Err(_) => 0 }
+    .Some((then,named))
+}
+priv fn read_waiting(dir:str,id:books.book.BookId,book:books.book.Book,was:Waited,page:str,names:[str]) -> Result<importing.Rebuilt,str> needs { std.sys.Fs,std.sys.Random,host.Hash } fails { std.sys.IoError } {
     let missed=std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move missed)
     let read=provide { Waiting(dir,id,was.all,missed) } { importing.rebuild_with_pictures(book,page,names) }
     if std.sync.Shared.with_mutex(missed,{ n => n>0 }) { fail std.sys.IoError {kind:.WouldBlock,path:arriving(dir,id)} }
-    let then=match read { .Ok(r) => r, .Err(_) => return .None }
-    if !fits(dir,id,book,then)? { return .None }
-    let named=match importing.rebuild_article(book,page,names) { .Ok(r) => r.wanted.len()+r.images.len(), .Err(_) => 0 }
-    .Some((then,named))
+    read
+}
+/// Whether a page he shared says more than the article. One that does isn't given up when it can't be read into it any more.
+pub fn says_more(dir:str,id:books.book.BookId,page:str) -> bool needs { std.sys.Fs,std.sys.Random,host.Hash } {
+    importing.adds_words(books.library.load(dir,id) ?? return true,page,true)
+}
+/// Puts a page that waits back in the share queue when it can't be read into the article any more, as when he marked words
+/// it lacks. There he sees it, and can retry or remove it. It stays here while a newer share of the link is in the queue.
+pub fn share_again(dir:str,id:books.book.BookId,queue:sources.SharedArticleQueue) -> bool needs { IndexGuard,std.sys.Fs,std.sys.Random,host.Hash } fails { std.sys.IoError } {
+    let was=waited(dir,id)?
+    let .Some(page)=was.page.clone() else { return false }
+    if !was.ready { return false }
+    let book=books.library.load(dir,id)?
+    let names=picture_names(dir,id)?
+    if read_waiting(dir,id,book,was,page,names.view_of())? is .Ok(r) { if fits(dir,id,book,r)? { return false } }
+    let source=book.source.clone() ?? return false
+    let .Some(link)=sources.SharedArticle.parse(source.url) else { return false }
+    if books.import.article_id(link.url)!=id { return false }
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    // He removed it, or something newer waits by now.
+    if !std.sys.Fs.exists(books.library.book_path(dir,id))? || waited(dir,id)?!=was { return false }
+    if !queue.put_again(link,page)? { return false }
+    arrival_over(dir,id,false)
+    true
 }
 /// Puts a page he saved again where it waits, or is none if the article or what waits changed since `was`.
-priv fn kept_again(dir:str,id:books.book.BookId,book:books.book.Book,was:Waited,page:str,wanted:Vec<str>,asked:[(str,Option<Vec<u8>>)],late:bool) -> Option<bool> needs { IndexGuard,std.sys.Fs } fails { std.sys.IoError } {
+priv fn kept_again(dir:str,id:books.book.BookId,book:books.book.Book,was:Waited,page:str,keep:Vec<str>,asked:[(str,Option<Vec<u8>>)],late:bool) -> Option<bool> needs { IndexGuard,std.sys.Fs } fails { std.sys.IoError } {
     IndexGuard.acquire()
     defer IndexGuard.release()
     // He removed it.
@@ -238,7 +283,7 @@ priv fn kept_again(dir:str,id:books.book.BookId,book:books.book.Book,was:Waited,
     // One without a file is asked for again when it is wanted.
     for a in was.all.all { if !a.file.is_empty() && std.sys.Fs.exists("$path/${a.file}")? { have.all.push(a.clone()) } }
     let had=have.all.len()
-    for (url,got) in asked { if got is .Some(bytes) && wanted.contains(url) { keep_picture(dir,id,mut have,url,.Some(bytes.clone()))? } }
+    for (url,got) in asked { if got is .Some(bytes) && keep.contains(url) { keep_picture(dir,id,mut have,url,.Some(bytes.clone()))? } }
     // Until the page is there, these are only more pictures for the one that waits.
     if have.all.len()>had { keep_arrivals(dir,id,have)? }
     books.library.write_atomic("$path/page.html",std.bytes.of_str(page).view_of())?
@@ -459,7 +504,7 @@ test "a page that waits stays when a later one says less, and goes when one says
         assert pictures_in(books.library.load("shelf",id)?)==2 && !arrived("shelf",id)
         let traced=Tracer.of("shelf",id)
         for h in open_library("shelf")?.highlights(id) { assert drawn(books.library.load("shelf",id)?,traced.find(h))=="the birds came back" }
-        // One without the words he marked would never be used, so it doesn't stand in the way.
+        // One without the words he marked isn't taken in.
         let _=old_pier("marked")?
         let without=pier_page(KEEPER).replace("After the chart the birds came back to the flats.","After the chart nothing more was seen of them.")
         assert gather_again("marked",id,without)?==.Apart && !arrived("marked",id)
@@ -467,8 +512,12 @@ test "a page that waits stays when a later one says less, and goes when one says
         assert again_ready("marked",id,without)?
         // He marks them while it waits.
         open_library("marked")?.edit_highlights(id,[mark_of(books.library.load("marked",id)?,"the birds came back")],[])?
-        assert again_ready("marked",id,pier_page(HARBOR))?
-        assert reread_article("marked",id) && reads("marked",id,"harbor board")?
+        let _=reread_article("marked",id)
+        assert arrived("marked",id) && !reads("marked",id,"brass measure")?
+        // It is still the only one that says what it does, until one says all of that and more.
+        assert gather_again("marked",id,pier_page(HARBOR))?==.Apart && gather_again("marked",id,pier_page(""))?==.Nothing && waits("marked",id)?==without
+        assert again_ready("marked",id,pier_page("$KEEPER$HARBOR"))?
+        assert reread_article("marked",id) && reads("marked",id,"harbor board")? && reads("marked",id,"brass measure")? && !arrived("marked",id)
         // Pictures that wait on their own are kept when a page adds nothing, and are there for one that does.
         let _=old_pier("pictures")?
         let asked=std.sync.Shared.new_mutex(Vec<str>.new())

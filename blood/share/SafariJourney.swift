@@ -240,6 +240,57 @@ extension FoundationJourney {
         }
     }
 
+    /// A copy that can't be combined with the article he has waits, and neither Retry nor Remove changes that article.
+    @MainActor func testShareApart() throws {
+        try sharing { dir, _, server, app, send in
+            let title = "Notes from the tidal pools"
+            let why = "This share couldn’t be combined with your saved copy, which is safe. Remove discards only this share."
+            let retry = app.buttons["share-retry"], details = app.buttons["share-failure"], alert = app.alerts["Shared link"]
+            @MainActor func kept() {
+                holds(dir, notes: ["Call Mi\n"], titles: [title])
+                XCTAssertTrue(library(dir).text.contains("ribbon of kelp"))
+                XCTAssertFalse(library(dir).text.contains("ninety-one lanterns"))
+                XCTAssertTrue(app.buttons["item-\(title)"].exists, app.debugDescription)
+            }
+            @MainActor func explains(_ picture: String) {
+                XCTAssertTrue(retry.waitForExistence(timeout: 30), app.debugDescription)
+                usleep(500_000)
+                capture(picture)
+                for button in [retry, details, app.buttons["share-remove"]] { XCTAssertTrue(button.isHittable, app.debugDescription) }
+                details.tap()
+                XCTAssertTrue(alert.waitForExistence(timeout: 10), app.debugDescription)
+                XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", why)).firstMatch.exists, app.debugDescription)
+                usleep(500_000)
+                capture("\(picture)-details")
+                alert.buttons["Keep for later"].tap()
+                XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+            }
+            server.restore()
+            send("send-article", "Saved to Inbox", "share-apart-first", false)
+            holds(dir, notes: [], titles: [title])
+            server.disconnect()
+            // Safari's copy says something new, and lacks half of what he has.
+            send("send-page", "Saved to Inbox and Writing", "share-apart-second", false)
+            explains("share-apart")
+            kept()
+            retry.tap()
+            sleep(4)
+            XCTAssertTrue(retry.exists)
+            kept()
+            // At the largest text, after closing the app.
+            app.terminate()
+            app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+            app.launch()
+            explains("share-apart-large")
+            app.buttons["share-remove"].tap()
+            let remove = app.alerts["Remove this link from the queue?"].buttons["Remove from queue"]
+            XCTAssertTrue(remove.waitForExistence(timeout: 10), app.debugDescription)
+            remove.tap()
+            XCTAssertTrue(retry.waitForNonExistence(timeout: 10), app.debugDescription)
+            kept()
+        }
+    }
+
     /// Several things at once, as other apps hand them over.
     @MainActor func testShareTogether() throws {
         try sharing { dir, link, server, app, send in
