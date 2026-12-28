@@ -615,3 +615,67 @@ test "a long row of links that each say the next one's way is put right without 
         assert linked(r,to) == right && mended(r) == 0
     }
 }
+
+test "two ways to one picture or note from the start both still lead there after a move" {
+    provide { native.Apple, std.sys.Host } {
+        for (first,fixed) in [("![s](map.png)","![s](../Work/map.png)"),("![[./map.png|300]]","![[../Work/map.png|300]]"),
+            ("[s](Map.md#Road)","[s](../Work/Map.md#Road)"),("[[./Map#Road|s]]","[[../Work/Map#Road|s]]")] {
+            let note = first.contains("Map")
+            for second in if note { ["","[l](../Work/Map.md)","[[../Work/Map|l]]","[o](../Work/Else.md)"] } else { ["","![l](../Work/map.png)","![[../Work/map.png|800]]","![o](../Work/else.png)"] } {
+                let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+                defer { let _ = try temp.close() }
+                let ways = ["moved","words","again","fresh","synced","unread","twice"]
+                let files: Vec<(str,str)> = [("Work","/"),("Home","/"),("Work/Map.md","## Road"),("Home/Map.md","Else"),("Work/Else.md","e")]
+                for way in ways { files.push(("Work/$way.md","$first $second\n")) }
+                let r = page_rig(temp.path(),files)?
+                for name in ["Work/map.png","Home/map.png","Work/else.png"] { picture(r,name)? }
+                for way in ways {
+                    let id = page_id(r,"Work/$way.md")
+                    let to = "Home/$way.md"
+                    assert page_move(r,id,to)
+                    let want = "$fixed $second\n"
+                    if way == "words" {
+                        // Other words change nothing about the links.
+                        assert reads_in(r,to,"More. $first $second\n")
+                        want = "More. $want"
+                    } else if way == "again" {
+                        // One he writes of the second kind may be another device's, for the first.
+                        if second.is_empty() { continue }
+                        assert reads_in(r,to,"$first $second $second\n")
+                        want = if second.contains("else") || second.contains("Else") || (first.starts_with("![s]") && second.contains("[[")) { "$fixed $second $second\n" } else { "$first $second $second\n" }
+                    } else if way == "fresh" || way == "synced" || way == "unread" {
+                        // Put right by another device, with a new link to what is here.
+                        want = "$fixed $second $first\n"
+                        if way == "fresh" { assert reads_in(r,to,want) }
+                        else if way == "synced" { assert note_exchange(r.index,r.folder,id,note_stat(r.folder,to) ?? return,DraftChange { id: "note:$id",base: linked(r,to),body: want.clone() },.None) == .Saved }
+                        else { std.sys.write_text("${r.folder.path}/$to",want)? }
+                    } else if way == "twice" {
+                        assert mended(r) == 1 && page_move(r,id,"Work/$way.md") && mended(r) == 0
+                        assert page_move(r,id,to)
+                    }
+                    let _ = mended(r)
+                    if linked(r,to) != want { dbg("$way: $first $second -> ${linked(r,to)}") }
+                    assert linked(r,to) == want && mended(r) == 0
+                }
+            }
+        }
+    }
+}
+
+test "two ways to one picture or note stay so when a folder is renamed under them" {
+    provide { native.Apple, std.sys.Host } {
+        for (old,want) in [("![s](map.png) ![l](../Work/map.png)","![s](map.png) ![l](map.png)"),("[s](Map.md) [l](../Work/Map.md)","[s](Map.md) [l](Map.md)")] {
+            let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+            defer { let _ = try temp.close() }
+            let r = page_rig(temp.path(),[("Work","/"),("Work/Map.md","m"),("Work/Plan.md",old.clone())])?
+            picture(r,"Work/map.png")?
+            let work = note_at(r.index,"Work") ?? return
+            assert note_move_whole(r.index,r.folder,work.id,note_stat(r.folder,"Work") ?? return,"Office")
+            // Something else has the old names by then.
+            assert note_create(r.folder,"Work",true,"") && note_create(r.folder,"Work/Map.md",false,"new")
+            picture(r,"Work/map.png")?
+            assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0) && mended(r) == 1
+            assert linked(r,"Office/Plan.md") == want && mended(r) == 0
+        }
+    }
+}
