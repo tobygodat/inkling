@@ -40,7 +40,7 @@ pub fn append_item(db: native.Obj, tab: u64, id: str, title: str) -> native.Obj 
 /// The page, its voice and its unsaved place all hang on the item the reader holds, so a reload
 /// goes on using that one while the text it was made for is still the text on disk.
 priv fn held_item(db: native.Obj, id: str, text: str) -> native.Obj needs { native.Apple } {
-    for item in [node(db,"reader.item"),node(node(db,"reader.ahead"),"reader.entry"),node(node(db,"reader.guess"),"reader.entry"),node(node(db,"passage.job0"),"reader.entry"),node(node(db,"passage.job1"),"reader.entry"),node(node(db,"browse.job"),"reader.entry")] {
+    for item in [node(db,"reader.item"),node(db,"voice.item"),node(node(db,"reader.ahead"),"reader.entry"),node(node(db,"reader.guess"),"reader.entry"),node(node(db,"passage.job0"),"reader.entry"),node(node(db,"passage.job1"),"reader.entry"),node(node(db,"browse.job"),"reader.entry")] {
         if item != native.nil() && native.text(node(item,"id")) == id && native.text(node(item,"reader.file")) == text { return item }
     }
     native.nil()
@@ -89,6 +89,7 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
         let file = books.library.text_stamp("$dir/library",e.id)
         let kept = held_item(db,e.id.value,file)
         let reading = kept != native.nil() && kept == node(db,"reader.item")
+        let heard = kept != native.nil() && kept == node(db,"voice.item") && value(db,"reader.speech") != 0.0
         let item = if kept != native.nil() { kept } else { native.make(c"NSMutableDictionary") }
         native.put(item,"id",native.string(e.id.value))
         native.put(item,"reader.file",native.string(file))
@@ -127,7 +128,7 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
         if article && node(icons,source) == native.nil() && node(item,"picture") != native.nil() && !library && e.archived == 0 { native.put(icons,source,node(item,"picture")) }
         save(item,"placeAt",e.position_at.to_f64())
         // A place not saved yet, or being listened to, is newer than the one on disk.
-        if !reading || (value(db,"movedReader") == 0.0 && value(db,"reader.speech") == 0.0) {
+        if !heard && (!reading || value(db,"movedReader") == 0.0) {
             let chapter = e.position.chapter.to_f64()
             let fraction = e.position.fraction.to_f64()
             if reading && (value(item,"chapter") != chapter || std.f64.abs(value(item,"fraction")-fraction) > 0.000001) { save(db,"reader.synced",1.0) }
@@ -159,6 +160,8 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
     }
     save(db,"profile.marks",total.to_f64())
     draft_items(db,dir)
+    let _ = voice_listening(db,.Load)
+    voice_shelf_changed(db)
     collections_load(db)
     collections_settle(db)
     sorting_soon(db)
