@@ -422,7 +422,10 @@ priv fn inherited(db: native.Obj, storage: native.Obj, line: native.Range, at: u
     if !inside_prose(left,inserted,right) { return false }
     let body = node(db,"writer.proseAttrs")
     if body == native.nil() { return false }
-    let attrs = native.msg_two(storage,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),native.num(at),native.nil())
+    let look = native.Apple.sel(c"attributesAtIndex:effectiveRange:")
+    // Text typed into a phrase just styled comes in as prose. The letter before it has the phrase's look.
+    if at > line.location && native.send(body,c"isEqualToDictionary:",native.msg_two(storage,look,native.num(at-1),native.nil())).bits() == 0 { return false }
+    let attrs = native.msg_two(storage,look,native.num(at),native.nil())
     native.send(body,c"isEqualToDictionary:",attrs).bits() != 0 &&
         native.send(body,c"isEqualToDictionary:",native.get(node(db,"writer.editor"),c"typingAttributes")).bits() != 0
 }
@@ -449,17 +452,19 @@ pub fn style_changes(db: native.Obj) needs { native.Apple } {
     if old != native.nil() {
         let last = line_span(string,span_of(old))
         if !reveal || last != current { spans.push(last) }
-        if reveal && last != current { spans.push(current) }
-        // Another phrase of the same line.
-        else if reveal && value(db,"writer.hide") == 1.0 { spans.push(current) }
+        // Marks hidden by phrase can change without leaving the line.
+        if reveal && (last != current || value(db,"writer.hide") == 1.0) && !spans.contains(current) { spans.push(current) }
     } else if reveal { spans.push(current) }
+    // A click's marks come back late, so a letter can arrive with another phrase still showing.
+    let followed = value(db,"writer.hide") == 0.0 || old == native.nil() ||
+        (change is .Some(r) && span_of(old) == native.Range { location: r.location,length: 0 })
     if reveal { keep_span(db,"writer.revealed",sel) } else { forget(db,"writer.revealed") }
     forget(db,"writer.edited")
     let full = value(db,"writer.full") == 1.0
     if change is .Some(r) {
         if !full && spans.len() == 1 && spans[0] == current && sel.length == 0 &&
             sel.location == r.location+1 && value(db,"writer.insertion") == 1.0 &&
-            inherited(db,storage,current,r.location) { return }
+            followed && inherited(db,storage,current,r.location) { return }
     }
     save(db,"writer.styling",1.0)
     let done: Vec<native.Range> = []
