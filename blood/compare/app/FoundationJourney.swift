@@ -1215,6 +1215,51 @@ final class FoundationJourney: XCTestCase {
         }
     }
 
+    /// Asks the whole library, reads what was sent, and lets Ask into his drafts.
+    @MainActor func testAskTheLibrary() {
+        continueAfterFailure = false
+        let app = demo()
+        defer { app.terminate() }
+        let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+        let inbox = app.buttons["tab-inbox"]
+        @MainActor func ask(_ question: String) {
+            XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            inbox.press(forDuration: 1.5)
+            app.buttons["Ask"].tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            field.tap()
+            field.typeText(question)
+            app.buttons["ask-send"].tap()
+        }
+        // The index is made in the seconds after the library is here.
+        sleep(8)
+        ask("What do my books say about solitude in the woods?")
+        let sent = app.buttons["ask-sent-0"]
+        XCTAssertTrue(sent.waitForExistence(timeout: 20))
+        sleep(2)
+        capture("ask-library")
+        XCTAssertTrue(app.buttons["citation-1"].exists)
+        XCTAssertFalse(app.buttons["citation-3"].exists)
+        sent.tap()
+        XCTAssertTrue(app.buttons["citation-3"].waitForExistence(timeout: 5))
+        sleep(1)
+        capture("ask-sent")
+        app.buttons["ask-close"].tap()
+        XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        app.navigationBars.buttons["open-profile"].tap()
+        let provider = app.buttons["profile-provider"]
+        XCTAssertTrue(provider.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        provider.tap()
+        let writing = app.switches["ask-writing"]
+        XCTAssertTrue(writing.waitForExistence(timeout: 5))
+        XCTAssertEqual(writing.value as? String, "0")
+        writing.tap()
+        sleep(1)
+        XCTAssertEqual(writing.value as? String, "1")
+        sleep(1)
+        capture("ask-writing")
+    }
+
     @MainActor func capture(_ name: String) {
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         shot.name = name
