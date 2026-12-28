@@ -1,8 +1,10 @@
 /// The writing folder on the iPhone: Documents, which the Files app shows under On My iPhone. The Writing
 /// list shows one folder of it at a time, with the drafts that haven't moved there yet at the top.
 ///
-/// Rows are items of `items2`, as drafts are. `kind` is "Folder", "Note", "Draft" or "Deleted", `count` is
-/// what a folder holds, and `beside` the id of the note's other version, if two devices changed the same lines.
+/// Rows are items of `items2`, as drafts are. `kind` is "Folder", "Note", "Page" for a note with others in it,
+/// "Draft", "Deleted", or "Start" for the offer of a first folder. `item` is what moves and is deleted, `note`
+/// what opens, `whole` and `path` where the two are. `count` is what a folder or a page holds, and `beside` the
+/// id of the note's other version, if two devices changed the same lines.
 namespace app
 
 pub fn note_phone(db: native.Obj) -> bool needs { native.Apple } { native.phone() && note_enabled(db) }
@@ -115,23 +117,31 @@ pub fn note_phone_rows(db: native.Obj,query: str) -> bool needs { native.Apple }
     let folders = 0u64
     let paths: Map<str,str> = Map.new()
     let seconds: Map<str,(str,str)> = Map.new()
-    for row in rows { if !row.folder { let _ = paths.insert(row.path.clone(),row.id.clone()) } }
+    for row in rows { if !row.folder { let _ = paths.insert(row.words.clone(),row.note.clone()) } }
+    let nested = false
     for row in rows {
         if bin && !words.is_empty() && !std.text.lower(row.title).contains(std.text.lower(words)) { continue }
         if row.folder { folders += 1 }
-        let item = append_item(db,2,"note:${row.id}",row.title)
-        if !row.folder && !bin { native.put(item,"note",native.string(row.id)) }
+        // The words of the page whose list this is stand first in it, as a note.
+        let holds = !row.folder && !bin && row.count > 0 && row.path != here
+        if holds { nested = true }
+        let item = append_item(db,2,"note:${if row.note.is_empty() { row.id } else { row.note }}",row.title)
+        if !row.folder && !bin { native.put(item,"note",native.string(row.note)) }
         native.put(item,"item",native.string(row.id))
-        native.put(item,"path",native.string(row.path))
-        native.put(item,"kind",native.string(if bin { "Deleted" } else if row.folder { "Folder" } else { "Note" }))
+        native.put(item,"path",native.string(row.words))
+        native.put(item,"whole",native.string(row.path))
+        native.put(item,"kind",native.string(if bin { "Deleted" } else if row.folder { "Folder" } else if holds { "Page" } else { "Note" }))
         save(item,"folder",if row.folder { 1.0 } else { 0.0 })
         save(item,"count",row.count.to_f64())
-        native.put(item,"writer.day",native.string(if row.folder && !bin { note_holds(row.count) } else { note_day(row.at) }))
+        native.put(item,"writer.day",native.string(if row.folder && !bin { note_holds(row.count) } else if holds { note_pages(row.count) } else { note_day(row.at) }))
         native.put(item,"writer.time",native.string("${row.at}"))
         native.put(item,"excerpt",native.string(row.excerpt))
         if row.folder || bin { continue }
         for device in ["Mac","iPhone","another",""] {
-            if paths.get_cloned(note_beside(row.path,device)) is .Some(other) {
+            let beside = note_beside(row.words,device)
+            let second = paths.get_cloned(beside)
+            if second.is_none() && holds && note_at(index,beside) is .Some(found) { second = .Some(found.id) }
+            if second is .Some(other) {
                 native.put(item,"beside",native.string(other))
                 native.put(item,"excerpt",native.string("Also edited ${note_by(device)}. See that version"))
                 let _ = seconds.insert(other,(row.title.clone(),device.clone()))
@@ -148,6 +158,16 @@ pub fn note_phone_rows(db: native.Obj,query: str) -> bool needs { native.Apple }
         }
     }
     if bin || (words.is_empty() && !here.is_empty()) { return true }
+    if words.is_empty() && folders == 0 && !nested && !lost && native.get(items,c"count").bits()+native.get(drafts,c"count").bits() > 0 && !note_started(db) {
+        let start = append_item(db,2,"note:start","New Folder")
+        native.put(start,"kind",native.string("Start"))
+        save(start,"folder",1.0)
+        native.put(start,"writer.day",native.string("Group your notes"))
+        native.put(start,"writer.time",native.string("0"))
+        native.set(items,c"removeLastObject",native.nil())
+        let _ = native.msg_two(items,native.Apple.sel(c"insertObject:atIndex:"),start,native.nil())
+        folders = 1
+    }
     // The drafts that sync the old way still, among the notes by date.
     let needle = native.string(words)
     let at = folders
@@ -167,6 +187,11 @@ pub fn note_phone_rows(db: native.Obj,query: str) -> bool needs { native.Apple }
     }
     true
 }
+/// The offer of a first folder goes for good once it was tapped.
+priv const NOTE_STARTED: str = "inkling.notes.started"
+priv fn note_started(db: native.Obj) -> bool needs { native.Apple } {
+    value(db,"notes.started") == 1.0 || (!native.snapshots() && native.lookup(native.preferences(),NOTE_STARTED) != native.nil())
+}
 priv fn note_holds(n: u64) -> str { if n == 0 { "Empty folder" } else if n == 1 { "1 item" } else { "$n items" } }
 /// Where a version of a note was edited, by the name `note_beside` gives it.
 fn note_by(device: str) -> str {
@@ -182,8 +207,15 @@ pub fn note_phone_tap(root: native.Obj,tag: u64) -> bool needs { native.Apple,Li
     if kind.is_empty() { forget(db,"notes.item"); return false }
     if value(db,"slide") == 1.0 && value(db,"target") == 1.0 { return true }
     if kind == "Folder" { note_turn(root,true,native.text(node(item,"item")),false); return true }
+    if kind == "Start" {
+        save(db,"notes.started",1.0)
+        if !native.snapshots() { native.put(native.preferences(),NOTE_STARTED,native.number(1.0)) }
+        let _ = note_ask(root,"New folder","","Create",160)
+        return true
+    }
     if kind == "Deleted" {
-        let work = note_ask(root,"Put back “${native.text(node(item,"title"))}”?","","Put Back",154)
+        let pages = if value(item,"folder") == 0.0 && value(item,"count") > 0.0 { " and the ${note_pages(value(item,"count").to_u64())} in it" } else { "" }
+        let work = note_ask(root,"Put back “${native.text(node(item,"title"))}”$pages?","","Put Back",154)
         native.Apple.associate(work,native.Apple.sel(c"inkItem"),node(item,"item"),1)
         return true
     }
@@ -262,6 +294,7 @@ priv fn note_nav_update(db: native.Obj) needs { native.Apple } {
 /// The header's menu on the Writing list.
 pub fn note_phone_menu(root: native.Obj) needs { native.Apple,Events } {
     let db = store(root)
+    note_strip_menu(root)
     let open = node(db,"filter.open2")
     if open == native.nil() { return }
     hidden(open,!note_phone(db))
@@ -305,16 +338,23 @@ priv fn note_option(root: native.Obj,items: native.Obj,o: NoteOption) needs { na
     if o.on { native.set(native.get(items,c"lastObject"),c"setState:",native.num(1)) }
 }
 
+/// How many notes beside an item its menu offers to move it into. Others are reached by moving there first.
+priv const NOTE_NEAR: u64 = 40
+
 /// What holding a row offers. Returns whether the row is a folder, note or deleted item.
 pub fn note_phone_held(root: native.Obj,items: native.Obj,item: native.Obj) -> bool needs { native.Apple,Events } {
     let db = store(root)
     let kind = native.text(node(item,"kind"))
     if !note_phone(db) || kind.is_empty() { return false }
+    if kind == "Start" { return true }
     let id = node(item,"item")
+    let index = note_database(db)
+    let path = native.text(node(item,"whole"))
     if kind == "Deleted" { with(offer(root,items,"Put Back","arrow.uturn.backward",154),c"inkItem",id); return true }
     if node(item,"beside") != native.nil() { with(offer(root,items,"Open Other Version","doc.on.doc",155),c"inkItem",node(item,"beside")) }
+    if kind != "Folder" { with(offer(root,items,"New Page Inside","doc.badge.plus",162),c"inkItem",id) }
+    if kind == "Page" { with(offer(root,items,"Show Pages Inside","list.bullet.indent",163),c"inkItem",id) }
     with(offer(root,items,"Rename…","pencil",146),c"inkItem",id)
-    let path = native.text(node(item,"path"))
     let places = native.make(c"NSMutableArray")
     let above = note_above(path)
     if !above.is_empty() {
@@ -322,18 +362,30 @@ pub fn note_phone_held(root: native.Obj,items: native.Obj,item: native.Obj) -> b
         with(work,c"inkItem",id)
         with(work,c"inkPin",native.string(""))
     }
-    for row in note_folders(note_database(db),if kind == "Folder" { path.clone() } else { "" }) {
+    let dir = path != native.text(node(item,"path")) || kind == "Folder"
+    let shut: Set<str> = Set.new()
+    for row in note_page_folders(index) { let _ = shut.insert(row.clone()) }
+    for row in note_folders(index,if dir { path.clone() } else { "" }) {
         if row.file.path == above { continue }
-        let work = offer(root,places,row.file.path.replace("/"," / "),"folder",148)
+        let work = offer(root,places,row.file.path.replace("/"," / "),if shut.contains(row.id) { "doc.text" } else { "folder" },148)
         with(work,c"inkItem",id)
         with(work,c"inkPin",native.string(row.id))
     }
-    group(items,"Move to","folder",0,places)
-    if kind == "Folder" {
-        note_agent_menu(root,items,native.text(id))
+    // The notes beside it, which hold nothing yet.
+    let near = native.make(c"NSMutableArray")
+    for row in note_branches(index,above) {
+        if row.folder || row.path == path { continue }
+        let work = offer(root,near,note_stem(row.path),"doc.text",148)
+        with(work,c"inkItem",id)
+        with(work,c"inkPin",native.string(row.id))
+        if native.get(near,c"count").bits() == NOTE_NEAR { break }
     }
+    group(places,"Into a Note Here","",1,near)
+    group(items,"Move to","folder",0,places)
+    if dir { note_agent_menu(root,items,native.text(id)) }
     let last = native.make(c"NSMutableArray")
-    let remove = offer(root,last,"Delete","trash",147)
+    let pages = if kind == "Folder" || !dir { 0 } else { note_inside_count(index,note_lookup(index,native.text(id)) ?? return true) }
+    let remove = offer(root,last,if pages > 0 { "Delete with ${note_pages(pages)}" } else { "Delete" },"trash",147)
     with(remove,c"inkItem",id)
     native.set(native.get(last,c"lastObject"),c"setAttributes:",native.num(2))
     group(items,"","",1,last)
@@ -372,7 +424,8 @@ pub fn note_phone_action(root: native.Obj,tag: u64) needs { native.Apple,Library
     let index = note_database(db)
     let folder = note_local(db)
     // 180 is the line in a row that opens the other version.
-    let id = native.text(node(db,if tag == 180 { "profile.value" } else { "profile.item" }))
+    // 163 is also the count at the end of a row.
+    let id = native.text(node(db,if tag == 180 || (tag == 163 && node(db,"profile.item") == native.nil()) { "profile.value" } else { "profile.item" }))
     let to = native.text(node(db,"profile.pin"))
     let name = native.text(native.get(node(db,"notes.field"),c"text")).trim().clone()
     for key in ["profile.item","profile.pin","notes.field"] { forget(db,key) }
@@ -389,6 +442,22 @@ pub fn note_phone_action(root: native.Obj,tag: u64) needs { native.Apple,Library
     if tag == 144 { note_turn(root,true,"",true); return }
     if tag == 145 {
         note_turn(root,false,note_up(db),false)
+        return
+    }
+    if tag == 162 { note_phone_inside(root,id); return }
+    if tag == 163 {
+        if value(db,"page") == 0.0 && value(db,"target") == 0.0 { note_turn(root,true,id,false) }
+        else { note_list_at(root,id,false); go(root,0.0) }
+        return
+    }
+    if tag == 164 {
+        // A page inside the open one. The way back from it is the list of them.
+        let row = note_lookup(index,id) ?? return
+        if !writer_leave(db) { return }
+        note_phone_left(db)
+        if note_at(index,note_above((note_whole(index,id) ?? row).file.path)) is .Some(above) { note_put_place(db,above.id); save(db,"notes.bin",0.0) }
+        note_phone_open(root,id,row.file.path)
+        native.fade(node(db,"writer.page"),native.INKLINGMOTION_REDUCEDDURATION)
         return
     }
     if tag == 146 {
@@ -441,27 +510,34 @@ pub fn note_phone_change(index: str,folder: NoteRoot,c: NoteChange) -> str needs
         return if note_add(index,file).is_some() || note_at(index,path).is_some() { "" } else { "Couldn’t make this folder. Your notes haven’t changed. Try again." }
     }
     if c.tag == 154 { return if note_undelete(index,folder,c.id).is_some() { "" } else { "Couldn’t put this back. It’s still in Recently Deleted. Try again." } }
-    let row = note_lookup(index,c.id) ?? return "This isn’t here any more. It may have been moved or deleted on another device."
+    let parent = ""
+    if c.tag == 148 && !c.to.is_empty() {
+        if c.to == c.id { return "" }
+        match note_nest(index,folder,c.to) {
+            .Ready { folder: held } => parent = held.file.path.clone(),
+            .Refused { why } => return why.clone(),
+        }
+    }
+    let row = note_whole(index,c.id) ?? return "This isn’t here any more. It may have been moved or deleted on another device."
     if c.tag == 147 {
         return if note_delete(index,folder,c.id,c.trash) { "" } else { "Couldn’t delete all of this. What’s left is still here. Try again." }
     }
     let _ = note_sweep(index,folder)
     let file = note_stat(folder,row.file.path) ?? return "This isn’t here any more. It may have been moved or deleted on another device."
     let old = std.path.file_name(file.path) ?? return ""
-    let parent = note_above(file.path)
+    if parent == file.path || parent.starts_with("${file.path}/") { return "A page can’t go inside itself. Nothing was moved." }
     let name = old.clone()
     if c.tag == 161 {
+        parent = note_above(file.path)
         if c.name.is_empty() { return "" }
         name = if file.folder { c.name.clone() } else { "${note_stem(c.name)}.md" }
         if name == old { return "" }
-    } else {
-        parent = ""
-        if !c.to.is_empty() { parent = (note_lookup(index,c.to) ?? return "That folder isn’t here any more. The note is where it was. Choose another folder.").file.path }
     }
     // A change of capitals only is the same name to the disk.
     let same = std.text.lower(name) == std.text.lower(old) && parent == note_above(file.path)
     let dest = if same { note_child(parent,name) } else { note_free(folder,parent,name,file.folder) ?? return "Couldn’t move this. It’s where it was. Try again." }
-    if note_move_saved(index,folder,c.id,file,dest) { "" } else { "Couldn’t move this. It’s where it was, under the same name. Try another name." }
+    if !note_fits(index,folder,file.path,dest) { return NOTE_TOO_DEEP.clone() }
+    if note_move_whole(index,folder,row.id,file,dest) { "" } else { "Couldn’t move this. It’s where it was, under the same name. Try another name." }
 }
 
 /// New, delete and undo on the Writing page, for notes. Returns whether that did it.
@@ -476,10 +552,8 @@ pub fn note_phone_writer(root: native.Obj,tag: u64) -> bool needs { native.Apple
         save(db,"notes.bin",0.0)
         lock_index()
         let made: Option<NoteRow> = .None
-        if note_free(folder,note_here(db),"Untitled.md",false) is .Some(path) && note_create(folder,path,false,"") && note_stat(folder,path) is .Some(file) {
-            made = note_add(index,file)
-            if made.is_none() { made = note_at(index,path) }
-        }
+        let _ = note_here(db)
+        made = note_new_inside(index,folder,note_place(db),"Untitled").0
         unlock_index()
         let .Some(row) = made else { unsaved(db,"Couldn’t start this note. Your other notes haven’t changed."); return true }
         text(node(db,"search"),native.string(""))
@@ -502,6 +576,7 @@ pub fn note_phone_writer(root: native.Obj,tag: u64) -> bool needs { native.Apple
         return true
     }
     let item = node(db,"writer.delete")
+    if native.text(node(item,"kind")) == "Start" { return true }
     let id = native.text(node(item,"item"))
     if tag != 404 || id.is_empty() { return false }
     if native.text(node(item,"kind")) == "Deleted" { return true }
@@ -509,9 +584,113 @@ pub fn note_phone_writer(root: native.Obj,tag: u64) -> bool needs { native.Apple
     let done = note_delete(index,folder,id,native.text(node(db,"notes.trash")))
     unlock_index()
     if done { native.put(db,"writer.deleted",item) } else { issue(db,"Couldn’t delete all of this. What’s left is still here. Try again.") }
-    if native.text(node(node(db,"notes.item"),"note")) == id { forget(db,"notes.item"); forget(db,"writer.id") }
+    if note_lookup(index,native.text(node(node(db,"notes.item"),"note"))).is_none() { forget(db,"notes.item"); forget(db,"writer.id") }
     note_after(root)
     true
+}
+
+/// Starts a page inside the note `id`, or the open one, and opens it.
+priv fn note_phone_inside(root: native.Obj,asked: str) needs { native.Apple,Library } {
+    let id = asked.clone()
+    let db = store(root)
+    let index = note_database(db)
+    let folder = note_local(db)
+    let writing = id.is_empty()
+    if writing {
+        id = native.text(node(node(db,"writer.item"),"note"))
+        if id.is_empty() || !writer_leave(db) { return }
+        // The page takes the note's name, so the note gets it first.
+        note_phone_left(db)
+    }
+    let holder = if note_whole(index,id) is .Some(row) { row.id } else { id.clone() }
+    lock_index()
+    let _ = note_sweep(index,folder)
+    let (made,why) = note_new_inside(index,folder,holder,"Untitled")
+    unlock_index()
+    let .Some(row) = made else { issue(db,why); note_after(root); return }
+    if note_at(index,note_above(row.file.path)) is .Some(above) { note_put_place(db,above.id) }
+    save(db,"notes.bin",0.0)
+    text(node(db,"search"),native.string(""))
+    save(db,"searching",0.0)
+    save(db,"notes.stale",1.0)
+    save(db,"dirty",1.0)
+    note_phone_open(root,row.id,row.file.path)
+    if writing { native.fade(node(db,"writer.page"),native.INKLINGMOTION_REDUCEDDURATION) }
+    note_nav_update(db)
+    sync_soon(db)
+    note_schedule(root,true)
+}
+
+priv fn note_branch_name(page: NoteBranch) -> str {
+    if page.folder { std.path.file_name(page.path) ?? page.path.clone() } else { note_stem(page.path) }
+}
+
+/// What the line of pages lists.
+priv fn note_strip_menu(root: native.Obj) needs { native.Apple,Events } {
+    let db = store(root)
+    let key = native.text(node(db,"notes.stripKey"))
+    if value(db,"notes.stripCount") == 0.0 || native.text(node(db,"notes.stripMenu")) == key { return }
+    let index = note_database(db)
+    let id = native.text(node(node(db,"notes.item"),"note"))
+    let held = note_holder(index,id) ?? return
+    native.put(db,"notes.stripMenu",native.string(key))
+    let items = native.make(c"NSMutableArray")
+    for page in note_branches(index,held.file.path) {
+        if native.get(items,c"count").bits() == NOTE_NEAR { break }
+        let plain = page.note.is_empty()
+        with(offer(root,items,note_branch_name(page),if plain { "folder" } else { "doc.text" },if plain { 163 } else { 164 }),c"inkItem",native.string(if plain { page.id } else { page.note }))
+    }
+    let more = native.make(c"NSMutableArray")
+    with(offer(root,more,"New Page Inside","doc.badge.plus",162),c"inkItem",native.string(id))
+    with(offer(root,more,"Show All in a List","list.bullet.indent",163),c"inkItem",native.string(held.id))
+    group(items,"","",1,more)
+    native.set(node(db,"notes.strip"),c"setMenu:",native.send(native.Apple.cls(c"UIMenu"),c"menuWithChildren:",items))
+}
+
+/// The pages in the open note: one line over its words, which lists them when tapped. Returns the room it takes.
+pub fn note_strip(root: native.Obj,p: native.Palette,side: f64) -> f64 needs { native.Apple } {
+    let db = store(root)
+    let b = node(db,"notes.strip")
+    let index = note_database(db)
+    let id = native.text(node(node(db,"notes.item"),"note"))
+    let on = note_phone(db) && note_browsing(db) && !id.is_empty()
+    let key = if on { "$id ${note_moment(index)}" } else { "" }
+    if key != native.text(node(db,"notes.stripKey")) {
+        native.put(db,"notes.stripKey",native.string(key))
+        save(db,"notes.stripCount",0.0)
+        if on && note_holder(index,id) is .Some(held) {
+            let pages = note_branches(index,held.file.path)
+            save(db,"notes.stripCount",pages.len().to_f64())
+            if !pages.is_empty() {
+                if b == native.nil() {
+                    b = native.view(.Button,native.frame(0.0,0.0,1.0,1.0))
+                    native.add(node(db,"writer.editor"),b)
+                    native.put(db,"notes.strip",b)
+                    native.set(b,c"setContentHorizontalAlignment:",native.num(1))
+                    native.set(b,c"setShowsMenuAsPrimaryAction:",native.num(1))
+                    native.set(native.get(b,c"titleLabel"),c"setLineBreakMode:",native.num(4))
+                }
+                let names: Vec<str> = []
+                for page in pages {
+                    if names.len() == 4 { break }
+                    names.push(note_branch_name(page))
+                }
+                let words = "${note_pages(pages.len())} · ${std.text.join(names,", ")}"
+                native.put(db,"notes.stripWords",native.string(words))
+                native.identify(b,"note-pages","${note_pages(pages.len())} inside: ${std.text.join(names,", ")}")
+            }
+        }
+    }
+    let shown = value(db,"notes.stripCount") > 0.0
+    hidden(b,!shown)
+    if !shown { return 0.0 }
+    let size = native.scaled_size(13.0)
+    let _ = native.msg_two(b,native.Apple.sel(c"setTitle:forState:"),node(db,"notes.stripWords"),native.nil())
+    let _ = native.msg_two(b,native.Apple.sel(c"setTitleColor:forState:"),native.color(native.navigation(p)),native.nil())
+    native.set(native.get(b,c"titleLabel"),c"setFont:",measured_font("Inter-Medium",size))
+    let h = std.f64.max(44.0,size*1.6)
+    place(b,side,4.0,bounds(node(db,"writer.page")).w-2.0*side,h)
+    h-8.0
 }
 
 /// Leaving a note that was never named names it by its first line, as the drafts were.
@@ -530,9 +709,13 @@ pub fn note_phone_left(db: native.Obj) needs { native.Apple } {
     lock_index()
     defer unlock_index()
     let _ = note_sweep(index,folder)
-    let file = note_stat(folder,row.file.path) ?? return
-    let dest = note_free(folder,note_above(file.path),"$title.md",false) ?? return
-    if note_move_saved(index,folder,row.id,file,dest) {
+    let whole = note_whole(index,row.id) ?? return
+    let file = note_stat(folder,whole.file.path) ?? return
+    let above = note_above(file.path)
+    let dest = note_child(above,note_free_name(folder,above,title) ?? return)
+    if !file.folder { dest = "$dest.md" }
+    if note_move_whole(index,folder,whole.id,file,dest) {
+        dest = (note_lookup(index,row.id) ?? return).file.path
         for key in ["notes.item","writer.item"] {
             native.put(node(db,key),"path",native.string(dest))
             native.put(node(db,key),"title",native.string(note_stem(dest)))

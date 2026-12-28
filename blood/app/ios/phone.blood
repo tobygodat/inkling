@@ -8,12 +8,15 @@ pub extern service Phone {
     @c_symbol("ink_escape_key") fn escape_key() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj) -> ()>;
     @c_symbol("ink_can") fn can() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj, move native.Obj) -> bool>;
     @c_symbol("ink_connect") fn connect() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj, move native.Obj, move native.Obj) -> ()>;
+    @c_symbol("ink_launched") fn launched() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj, move native.Obj) -> bool>;
+    @c_symbol("ink_adopt") fn adopt() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj) -> ()>;
     @c_symbol("ink_disconnect") fn disconnect() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj) -> ()>;
 }
 
 @c_fn("ink_connect")
 pub fn connect(move receiver: native.Obj, move cmd: native.Obj, move scene: native.Obj, move session: native.Obj, move opts: native.Obj) {
     provide { native.Apple, native.Graphics, Phone, app.Events, app.Services, app.PlateKit } {
+        if native.state(receiver) != 0 { return }
         let p = native.pool()
         defer native.Apple.pop(p)
         native.register_fonts()
@@ -43,6 +46,24 @@ pub fn connect(move receiver: native.Obj, move cmd: native.Obj, move scene: nati
         native.set(w, c"setRootViewController:", nav)
         let _ = native.get(w, c"makeKeyAndVisible")
         app.plate_register()
+    }
+}
+@c_fn("ink_launched")
+pub fn launched(move receiver: native.Obj, move cmd: native.Obj, move application: native.Obj, move options: native.Obj) -> bool {
+    provide { native.Apple } { native.observe(receiver, c"adoptScene:", "UISceneWillConnectNotification", native.nil()) }
+    true
+}
+/// iOS keeps an app's scene session across an update, with the delegate the app had when the session
+/// was made. One the Swift app left has none of ours, and would stay black at every launch.
+@c_fn("ink_adopt")
+pub fn adopt(move receiver: native.Obj, move cmd: native.Obj, move note: native.Obj) {
+    provide { native.Apple } {
+        let scene = native.get(note, c"object")
+        let ours = native.Apple.cls(c"InkScene")
+        if !native.yes_to(scene, c"isKindOfClass:", native.Apple.cls(c"UIWindowScene")) || native.yes_to(native.get(scene, c"delegate"), c"isKindOfClass:", ours) { return }
+        let delegate = native.make(c"InkScene")
+        native.set(scene, c"setDelegate:", delegate)
+        let _ = native.msg_three(delegate, native.Apple.sel(c"scene:willConnectToSession:options:"), scene, native.get(scene, c"session"), native.nil())
     }
 }
 @c_fn("ink_motion")
@@ -96,6 +117,8 @@ pub fn start(argc: i32, argv: std.ffi.Ptr<u8>) -> i32 {
         if !native.Apple.conform(scene, native.Apple.proto(c"UIWindowSceneDelegate")) || !native.Apple.conform(delegate, native.Apple.proto(c"UIApplicationDelegate")) { return 4 }
         if !native.method(scene, c"scene:willConnectToSession:options:", Phone.connect(), c"v@:@@@")
             || !native.method(scene, c"motionChanged:", Phone.motion(), c"v@:@")
+            || !native.method(delegate, c"application:didFinishLaunchingWithOptions:", Phone.launched(), c"B@:@@")
+            || !native.method(delegate, c"adoptScene:", Phone.adopt(), c"v@:@")
             // Keys climb to the application's delegate and never pass the scene's.
             || !native.method(delegate, c"escapeKey:", Phone.escape_key(), c"v@:@")
             || !native.method(delegate, c"canPerformAction:withSender:", Phone.can(), c"B@::@")

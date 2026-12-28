@@ -169,6 +169,7 @@ export async function upsertHighlights(request: Request, env: Env, id: string): 
 function toReadwiseHighlight(row: UnsentHighlight): ReadwiseHighlight {
   const payload: ReadwiseHighlight = {
     text: row.words.slice(0, 8191),
+    // Readwise tells highlights apart by title too, so this spelling stays as the first ones were sent.
     title: (row.title ?? "Inkling").slice(0, 511),
     source_type: "inkling",
     category: row.format === "Article" ? "articles" : "books",

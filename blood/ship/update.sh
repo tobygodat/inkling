@@ -1,6 +1,6 @@
 #!/bin/bash
-# Puts the newest build that passed CI on blood-main onto this Mac and Toby's iPhone, as "Inkling Blood"
-# (com.tobygodat.inkling.blood) with its own library and sign-in, beside the current Inkling.
+# Puts the newest build that passed CI on blood-main onto this Mac as "Inkling Blood", and onto Toby's
+# iPhone as inkling. Both are com.tobygodat.inkling.blood, with their own library and sign-in.
 #
 #   ~/.local/share/inkling-blood/update.sh        what launchd runs, see install.sh
 #
@@ -12,7 +12,7 @@ export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/us
 repo=tobygodat/inkling
 id=com.tobygodat.inkling.blood
 name="Inkling Blood"
-shown="inkling blood"
+shown="inkling"
 team=Q6NAWA42Y2
 state=${INKLING_SHIP_STATE:-$HOME/.local/share/inkling-blood}
 apps=${INKLING_SHIP_APPS:-/Applications}
