@@ -11,24 +11,25 @@ from pathlib import Path
 
 from notes import binary, env, out, root
 
-# Every size in light and dark, with and without a search, and with the strip of what is playing. Real Tab and Shift-Tab events, and nothing scrolls for them.
+# Every size in light and dark, with and without a search, and with the strip of what is playing, and while sync has stopped. Real Tab and Shift-Tab events, and nothing scrolls for them.
 sizes = ["420x420", "520x420", "700x420", "1280x800"]
-cases = [(tone, size, search, strip) for tone in ["light", "dark"] for size in sizes for search in ["", "-search"] for strip in ["", "-strip"]]
+cases = [(tone, size, search, strip, stopped) for tone in ["light", "dark"] for size in sizes for search in ["", "-search"] for strip in ["", "-strip"] for stopped in ["", "-stopped"]]
 order = ["parent", "read", "only", "ask", "allow", "copy", "done"]
 said = ["Use parent", "Allow reading", "Only me", "Ask me first", "Agents can edit", "Copy MCP config", "Done"]
 
 
 def steps():
-    for tone, size, search, strip in cases:
-        name = f"{tone}-{size}{search}{strip}"
+    for tone, size, search, strip, stopped in cases:
+        name = f"{tone}-{size}{search}{strip}{stopped}"
         # Playing in light, paused in dark. Nothing is heard: only the strip is up.
         yield f"set:reader.speech:{0 if not strip else 2 if tone == 'dark' else 1}"
+        yield f"set:account.stopped:{1 if stopped else 0}"
         yield f"={32 if tone == 'dark' else 31} size:{size}"
         if search:
             yield "=74 type:tree.search:walk"
         yield f"focus:tree.outline pick:tree.agents shot:walk-{name}-top dump:{name} focus:tree.outline"
         yield f"reach:tab:agent.allow shot:walk-{name}-last reach:tab:tree.place"
-        yield f"reach:backtab:agent.read shot:walk-{name}-back reach:backtab:1"
+        yield f"reach:backtab:agent.read shot:walk-{name}-back reach:backtab:1 tabs"
         yield "agent.done" + (" =74 key:escape" if search else "")
 
 
@@ -51,6 +52,11 @@ def walked(log):
         spoken = tree.split("keyboard:")[0]
         at = [spoken.find(f"“{word}") for word in said[1:]]
         assert -1 not in at and at == sorted(at) and "AXImage" not in spoken, (name, spoken)
+        # A list that fills the window covers Ask, and then neither Tab nor VoiceOver finds it. Sync stopped is found while it shows.
+        tabbed = [line.split()[0] for line in tree.split("-- Tab, from")[1].splitlines()[1:] if line.startswith("   ")]
+        wide = int(name.split("-")[1].split("x")[0]) >= 674
+        assert ("ask" in tabbed, "ask.attach" in tabbed, "“Ask”" in spoken, "“Add to question”" in spoken) == (wide,) * 4, (name, tabbed, spoken)
+        assert ("account.banner" in tabbed, "“Sync stopped”" in spoken) == (name.endswith("-stopped"),) * 2, (name, tabbed, spoken)
 
 suite = f"com.tobygodat.inkling.noteproof.side.{uuid.uuid4()}"
 try:
@@ -78,7 +84,7 @@ try:
             keys = dict(DYLD_INSERT_LIBRARIES=str(library), ACCESS_OUT=str(data), ACCESS_LOG=str(frames / "keys.txt"), ACCESS_STEPS=" ".join(steps()))
             for step in ["keep", "keys", "again"]:
                 subprocess.run([binary], env=dict(env, INKLING_DATA_DIR=str(data), INKLING_SIDE_PROOF=step, INKLING_SIDE_SUITE=suite, **(keys if step == "keys" else {})),
-                               timeout=180, check=True)
+                               timeout=400, check=True)
             walked((frames / "keys.txt").read_text())
         finally:
             for image in [*data.glob("side-*.png"), *data.glob("walk-*.png")]:

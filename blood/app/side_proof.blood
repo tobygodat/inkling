@@ -11,6 +11,105 @@ priv fn side_suite(name: str) -> native.Obj needs { native.Apple } {
     native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSUserDefaults"),c"alloc"),c"initWithSuiteName:",native.string(name)))
 }
 
+/// Where a view stands in the window, counted from the foot.
+priv fn side_box(root: native.Obj,v: native.Obj) -> native.Rect needs { native.Apple } {
+    let to = native.Apple.sel(c"convertPoint:toView:")
+    let a = native.Apple.convert_point(v,to,native.Size { w: 0.0,h: 0.0 },root)
+    let b = native.Apple.convert_point(v,to,native.Size { w: bounds(v).w,h: bounds(v).h },root)
+    native.frame(std.f64.min(a.w,b.w),std.f64.min(a.h,b.h),bounds(v).w,bounds(v).h)
+}
+
+/// The list, what is playing and Sync stopped stand one over another at the foot, whole and in reach, and nothing is
+/// left empty under them. Ask is beside them, or covered by a list that fills the window and then out of reach.
+priv fn side_foot(root: native.Obj,frame: native.Obj) -> u8 needs { native.Apple } {
+    let db = store(root)
+    let wide = bounds(root).w >= SIDE_LEAST+440.0
+    let edge = bounds(node(db,"panel")).w
+    let under = side_box(root,node(db,if note_browsing(db) { "notes.panel" } else { "rows" }))
+    if under.h < 26.0 { return 1 }
+    for (key,on) in [("voice.strip",voice_strip_on(db)),("account.banner",value(db,"account.stopped") != 0.0)] {
+        let v = node(db,key)
+        if !on { if v != native.nil() && !native.yes(v,c"isHidden") { return 2 }; continue }
+        let r = side_box(root,v)
+        if r.x < SIDE_RAIL || r.x+r.w > edge+0.5 || r.y < 0.0 { return 3 }
+        // It must end where the one over it begins, or lower.
+        if r.y+r.h > under.y+0.5 { return if key == "voice.strip" { 4 } else { 5 } }
+        if !panel_hit(frame,v) { return 6 }
+        under = r
+    }
+    if under.y > 17.5 { return 7 }
+    if voice_strip_on(db) && !side_clear(frame,db,["voice.stripPlay","voice.stripOpen","voice.stripQueue","voice.stripStop"]) { return 8 }
+    if !side_clear(frame,db,["tab-inbox","tab-library","tab-writing"]) { return 9 }
+    side_ask(root,frame,wide)
+}
+/// Ask can be pressed, or it is under the list and neither Tab nor VoiceOver finds it.
+priv fn side_ask(root: native.Obj,frame: native.Obj,open: bool) -> u8 needs { native.Apple } {
+    let db = store(root)
+    for key in ["ask","ask.attach"] {
+        let v = node(db,key)
+        if panel_hit(frame,v) != open { return 10 }
+        if native.yes(v,c"isHidden") == open { return 11 }
+        if open && side_box(root,v).x < (if panel_visible(db,measure(bounds(root).w,bounds(root).h,0.0,0.0,17.0,false,SIDE_LEAST)) { bounds(node(db,"panel")).w } else { 0.0 }) { return 12 }
+    }
+    0
+}
+
+/// The foot of the inbox and of Writing's folder, as sync stops and something plays or is paused, with a search and
+/// without, on both sides of the width where the list fills the window. No account is used: only what a stopped one leaves.
+priv fn side_stops(root: native.Obj,frame: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let win = native.get(root,c"window")
+    for tab in [1u64,3] {
+        dispatch(root,tab)
+        for (w,h) in [(420.0f64,420.0f64),(673.0,420.0),(674.0,420.0),(700.0,420.0),(1280.0,800.0)] {
+            native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w,h })
+            for query in ["","walk"] {
+                if (value(db,"searching") == 1.0) != !query.is_empty() { dispatch(root,41) }
+                if !query.is_empty() && tab == 3 { let _ = proof_search(db,query) }
+                for stopped in [1.0f64,0.0] {
+                    for heard in [1.0f64,2.0,0.0] {
+                        save(db,"account.stopped",stopped)
+                        save(db,"reader.speech",heard)
+                        refresh(root,false)
+                        let bad = side_foot(root,frame)
+                        if bad != 0 {
+                            // Its name says which one it was.
+                            let _ = native.render(frame,false,"$dir/side-bad-tab$tab-${w.to_u64()}x${h.to_u64()}${if query.is_empty() { "" } else { "-search" }}-stopped${stopped.to_u64()}-heard${heard.to_u64()}.png")
+                            return bad
+                        }
+                        if !query.is_empty() && !panel_hit(frame,search_field(db)) { return 13 }
+                        if tab == 3 && !panel_hit(frame,node(db,"tree.place")) { return 14 }
+                        // An empty inbox still shows its first words.
+                        let (doc,rows) = (side_box(root,node(db,"doc")),side_box(root,node(db,"rows")))
+                        if tab == 1 && std.f64.abs(doc.y+doc.h-rows.y-rows.h) > 0.5 {
+                            let _ = native.render(frame,false,"$dir/side-bad-top-${w.to_u64()}-stopped${stopped.to_u64()}-heard${heard.to_u64()}.png")
+                            return 17
+                        }
+                    }
+                }
+                // With the sidebar away Ask is back, in reach, and clear of what is playing.
+                save(db,"reader.speech",1.0)
+                save(db,"account.stopped",1.0)
+                dispatch(root,70)
+                refresh(root,false)
+                if value(db,"panel.shown") != 0.0 || !panel_hit(frame,node(db,"voice.stripPlay")) { return 15 }
+                let bad = side_ask(root,frame,true)
+                if bad != 0 { return bad+10 }
+                let (s,a) = (side_box(root,node(db,"voice.strip")),side_box(root,node(db,"ask")))
+                if s.y < a.y+a.h && s.x+s.w > a.x { return 16 }
+                dispatch(root,70)
+                save(db,"account.stopped",0.0)
+                save(db,"reader.speech",0.0)
+                refresh(root,false)
+            }
+            dispatch(root,41)
+        }
+    }
+    native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w: 1280.0,h: 800.0 })
+    refresh(root,false)
+    0
+}
+
 /// What the agents' settings and a question about a note leave of a small sidebar.
 priv fn side_fits(root: native.Obj,frame: native.Obj) -> u8 needs { native.Apple } {
     let db = store(root)
@@ -19,6 +118,7 @@ priv fn side_fits(root: native.Obj,frame: native.Obj) -> u8 needs { native.Apple
     let tree = frame_of(node(db,"tree.scroll"))
     if value(db,"searching") == 1.0 && !panel_hit(frame,node(db,"tree.search")) { return 1 }
     if !panel_hit(frame,node(db,"tree.place")) { return 2 }
+    if side_foot(root,frame) != 0 { return 20 }
     // Frames here count from the foot.
     let strip = voice_strip_on(db)
     if tree.h < (if strip { 26.0 } else { 52.0 }) || tree.y+tree.h > all+0.5 { return 3 }
@@ -29,8 +129,6 @@ priv fn side_fits(root: native.Obj,frame: native.Obj) -> u8 needs { native.Apple
         let far = native.Apple.convert_point(node(db,"tree.place"),native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 0.0,h: bounds(node(db,"tree.place")).h },root)
         if s.x < 44.0 || s.x+s.w > bounds(node(db,"panel")).w+0.5 || s.y+s.h > std.f64.min(least.h,far.h)+0.5 { return 18 }
         if !side_clear(frame,db,["voice.stripPlay","voice.stripOpen","voice.stripQueue","voice.stripStop","tab-inbox","tab-library","tab-writing"]) { return 19 }
-        // Narrower than this the open list covers the whole window, Ask with it.
-        if bounds(root).w >= 674.0 && alpha_of(node(db,"ask")) > 0.0 && !panel_hit(frame,node(db,"ask")) { return 20 }
         // The settings show their name and first choice, over the chosen row.
         if value(db,"agent.panelOpen") == 1.0 {
             for key in ["title","read"] { if !panel_hit(frame,node(db,"agent.$key")) { return 21 } }
@@ -91,12 +189,14 @@ priv fn side_sizes(root: native.Obj,frame: native.Obj,dir: str) -> u8 needs { na
         for (w,h) in [(1280.0f64,800.0f64),(700.0,420.0),(520.0,420.0),(420.0,420.0)] {
             native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w,h })
             refresh(root,false)
-            for (query,heard) in [("",0.0f64),("walk",0.0),("",1.0),("walk",if tone == 32 { 2.0 } else { 1.0 })] {
-                // The strip as it stands while something plays or is paused. No sound is made.
+            for (query,heard,stopped) in [("",0.0f64,0.0f64),("walk",0.0,0.0),("",1.0,0.0),("walk",if tone == 32 { 2.0 } else { 1.0 },0.0),
+                                          ("",0.0,1.0),("walk",0.0,1.0),("",1.0,1.0),("walk",if tone == 32 { 2.0 } else { 1.0 },1.0)] {
+                // The strip as it stands while something plays or is paused, and the line of a stopped account. No sound is made and no account asked.
                 save(db,"reader.speech",heard)
+                save(db,"account.stopped",stopped)
                 if (value(db,"searching") == 1.0) != !query.is_empty() { dispatch(root,41) }
                 if !query.is_empty() { let _ = proof_search(db,query) }
-                let shot = "$dir/side-$name-${w.to_u64()}x${h.to_u64()}${if query.is_empty() { "" } else { "-search" }}${if heard > 0.0 { "-strip" } else { "" }}"
+                let shot = "$dir/side-$name-${w.to_u64()}x${h.to_u64()}${if query.is_empty() { "" } else { "-search" }}${if heard > 0.0 { "-strip" } else { "" }}${if stopped > 0.0 { "-stopped" } else { "" }}"
                 tree_select(tree,native.num(1))
                 agent_toggle(root)
                 refresh(root,false)
@@ -115,6 +215,7 @@ priv fn side_sizes(root: native.Obj,frame: native.Obj,dir: str) -> u8 needs { na
                 if !native.yes(node(db,"tree.new"),c"isEnabled") || !native.yes(node(db,"tree.folder"),c"isEnabled") { return 78 }
             }
             save(db,"reader.speech",0.0)
+            save(db,"account.stopped",0.0)
             dispatch(root,41)
         }
     }
@@ -250,7 +351,7 @@ pub fn side_listening(root: native.Obj,frame: native.Obj,name: str,dark: bool) -
                 let s = frame_of(node(db,"voice.strip"))
                 let rows = native.Apple.convert_point(node(db,"rows"),native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 0.0,h: 0.0 },root)
                 let top = native.Apple.convert_point(node(db,"rows"),native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 0.0,h: bounds(node(db,"rows")).h },root)
-                if s.x < 44.0 || s.x+s.w > (if w < 674.0 { w } else { SIDE_LEAST })+0.5 || s.y+s.h > std.f64.min(rows.h,top.h)+0.5 { return 3 }
+                if s.x < 44.0 || s.x+s.w > (if w < 674.0 { w } else { SIDE_LEAST })+0.5 || s.y+s.h > std.f64.min(rows.h,top.h)+0.5 || side_foot(root,frame) != 0 { return 3 }
                 if !side_clear(frame,db,["voice.stripPlay","voice.stripOpen","voice.stripQueue","voice.stripStop","tab-inbox","tab-writing","panel.search"]) { return 4 }
                 if !query.is_empty() && !panel_hit(frame,node(db,"search")) { return 5 }
                 if w >= 674.0 && !panel_hit(frame,node(db,"ask")) { return 6 }
@@ -258,16 +359,18 @@ pub fn side_listening(root: native.Obj,frame: native.Obj,name: str,dark: bool) -
             let clip = native.get(node(db,"rows"),c"contentView")
             // Room to stay where it is when the list grows by the strip's height.
             let far = bounds(node(db,"doc")).h-bounds(clip).h
-            let down = std.f64.min(37.0,far-STRIP)
+            let down = std.f64.min(37.0,far-STRIP-58.0)
             if down > 0.0 {
                 moved = true
                 native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: far-down })
                 let high = bounds(clip).h
-                for state in [0.0f64,1.0,0.0,2.0] {
+                for (state,stopped) in [(0.0f64,0.0f64),(1.0,0.0),(1.0,1.0),(0.0,1.0),(2.0,1.0),(2.0,0.0),(0.0,1.0),(0.0,0.0),(2.0,0.0)] {
                     save(db,"reader.speech",state)
+                    save(db,"account.stopped",stopped)
                     refresh(root,false)
                     if std.f64.abs(side_down(db)-down) > 0.5 { return 7 }
-                    if std.f64.abs(bounds(clip).h-high-(if state == 0.0 { STRIP } else { 0.0 })) > 0.5 { return 8 }
+                    if side_foot(root,frame) != 0 { return 11 }
+                    if std.f64.abs(bounds(clip).h-high-(if state == 0.0 { STRIP } else { 0.0 })+58.0*stopped) > 0.5 { return 8 }
                 }
             }
             if !native.render(frame,dark,"$name-side-${w.to_u64()}x${h.to_u64()}${if query.is_empty() { "" } else { "-search" }}.png") { return 9 }
@@ -328,6 +431,8 @@ pub fn side_proof(root: native.Obj,frame: native.Obj,step: str,suite: str) -> u8
     if node(side_suite(suite),"inkling.sidebarWidth") != native.nil() { return 55 }
     native.set(grip,c"mouseUp:",native.nil())
     if value(side_suite(suite),"inkling.sidebarWidth") != SIDE_LEAST || bounds(node(db,"panel")).w != SIDE_LEAST { return 56 }
+    let foot = side_stops(root,frame,directory(db))
+    if foot != 0 { return 140+foot }
     let bad = side_sizes(root,frame,directory(db))
     if bad != 0 { return bad }
     side_search(root,frame)

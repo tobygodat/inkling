@@ -197,8 +197,9 @@ picture's record, stays as it was made.
   folder, with the `com.tobygodat.inkling.noteproof` bundle ID and made-up
   notes under `/private/tmp`.
 - `compare/app/side.py` proves the Mac's sidebar at 234 pt and in windows down
-  to 420 by 420, with Agents and a new note open, a search, and the strip of
-  what is playing. It walks the settings for agents both ways with Tab, through
+  to 420 by 420, with Agents and a new note open, a search, the strip of
+  what is playing, and sync stopped, for which it only sets what a stopped
+  account leaves. It walks the settings for agents both ways with Tab, through
   `access.m`, then proves Search Sidebar and the width kept between launches.
   The width goes in a preferences domain the script makes and deletes. Its
   pictures land in `out/notes/side`.
