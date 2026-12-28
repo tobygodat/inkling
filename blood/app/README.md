@@ -58,6 +58,8 @@ text or a reading list row. Reading progress is independent of tab selection.
 | header.blood, narrowing.blood | Root navigation item, search, filters and removable chips |
 | shortcuts.blood, profile.blood, customize.blood | Pinned destinations, tab state and native pushes |
 | collections.blood, collection_proof.blood | His collections of articles and books: menus, the list while one is open, and the Mac's proof. Kept by `books/collections.blood` in `library/collections.json` |
+| voice_piece.blood, voice_queue.blood, listen_proof.blood | What is playing, apart from the page on screen: its text, the kept listening place, the sleep timer, Up Next, the strip that shows it elsewhere, and the Mac's proof. Kept by `books/listening.blood` in `library/listening.json` |
+| voice_remote.blood, voice_session.blood | Listening from outside the app: how far a skip goes, the time and picture the lock screen and Control Center show, and shorter silences. `INKLING_SILENT_SPEECH=muted` plays in full at no volume, for a proof of these |
 | sorting.blood | Sorts new pieces into collections in the background, by the rules in `books/sorting.blood`. What it read is kept in `library/sorted.json`, which can be lost. Collections go to his other devices by `sync/collections.blood` |
 | collection.blood, scrub.blood, archive.blood | UIKit collection document, list transitions and row actions |
 | account.blood, account_form.blood, oauth.blood | Serialized account operations, sync and system sign-in |

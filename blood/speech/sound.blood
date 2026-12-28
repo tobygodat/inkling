@@ -137,6 +137,25 @@ fn finish(x: f32) -> i16 needs { Math } {
     Math.round(value * 32767.0).to_i16()
 }
 
+/// A finished take with less silence after it, at any speed and however long ago it was made. None
+/// when there is nothing to take away. Only empty samples go, never the voice.
+pub fn closer(take: [u8], pause_ms: u32, share: f64) -> Option<Vec<u8>> {
+    if take.len() < 46 || share >= 1.0 { return .None }
+    let pause = std.num.min(2000u64, pause_ms.to_u64()) * MS
+    let padding = if pause > HEAD + TAIL { pause - HEAD - TAIL } else { 0u64 }
+    let most = std.num.min(padding, (pause.to_f64() * (1.0 - std.f64.max(0.0, share))).to_u64()) * 2
+    let end = take.len()
+    while end >= 46 && take.len() - end < most && take[end - 1] == 0 && take[end - 2] == 0 { end -= 2 }
+    if end == take.len() { return .None }
+    let w = std.bytes.Writer.with_capacity(end)
+    w.push_bytes(take[0..4])
+    w.push_u32_le((end - 8).to_u32())
+    w.push_bytes(take[8..40])
+    w.push_u32_le((end - 44).to_u32())
+    w.push_bytes(take[44..end])
+    .Some(w.into_vec())
+}
+
 pub fn wav(samples: [f32], delivery: Delivery) -> Vec<u8> needs { Math } fails { SpeechError } {
     if !finite(delivery.gain_db) || !finite(delivery.warmth) || !finite(delivery.brightness) {
         fail unavailable()

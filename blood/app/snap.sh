@@ -39,6 +39,9 @@ mac)
   # Presses every control and opens Ask, which the stills above don't.
   mkdir "$temp/panel"
   INKLING_PANEL_PROOF=1 INKLING_DATA_DIR="$temp/panel" timeout 60 "$binary"
+  # Fills Up Next from the menus and listens with the page closed.
+  mkdir "$temp/listen"
+  INKLING_LISTEN_PROOF=1 INKLING_DATA_DIR="$temp/listen" timeout 60 "$binary"
   if [[ ${2:-} == stress ]]; then
     export INKLING_CYCLES=1000
     NSZombieEnabled=YES timeout 180 "$binary"
