@@ -88,6 +88,32 @@ pub fn mac_reader_class() -> bool needs { native.Apple,ReaderMacEvents } {
     true
 }
 
+/// AppKit gives Tab's next control the keyboard without scrolling to it. A page of settings is longer than its window.
+@c_fn("ink_mac_follow")
+pub fn mac_follow(move win: native.Obj, move cmd: native.Obj, move from: native.Obj) {
+    provide { native.Apple } {
+        native.set(win,if cmd == native.Apple.sel(c"selectKeyViewPrecedingView:") { c"inkPrecedingView:" } else { c"inkFollowingView:" },from)
+        let v = mac_focused(win)
+        if !native.yes_to(v,c"isKindOfClass:",native.Apple.cls(c"NSControl")) { return }
+        let r = bounds(v)
+        let _ = native.Apple.rect(v,native.Apple.sel(c"scrollRectToVisible:"),native.frame(r.x,r.y-16.0,r.w,r.h+32.0))
+    }
+}
+
+/// A window whose page follows Tab.
+pub fn mac_form_window() -> bool needs { native.Apple,ReaderMacEvents } {
+    if native.Apple.cls(c"InkFormWindow") != native.nil() { return true }
+    let base = native.Apple.cls(c"NSWindow")
+    let cls = native.Apple.create(base,c"InkFormWindow",0)
+    if cls == native.nil() { return false }
+    for (name,own) in [(c"selectKeyViewFollowingView:",c"inkFollowingView:"),(c"selectKeyViewPrecedingView:",c"inkPrecedingView:")] {
+        let original = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(name))
+        if !native.Apple.method(cls,native.Apple.sel(own),original.bits(),c"v@:@") || !native.method(cls,name,ReaderMacEvents.follow(),c"v@:@") { return false }
+    }
+    native.Apple.register(cls)
+    true
+}
+
 /// Find looks in the page even while the list has the keyboard.
 @c_fn("ink_mac_find")
 pub fn mac_find(move root: native.Obj, move cmd: native.Obj, move item: native.Obj) {
@@ -142,6 +168,22 @@ pub fn mac_focus_back(root: native.Obj) needs { native.Apple } {
     let writing = value(db,"tab") == 2.0
     let to = if !writing { root } else if value(db,"page") > 0.0 && value(db,"review.active") == 0.0 { node(db,"writer.editor") } else { native.nil() }
     native.set(native.get(root,c"window"),c"makeFirstResponder:",to)
+}
+
+/// Search Sidebar in the menu bar. The button over the list also closes the search, and this never does.
+pub const SEARCH_OPEN: u64 = 74
+/// Brings up the search of the open list, with the words already in it, and gives it the keyboard.
+pub fn search_reveal(root: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    if value(db,"adding") != 0.0 { return }
+    let win = native.get(root,c"window")
+    // A draft puts the list over it away as it gives up the keyboard, so the list comes up after that.
+    if mac_focused(win) == node(db,"writer.editor") { native.set(win,c"makeFirstResponder:",native.nil()) }
+    save(db,"searching",1.0)
+    save(db,"sidebarHidden",0.0)
+    if value(db,"page") == 1.0 && (value(db,"compact") == 1.0 || value(db,"tab") == 2.0) { save(db,"panel.overlay",1.0) }
+    refresh(root,false)
+    native.set(win,c"makeFirstResponder:",search_field(db))
 }
 
 /// The view that has the window's keyboard. A field being typed in has lent it to its editor.

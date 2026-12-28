@@ -10,6 +10,8 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/documents"
 ext=so
 if [[ $(uname) == Darwin ]]; then ext=dylib; fi
+# The Mac app links these, and a fresh checkout doesn't have them.
+if [[ $(uname) == Darwin ]]; then ./speech/ort.sh mac; bash app/resvg.sh mac; fi
 blood build travelproof --emit cdylib -o "$tmp/libwriter.$ext"
 model=../apple/Inkling/Writer/WritingModel.swift
 {

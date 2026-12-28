@@ -1,0 +1,213 @@
+/// Opens what search found, or what an answer cites, with its words in view.
+namespace app
+
+/// A piece and the words in it. `key` is the index's own, `marks:`, `note:` or `draft:` and an id. The
+/// words are what was between `start` and `end` when it was read, and the terms say which of them matter.
+pub struct FindPlace { key: str, path: str = "", start: u64 = 0, end: u64 = 0, words: str = "", terms: Vec<FindTerm> = [] }
+
+/// The text kept in sight above a found word.
+pub const FIND_ABOVE: f64 = 90.0
+
+/// A highlight, or the note on it, in the text its notebook is searched by.
+@derive(Copy) pub struct FindPart { span: FindSpan, mark: u64, note: bool }
+/// Everything in a notebook in one text, and which part of it is which.
+pub fn find_notebook(book: sources.SourceNotebook) -> (str,Vec<FindPart>) {
+    let words = std.text.Builder.new()
+    let parts: Vec<FindPart> = []
+    let at = 0u64
+    for i in 0u64..book.marks.len() {
+        words.push_str(book.marks[i].text)
+        parts.push(FindPart { span: FindSpan { start: at,end: at+book.marks[i].text.len() },mark: i,note: false })
+        at += book.marks[i].text.len()+2
+        words.push_str("\n\n")
+        if book.marks[i].note is .Some(said) {
+            words.push_str(said)
+            parts.push(FindPart { span: FindSpan { start: at,end: at+said.len() },mark: i,note: true })
+            at += said.len()+2
+            words.push_str("\n\n")
+        }
+    }
+    (words.finish(),parts)
+}
+
+/// Where the words are now: where they were, or the nearest place that still says the same.
+fn find_where(text: str,words: str,start: u64) -> Option<u64> {
+    if words.is_empty() { return .None }
+    if core.review.valid(text,start,start+words.len()) && text[start..start+words.len()] == words { return .Some(start) }
+    let near: Option<u64> = .None
+    let from = 0u64
+    while true {
+        let at = text.find_from(words,from) ?? break
+        if at >= start {
+            if near is .Some(before) && start-before <= at-start { return near }
+            return .Some(at)
+        }
+        near = .Some(at)
+        from = at+words.len()
+    }
+    near
+}
+
+/// The highlight, or the note on it, that a match is in, and the match in its words.
+pub struct FindMark { id: str, index: u64, note: bool, start: u64, end: u64 }
+/// One passage of the index holds many short highlights, so the passage alone doesn't say which was
+/// found. The one with the most of the words is it, whatever changed around it since.
+pub fn find_mark(book: sources.SourceNotebook,p: FindPlace) -> Option<FindMark> {
+    let (text,parts) = find_notebook(book)
+    let place = find_where(text,p.words,p.start)
+    let (low,high) = if place is .Some(at) { (at,at+p.words.len()) } else { (0u64,text.len()) }
+    let best: Option<FindMark> = .None
+    let (most,wide,off) = (0u64,0u64,0u64)
+    for part in parts {
+        let from = std.num.max(part.span.start,low)
+        let to = std.num.min(part.span.end,high)
+        if from >= to { continue }
+        let (at,end,said,across) = (from,from,0u64,0u64)
+        if find_spot(text[from..to],p.terms.view_of(),to-from) is .Some(s) { at = from+s.span.start; end = from+s.span.end; said = s.said; across = s.across }
+        // With nothing to go by, it is the first one the passage has.
+        else if place is .None || best is .Some(_) { continue }
+        let away = if place is .Some(_) { 0u64 } else if at > p.start { at-p.start } else { p.start-at }
+        if best is .Some(_) && (said < most || (said == most && (across > wide || (across == wide && away >= off)))) { continue }
+        most = said
+        wide = across
+        off = away
+        best = .Some(FindMark { id: book.marks[part.mark].id.clone(),index: part.mark,note: part.note,start: at-part.span.start,end: end-part.span.start })
+    }
+    best
+}
+
+/// Whether the piece is still there to open.
+pub fn find_place_here(db: native.Obj,p: FindPlace) -> bool needs { native.Apple,std.sys.Fs } {
+    let id = p.key[(p.key.find(":") ?? return false)+1..].clone()
+    if p.key.starts_with("marks:") { return source_catalog(db).notebooks.get_cloned(id) is .Some(_) }
+    if p.key.starts_with("note:") { return note_enabled(db) && note_lookup(note_database(db),id) is .Some(_) }
+    if !p.key.starts_with("draft:") { return false }
+    let file = core.documents.Documents.new(directory(db)).path(id) ?? return false
+    std.sys.Fs.exists(file) ?? false
+}
+/// Opens imported highlights, a note or a draft with the words in view, in Writing if they are his.
+/// False, with nothing changed, if the piece is gone. What is in the reader opens through its own passage.
+pub fn find_open_place(root: native.Obj,p: FindPlace) -> bool needs { host.Secrets,std.sys.Clock,std.sys.Fs,Library,Settings,native.Apple,Events } {
+    let db = store(root)
+    if !find_place_here(db,p) { return false }
+    let id = p.key[(p.key.find(":") ?? return false)+1..].clone()
+    if p.key.starts_with("marks:") {
+        forget(db,"sources.aim")
+        if source_catalog(db).notebooks.get_cloned(id) is .Some(book) && find_mark(book,p) is .Some(m) {
+            let aim = native.make(c"NSMutableDictionary")
+            native.put(aim,"id",native.string(m.id))
+            save(aim,"index",m.index.to_f64())
+            save(aim,"note",if m.note { 1.0 } else { 0.0 })
+            save(aim,"end",m.end.to_f64())
+            native.put(db,"sources.aim",aim)
+        }
+        native.put(db,"profile.value",native.string(id))
+        // Settings may be on this notebook already, and would keep the place it was left at.
+        if !native.phone() { forget(db,"settings.drawn") }
+        profile_event(root,758)
+        if !native.phone() && !isolated() { native.set(node(db,"settings"),c"makeKeyAndOrderFront:",native.nil()) }
+        return true
+    }
+    if !writer_leave(db) { return true }
+    if value(db,"tab") != 2.0 || value(db,"pin") != 0.0 { switch_tab(root,3) }
+    // On the Mac, Writing shows either the folder or the drafts, and opens only what is in the one it shows.
+    if !native.phone() && note_enabled(db) { save(db,"notes.show",if p.key.starts_with("note:") { 1.0 } else { 0.0 }) }
+    if p.key.starts_with("note:") {
+        let path = if note_lookup(note_database(db),id) is .Some(row) { row.file.path.clone() } else { p.path.clone() }
+        if native.phone() { note_phone_open(root,id,path) } else { note_open_item(root,id,path) }
+    } else {
+        forget(db,"notes.item")
+        select_draft(db,id)
+        refresh(root,false)
+        go(root,1.0)
+    }
+    find_land(db,p)
+    true
+}
+
+/// Which highlight of the notebook being drawn is to be in view, and whether it is the note on it.
+pub fn find_aimed(db: native.Obj,book: sources.SourceNotebook) -> Option<(u64,bool)> needs { native.Apple } {
+    let aim = node(db,"sources.aim")
+    if aim == native.nil() { return .None }
+    let id = native.text(node(aim,"id"))
+    let note = value(aim,"note") != 0.0
+    let index = value(aim,"index").to_u64()
+    if index < book.marks.len() && book.marks[index].id == id { return .Some((index,note)) }
+    for i in 0u64..book.marks.len() { if book.marks[i].id == id { return .Some((i,note)) } }
+    .None
+}
+/// These are the words to have in view. A long highlight is brought to the line the match is on.
+pub fn find_hold(db: native.Obj,v: native.Obj,words: str) needs { native.Apple } {
+    let aim = node(db,"sources.aim")
+    let end = words.floor_char_boundary(std.num.min(value(aim,"end").to_u64(),words.len()))
+    native.put(aim,"view",v)
+    save(aim,"line",find_line(v,markup.utf16_len(words[0..end])))
+}
+/// How far down a label the line is that ends with, or goes on past, its first `n` letters.
+pub fn find_line(v: native.Obj,n: u64) -> f64 needs { native.Apple } {
+    let all = native.get(v,if native.phone() { c"attributedText" } else { c"attributedStringValue" })
+    if n == 0 || n > native.get(all,c"length").bits() { return 0.0 }
+    // Words to press and select are laid out by TextKit, whose lines are not a label's height.
+    if native.phone() && native.send(v,c"isKindOfClass:",native.Apple.cls(c"UITextView")).bits()&1 != 0 {
+        let lm = native.get(v,c"textLayoutManager")
+        native.set(lm,c"ensureLayoutForRange:",native.get(lm,c"documentRange"))
+        return reader_top(lm,n-1,0.0)
+    }
+    let probe = native.view(.Text,native.frame(0.0,0.0,1.0,1.0))
+    if native.phone() { native.set(probe,c"setNumberOfLines:",native.nil()) } else { native.set(native.get(probe,c"cell"),c"setWraps:",native.num(1)) }
+    let high: Vec<f64> = []
+    for length in [n,1] {
+        native.set(probe,if native.phone() { c"setAttributedText:" } else { c"setAttributedStringValue:" },native.Apple.substring(all,native.Apple.sel(c"attributedSubstringFromRange:"),native.Range { location: 0,length }))
+        high.push(label_height(probe,bounds(v).w))
+    }
+    std.f64.max(0.0,high[0]-high[1])
+}
+/// The height a label's words need.
+pub fn label_height(v: native.Obj,w: f64) -> f64 needs { native.Apple } {
+    if native.phone() { return words_height(v,w) }
+    std.f64.ceil(native.Apple.cell_size(native.get(v,c"cell"),native.Apple.sel(c"cellSizeForBounds:"),native.frame(0.0,0.0,w,1e6)).h)
+}
+/// How far down to scroll a page that has just been drawn, once. After that the place is his.
+pub fn find_held(db: native.Obj,height: f64) -> Option<f64> needs { native.Apple } {
+    let aim = node(db,"sources.aim")
+    let v = node(aim,"view")
+    let line = value(aim,"line")
+    forget(db,"sources.aim")
+    if v == native.nil() { return .None }
+    let r = frame_of(v)
+    .Some((if native.phone() { r.y } else { height-r.y-r.h })+line-FIND_ABOVE)
+}
+
+/// Brings the words into view in a draft or note, clear of the bars.
+priv fn find_land(db: native.Obj,p: FindPlace) needs { native.Apple } {
+    if p.words.is_empty() { return }
+    let editor = node(db,"writer.editor")
+    let body = native.text(native.get(editor,if native.phone() { c"text" } else { c"string" }))
+    let terms = p.terms.view_of()
+    let (at,end) = (0u64,0u64)
+    if find_where(body,p.words,p.start) is .Some(from) {
+        at = from
+        end = from
+        if find_spot(p.words,terms,NEAR_REACH) is .Some(s) { at = from+s.span.start; end = from+s.span.end }
+    } else if find_spot(body,terms,NEAR_REACH) is .Some(s) { at = s.span.start; end = s.span.end }
+    else { return }
+    let idx = markup.Utf16Index.build(body)
+    let start = idx.to_utf16(body,at)
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: start,length: idx.to_utf16(body,end)-start })
+    if !native.phone() {
+        let scroll = node(db,"writer.scroll")
+        lay_out(editor,false)
+        // A scroll to the top that was asked for as the text came in waits for the next layout, and
+        // would undo this one.
+        let _ = native.get(native.get(native.get(editor,c"textLayoutManager"),c"textViewportLayoutController"),c"layoutViewport")
+        let line = page_line(scroll,start) ?? return
+        if line < 0.0 || line > bounds(scroll).h/3.0 { scroll_line(scroll,start,FIND_ABOVE) }
+        return
+    }
+    let lm = native.get(editor,c"textLayoutManager")
+    native.set(lm,c"ensureLayoutForRange:",native.get(lm,c"documentRange"))
+    let _ = native.get(editor,c"layoutIfNeeded")
+    let line = native.Apple.bounds(editor,native.Apple.sel(c"textContainerInset")).x+reader_top(lm,start,0.0)
+    let last = native.Apple.dimensions(editor,native.Apple.sel(c"contentSize")).h+value(db,"writer.room")-bounds(editor).h
+    native.Apple.size(editor,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: std.f64.max(0.0,std.f64.min(line-FIND_ABOVE,last)) })
+}

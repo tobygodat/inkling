@@ -20,9 +20,18 @@ priv fn agent_badges(db: native.Obj,index: str) needs { native.Apple } {
 }
 
 priv fn agent_mount(db: native.Obj,parent: native.Obj) needs { native.Apple } {
-    tree_button(db,parent,"tree.agents","Agents")
     tree_button(db,parent,"tree.review","Review")
+    let scroll = native.make(c"NSScrollView")
+    native.put(db,"agent.scroll",scroll)
+    native.set(scroll,c"setHasVerticalScroller:",native.num(1))
+    native.set(scroll,c"setAutohidesScrollers:",native.num(1))
+    native.set(scroll,c"setDrawsBackground:",native.nil())
+    // Tab goes from one choice to the next, and not to the scroll bar.
+    native.set(native.get(scroll,c"verticalScroller"),c"setRefusesFirstResponder:",native.num(1))
+    native.add(parent,scroll)
+    let _ = box(db,parent,"agent.rule")
     let panel = box(db,parent,"agent.panel")
+    native.set(scroll,c"setDocumentView:",panel)
     let title = label(db,panel,"agent.title","")
     native.set(title,c"setLineBreakMode:",native.num(5))
     native.set(title,c"setUsesSingleLineMode:",native.num(1))
@@ -32,10 +41,20 @@ priv fn agent_mount(db: native.Obj,parent: native.Obj) needs { native.Apple } {
     wrapping(detail)
     for (key,title) in [("read","Allow reading"),("only","Only me"),("ask","Ask me first"),("allow","Agents can edit"),
         ("parent","Use parent"),("copy","Copy MCP config"),("done","Done")] {
-        tree_button(db,panel,"agent.$key",title)
+        let pinned = key == "copy" || key == "done"
+        tree_button(db,if pinned { parent } else { panel },"agent.$key",title)
+        if !pinned { let _ = native.Apple.set_class(node(db,"agent.$key"),native.Apple.cls(c"InkAgentChoice")) }
     }
+    let _ = box(db,parent,"agent.edge")
+    let more = native.view(.Image,native.frame(0.0,0.0,14.0,AGENT_MORE))
+    for v in [more,native.get(more,c"cell")] { native.set(v,c"setAccessibilityElement:",native.nil()) }
+    native.add(parent,more)
+    native.put(db,"agent.more",more)
+    let clip = native.get(scroll,c"contentView")
+    native.set(clip,c"setPostsBoundsChangedNotifications:",native.num(1))
+    native.observe(node(db,"tree.outline"),c"agentScroll:","NSViewBoundsDidChangeNotification",clip)
     native.set(node(db,"agent.copy"),c"setToolTip:",native.string("Paste the JSON into your agent’s MCP settings. Keep inkling blood open."))
-    hidden(panel,true)
+    for key in ["scroll","rule","edge","more","copy","done"] { hidden(node(db,"agent.$key"),true) }
 }
 
 priv fn agent_selection(db: native.Obj) -> str needs { native.Apple } {
@@ -45,33 +64,103 @@ priv fn agent_selection(db: native.Obj) -> str needs { native.Apple } {
     std.path.parent(path) ?? ""
 }
 
+/// The settings for agents stand over the folder's name, with their last two buttons always in view. In a
+/// short window the rest scrolls, and the tree they are about keeps three rows. It is then cut between two
+/// lines, over a line and an arrow for what is further down. In the shortest, with a search and the strip of what
+/// is playing, the tree gives up rows until the name and the first choice show, and keeps the chosen one.
+priv const AGENT_FOOT: f64 = 34.0
+priv const AGENT_MORE: f64 = 14.0
+// Room at the sides for the ring round the one with the keyboard.
+priv const AGENT_RING: f64 = 4.0
+priv const AGENT_CUTS: [f64;5] = [82.0,104.0,134.0,162.0,190.0]
+priv const AGENT_DETAIL: f64 = 194.0
+priv fn agent_words(db: native.Obj,width: f64) -> f64 needs { native.Apple } { mac_fit(node(db,"agent.detail"),width+4.0,8) }
+/// How much of the settings shows, and whether that is all of them.
+priv fn agent_seen(db: native.Obj,r: native.Rect) -> (f64,bool) needs { native.Apple } {
+    let all = AGENT_DETAIL+agent_words(db,r.w-2.0*MAC_SIDE)+8.0
+    let most = r.h-TREE_FOOT-TREE_ROW-AGENT_FOOT
+    let room = std.f64.max(most-2.0*TREE_ROW,std.f64.min(most,AGENT_CUTS[0]+AGENT_MORE))
+    if all <= room { return (all,true) }
+    let seen = std.f64.max(0.0,room-AGENT_MORE)
+    let cut = seen
+    for at in AGENT_CUTS { if at <= seen { cut = at } }
+    (cut,false)
+}
+priv fn agent_high(db: native.Obj,r: native.Rect) -> f64 needs { native.Apple } {
+    let (seen,all) = agent_seen(db,r)
+    seen+AGENT_FOOT+(if all { 0.0 } else { AGENT_MORE })
+}
+/// The line and the arrow show while there is more below.
+pub fn agent_scrolled(db: native.Obj) needs { native.Apple } {
+    let shut = value(db,"agent.panelOpen") != 1.0 || bounds(native.get(node(db,"agent.scroll"),c"contentView")).y < 1.0
+    for key in ["edge","more"] { hidden(node(db,"agent.$key"),shut) }
+}
+/// AppKit gives Tab's next control the keyboard without scrolling to it. Each of these comes into view with the
+/// words it belongs to.
+pub fn agent_follow(b: native.Obj) needs { native.Apple } {
+    let db = store(tree_root(native.get(b,c"target")))
+    let panel = node(db,"agent.panel")
+    let clip = native.get(node(db,"agent.scroll"),c"contentView")
+    let (r,all) = (bounds(clip),bounds(panel).h)
+    let (top,end): (f64,f64) = if b == node(db,"agent.parent") { (0.0,48.0) } else if b == node(db,"agent.read") { (0.0,78.0) }
+        else if b == node(db,"agent.only") { (84.0,134.0) } else if b == node(db,"agent.ask") { (132.0,162.0) }
+        else if all-160.0 <= r.h { (160.0,all) } else { (160.0,190.0) }
+    if end-top > r.h {
+        let f = frame_of(b)
+        top = all-f.y-f.h
+        end = top+f.h
+    }
+    let now = all-r.y-r.h
+    let to = if top < now { top } else if end > now+r.h { end-r.h } else { return }
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: all-r.h-to })
+    native.set(node(db,"agent.scroll"),c"reflectScrolledClipView:",clip)
+}
 priv fn agent_panel(db: native.Obj,p: native.Palette) needs { native.Apple } {
     let panel = node(db,"agent.panel")
     let open = value(db,"agent.panelOpen") == 1.0
-    hidden(panel,!open)
-    if !open { return }
-    let r = bounds(native.get(panel,c"superview"))
-    let w = r.w-28.0
-    place(panel,14.0,r.h-203.0,w,202.0)
+    let scroll = node(db,"agent.scroll")
+    let clip = native.get(scroll,c"contentView")
+    // It opens at its top, and stays as far down as it was scrolled.
+    let down = if native.yes(scroll,c"isHidden") { 0.0 } else { bounds(panel).h-bounds(clip).h-bounds(clip).y }
+    for key in ["scroll","rule","copy","done"] { hidden(node(db,"agent.$key"),!open) }
+    if !open { agent_scrolled(db); return }
+    let r = bounds(native.get(scroll,c"superview"))
+    let wide = r.w-2.0*MAC_SIDE
+    let high = agent_high(db,r)
+    let foot = r.h-TREE_FOOT-AGENT_FOOT
+    let (seen,_) = agent_seen(db,r)
+    place(scroll,MAC_SIDE-AGENT_RING,r.h-TREE_FOOT-high,wide+2.0*AGENT_RING,seen)
+    native.fill(node(db,"agent.edge"),p.hairline,0.0)
+    place(node(db,"agent.edge"),0.0,foot-AGENT_MORE,r.w,1.0)
+    mac_symbol(node(db,"agent.more"),"chevron.down",8.5,0.23)
+    native.set(node(db,"agent.more"),c"setContentTintColor:",native.color(p.muted))
+    place(node(db,"agent.more"),(r.w-14.0)/2.0,foot-AGENT_MORE+1.0,14.0,AGENT_MORE-1.0)
+    native.fill(node(db,"agent.rule"),p.hairline,0.0)
+    place(node(db,"agent.rule"),0.0,r.h-TREE_FOOT-high,r.w,1.0)
+    let w = native.Apple.dimensions(scroll,native.Apple.sel(c"contentSize")).w-2.0*AGENT_RING
+    let words = agent_words(db,w)
+    let tall = std.f64.max(bounds(clip).h,AGENT_DETAIL+words+8.0)
+    let _ = native.Apple.rect(panel,native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,w+2.0*AGENT_RING,tall))
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.max(0.0,tall-bounds(clip).h-std.f64.max(0.0,down)) })
+    native.set(scroll,c"reflectScrolledClipView:",clip)
+    agent_scrolled(db)
     native.fill(panel,p.ground,0.0)
     let path = agent_selection(db)
     let title = if path.is_empty() { native.text(node(db,"notes.name")) } else { path.clone() }
     let name = node(db,"agent.title")
     text(name,native.string(title))
     native.set(name,c"setToolTip:",native.string(title))
-    style(name,"Inter-SemiBold",14.0,p.ink)
-    place(name,0.0,3.0,w-90.0,21.0)
-    place(node(db,"agent.parent"),w-88.0,0.0,88.0,26.0)
+    style(name,"Inter-SemiBold",13.0,p.ink)
+    place(name,AGENT_RING-2.0,12.0,w-86.0,18.0)
+    place(node(db,"agent.parent"),AGENT_RING+w-82.0,8.0,82.0,26.0)
     hidden(node(db,"agent.parent"),path.is_empty())
-    place(node(db,"agent.read"),0.0,28.0,131.0,26.0)
-    place(node(db,"agent.source"),139.0,32.0,w-139.0,18.0)
-    place(node(db,"agent.change"),0.0,59.0,w,18.0)
-    place(node(db,"agent.only"),0.0,78.0,78.0,27.0)
-    place(node(db,"agent.ask"),80.0,78.0,101.0,27.0)
-    place(node(db,"agent.allow"),183.0,78.0,120.0,27.0)
-    place(node(db,"agent.detail"),0.0,109.0,w,49.0)
-    place(node(db,"agent.copy"),0.0,164.0,141.0,28.0)
-    place(node(db,"agent.done"),w-60.0,164.0,60.0,28.0)
+    place(node(db,"agent.source"),AGENT_RING-2.0,31.0,w+4.0,17.0)
+    place(node(db,"agent.read"),AGENT_RING,52.0,w,26.0)
+    place(node(db,"agent.change"),AGENT_RING-2.0,86.0,w+4.0,17.0)
+    for (key,i) in [("only",0u64),("ask",1),("allow",2)] { place(node(db,"agent.$key"),AGENT_RING,106.0+28.0*i.to_f64(),w,26.0) }
+    place(node(db,"agent.detail"),AGENT_RING-2.0,AGENT_DETAIL,w+4.0,words)
+    place(node(db,"agent.copy"),MAC_SIDE,foot,std.f64.min(132.0,wide-54.0-8.0),26.0)
+    place(node(db,"agent.done"),MAC_SIDE+wide-54.0,foot,54.0,26.0)
     for key in ["source","detail","change"] { style(node(db,"agent.$key"),"Inter-Regular",12.0,p.muted) }
     for key in ["parent","done","copy"] { tint(node(db,"agent.$key"),p,key == "done") }
     tree_enable(db,"agent.copy",node(db,"agent.link") != native.nil())
@@ -81,16 +170,23 @@ priv fn agent_panel(db: native.Obj,p: native.Palette) needs { native.Apple } {
     let source = if path.is_empty() { "Whole folder" } else if !rule.own_read && !rule.own_edit { "From parent" }
         else if rule.own_edit && rule.own_read { "Custom" } else if rule.own_edit { "Reading from parent" } else { "Changes from parent" }
     text(node(db,"agent.source"),native.string(source))
-    text(node(db,"agent.change"),native.string(if rule.reading { "Changes" } else { "Changes require reading access" }))
+    text(node(db,"agent.change"),native.string(if rule.reading { "Changes" } else { "Changes need reading" }))
     tree_enable(db,"agent.parent",rule.own_read || rule.own_edit)
     let read = node(db,"agent.read")
-    native.set(read,c"setTitle:",native.string(if rule.reading { "✓ Allow reading" } else { "Allow reading" }))
+    agent_choice(read,"Allow reading",rule.reading)
     tint(read,p,rule.reading)
     for (key,n) in [("only",0u64),("ask",1),("allow",2)] {
         let button = node(db,"agent.$key")
         tint(button,p,rule.editing == n)
+        agent_choice(button,agent_title(n),rule.editing == n)
         native.identify(button,"agent.$key",if rule.editing == n { "${agent_title(n)}, selected" } else { agent_title(n) })
     }
+}
+
+/// One under another, with a tick at the one in use.
+priv fn agent_choice(b: native.Obj,name: str,on: bool) needs { native.Apple } {
+    native.set(b,c"setAlignment:",native.nil())
+    native.set(b,c"setTitle:",native.string(if on { "  ✓  $name" } else { "       $name" }))
 }
 
 priv fn agent_toggle(root: native.Obj) needs { native.Apple,Library } {
@@ -99,6 +195,9 @@ priv fn agent_toggle(root: native.Obj) needs { native.Apple,Library } {
     native.set(node(db,"agent.copy"),c"setTitle:",native.string("Copy MCP config"))
     note_tree_reload(root)
     refresh(root,false)
+    // The settings are about the chosen row, so the shorter tree still shows it.
+    let outline = node(db,"tree.outline")
+    if tree_selection(outline) != native.nil() { native.set(outline,c"scrollRowToVisible:",native.get(outline,c"selectedRow")) }
 }
 
 priv fn agent_action(root: native.Obj,sender: native.Obj) -> bool needs { native.Apple,Library } {

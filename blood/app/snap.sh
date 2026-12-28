@@ -42,6 +42,8 @@ mac)
   # Fills Up Next from the menus and listens with the page closed.
   mkdir "$temp/listen"
   INKLING_LISTEN_PROOF=1 INKLING_DATA_DIR="$temp/listen" timeout 60 "$binary"
+  # Opens again, and Settings says what the first launch chose.
+  INKLING_LISTEN_PROOF=2 INKLING_DATA_DIR="$temp/listen" timeout 60 "$binary"
   if [[ ${2:-} == stress ]]; then
     export INKLING_CYCLES=1000
     NSZombieEnabled=YES timeout 180 "$binary"
@@ -55,7 +57,7 @@ iphone)
 
   shift
   [[ $# -gt 0 ]] || set -- FoundationJourney
-  if [[ " $* " == *" FoundationJourney/testSafariShare "* ]]; then
+  if [[ " $* " == *" FoundationJourney/testS"*hare* ]]; then
     cat ../apple/Snapshots/Phone/SharedPageServer.swift share/SafariJourney.swift >> "$temp/FoundationJourney.swift"
   fi
   if [[ "$*" != *PhoneSnapshots* ]]; then
@@ -88,6 +90,8 @@ iphone)
   fi
   timeout 480 xcrun simctl bootstatus "$id"
   xcrun simctl status_bar "$id" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+  # The system's own look, which the share sheet follows. Setting it from inside a journey does nothing.
+  xcrun simctl ui "$id" appearance "${TEST_RUNNER_INKLING_SHARE_TONE:-light}"
   for domain in com.apple.Preferences com.apple.keyboard.preferences; do
     xcrun simctl spawn "$id" defaults write "$domain" DidShowContinuousPathIntroduction -bool true
   done

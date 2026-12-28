@@ -25,41 +25,60 @@ if let target = ProcessInfo.processInfo.environment["INKLING_WRITER_TRACE"] {
     model.readEditorSelection = { view.selectedRange() }
     try Data().write(to: swift)
     var steps: [Step] = []
-    var canUndo = false
+    // What Undo and Redo should bring back, kept apart from the editor.
+    var past: [String] = [], future: [String] = []
+    // Undo takes back a whole event, and an event ends when the run loop comes round. Without this
+    // every step is one edit, and the words expected here would be wrong.
+    func endEvent() {
+        for _ in 0..<500 {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.001))
+            if undo.groupingLevel == 0 { return }
+        }
+        preconditionFailure("the event never ended")
+    }
     for _ in 0..<128 {
-        let op = pick(canUndo ? 5 : 4)
+        let choices = [0, 0, 0, 1, 1, 2, 3] + (past.isEmpty ? [] : [4, 4, 4]) + (future.isEmpty ? [] : [5, 5])
+        let op = choices[pick(choices.count)]
         let fragment = op == 1 ? "漢" : ["e\u{301}", "🌊", "river", "\n", "**ink**", " “yes”", "👩🏽‍💻"][pick(7)]
-        let end = NSRange(location: view.string.utf16.count, length: 0)
+        let before = view.string
+        let end = NSRange(location: before.utf16.count, length: 0)
         view.setSelectedRange(end)
-        if op == 4 {
-            undo.undo()
+        if op == 4 || op == 5 {
+            let words = op == 4 ? past.removeLast() : future.removeLast()
+            if op == 4 { future.append(before); undo.undo() } else { past.append(before); undo.redo() }
+            precondition(view.string == words)
             model.markEdited()
-            canUndo = false
         } else if op == 2 || op == 3 {
             let byte = UInt64(model.text.utf8.count)
             if op == 2 {
                 model.applyExternalEdits([TextEdit(start: byte, end: byte, text: fragment)])
                 view.string = model.text
                 undo.removeAllActions()
+                past = []
+                future = []
             } else { model.applyExternalEdits([]) }
-            canUndo = false
         } else {
             view.breakUndoCoalescing()
-            undo.beginUndoGrouping()
             if op == 1 {
                 view.setMarkedText("かん", selectedRange: NSRange(location: 2, length: 0), replacementRange: end)
+                endEvent()
                 precondition(view.hasMarkedText())
             }
             view.insertText(fragment, replacementRange: op == 1 ? view.markedRange() : end)
-            undo.endUndoGrouping()
+            precondition(view.string == before + fragment)
+            past.append(before)
+            future = []
             model.markEdited()
-            canUndo = undo.canUndo
         }
+        endEvent()
+        precondition(undo.canUndo == !past.isEmpty && undo.canRedo == !future.isEmpty)
         model.saveNow()
         let disk = try String(contentsOf: swift, encoding: .utf8)
         precondition(disk == view.string)
         steps.append(Step(op: op, fragment: fragment, expected: disk))
     }
+    precondition(Set(steps.map(\.op)).count == 6)
+    for op in [4, 5] { precondition(zip(steps, steps.dropFirst()).contains { $0.op == op && $1.op == op }) }
     try JSONEncoder().encode(steps).write(to: URL(fileURLWithPath: target))
     print("Swift native TextKit events", steps.count)
     struct Prefix: Encodable { let input: String, selected: String, draft: String, passage: String }

@@ -112,6 +112,7 @@ pub fn reader_voice_methods(cls: native.Obj) -> bool needs { native.Apple, Reade
     native.method(cls, c"voiceWork:", ReaderEvents.voice_work(), c"v@:@")
         && native.method(cls, c"voiceReady:", ReaderEvents.event(), c"v@:@")
         && native.method(cls, c"voiceGap:", ReaderEvents.event(), c"v@:@")
+        && native.method(cls, c"voiceDraft:", ReaderEvents.event(), c"v@:@")
         && native.method(cls, c"voiceSleep:", ReaderEvents.event(), c"v@:@")
         && native.method(cls, c"voiceAuditionTick:", ReaderEvents.event(), c"v@:@")
         && native.method(cls, c"voiceSlider:", ReaderEvents.event(), c"v@:@")
@@ -218,7 +219,7 @@ pub fn voice_halt(db: native.Obj) needs { native.Apple } {
 pub fn voice_drop(db: native.Obj) needs { native.Apple } {
     let was_active = value(db, "reader.speech") != 0.0 || node(db, "voice.item") != native.nil()
     voice_halt(db)
-    for key in ["voice.piece", "voice.item", "voice.entry", "voice.endAt", "voice.readied", "voice.wants"] { reader_drop(db, key) }
+    for key in ["voice.piece", "voice.item", "voice.entry", "voice.endAt", "voice.readied", "voice.wants", "voice.draft", "draft.stale"] { reader_drop(db, key) }
     if !was_active { return }
     let root = node(db, "voice.root")
     if root != native.nil() {
@@ -324,8 +325,8 @@ priv fn voice_failed_neural(root: native.Obj) needs { native.Apple, Library } {
     // The files are gone or damaged, so the voices can be downloaded again.
     let gone = value(db, "voice.gone") == 1.0
     reader_drop(db, "voice.gone")
-    voice_select(root, "system")
     if gone { save(db, "voice.installed", 0.0) }
+    voice_select(root, "system")
     native.put(db, "voice.notice", native.string("Couldn’t play $name. Switched to the system voice."))
     voice_tell(db)
     refresh(root, false)
@@ -333,6 +334,7 @@ priv fn voice_failed_neural(root: native.Obj) needs { native.Apple, Library } {
 
 /// Shows a notice about the voice at once on a page that has its controls. Elsewhere it waits there.
 pub fn voice_tell(db: native.Obj) needs { native.Apple } {
+    if voice_draft_open(db) { save(db, "voice.alone", 1.0); save(db, "voice.home", 0.0); save(db, "reader.panel", 300.0); return }
     if value(db, "page") > 0.5 && value(db, "tab") != 2.0 { save(db, "reader.panel", 300.0) }
 }
 
@@ -403,7 +405,7 @@ priv fn voice_speak_system(root: native.Obj, seg: VoiceSegment) needs { native.A
         let s = voice_load(db)
         s.cue = .Some(mapped)
         voice_save(db, s)
-        if voice_here(db) { reader_cue(db, mapped.location, mapped.length, s.follows) }
+        if voice_shown(db) { reader_cue(db, mapped.location, mapped.length, s.follows) }
         return
     }
     if node(db, "reader.synth") == native.nil() {
@@ -417,7 +419,7 @@ priv fn voice_speak_system(root: native.Obj, seg: VoiceSegment) needs { native.A
 
 priv fn voice_play_current(root: native.Obj) needs { native.Apple, Library } {
     let db = store(root)
-    if value(db, "reader.speech") != 1.0 || value(db, "voice.preparing") == 1.0 { return }
+    if value(db, "reader.speech") != 1.0 || value(db, "voice.preparing") == 1.0 || voice_draft_stale(db) { return }
     let .Some(seg) = voice_unpack_segment(node(db, "voice.curSeg")) else { return }
     let player = node(db, "voice.player")
     if player != native.nil() {
@@ -445,21 +447,24 @@ priv fn voice_play_current(root: native.Obj) needs { native.Apple, Library } {
     voice_session_update(root)
 }
 
-/// Marks the segment on the page. A page the reader has scrolled away from stays where it is.
-priv fn voice_move(db: native.Obj, seg: VoiceSegment) needs { native.Apple } {
+/// Marks the segment on the page. A page the reader has scrolled away from stays where it is. Playing
+/// tells the system of it as the words begin. Paused, nothing else would.
+priv fn voice_move(root: native.Obj, seg: VoiceSegment) needs { native.Apple } {
+    let db = store(root)
     native.put(db, "voice.curSeg", voice_pack_segment(seg))
     let s = voice_load(db)
     s.segment = .Some(seg.range)
     s.cue = .Some(seg.range)
     voice_save(db, s)
-    if voice_here(db) { reader_cue(db, seg.range.location, seg.range.length, s.follows) }
+    if voice_shown(db) { reader_cue(db, seg.range.location, seg.range.length, s.follows) }
+    if s.phase == .Paused { voice_session_update(root) }
 }
 
 /// Stands on a sentence without saying it.
 pub fn voice_hold_at(root: native.Obj, seg: VoiceSegment) needs { native.Apple, Library } {
     let db = store(root)
     voice_reset(db, false)
-    voice_move(db, seg)
+    voice_move(root, seg)
     let s = voice_load(db)
     s.phase = .Paused
     voice_save(db, s)
@@ -473,7 +478,7 @@ priv fn voice_select_segment(root: native.Obj, seg: VoiceSegment) needs { native
     let db = store(root)
     reader_drop(db, "voice.slept")
     voice_reset(db, false)
-    voice_move(db, seg)
+    voice_move(root, seg)
     voice_play_current(root)
 }
 
@@ -488,7 +493,7 @@ priv fn voice_advance(root: native.Obj) needs { native.Apple, Library } {
         let .Some(next_seg) = voice_unpack_segment(node(next_entry, "seg")) else { reader_voice_stop(db); return }
         if voice_crosses(root, cur.range.location, next_seg) { return }
         voice_reset(db, true)
-        voice_move(db, next_seg)
+        voice_move(root, next_seg)
         if node(next_entry, "player") != native.nil() || value(next_entry, "failed") == 1.0 {
             voice_load_player(root, node(next_entry, "player"), value(next_entry, "failed") == 1.0)
         } else {
@@ -589,7 +594,10 @@ pub fn voice_pause(root: native.Obj) needs { native.Apple, Library } {
     voice_may_sleep(db)
     voice_book_set_listening(false)
     voice_keep(db)
-    if node(db, "voice.gapTimer") != native.nil() {
+    if voice_draft_stale(db) {
+        // The next sentence, or the end, was the old copy's.
+        voice_reset(db, false)
+    } else if node(db, "voice.gapTimer") != native.nil() {
         voice_advance(root)
     } else if node(db, "reader.utterance") != native.nil() {
         reader_drop(db, "reader.utterance")
@@ -620,7 +628,7 @@ pub fn voice_resume(root: native.Obj) needs { native.Apple, Library } {
 /// Goes on from where it paused, whatever is selected.
 pub fn voice_carry_on(root: native.Obj) needs { native.Apple, Library } {
     let db = store(root)
-    if value(db, "reader.speech") != 2.0 { return }
+    if value(db, "reader.speech") != 2.0 || voice_draft_again(root) { return }
     voice_audition_stop(root)
     voice_book_set_listening(true)
     let s = voice_load(db)
@@ -628,6 +636,7 @@ pub fn voice_carry_on(root: native.Obj) needs { native.Apple, Library } {
     s.follows = true
     voice_save(db, s)
     if !voice_session_activate(root) { return }
+    voice_draft_lights(db)
     voice_stay_awake(root)
     voice_sleep_watch(root)
     if value(db, "voice.slept") == 1.0 {
@@ -655,11 +664,12 @@ pub fn voice_set_rate(root: native.Obj, new_rate: f64) needs { native.Apple, Lib
         }
     }
     voice_session_update(root)
+    voice_settings_redraw(root)
 }
 
 pub fn voice_changed(root: native.Obj) needs { native.Apple, Library } {
     let db = store(root)
-    if value(db, "reader.speech") == 0.0 { return }
+    if value(db, "reader.speech") == 0.0 || voice_draft_stale(db) { return }
     let .Some(cur) = voice_unpack_segment(node(db, "voice.curSeg")) else { return }
     let text = node(db, "voice.planText")
     if text == native.nil() { return }
@@ -683,6 +693,7 @@ pub fn voice_page_came(root: native.Obj, old_model: native.Obj, new_model: nativ
         let casting = voice_casting_known(node(old_model, "reader.text"))
         if casting != native.nil() { voice_casting_keep(node(new_model, "reader.text"), casting) }
     }
+    if voice_drafting(db) { return }
     // The lines are new, so the old marks mean nothing on them.
     voice_unmark(db)
     if !voice_here(db) || node(db, "voice.piece") == native.nil() { return }
@@ -701,11 +712,12 @@ pub fn voice_unmark(db: native.Obj) needs { native.Apple } {
 /// Marks the words being read on their page, and brings them into view when it goes with the voice.
 pub fn voice_mark(db: native.Obj, bring: bool) needs { native.Apple } {
     let s = voice_load(db)
-    if voice_here(db) && s.cue is .Some(c) { reader_cue(db, c.location, c.length, bring && s.follows) }
+    if voice_shown(db) && s.cue is .Some(c) { reader_cue(db, c.location, c.length, bring && s.follows) }
 }
 
 pub fn reader_voice_action(root: native.Obj, tag: u64) needs { native.Apple, Library } {
     let db = store(root)
+    if voice_draft_action(root, tag) { return }
     if tag == 300 || (tag == 305 && voice_page_state(db) != 0.0) {
         if !native.phone() && value(db, "reader.panel") == 300.0 {
             reader_mac_close_popover(db)
@@ -717,6 +729,7 @@ pub fn reader_voice_action(root: native.Obj, tag: u64) needs { native.Apple, Lib
         }
         return
     }
+    if (tag == 301 || tag == 302 || tag == 303) && !voice_draft_fresh(root) { return }
     if tag == 303 {
         save(db, "reader.follow", 1.0)
         voice_mark(db, true)
@@ -864,10 +877,14 @@ pub fn voice_cue_lines(v: native.Obj, db: native.Obj, start: u64, length: u64) -
     let lm = native.get(v, c"textLayoutManager")
     let out: Vec<native.Rect> = []
     if lm == native.nil() || length == 0 { return out }
-    let inset = if native.phone() {
+    let inset = if native.phone() && v == node(db, "writer.editor") {
+        let edges = native.Apple.bounds(v, native.Apple.sel(c"textContainerInset"))
+        native.Size { w: edges.y, h: edges.x }
+    } else if native.phone() {
         native.Size { w: value(db, "reader.insetSide"), h: value(db, "reader.insetTop") }
     } else {
-        native.Apple.dimensions(v, native.Apple.sel(c"textContainerInset"))
+        let edges = native.Apple.dimensions(v, native.Apple.sel(c"textContainerInset"))
+        native.Size { w: edges.w, h: if v == node(db, "writer.editor") { page_inset(v) } else { edges.h } }
     }
     let doc_start = reader_location(lm, 0)
     let end = start + length
@@ -950,7 +967,7 @@ priv fn voice_cue_turn(db: native.Obj, page: native.Obj) -> native.Obj needs { n
 /// The words the app is attending to, read aloud or asked about: a wash and a fine line under each.
 priv fn mark_lines(db: native.Obj, cue: native.Obj, rects: [native.Rect], box_r: native.Rect) needs { native.Apple } {
     voice_clear_children(cue)
-    let mark = if native.phone() { "paperAccent" } else { "reader.linkColor" }
+    let mark = if voice_drafting(db) { "writer.link" } else if native.phone() { "paperAccent" } else { "reader.linkColor" }
     let link_rgb = value(db, mark).to_u64()
     if node(db, mark) == native.nil() || (link_rgb == 0 && !native.phone()) { link_rgb = if value(db, "paperDark") == 1.0 { native.DARK.link } else { native.LIGHT.link } }
     let pass_cls = native.Apple.cls(c"InkReaderPass")
@@ -1065,7 +1082,8 @@ priv fn asked_scroll(db: native.Obj, to: f64) needs { native.Apple } {
 }
 
 priv fn reader_cue(db: native.Obj, start: u64, length: u64, follow: bool) needs { native.Apple } {
-    let v = node(db, "reader")
+    let draft = voice_drafting(db)
+    let v = node(db, if draft { "writer.editor" } else { "reader" })
     if v == native.nil() { return }
     let rects = voice_cue_lines(v, db, start, length)
     if rects.is_empty() {
@@ -1087,23 +1105,26 @@ priv fn reader_cue(db: native.Obj, start: u64, length: u64, follow: bool) needs 
     if !follow { return }
     if native.phone() {
         let viewport = bounds(v)
-        let inset_top = value(db, "reader.insetTop")
+        let inset_top = if draft { native.Apple.bounds(v, native.Apple.sel(c"textContainerInset")).x } else { value(db, "reader.insetTop") }
         // A line in the margin under the bars is in full view. Listening starts there, so it stays.
-        let bars = value(db, if value(db, "folded") == 1.0 { "reader.glassTop" } else { "reader.barsTop" })
-        let room = viewport.h - bars - value(db, "reader.insetBottom")
+        let bars = if draft { 0.0 } else { value(db, if value(db, "folded") == 1.0 { "reader.glassTop" } else { "reader.barsTop" }) }
+        // A draft ends at the tabs, and the controls with their fade lie over its last 92 points.
+        let room = viewport.h - bars - (if draft { 92.0 } else { value(db, "reader.insetBottom") })
         if voice_scroll_target(box_r.y, box_r.h, viewport.y + bars, room) is .Some(t) {
-            let max_y_off = std.f64.max(0.0, native.Apple.dimensions(v, native.Apple.sel(c"contentSize")).h - viewport.h)
+            let max_y_off = std.f64.max(0.0, native.Apple.dimensions(v, native.Apple.sel(c"contentSize")).h + (if draft { value(db, "writer.room") } else { 0.0 }) - viewport.h)
             let clamped = std.f64.max(0.0, std.f64.min(max_y_off, t - inset_top))
             native.Apple.size(v, native.Apple.sel(c"setContentOffset:"), native.Size { w: 0.0, h: clamped })
         }
         return
     }
-    let clip = native.get(node(db, "paper"), c"contentView")
+    let scroll = node(db, if draft { "writer.scroll" } else { "paper" })
+    let clip = native.get(scroll, c"contentView")
     let rect = bounds(clip)
-    let room = std.f64.max(0.0, rect.h - 64.0)
+    // The Ask bar and its fade lie over the foot of a draft.
+    let room = std.f64.max(0.0, rect.h - (if draft { 110.0 } else { 64.0 }))
     if voice_scroll_target(box_r.y, box_r.h, rect.y, room) is .Some(t) {
         native.Apple.size(clip, native.Apple.sel(c"scrollToPoint:"), native.Size { w: 0.0, h: t })
-        native.set(node(db, "paper"), c"reflectScrolledClipView:", clip)
+        native.set(scroll, c"reflectScrolledClipView:", clip)
     }
 }
 
@@ -1149,6 +1170,7 @@ pub fn voice_player_err(move root: native.Obj, move cmd: native.Obj, move player
 pub fn voice_gap_fired(root: native.Obj) needs { native.Apple, Library } {
     let db = store(root)
     reader_drop(db, "voice.gapTimer")
+    if voice_draft_stale(db) { voice_draft_settles(root); return }
     if value(db, "reader.speech") != 1.0 { return }
     voice_advance(root)
     refresh(root, false)
@@ -1156,6 +1178,7 @@ pub fn voice_gap_fired(root: native.Obj) needs { native.Apple, Library } {
 
 pub fn reader_voice_delivery(root: native.Obj, data: native.Obj) needs { native.Apple, Library } {
     let db = store(root)
+    if voice_draft_stale(db) { voice_draft_settles(root); return }
     let kind = value(data, "reader.kind").to_u64()
     if kind == 3 || kind == 4 {
         if node(db, "voice.player") != node(data, "reader.utterance") { return }
@@ -1177,7 +1200,7 @@ pub fn reader_voice_delivery(root: native.Obj, data: native.Obj) needs { native.
         let mapped = voice_segment_source_range(seg, word)
         s.cue = .Some(mapped)
         voice_save(db, s)
-        if voice_here(db) { reader_cue(db, mapped.location, mapped.length, s.follows) }
+        if voice_shown(db) { reader_cue(db, mapped.location, mapped.length, s.follows) }
         return
     }
     if kind == 2 {
