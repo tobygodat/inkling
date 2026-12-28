@@ -51,12 +51,14 @@ priv fn tree_select(outline: native.Obj,row: native.Obj) needs { native.Apple } 
     let _ = native.msg_two(outline,native.Apple.sel(c"selectRowIndexes:byExtendingSelection:"),selection,native.nil())
 }
 
-priv fn tree_restore_item(db: native.Obj,key: str,query: str) -> native.Obj needs { native.Apple } {
+priv fn tree_restore_item(db: native.Obj,wanted: str,query: str) -> native.Obj needs { native.Apple } {
+    let key = wanted.clone()
     let items = node(db,"tree.items")
     let found = node(items,key)
     if found != native.nil() || !query.is_empty() || key.is_empty() || key == "recent" || key.starts_with("recent/") { return found }
     let path = native.text(node(db,"notes.db"))
-    let .Some(row) = note_lookup(path,key) else { return native.nil() }
+    let .Some(row) = note_whole(path,key) else { return native.nil() }
+    key = row.id.clone()
     let outline = node(db,"tree.outline")
     let folder = node(items,"")
     let prefix = ""
@@ -71,16 +73,20 @@ priv fn tree_restore_item(db: native.Obj,key: str,query: str) -> native.Obj need
     native.nil()
 }
 
-priv fn tree_item(db: native.Obj,list: native.Obj,id: str,path: str,folder: bool,parent: str,key: str) -> native.Obj needs { native.Apple } {
+/// `folder` is a folder on disk, `holds` one that unfolds, and `note` the words a page or a note opens.
+priv fn tree_item(db: native.Obj,list: native.Obj,row: NoteBranch,parent: str,key: str) -> native.Obj needs { native.Apple } {
     let item = native.make(c"NSMutableDictionary")
-    native.put(item,"id",native.string(id))
+    let path = row.path.clone()
+    native.put(item,"id",native.string(row.id))
+    native.put(item,"note",native.string(row.note))
     native.put(item,"path",native.string(path))
     native.put(item,"parent",native.string(parent))
     native.put(item,"key",native.string(key))
-    if folder {
+    if row.holds { save(item,"holds",1.0) }
+    if row.folder {
         save(item,"folder",1.0)
         if !path.is_empty() { native.put(node(db,"tree.paths"),path,item) }
-        if native.yes_to(node(db,"tree.expanded"),c"containsObject:",node(item,"key")) {
+        if row.holds && native.yes_to(node(db,"tree.expanded"),c"containsObject:",node(item,"key")) {
             native.set(node(db,"tree.restore"),c"addObject:",item)
         }
     }
@@ -101,22 +107,23 @@ priv fn tree_children(db: native.Obj,item: native.Obj) -> native.Obj needs { nat
     if path.is_empty() { return list }
     let query = native.text(node(db,"tree.query"))
     if item == native.nil() && query.is_empty() {
-        let recent = note_recents(path)
+        let recent = note_branches_recent(path)
         if !recent.is_empty() {
-            let _ = tree_item(db,list,"recent","",true,"","recent")
+            let _ = tree_item(db,list,NoteBranch { id: "recent",path: "",note: "",folder: true,holds: true },"","recent")
             let files = native.make(c"NSMutableArray")
             native.put(cache,"recent",files)
             for row in recent {
-                let _ = tree_item(db,files,row.id,row.file.path,false,"recent","recent/${row.id}")
+                // Here a page is only its words. What is in it unfolds in the folder.
+                let _ = tree_item(db,files,NoteBranch { holds: false,..row.clone() },"recent","recent/${row.id}")
             }
         }
-        let _ = tree_item(db,list,"","",true,"","")
+        let _ = tree_item(db,list,NoteBranch { id: "",path: "",note: "",folder: true,holds: true },"","")
     } else {
         let parent = if item == native.nil() { "search" } else { native.text(node(item,"id")) }
-        let rows = note_rows(path,native.text(node(item,"path")),if item == native.nil() { query } else { "" })
+        let rows = if item == native.nil() { note_branches_found(path,query) } else { note_branches(path,native.text(node(item,"path"))) }
         for row in rows {
             let child = if query.is_empty() { row.id.clone() } else { "$key/${row.id}" }
-            let _ = tree_item(db,list,row.id,row.file.path,row.file.folder,parent,child)
+            let _ = tree_item(db,list,row,parent,child)
         }
     }
     list
@@ -134,7 +141,7 @@ pub fn tree_child(move receiver: native.Obj,move cmd: native.Obj,move outline: n
 
 @c_fn("ink_tree_folder")
 pub fn tree_folder(move receiver: native.Obj,move cmd: native.Obj,move outline: native.Obj,move item: native.Obj) -> bool {
-    provide { native.Apple } { node(item,"folder") != native.nil() }
+    provide { native.Apple } { node(item,"holds") != native.nil() }
 }
 
 @c_fn("ink_tree_cell")
@@ -146,7 +153,8 @@ pub fn tree_cell(move receiver: native.Obj,move cmd: native.Obj,move outline: na
         let parent = native.text(node(item,"parent"))
         let title = if id == "recent" { "Recents" } else if id.is_empty() { native.text(node(db,"notes.name")) }
             else if parent == "recent" || parent == "search" { path.clone() } else { std.path.file_name(path) ?? path }
-        let folder = node(item,"folder") != native.nil()
+        let folder = node(item,"folder") != native.nil() && !tree_page(item)
+        if tree_page(item) { title = "$title.md" }
         let identifier = native.string(if folder { "folder" } else { "note" })
         let cell = native.msg_two(outline,native.Apple.sel(c"makeViewWithIdentifier:owner:"),identifier,outline)
         if cell == native.nil() {
@@ -161,7 +169,7 @@ pub fn tree_cell(move receiver: native.Obj,move cmd: native.Obj,move outline: na
             place(field,0.0,5.0,200.0,18.0)
             native.set(cell,c"setTextField:",field)
         }
-        let badge = if folder && id != "recent" { native.text(node(node(db,"agent.badges"),id)) } else { "" }
+        let badge = if node(item,"folder") != native.nil() && id != "recent" { native.text(node(node(db,"agent.badges"),id)) } else { "" }
         text(native.get(cell,c"textField"),native.string(if badge.is_empty() { title } else { "$title  ·  $badge" }))
         native.set(cell,c"setToolTip:",native.string(if path.is_empty() { title } else { path }))
         cell
@@ -175,7 +183,7 @@ priv fn tree_enable(db: native.Obj,key: str,on: bool) needs { native.Apple } {
 priv fn tree_selected(db: native.Obj) needs { native.Apple } {
     let outline = node(db,"tree.outline")
     let item = tree_selection(outline)
-    let title = if item != native.nil() && native.yes_to(outline,c"isItemExpanded:",item) { "Fold" } else { "Open" }
+    let title = if item != native.nil() && native.text(node(item,"note")).is_empty() && native.yes_to(outline,c"isItemExpanded:",item) { "Fold" } else { "Open" }
     native.set(node(db,"tree.open"),c"setTitle:",native.string(title))
     native.identify(node(db,"tree.open"),"tree.open",title)
     tree_enable(db,"tree.open",item != native.nil())
@@ -186,9 +194,30 @@ priv fn tree_selected(db: native.Obj) needs { native.Apple } {
 priv fn tree_open(root: native.Obj,outline: native.Obj) needs { native.Apple, Library, Events, std.sys.Fs } {
     let item = tree_selection(outline)
     if item == native.nil() { return }
-    if node(item,"folder") != native.nil() {
+    let note = native.text(node(item,"note"))
+    if note.is_empty() {
         native.set(outline,if native.yes_to(outline,c"isItemExpanded:",item) { c"collapseItem:" } else { c"expandItem:" },item)
-    } else { note_command(root,"open",native.text(node(item,"id")),"") }
+    } else { note_command(root,"open",note,"") }
+}
+
+/// A note that holds others.
+priv fn tree_page(item: native.Obj) -> bool needs { native.Apple } {
+    node(item,"folder") != native.nil() && !native.text(node(item,"note")).is_empty()
+}
+
+priv const TREE_ACTIONS: [(str,str);6] = [("page","New Page Inside"),("new","New Note"),("folder","New Folder"),("rename","Rename"),("move","Move"),("trash","Move to Trash")]
+
+/// What a right click offers for the row under it.
+priv fn tree_menu(outline: native.Obj) needs { native.Apple } {
+    let menu = native.make(c"NSMenu")
+    for i in 0u64..TREE_ACTIONS.len() {
+        let item = native.make(c"NSMenuItem")
+        native.set(item,c"setTitle:",native.string(TREE_ACTIONS[i].1))
+        native.set(item,c"setTag:",native.num(i))
+        native.action(item,outline,c"treeAction:")
+        native.set(menu,c"addItem:",item)
+    }
+    native.set(outline,c"setMenu:",menu)
 }
 
 @c_fn("ink_tree_event")
@@ -223,6 +252,13 @@ pub fn tree_event(move outline: native.Obj,move cmd: native.Obj,move sender: nat
             native.set(outline,c"inkOutlineKey:",sender)
             return
         }
+        if native.yes_to(sender,c"isKindOfClass:",native.Apple.cls(c"NSMenuItem")) {
+            let row = native.get(outline,c"clickedRow")
+            if row.bits() >= native.get(outline,c"numberOfRows").bits() || node(db,"tree.mode") != native.nil() { return }
+            tree_select(outline,row)
+            tree_begin(db,TREE_ACTIONS[native.get(sender,c"tag").bits()].0,tree_selection(outline))
+            return
+        }
         if agent_action(root,sender) { return }
         if sender == node(db,"tree.search") {
             if tree_selection(outline) == native.nil() && native.get(outline,c"numberOfRows").bits() > 0 { tree_select(outline,native.nil()) }
@@ -234,7 +270,7 @@ pub fn tree_event(move outline: native.Obj,move cmd: native.Obj,move sender: nat
         } else if sender == node(db,"tree.confirm") { tree_commit(root) }
         else if sender == node(db,"tree.cancel") { tree_cancel(db) }
         else {
-            for action in ["new","folder","rename","move","trash"] {
+            for action in ["new","page","folder","rename","move","trash"] {
                 if sender == node(db,"tree.$action") { tree_begin(db,action,tree_selection(outline)); return }
             }
         }
@@ -287,6 +323,7 @@ priv fn tree_mount(root: native.Obj,parent: native.Obj) needs { native.Apple } {
     native.set(status,c"setLineBreakMode:",native.num(4))
     let _ = label(db,parent,"tree.local","This folder doesn’t sync.")
     tree_edit_mount(db,parent,outline)
+    tree_menu(outline)
     native.set(outline,c"setDelegate:",outline)
     native.set(outline,c"setDataSource:",outline)
 }
@@ -316,6 +353,26 @@ pub fn note_tree(root: native.Obj,parent: native.Obj,p: native.Palette) needs { 
     agent_panel(db,p)
     let _ = native.Apple.scalar(node(db,"tree.column"),native.Apple.sel(c"setWidth:"),std.f64.max(1.0,bounds(native.get(node(db,"tree.scroll"),c"contentView")).w-3.0))
     if mount { note_tree_reload(root) }
+}
+
+/// Brings up the tree with the note `id` unfolded.
+pub fn tree_show_pages(root: native.Obj,id: str) needs { native.Apple,Library } {
+    let db = store(root)
+    save(db,"sidebarHidden",0.0)
+    save(db,"panel.overlay",1.0)
+    if !native.text(native.get(node(db,"tree.search"),c"stringValue")).is_empty() { text(node(db,"tree.search"),native.string("")) }
+    refresh(root,false)
+    note_tree_reload(root)
+    let outline = node(db,"tree.outline")
+    // The draft puts the tree over it away as it gives up the keyboard, so it comes back after that.
+    native.set(native.get(outline,c"window"),c"makeFirstResponder:",outline)
+    if value(db,"panel.overlay") != 1.0 { save(db,"panel.overlay",1.0); refresh(root,false) }
+    let item = tree_restore_item(db,id,"")
+    if item == native.nil() { return }
+    native.set(outline,c"expandItem:",item)
+    let row = native.send(outline,c"rowForItem:",item)
+    tree_select(outline,row)
+    native.set(outline,c"scrollRowToVisible:",row)
 }
 
 pub fn note_tree_reload(root: native.Obj) needs { native.Apple } {
