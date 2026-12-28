@@ -1,13 +1,30 @@
 namespace app
 
-priv fn find_type(root: native.Obj,words: str) needs { native.Apple } {
-    let db = store(root)
-    text(node(db,"search"),native.string(words))
-    native.set(root,c"searchChanged:",node(db,"search"))
-    for _ in 0u64..200 {
+/// Puts words in the field as typing does. Nothing is answered before the run loop turns.
+pub fn find_enter(root: native.Obj,words: str) needs { native.Apple } {
+    let field = node(store(root),"search")
+    text(field,native.string(words))
+    native.set(root,c"searchChanged:",field)
+}
+/// Waits for the answer to these words, and says whether it came.
+pub fn find_answered(db: native.Obj,words: str) -> bool needs { native.Apple } {
+    for _ in 0u64..1000 {
+        if native.text(node(db,"find.for")) == words && value(db,"find.looking") == 0.0 { return true }
         proof_wait(0.01)
-        if native.text(node(db,"find.for")) == words && value(db,"find.looking") == 0.0 { return }
     }
+    false
+}
+/// Brings the index up to date now.
+pub fn find_fill_now(root: native.Obj) -> bool needs { native.Apple,Events } {
+    let db = store(root)
+    save(db,"find.due",1.0)
+    find_tick(root)
+    for _ in 0u64..600 { if value(db,"find.filling") == 0.0 { return value(db,"find.works") != 0.0 }; proof_wait(0.05) }
+    false
+}
+priv fn find_type(root: native.Obj,words: str) needs { native.Apple } {
+    find_enter(root,words)
+    let _ = find_answered(store(root),words)
 }
 priv fn find_top(db: native.Obj) -> str needs { native.Apple } { native.text(node(find_item(db,0),"title")) }
 
@@ -17,10 +34,7 @@ pub fn find_proof(root: native.Obj,win: native.Obj,frame: native.Obj,dir: str) -
     let docs = core.documents.Documents.new(directory(db))
     docs.write("find-proof","On keeping bees\n\nThe hive hums before rain.\n\nA second paragraph about smoke and honeycomb.") ?? return 2
     draft_items(db,directory(db))
-    save(db,"find.due",1.0)
-    find_tick(root)
-    for _ in 0u64..600 { if value(db,"find.filling") == 0.0 { break }; proof_wait(0.05) }
-    if value(db,"find.filling") != 0.0 { return 3 }
+    if !find_fill_now(root) { return 3 }
     for tone in 1u64..3 {
         native.appearance(win,tone == 2)
         dispatch(root,30+tone)
@@ -68,11 +82,7 @@ pub fn find_proof(root: native.Obj,win: native.Obj,frame: native.Obj,dir: str) -
 
 priv fn find_again(root: native.Obj) -> bool needs { native.Apple,Events } {
     let db = store(root)
-    if value(db,"find.due") == 0.0 { return false }
-    save(db,"find.due",1.0)
-    find_tick(root)
-    for _ in 0u64..600 { if value(db,"find.filling") == 0.0 { return true }; proof_wait(0.05) }
-    false
+    value(db,"find.due") != 0.0 && find_fill_now(root)
 }
 /// A draft edited, highlights that came without their book, and a note in his folder.
 priv fn find_elsewhere(root: native.Obj,win: native.Obj,frame: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {

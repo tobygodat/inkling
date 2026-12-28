@@ -30,13 +30,16 @@ pub fn find_is_open(db: native.Obj,item: native.Obj) -> bool needs { native.Appl
 
 /// Puts the results in the list, and asks for them if they are for other words. Until they come the
 /// list stays as it is. False when the lists should narrow by themselves, as they do before the index is made.
+/// `find.tab` is the tab the rows in the list belong to, so that no other tab holds on to them.
 pub fn find_rows_ready(db: native.Obj,tab: u64) -> bool needs { native.Apple } {
     let query = find_query(db)
     if query.is_empty() || directory(db).is_empty() {
-        if node(db,"find.items") != native.nil() { find_clear(db) }
+        // A search closed before its answer came has asked too, and must be able to ask again.
+        if node(db,"find.items") != native.nil() || node(db,"find.asked") != native.nil() { find_clear(db) }
+        save(db,"find.tab",tab.to_f64())
         return false
     }
-    if value(db,"find.none") != 0.0 || value(db,"find.works") == 0.0 { return false }
+    if value(db,"find.none") != 0.0 || value(db,"find.works") == 0.0 { save(db,"find.tab",tab.to_f64()); return false }
     if node(db,"find.items") == native.nil() {
         if node(db,"visible") == native.nil() || value(db,"find.tab") != tab.to_f64() { save(db,"find.tab",tab.to_f64()); return false }
         save(db,"dirty",0.0)
@@ -119,16 +122,20 @@ test "a row does not say a note's name twice" {
 pub fn find_found(move result: native.Obj) {
     provide { Services,native.Apple,Events } {
         defer native.Apple.release(result)
-        let root = node(result,"root")
-        let db = store(root)
-        save(db,"find.looking",0.0)
-        let query = find_query(db)
-        if query.is_empty() { return }
-        // Words typed since have their own answer coming, and this one is still nearer than the last.
-        find_take(db,result)
-        save(db,"dirty",1.0)
-        refresh(root,false)
+        find_landed(node(result,"root"),result)
     }
+}
+pub fn find_landed(root: native.Obj,result: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    save(db,"find.looking",0.0)
+    let query = find_query(db)
+    if query.is_empty() { return }
+    // Words typed since have their own answer coming, and this one is still nearer than the last.
+    // One from a search that was closed is not.
+    let found = native.text(node(result,"query"))
+    if found == query || found == native.text(node(db,"find.asked")) { find_take(db,result) }
+    save(db,"dirty",1.0)
+    refresh(root,false)
 }
 priv fn find_take(db: native.Obj,result: native.Obj) needs { native.Apple } {
     let asked = native.text(node(db,"find.asked"))
