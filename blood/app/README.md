@@ -187,10 +187,16 @@ so each passage is looked for word for word in the live book, draft, note
 or highlight, and one that isn't there is left out. Comments on imported
 highlights are never sent. `ask_writing` in `settings.json` lets notes and
 drafts in; it is off at first and doesn't sync. `Turn.sent` keeps what went
-without being cited. Earlier turns are never part of a request. The Mac
-proof is `INKLING_ASK_PROOF=1` with `INKLING_FAKE_AI=1`: it writes each
+without being cited, whole, as `Turn.citations` does for the rest: at most
+200 turns, in `conversation.json` alone, which Clear empties. The words
+that went from the page itself (`reader_ask_body`, cut at the end of its
+chapter) are not kept there. `Citation.mark` is the id of the imported
+highlight to open at. Without it, or once that highlight has gone, the
+first one that says the same is opened. Earlier turns are never part of
+a request. The Mac proof is `INKLING_ASK_PROOF=1` with `INKLING_FAKE_AI=1`: it writes each
 request to `asked.json` in the data folder instead of sending it, and
-compares it with what the answer shows.
+rebuilds the whole body from the kept turn, which has to match byte for
+byte apart from the page's own words, which it hands back to be checked.
 
 Native UI handles stay on the main thread. `submit` copies immutable input,
 retains a job for the dispatch queue, and passes the root as an opaque
