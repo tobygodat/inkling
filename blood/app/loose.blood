@@ -1,0 +1,222 @@
+namespace app
+
+// A page to write on in a window of its own: the quick note, and a Markdown file opened from Finder.
+//
+// It keeps the same names in its store as the writer does, so the writer's own code styles it, continues
+// its lists and answers the Format menu. What happens to the words is up to whoever made it.
+
+@c_fn("ink_yes")
+pub fn answer_yes(move o: native.Obj,move cmd: native.Obj) -> bool { true }
+@c_fn("ink_no")
+pub fn answer_no(move o: native.Obj,move cmd: native.Obj,move a: native.Obj) -> bool { false }
+
+priv fn loose_class() -> native.Obj needs { native.Apple,Events } {
+    let cls = native.Apple.cls(c"InkLoose")
+    if cls != native.nil() { return cls }
+    cls = native.subclass(c"NSView",c"InkLoose")
+    for name in [c"writerEdit:",c"writerCount:",c"writerSave:",c"writerTask:",c"writerUndo:",c"writerReveal:",c"looseScroll:",c"looseLayout:",c"windowDidBecomeKey:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidChangeSelection:"] {
+        if !native.method(cls,name,Events.loose_event(),c"v@:@") { native.Apple.discard(cls); return native.nil() }
+    }
+    if !native.method(cls,c"windowShouldClose:",Events.quick_key(),c"B@:@") ||
+        !native.method(cls,c"textView:shouldChangeTextInRange:replacementString:",Events.loose_input(),c"B@:@{_NSRange=QQ}@") ||
+        !native.method(cls,c"textView:doCommandBySelector:",Events.loose_command(),c"B@:@:") ||
+        !native.method(cls,c"textLayoutManager:textLayoutFragmentForLocation:inTextElement:",native.Apple.fragment(),c"@@:@@@") {
+        native.Apple.discard(cls)
+        return native.nil()
+    }
+    native.Apple.register(cls)
+    cls
+}
+
+/// `main` is the app's own window, whose settings it is drawn with. `foot` is the room under the words.
+pub fn loose_page(main: native.Obj,kind: str,w: f64,h: f64,foot: f64) -> native.Obj needs { native.Apple,Events } {
+    let page = native.Apple.auto(native.Apple.rect(native.get(loose_class(),c"alloc"),native.Apple.sel(c"initWithFrame:"),native.frame(0.0,0.0,w,h)))
+    let db = native.make(c"NSMutableDictionary")
+    native.Apple.associate(page,native.Apple.sel(c"inkStore"),db,1)
+    native.set(page,c"setWantsLayer:",native.num(1))
+    native.put(db,"loose.main",main)
+    native.put(db,"loose.kind",native.string(kind))
+    save(db,"loose.foot",foot)
+    save(db,"tab",2.0)
+    let scroll = native.view(.Scroll,native.frame(0.0,0.0,w,h))
+    native.add(page,scroll)
+    native.put(db,"writer.scroll",scroll)
+    let editor = native.send(writer_class(),c"textViewUsingTextLayoutManager:",native.num(1))
+    native.put(db,"writer.editor",editor)
+    quote_layout(page,editor)
+    native.identify(editor,"loose-editor",if kind == "quick" { "Quick note" } else { "Page" })
+    let container = native.get(editor,c"textContainer")
+    let _ = native.Apple.scalar(container,native.Apple.sel(c"setLineFragmentPadding:"),0.0)
+    native.set(editor,c"setRichText:",native.num(1))
+    native.set(editor,c"setImportsGraphics:",native.nil())
+    native.set(editor,c"setAllowsUndo:",native.num(1))
+    native.set(editor,c"setUsesFindBar:",native.num(1))
+    native.set(editor,c"setVerticallyResizable:",native.num(1))
+    native.set(editor,c"setHorizontallyResizable:",native.nil())
+    native.set(editor,c"setAutoresizingMask:",native.num(2))
+    native.set(container,c"setWidthTracksTextView:",native.num(1))
+    for sel in [c"setAutomaticQuoteSubstitutionEnabled:",c"setAutomaticDashSubstitutionEnabled:",c"setAutomaticTextReplacementEnabled:"] { native.set(editor,sel,native.nil()) }
+    native.Apple.size(editor,native.Apple.sel(c"setMaxSize:"),native.Size { w: 1e7,h: 1e7 })
+    native.scroll(scroll,editor,native.Size { w,h })
+    // The page starts under the title bar and leaves its own room for it.
+    native.set(scroll,c"setAutomaticallyAdjustsContentInsets:",native.nil())
+    native.set(scroll,c"setHasVerticalScroller:",native.num(1))
+    native.set(scroll,c"setAutohidesScrollers:",native.num(1))
+    native.set(scroll,c"setDrawsBackground:",native.nil())
+    let _ = label(db,page,"writer.placeholder","Start writing…")
+    native.set(editor,c"setDelegate:",page)
+    let tap = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSClickGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),page,native.Apple.sel(c"writerTask:")))
+    native.set(tap,c"setDelaysPrimaryMouseButtonEvents:",native.nil())
+    native.set(editor,c"addGestureRecognizer:",tap)
+    native.observe(page,c"writerEdit:","NSTextStorageWillProcessEditingNotification",native.get(editor,c"textStorage"))
+    for event in ["NSUndoManagerDidUndoChangeNotification","NSUndoManagerDidRedoChangeNotification"] { native.observe(page,c"writerUndo:",event,native.nil()) }
+    native.observe(page,c"looseScroll:","NSScrollViewWillStartLiveScrollNotification",scroll)
+    native.set(page,c"setPostsFrameChangedNotifications:",native.num(1))
+    native.observe(page,c"looseLayout:","NSViewFrameDidChangeNotification",page)
+    page
+}
+
+pub fn loose_quick(page: native.Obj) -> bool needs { native.Apple } { native.text(node(store(page),"loose.kind")) == "quick" }
+
+/// The page in the window that has the keyboard, if that window is one of these.
+pub fn loose_front() -> native.Obj needs { native.Apple } {
+    let cls = native.Apple.cls(c"InkLoose")
+    if cls == native.nil() { return cls }
+    let page = native.get(native.get(native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication"),c"keyWindow"),c"contentView")
+    if page != native.nil() && native.yes_to(page,c"isKindOfClass:",cls) { page } else { native.nil() }
+}
+
+/// Every one there is, in sight or not.
+pub fn loose_pages(main: native.Obj) -> Vec<native.Obj> needs { native.Apple } {
+    let pages: Vec<native.Obj> = []
+    if node(main,"quick.page") != native.nil() { pages.push(node(main,"quick.page")) }
+    if native.Apple.cls(c"InkLoose") == native.nil() { return pages }
+    let files = native.get(native.get(native.Apple.cls(c"NSDocumentController"),c"sharedDocumentController"),c"documents")
+    for i in 0u64..native.get(files,c"count").bits() {
+        let db = store(native.send(files,c"objectAtIndex:",native.num(i)))
+        if db != native.nil() && node(db,"page") != native.nil() { pages.push(node(db,"page")) }
+    }
+    pages
+}
+
+/// Writing's own paper, whichever tab the app is on.
+pub fn loose_palette(main: native.Obj) -> native.Palette needs { native.Apple } {
+    paper_palette(value(main,"writer.tone").to_u64(),app_palette(main))
+}
+
+/// The type and colors chosen for Writing. The quick note is a small sheet, so its words are smaller.
+pub fn loose_look(page: native.Obj) needs { native.Apple,std.sys.Fs } {
+    let db = store(page)
+    let main = store(node(db,"loose.main"))
+    let p = loose_palette(main)
+    let look = core.store.Settings.decode(core.files.read("${directory(main)}/settings.json") ?? "{}").look(.Writing)
+    let size = look.text_size.to_f64()
+    if loose_quick(page) { size = std.f64.max(15.0,std.f64.floor(size*0.81)) }
+    native.put(db,"writer.face",native.string(chosen_face(look.face,true)))
+    save(db,"writer.size",size)
+    save(db,"writer.leading",look.line_spacing.to_f64()/100.0)
+    save(db,"writer.width",look.page_width.to_f64())
+    save(db,"writer.ink",p.ink.to_f64())
+    save(db,"writer.paper",p.ground.to_f64())
+    for key in ["writer.fade","writer.hide","reduced"] { save(db,key,value(main,key)) }
+    save(db,"paperDark",if native.dark(p) { 1.0 } else { 0.0 })
+    let win = native.get(page,c"window")
+    native.appearance(win,native.dark(p))
+    native.set(win,c"setBackgroundColor:",native.color(p.ground))
+    native.fill(page,p.ground,0.0)
+    let editor = node(db,"writer.editor")
+    native.set(editor,c"setBackgroundColor:",native.color(p.ground))
+    native.set(editor,c"setInsertionPointColor:",native.color(p.ink))
+    let selection = native.make(c"NSMutableDictionary")
+    native.put(selection,"NSBackgroundColor",native.color(p.selection))
+    native.set(editor,c"setSelectedTextAttributes:",selection)
+    style(node(db,"writer.placeholder"),"SourceSerif4-Regular",size,p.muted)
+    if writer_body(db) is .Some(body) { restyle(db,body) }
+    loose_layout(page)
+}
+
+pub fn loose_layout(page: native.Obj) needs { native.Apple } {
+    let db = store(page)
+    let quick = loose_quick(page)
+    let (w,h) = (bounds(page).w,bounds(page).h)
+    let head = if quick { 18.0 } else { 30.0 }
+    let foot = value(db,"loose.foot")
+    let side = if quick { 24.0 } else { std.f64.max(40.0,(w-(if value(db,"writer.width") == 0.0 { 700.0 } else { value(db,"writer.width") }))/2.0) }
+    let above = if quick { 10.0 } else { 26.0 }
+    let editor = node(db,"writer.editor")
+    let room = std.f64.max(0.0,h-head-foot)
+    place(node(db,"writer.scroll"),0.0,head,w,room)
+    native.Apple.size(editor,native.Apple.sel(c"setTextContainerInset:"),native.Size { w: side,h: above })
+    native.Apple.size(editor,native.Apple.sel(c"setMinSize:"),native.Size { w: 0.0,h: room })
+    native.Apple.size(editor,native.Apple.sel(c"setFrameSize:"),native.Size { w,h: std.f64.max(room,bounds(editor).h) })
+    // The first line of words sits lower in its line than a label does.
+    place(node(db,"writer.placeholder"),side-2.0,head+above+std.f64.floor(value(db,"writer.size")*0.3),w-side*2.0,value(db,"writer.size")*1.6)
+    if quick { quick_foot(page) }
+}
+
+/// Puts words on the page without that being an edit. With `keep` the caret and the scroll stay where they were.
+pub fn loose_set(page: native.Obj,body: str,keep: bool) needs { native.Apple } {
+    let db = store(page)
+    let editor = node(db,"writer.editor")
+    let clip = native.get(node(db,"writer.scroll"),c"contentView")
+    let (caret,at) = (native.Apple.selection(editor,native.Apple.sel(c"selectedRange")),bounds(clip).y)
+    save(db,"writer.styling",1.0)
+    native.put(db,"writer.disk",native.string(body))
+    native.set(editor,c"setString:",native.string(body))
+    let _ = native.get(native.get(editor,c"undoManager"),c"removeAllActions")
+    save(db,"writer.styling",0.0)
+    save(db,"writer.dirty",0.0)
+    restyle(db,body)
+    hidden(node(db,"writer.placeholder"),!body.is_empty())
+    let n = native.get(native.get(editor,c"textStorage"),c"length").bits()
+    let start = if keep { std.num.min(n,caret.location) } else { 0u64 }
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: start,length: if keep { std.num.min(caret.length,n-start) } else { 0u64 } })
+    if keep {
+        native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.min(at,std.f64.max(0.0,bounds(editor).h-bounds(clip).h)) })
+        native.set(node(db,"writer.scroll"),c"reflectScrolledClipView:",clip)
+    }
+}
+
+@c_fn("ink_loose_event")
+pub fn loose_event(move page: native.Obj,move cmd: native.Obj,move sender: native.Obj) {
+    provide { Services,native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let db = store(page)
+        if db == native.nil() { return }
+        let quick = loose_quick(page)
+        if cmd == native.Apple.sel(c"looseLayout:") { loose_layout(page); return }
+        if cmd == native.Apple.sel(c"windowDidBecomeKey:") {
+            if quick { quick_front(page) } else { file_fresh(native.Apple.associated(page,native.Apple.sel(c"inkFile"))) }
+            return
+        }
+        if cmd == native.Apple.sel(c"writerCount:") { return }
+        if cmd == native.Apple.sel(c"writerSave:") { save(db,"writer.saveScheduled",0.0); if quick { quick_save(page) }; return }
+        if cmd == native.Apple.sel(c"writerReveal:") { writer_reveal(db); return }
+        if cmd == native.Apple.sel(c"looseScroll:") { writer_spot(db,.Scrolled); return }
+        if cmd == native.Apple.sel(c"writerTask:") { writer_task(page,sender); return }
+        if cmd == native.Apple.sel(c"writerUndo:") { writer_undo(page,sender); return }
+        if cmd == native.Apple.sel(c"writerEdit:") {
+            let storage = native.get(sender,c"object")
+            if !quick && value(db,"writer.styling") == 0.0 && native.get(storage,c"editedMask").bits() & 2 != 0 { file_edited(page) }
+            writer_edited(page,storage)
+            return
+        }
+        writer_event(page,cmd)
+        if quick && cmd == native.Apple.sel(c"textDidChange:") { quick_foot(page) }
+    }
+}
+
+@c_fn("ink_loose_input")
+pub fn loose_input(move page: native.Obj,move cmd: native.Obj,move view: native.Obj,move range: native.Range,move text: native.Obj) -> bool {
+    provide { native.Apple } { !writer_input(store(page),view,range,text) }
+}
+
+@c_fn("ink_loose_command")
+pub fn loose_command(move page: native.Obj,move cmd: native.Obj,move view: native.Obj,move action: native.Obj) -> bool {
+    provide { Services,native.Apple,Events } {
+        if action != native.Apple.sel(c"cancelOperation:") || !loose_quick(page) { return false }
+        let _ = quick_hide(node(store(page),"loose.main"))
+        true
+    }
+}

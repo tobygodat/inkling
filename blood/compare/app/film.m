@@ -180,7 +180,7 @@ static NSView *named(NSView *view, NSString *name) {
     NSInteger end = 32 + gap*(steps.count-1);
     NSInteger answer = [steps containsObject:@"wait"] ? [steps indexOfObject:@"wait"] : 0;
     NSSize size = frame.bounds.size;
-    if (settings) size.height = 500;
+    
     FILE *out = fopen([env[@"INKLING_DATA_DIR"] stringByAppendingPathComponent:@"track.tsv"].UTF8String,"w");
     for (NSInteger i=0; i<=end; i++) @autoreleasepool {
         clock.timeOffset = 4+i/60.;

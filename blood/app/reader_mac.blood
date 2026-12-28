@@ -276,12 +276,14 @@ pub fn reader_mac_validate(move root: native.Obj, move cmd: native.Obj, move ite
     provide { native.Apple } {
         let db = store(root)
         let tag = native.get(item, c"tag").bits()
-        if tag >= 430 && tag <= 453 { return format_validate(db,item,tag-430) }
+        if tag >= 430 && tag <= 453 { let page = loose_front(); return format_validate(if page == native.nil() { db } else { store(page) },item,tag-430) }
         if tag >= 455 && tag <= 458 {
             let on = if tag == 458 { value(db,"writer.hide") == 1.0 } else { value(db,"writer.fade") == (tag-455).to_f64() }
             native.set(item,c"setState:",native.num(if on { 1 } else { 0 }))
             return true
         }
+        if tag == QUICK_LOGIN { native.set(item,c"setState:",native.num(if login_on() { 1 } else { 0 })) }
+        if quick_tag(tag) { return true }
         if tag==304 || native.get(item,c"action")==native.Apple.sel(c"performTextFinderAction:") { return reader_mac_showing(db) }
         // The panel is parked off the left edge while it is hidden.
         if tag==70 { native.set(item,c"setTitle:",native.string(if frame_of(node(db,"panel")).x < 0.0 { "Show Sidebar" } else { "Hide Sidebar" })) }
@@ -656,7 +658,7 @@ pub fn reader_mac_toolbar(root: native.Obj, page: native.Obj, l: Layout, p: nati
     let tab = value(db, "tab").to_u64()
     let has_item = tab != 2 && entry(db, tab, value(db, "selection").to_u64()) != native.nil()
     let chapters = has_item && value(node(db, "reader.model"), "reader.count") > 1.0
-    let listening = has_item && value(db, "reader.speech") != 0.0
+    let listening = has_item && voice_page_state(db) != 0.0
     let extra=voice_mac_space(db,listening)
     let (contents_x, listen_x, stop_x, appearance_x, highlights_x) = reader_mac_toolbar_x(ToolbarLayout {
         has_contents: chapters,
@@ -777,7 +779,8 @@ pub fn reader_mac_close_popover(db: native.Obj) needs { native.Apple } {
 pub fn reader_mac_popovers(root: native.Obj, l: Layout, chrome_p: native.Palette, paper_p: native.Palette) needs { native.Apple, Library } {
     let db = store(root)
     let mode = value(db, "reader.panel").to_u64()
-    if mode == 0 || !reader_mac_showing(db) {
+    let alone = mode == 300 && value(db, "voice.alone") == 1.0
+    if mode == 0 || (!reader_mac_showing(db) && !alone) {
         reader_mac_close_popover(db)
         if mode != 0 { save(db, "reader.panel", 0.0) }
         return
@@ -813,6 +816,8 @@ pub fn reader_mac_popovers(root: native.Obj, l: Layout, chrome_p: native.Palette
         view = voice_mac_popover_view(root, chrome_p, w, h)
         dark = native.dark(chrome_p)
         anchor = node(db, "voice.settings")
+        // Up Next opens from the strip, or from the filter's menu when nothing is playing.
+        if alone { anchor = if voice_strip_on(db) { node(db, "voice.stripQueue") } else { node(db, "panel.filter") } }
     } else if mode == 206 && node(db, "reader.reference") != native.nil() {
         let .Some(line) = mac_link_line(db) else { mac_reference_close(db); return }
         anchor = node(db, "reader")
@@ -940,6 +945,9 @@ pub fn reader_mac_contents_view(root: native.Obj, db: native.Obj, p: native.Pale
         native.set(row, c"setTag:", native.num(i))
         native.identify(row, name, name)
         native.set(row, c"setAccessibilitySelected:", native.num(if reading { 1 } else { 0 }))
+        let held = native.make(c"NSMenu")
+        voice_offer_chapter(root, held, i)
+        native.set(row, c"setMenu:", held)
         place(row, 8.0, y, w - 16.0, row_h)
         native.fill(row, bg, 8.0)
         native.again(row)
