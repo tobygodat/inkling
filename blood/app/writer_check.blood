@@ -1,0 +1,137 @@
+/// The style check: a quiet dashed line under filler words, clichés, repetition and passive voice, once
+/// he turns it on. `markup.prose_marks` finds them. Here they are only drawn, so the words, their undo
+/// and what is saved, copied, synced or compared never hold them. VoiceOver isn't told of them: that
+/// would take an attribute on his words, and it would speak in the middle of his sentences.
+namespace app
+
+/// Turns the style check on or off.
+pub const CHECK: u64 = 469
+priv const DASH: f64 = 4.0
+priv const DASH_GAP: f64 = 3.0
+
+/// Whether the page shows them. While it is read aloud, the voice's own marks are the only ones.
+priv fn check_shows(db: native.Obj) -> bool needs { native.Apple } {
+    value(db,"writer.check") == 1.0 && !(voice_draft_here(db) && !voice_draft_stale(db))
+}
+
+/// Draw the page again if its marks have come or gone.
+pub fn check_tend(db: native.Obj) needs { native.Apple } {
+    let now = if check_shows(db) { 1.0 } else { 0.0 }
+    if value(db,"writer.checked") == now { return }
+    save(db,"writer.checked",now)
+    if now == 0.0 { forget(db,"writer.hold") }
+    redraw_words(db,node(db,"writer.editor"),.None)
+}
+
+/// Nothing is marked in a sentence from its first new letter until he leaves it.
+pub fn check_turn(db: native.Obj, why: PageTurn) needs { native.Apple } {
+    if value(db,"writer.check") == 0.0 { return }
+    let editor = node(db,"writer.editor")
+    let held = node(db,"writer.hold")
+    let old: Option<native.Range> = if held == native.nil() { .None } else { .Some(span_of(held)) }
+    if old is .None && why != .Typed { return }
+    let now = sentence_span(editor)
+    if why == .Typed { keep_span(db,"writer.hold",now) }
+    let .Some(was) = old else { return }
+    if why == .Typed {
+        // A paragraph is drawn again when its text changes, so only one he has left has to be asked.
+        if fragment_y(editor,was.location) != fragment_y(editor,now.location) { redraw_words(db,editor,.Some(was.location)) }
+        return
+    }
+    if why == .Moved && overlaps(was,now) { return }
+    forget(db,"writer.hold")
+    redraw_words(db,editor,.Some(was.location))
+}
+
+/// Two places that share a letter, or that both stand at the same one.
+priv fn overlaps(a: native.Range, b: native.Range) -> bool {
+    a.location == b.location || (a.location < b.location+b.length && b.location < a.location+a.length)
+}
+
+/// What is marked in a paragraph, as its text view counts letters.
+priv fn check_ranges(body: str) -> Vec<native.Range> {
+    let out: Vec<native.Range> = []
+    let styler = markup.LiveStyler.new(true)
+    let marks = markup.prose_marks(body,styler.restyle_all(body).lines)
+    if marks.is_empty() { return out }
+    let index = markup.Utf16Index.build(body)
+    for m in marks {
+        let r = index.range_to_utf16(body,m.range)
+        out.push(native.Range { location: r.location,length: r.length })
+    }
+    out
+}
+
+/// The same, kept with the paragraph's fragment, of which TextKit makes a new one when the text changes.
+/// So a letter has only its own paragraph read again, and a page is read as far as it has been seen.
+priv fn check_kept(part: native.Obj) -> native.Obj needs { native.Apple } {
+    let key = native.Apple.sel(c"styleMarks")
+    let known = native.Apple.associated(part,key)
+    if known != native.nil() { return known }
+    let out = native.make(c"NSMutableArray")
+    let words = native.get(native.get(part,c"textElement"),c"attributedString")
+    let block = if native.get(words,c"length").bits() == 0 { native.nil() } else {
+        native.msg_three(words,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("com.tobygodat.inkling.block"),native.nil(),native.nil())
+    }
+    if block == native.nil() || native.text(block) != "code" {
+        for r in check_ranges(native.text(native.get(words,c"string"))) {
+            native.set(out,c"addObject:",native.Apple.substring(native.Apple.cls(c"NSValue"),native.Apple.sel(c"valueWithRange:"),r))
+        }
+    }
+    native.Apple.associate(part,key,out,1)
+    out
+}
+
+/// Under a paragraph's words once they are drawn. A version he compares with has a page of its own,
+/// which stays clean.
+pub fn draw_checks(part: native.Obj, at: native.Size, ctx: native.Obj) needs { native.Apple,native.Graphics } {
+    let lm = native.get(part,c"textLayoutManager")
+    let db = store(native.get(lm,c"delegate"))
+    if db == native.nil() || value(db,"writer.check") == 0.0 { return }
+    let editor = node(db,"writer.editor")
+    if editor == native.nil() || native.get(editor,c"textLayoutManager") != lm || !check_shows(db) { return }
+    let kept = check_kept(part)
+    let count = native.get(kept,c"count").bits()
+    if count == 0 { return }
+    let gap = native.Apple.sel(c"offsetFromLocation:toLocation:")
+    let start = native.msg_two(lm,gap,native.get(native.get(lm,c"documentRange"),c"location"),native.get(native.get(part,c"rangeInElement"),c"location")).bits()
+    let hold = node(db,"writer.hold")
+    let lit = if value(db,"writer.dim") == 1.0 { node(db,"writer.lit") } else { native.nil() }
+    let words = native.get(native.get(part,c"textElement"),c"attributedString")
+    let lines = native.get(part,c"textLineFragments")
+    native.Graphics.save_state(ctx)
+    native.Graphics.fill_color(ctx,native.get(native.color(writer_palette(db).muted),c"CGColor"))
+    for i in 0u64..count {
+        let r = span_of(native.send(kept,c"objectAtIndex:",native.num(i)))
+        let there = native.Range { location: start+r.location,length: r.length }
+        if hold != native.nil() && overlaps(span_of(hold),there) { continue }
+        native.Graphics.alpha(ctx,if lit != native.nil() && !overlaps(span_of(lit),there) { FAINT } else { 1.0 })
+        for j in 0u64..native.get(lines,c"count").bits() { draw_check(native.send(lines,c"objectAtIndex:",native.num(j)),words,r,at,ctx) }
+    }
+    native.Graphics.restore_state(ctx)
+}
+
+/// The part of one mark that is on this line.
+priv fn draw_check(line: native.Obj, words: native.Obj, mark: native.Range, at: native.Size, ctx: native.Obj) needs { native.Apple,native.Graphics } {
+    let has = native.Apple.selection(line,native.Apple.sel(c"characterRange"))
+    let (a,b) = (std.num.max(mark.location,has.location),std.num.min(mark.location+mark.length,has.location+has.length))
+    // A phrase that wraps leaves its space at the end of the line.
+    let string = native.get(words,c"string")
+    while b > a && native.send(string,c"characterAtIndex:",native.num(b-1)).bits() & 0xffff == ' ' { b -= 1 }
+    if a >= b { return }
+    let sel = native.Apple.sel(c"locationForCharacterAtIndex:")
+    let (from,to) = (native.Apple.character(line,sel,a).w,native.Apple.character(line,sel,b).w)
+    let (low,wide) = (std.f64.min(from,to),std.f64.abs(to-from))
+    if wide < 1.0 { return }
+    let attribute = native.Apple.sel(c"attribute:atIndex:effectiveRange:")
+    let font = native.msg_three(words,attribute,native.string("NSFont"),native.num(a),native.nil())
+    let raised = native.msg_three(words,attribute,native.string("NSBaselineOffset"),native.num(a),native.nil())
+    let box = native.Apple.bounds(line,native.Apple.sel(c"typographicBounds"))
+    let base = native.Apple.dimensions(line,native.Apple.sel(c"glyphOrigin")).h-(if raised == native.nil() { 0.0 } else { native.Apple.d(raised,native.Apple.sel(c"doubleValue")) })
+    // Lower than a link's line, and clear of a "g".
+    let y = std.f64.round((at.h+box.y+base+native.Apple.d(font,native.Apple.sel(c"pointSize"))*0.27)*2.0)/2.0
+    // A whole number of dashes, so the line starts and ends with its letters.
+    let n = std.f64.max(1.0,std.f64.round((wide+DASH_GAP)/(DASH+DASH_GAP)))
+    let step = (wide+DASH_GAP)/n
+    for i in 0u64..n.to_u64() { native.Graphics.fill_rect(ctx,native.frame(at.w+box.x+low+i.to_f64()*step,y,step-DASH_GAP,1.0)) }
+}
