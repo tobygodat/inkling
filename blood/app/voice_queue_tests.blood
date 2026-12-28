@@ -1,0 +1,181 @@
+namespace app
+
+/// A window over a small library, with no page open and nothing on screen.
+priv fn queue_root(dir: str) -> native.Obj needs { native.Apple, Services } fails { std.sys.IoError } {
+    assert voice_silent()
+    let lib = open_library("$dir/library") ?? fail std.sys.IoError { kind: .Invalid, path: dir.clone() }
+    let pieces = [("one", "One bird sang. Two birds sang."), ("two", "Three birds sang. Four birds sang."), ("book", "# First\n\nFive birds sang.|# Second\n\nSix birds sang.|# Third\n\nSeven birds sang.")]
+    for (id, texts) in pieces {
+        let chapters: Vec<books.book.Chapter> = []
+        for t in texts.split("|") { chapters.push(books.book.Chapter { text: t.clone() }) }
+        let _ = lib.insert(books.book.Book { id: books.book.BookId.new(id), title: "Piece $id", format: if id == "book" { .Epub } else { .Article }, chapters }) ?? fail std.sys.IoError { kind: .Invalid, path: dir.clone() }
+    }
+    let root = native.make(c"NSObject")
+    let db = voice_dict()
+    native.Apple.associate(root, native.Apple.sel(c"inkStore"), db, 1)
+    save(db, "layout", 1.0)
+    native.put(db, "directory", native.string(dir))
+    native.put(db, "voice.prefs", voice_empty())
+    native.put(db, "voice.id", native.string("af_heart"))
+    reload(db)
+    root
+}
+priv fn piece(id: str) -> books.listening.Entry { books.listening.Entry { item: id.clone() } }
+priv fn chapter(id: str, c: u64) -> books.listening.Entry { books.listening.Entry { item: id.clone(), chapter: .Some(c) } }
+/// The text on its way is typeset, as the worker would.
+priv fn arrives(root: native.Obj) needs { native.Apple } { for _ in 0u64..300 { if node(store(root), "voice.loading") == native.nil() { return }; proof_wait(0.01) } }
+priv fn hears(root: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    arrives(root)
+    if node(db, "voice.rendering") != native.nil() {
+        let job = native.Apple.auto(native.Apple.retain(node(db, "voice.rendering")))
+        provide { speech.FakeSpeaker(true) } { if try { speech.Speaker.speak(voice_take_get(job))? } is .Ok(w) { load_player(job, w.view_of()) } }
+        voice_synth_delivered(root, job)
+    }
+}
+/// The sentence being read, once it is over.
+priv fn says(root: native.Obj) -> str needs { native.Apple, Library } {
+    let db = store(root)
+    hears(root)
+    let said = native.text(node(node(db, "voice.curSeg"), "spoken"))
+    let over = voice_dict()
+    native.put(over, "reader.utterance", node(db, "voice.player"))
+    save(over, "reader.kind", 3.0)
+    reader_voice_delivery(root, over)
+    said
+}
+priv fn waiting(db: native.Obj) -> str needs { native.Apple } {
+    let out: Vec<str> = []
+    for e in listening(db).queue { out.push(entry_key(e).replace("\n", "#")) }
+    std.text.join(out, " ")
+}
+
+test "Up Next plays from piece to piece with no page open, and is empty at the end" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-queue")?
+        defer { let _ = try temp.close() }
+        let root = queue_root(temp.path())?
+        let db = store(root)
+        for e in [piece("one"), chapter("book", 1), piece("two")] { assert voice_listening(db, .Add(e.clone())) }
+        voice_start_entry(root, piece("one"), false)
+        let heard: Vec<str> = []
+        for _ in 0u64..20 { if value(db, "reader.speech") == 0.0 { break }; heard.push(says(root)) }
+        let all = std.text.join(heard, " ")
+        for part in ["One bird", "Two birds", "Six birds", "Three birds", "Four birds"] { assert all.contains(part) }
+        // One chapter was asked for, not the book.
+        assert !all.contains("Five") && !all.contains("Seven")
+        assert waiting(db) == "" && value(db, "reader.speech") == 0.0 && node(db, "voice.piece") == native.nil()
+        // Heard to the end, it is read to the end, and has no place to go back to.
+        assert value(voice_find(db, "one"), "progress") >= 0.98
+        assert listening(db).place("one") is .None
+        // The book goes on at the chapter after the one he heard.
+        assert listening(db).place("book") is .Some(p) && p.chapter == 2 && p.at == 0
+        assert (books.listening.load("${temp.path()}/library")?) == listening(db)
+    }
+}
+
+test "the place he stopped listening outlives the app, and only his choice moves it" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-queue")?
+        defer { let _ = try temp.close() }
+        let root = queue_root(temp.path())?
+        let db = store(root)
+        voice_start_entry(root, piece("one"), false)
+        assert says(root).contains("One bird")
+        hears(root)
+        voice_queue_action(root, 370)
+        assert value(db, "reader.speech") == 0.0
+        let place = listening(db).place("one")
+        assert place is .Some(p) && p.at == 15 && p.words.starts_with("Two birds")
+        // Reading elsewhere leaves it alone, and so does listening to another piece.
+        save(voice_find(db, "one"), "fraction", 0.0)
+        voice_start_entry(root, piece("two"), false)
+        hears(root)
+        voice_queue_action(root, 370)
+        assert listening(db).place("one") == place
+        // Another window, as after opening the app again.
+        let again = native.make(c"NSObject")
+        let later = voice_dict()
+        native.Apple.associate(again, native.Apple.sel(c"inkStore"), later, 1)
+        for key in ["directory", "voice.prefs", "voice.id"] { native.put(later, key, node(db, key)) }
+        save(later, "layout", 1.0)
+        reload(later)
+        voice_start_entry(again, piece("one"), false)
+        assert says(again).contains("Two birds")
+    }
+}
+
+test "the sleep timer pauses, starting again steps back, and the end of a chapter ends it" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-queue")?
+        defer { let _ = try temp.close() }
+        let root = queue_root(temp.path())?
+        let db = store(root)
+        voice_start_entry(root, piece("one"), false)
+        assert says(root).contains("One bird")
+        hears(root)
+        voice_sleep_set(root, 5.0)
+        voice_sleep_tick(root, 200.0)
+        assert value(db, "reader.speech") == 1.0 && voice_sleep_text(db) == "2 min left" && voice_volume(db) == 1.0
+        voice_sleep_tick(root, 96.0)
+        assert voice_volume(db) > 0.0 && voice_volume(db) < 0.5
+        voice_sleep_tick(root, 5.0)
+        assert value(db, "reader.speech") == 2.0 && voice_sleep_text(db) == "Off" && voice_volume(db) == 1.0
+        assert listening(db).place("one") is .Some(p) && p.slept && p.at >= 15
+        // It isn't running while he doesn't listen, and he may have missed the last of it.
+        voice_resume(root)
+        assert value(db, "reader.speech") == 1.0 && value(db, "reader.segment") == 0.0
+        voice_queue_action(root, 370)
+        // The end of a chapter, in a book that goes on.
+        voice_start_entry(root, piece("book"), false)
+        hears(root)
+        voice_sleep_set(root, -1.0)
+        for _ in 0u64..5 { if value(db, "reader.speech") != 1.0 { break }; let _ = says(root) }
+        assert value(db, "reader.speech") == 2.0 && value(db, "voice.sleepEnd") == 0.0
+        assert listening(db).place("book") is .Some(p) && p.chapter == 1 && p.at == 0
+    }
+}
+
+test "a damaged file is left as it is, and listening still works" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-queue")?
+        defer { let _ = try temp.close() }
+        let root = queue_root(temp.path())?
+        let db = store(root)
+        let file = books.listening.path("${temp.path()}/library")
+        std.sys.write_text(file, "{")?
+        reload(db)
+        assert !voice_listening(db, .Add(piece("one")))
+        voice_start_entry(root, piece("one"), false)
+        assert says(root).contains("One bird")
+        voice_queue_action(root, 370)
+        assert std.sys.Fs.read_text(file)? == "{"
+    }
+}
+
+priv fn retold(words: str) -> native.Obj needs { native.Apple } {
+    let m = voice_dict()
+    native.put(m, "reader.text", native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSAttributedString"), c"alloc"), c"initWithString:", native.string(words))))
+    native.put(m, "reader.narrationID", native.string("new"))
+    m
+}
+
+test "a changed text finds the words he stopped at, the nearest when they come twice" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let p = books.listening.Place { item: "a", chapter: 0, at: 20, words: "a bird", text: "old" }
+        assert piece_find(retold("A new start. a bird, then a bird, then a bird."), p) == .Some(26)
+        assert piece_find(retold("Nothing of it is left."), p) is .None
+        p.text = "new"
+        assert piece_find(retold("Nothing of it is left."), p) == .Some(20)
+    }
+}
