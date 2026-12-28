@@ -1,0 +1,269 @@
+namespace app
+
+/// The words the check marks in `body`, read back from the ranges the page would use.
+priv fn check_words(body: str) -> str needs { native.Apple } {
+    let string = native.string(body)
+    let out = ""
+    for r in check_ranges(body) { out.push("${native.text(native.Apple.substring(string,native.Apple.sel(c"substringWithRange:"),r))}|") }
+    out
+}
+
+/// The words with a mark painted under them in the paragraph that `near` is in, line by line, with "~"
+/// before one that is faint.
+priv fn checked(root: native.Obj, near: str) -> str needs { native.Apple,native.Graphics } {
+    let db = store(root)
+    let editor = node(db,"writer.editor")
+    let _ = native.Apple.rect(editor,native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,WIDE.to_f64(),400.0))
+    let lm = native.get(editor,c"textLayoutManager")
+    native.set(lm,c"setDelegate:",root)
+    let at = native.Apple.range_of(native.get(native.get(editor,c"textStorage"),c"string"),native.Apple.sel(c"rangeOfString:"),native.string(near)).location
+    let part = fragment_at(editor,at)
+    native.set(lm,c"ensureLayoutForRange:",native.get(part,c"rangeInElement"))
+    let words = native.get(native.get(native.get(part,c"textElement"),c"attributedString"),c"string")
+    let lines = native.get(part,c"textLineFragments")
+    let out = ""
+    for i in 0u64..native.get(lines,c"count").bits() {
+        let line = native.send(lines,c"objectAtIndex:",native.num(i))
+        let has = native.Apple.selection(line,native.Apple.sel(c"characterRange"))
+        let left = native.Apple.bounds(line,native.Apple.sel(c"typographicBounds"))
+        let ink = check_paper(part,left.y,left.h.to_u64()+8)
+        let x = 0u64
+        while x < WIDE {
+            if ink[x] == 0 { x += 1; continue }
+            let (first,last,top) = (x,x,ink[x])
+            // The gaps between dashes are narrower than a space.
+            while x < WIDE && x <= last+4 { if ink[x] > 0 { last = x; top = std.num.max(top,ink[x]) }; x += 1 }
+            let (from,to) = (none(),none())
+            for c in has.location..has.location+has.length {
+                let place = left.x+native.Apple.character(line,native.Apple.sel(c"locationForCharacterAtIndex:"),c).w
+                if place > first.to_f64()-1.5 && place < last.to_f64()-0.5 { if from == none() { from = c }; to = c }
+            }
+            if from == none() { out.push("?|"); continue }
+            out.push("${if top < 120 { "~" } else { "" }}${native.text(native.Apple.substring(words,native.Apple.sel(c"substringWithRange:"),native.Range { location: from,length: to+1-from }))}|")
+        }
+        out.push("/")
+    }
+    out
+}
+priv fn none() -> u64 { 0xffffffffffffffffu64 }
+
+/// The strongest ink the check leaves in each column of a line that far down its paragraph.
+priv fn check_paper(part: native.Obj, y: f64, tall: u64) -> Vec<u8> needs { native.Apple,native.Graphics } {
+    let data = native.send(native.Apple.cls(c"NSMutableData"),c"dataWithLength:",native.num(WIDE*tall*4))
+    let space = native.Graphics.rgb()
+    defer native.Graphics.release(space)
+    let ctx = native.Graphics.bitmap(native.get(data,c"mutableBytes"),WIDE,tall,8,WIDE*4,space,1)
+    defer native.Graphics.release(ctx)
+    native.Graphics.translate(ctx,0.0,tall.to_f64())
+    native.Graphics.scale(ctx,1.0,-1.0)
+    native.Graphics.translate(ctx,0.0,-y)
+    draw_checks(part,native.Size { w: 0.0,h: 0.0 },ctx)
+    let all = native.bytes(data)
+    let out: Vec<u8> = []
+    for x in 0u64..WIDE {
+        let most = 0u8
+        // The mark of the line above can be in the first few rows.
+        for row in 6u64..tall { most = std.num.max(most,all[(row*WIDE+x)*4+3]) }
+        out.push(most)
+    }
+    out
+}
+
+priv fn check_page(body: str, caret: u64) -> native.Obj needs { native.Apple } {
+    let root = page_of(body,caret,false)
+    save(store(root),"writer.check",1.0)
+    root
+}
+
+test "marks are where the text view has the words, whatever comes before them" {
+    provide { native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let cases: Vec<(str,str)> = [
+            ("👩‍👩‍👧 🌿 It was very late, naïve and déjà vu, and really cold.","very|really|"),
+            ("Cafe\u{301} was painted in the the spring 🇫🇷.\n","was painted|the|the|"),
+            ("𝒜 long line, and it was very late.\r\n","very|"),
+            ("## Brontë 🌿 **very** long\r\n","very|"),
+            // The line's end and a mark at the very end of it.
+            ("🌿 It was written","was written|"),
+            ("It was wri\u{301}tten, and very\u{a0}late.","very|"),
+        ]
+        for case in cases { assert "${case.0} → ${check_words(case.0)}" == "${case.0} → ${case.1}" }
+    }
+}
+
+test "each mark is drawn under its own words, on every line they are on" {
+    provide { native.Apple,native.Graphics } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        assert checked(check_page("It was very late 🌿 and the letter was written.",0),"late") == "very|was written|/"
+        assert checked(check_page("First.\n\n👩‍👩‍👧 Naïve, but it was very late.\nLast.",0),"late") == "very|/"
+        assert checked(check_page("# It was very late",0),"late") == "very|/"
+        assert checked(check_page("- It was very late",0),"late") == "very|/"
+        // A phrase over two lines is marked on both, and not in the space at the end of the first.
+        let long = checked(check_page("Some more words to fill up a line of it. At the end of the day, we went home again, and that was all of it.",0),"Some")
+        assert long.replace("|/"," ").replace("/","").trim() == "At the end of the day" && !long.contains("the end of the day|")
+        // The rest of the page has none.
+        for body in ["> It was very late","```\nIt was very late\n```","    It was very late","| It was very late | x |\n|---|---|\n| It is very late | x |","`It was very late`","[late](https://a.test/very/just)","C’est très late, une nuit very noire."] {
+            assert "$body → ${checked(check_page(body,0),"late").replace("/","")}" == "$body → "
+        }
+        // Nor does one with the check off, or a version beside the draft.
+        let root = page_of("It was very late",0,false)
+        assert checked(root,"late") == "/"
+        let other = check_page("It was very late",0)
+        assert checked(other,"late") == "very|/"
+        let part = fragment_at(node(store(other),"writer.editor"),0)
+        native.put(store(other),"writer.editor",node(store(root),"writer.editor"))
+        assert !check_paper(part,0.0,40).any(|v| v > 0)
+    }
+}
+
+/// A page that hears what is typed in it, as the app's does.
+priv fn check_typed(body: str, on: bool) -> (native.Obj,native.Obj) needs { native.Apple,Events,Services } {
+    let page = draft_root(store(page_of(body,0,false)))
+    let db = store(page)
+    native.put(db,"writer.disk",native.string(body))
+    save(db,"writer.check",if on { 1.0 } else { 0.0 })
+    let editor = node(db,"writer.editor")
+    native.set(editor,c"setAllowsUndo:",native.num(1))
+    let window = heard(page,db)
+    native.set(window,c"makeFirstResponder:",editor)
+    save(db,"writer.focus",1.0)
+    let manager = native.get(editor,c"undoManager")
+    native.set(manager,c"setGroupsByEvent:",native.nil())
+    let _ = native.get(manager,c"removeAllActions")
+    (page,window)
+}
+priv fn check_done(page: native.Obj) needs { native.Apple } {
+    native.set(native.notifications(),c"removeObserver:",page)
+    native.set(node(store(page),"writer.editor"),c"setDelegate:",native.nil())
+}
+priv fn check_type(page: native.Obj, text: str) needs { native.Apple } {
+    let editor = node(store(page),"writer.editor")
+    let manager = native.get(editor,c"undoManager")
+    native.set(editor,c"setDelegate:",page)
+    let _ = native.get(editor,c"breakUndoCoalescing")
+    let _ = native.get(manager,c"beginUndoGrouping")
+    native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string(text),native.Apple.selection(editor,native.Apple.sel(c"selectedRange")))
+    let _ = native.get(manager,c"endUndoGrouping")
+}
+priv fn check_move(page: native.Obj, at: u64) needs { native.Apple } {
+    let editor = node(store(page),"writer.editor")
+    native.set(editor,c"setDelegate:",page)
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: at,length: 0 })
+}
+
+test "a sentence is marked when he leaves it, not while he writes it" {
+    provide { Services,native.Apple,native.Graphics,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let body = "It was very late.\nThe end."
+        let (page,window) = check_typed(body,true)
+        defer check_done(page)
+        // The caret alone takes no mark away.
+        check_move(page,3)
+        assert checked(page,"late") == "very|/"
+        check_move(page,17)
+        for word in [" The"," letter"," was"," written"] { check_type(page,word); assert checked(page,"late") == "very|/" }
+        check_type(page,".")
+        assert checked(page,"late") == "very|/"
+        check_type(page," N")
+        assert checked(page,"late") == "very|was written|/"
+        // Back in it, it is still marked until its first new letter. Then moving about in it changes nothing.
+        check_move(page,30)
+        assert checked(page,"late") == "very|was written|/"
+        check_type(page,"e")
+        assert checked(page,"late") == "very|/"
+        check_move(page,24)
+        assert checked(page,"late") == "very|/"
+        check_move(page,2)
+        assert checked(page,"late").contains("very|")
+        assert node(store(page),"writer.hold") == native.nil()
+        // Return leaves the sentence above.
+        check_move(page,0)
+        check_type(page,"So very cold. ")
+        assert checked(page,"cold").replace("/","") == "very|"
+        check_type(page,"\n")
+        assert checked(page,"cold") == "very|/"
+        // Putting the keyboard away does too.
+        check_move(page,3)
+        check_type(page,"it was ")
+        assert !checked(page,"cold").contains("very")
+        native.set(window,c"makeFirstResponder:",native.nil())
+        native.set(node(store(page),"writer.editor"),c"setDelegate:",page)
+        assert checked(page,"cold") == "very|/"
+    }
+}
+
+test "words an input method is still composing take no mark, and those around them keep theirs" {
+    provide { Services,native.Apple,native.Graphics,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let (page,_) = check_typed("🌿 It was very late. So. It was written.",true)
+        defer check_done(page)
+        let editor = node(store(page),"writer.editor")
+        check_move(page,23)
+        let _ = native.get(native.get(editor,c"undoManager"),c"beginUndoGrouping")
+        for text in ["か","かん","very good"] {
+            native.set(editor,c"setDelegate:",page)
+            native.Apple.marked(editor,native.Apple.sel(c"setMarkedText:selectedRange:replacementRange:"),native.string(text),native.Range { location: if text == "か" { 1u64 } else { 2 },length: 0 },native.Range { location: 0x7fffffffffffffff,length: 0 })
+            assert composing(editor)
+            assert "$text ${checked(page,"late")}" == "$text very|was written|/"
+        }
+    }
+}
+
+test "marks fade with the page" {
+    provide { native.Apple,native.Graphics } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let root = check_page("It was very late. It was really cold.",0)
+        let db = store(root)
+        save(db,"writer.dim",1.0)
+        keep_span(db,"writer.lit",native.Range { location: 18,length: 19 })
+        assert checked(root,"late") == "~very|really|/"
+    }
+}
+
+/// The caret, and what can be undone. The words with all their attributes go into `kept`.
+priv fn check_look(editor: native.Obj, mut kept: Vec<native.Obj>) -> str needs { native.Apple } {
+    let manager = native.get(editor,c"undoManager")
+    kept.push(native.Apple.auto(native.get(native.get(editor,c"textStorage"),c"copy")))
+    "${native.yes(manager,c"canUndo")} ${native.yes(manager,c"canRedo")} ${native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).location}\n"
+}
+
+test "undo, redo and the words' look are the same with the check on or off" {
+    provide { Services,native.Apple,native.Graphics,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let both: Vec<str> = []
+        let kept: Vec<native.Obj> = []
+        for on in [false,true] {
+            let (page,_) = check_typed("🌿 It was very late.\r\nCafé.",on)
+            defer check_done(page)
+            let db = store(page)
+            let editor = node(db,"writer.editor")
+            let storage = native.get(editor,c"textStorage")
+            let manager = native.get(editor,c"undoManager")
+            let log = ""
+            check_move(page,20)
+            for word in [" The letter"," was"," written"," in haste."," Then"] { check_type(page,word); let _ = checked(page,"late"); log.push(check_look(editor,mut kept)) }
+            for sel in [c"undo",c"undo",c"undo",c"redo",c"redo",c"undo",c"undo",c"undo",c"undo",c"redo",c"redo",c"redo",c"redo",c"redo"] {
+                native.set(editor,c"setDelegate:",page)
+                let _ = native.get(manager,sel)
+                let _ = checked(page,"late")
+                log.push(check_look(editor,mut kept))
+            }
+            assert !native.yes(manager,c"canRedo") && native.text(native.get(storage,c"string")).contains("written in haste. Then\r\n")
+            both.push(log)
+        }
+        assert both[0] == both[1] && kept.len() == 38
+        for i in 0u64..19 { assert (i,native.send(kept[i],c"isEqualToAttributedString:",kept[i+19]).bits() & 255) == (i,1) }
+    }
+}
+
+test "two places overlap when they share a letter" {
+    assert overlaps(native.Range { location: 4,length: 0 },native.Range { location: 4,length: 9 })
+    assert overlaps(native.Range { location: 4,length: 3 },native.Range { location: 6,length: 9 })
+    assert !overlaps(native.Range { location: 4,length: 3 },native.Range { location: 7,length: 9 })
+}

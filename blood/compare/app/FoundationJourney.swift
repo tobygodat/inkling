@@ -1746,6 +1746,106 @@ final class FoundationJourney: XCTestCase {
         }
     }
 
+    /// The style check: off at first, turned on beside the page's other choices, quiet in the sentence being
+    /// typed, folded away with its section, and still on after a relaunch.
+    @MainActor func testStyleCheck() throws {
+        continueAfterFailure = false
+        let body = "# A quiet desk\n\nThe window was opened at six, and the room was very cold. At the end of the day, the the kettle wins.\n\n## Morning light\n\nIt was really dark. Read [the very long note](https://a.test/very) for more.\n\n> It was very late when she wrote this.\n\n## What stays\n\nA cup and a pencil."
+        for tone in ["light", "dark"] {
+            let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+            let writing = data.appending(path: "Writing")
+            try FileManager.default.createDirectory(at: writing, withIntermediateDirectories: true)
+            let file = writing.appending(path: "A quiet desk.md")
+            try body.write(to: file, atomically: true, encoding: .utf8)
+            let app = XCUIApplication()
+            app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": tone, "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+            let editor = app.textViews["editor"], check = app.switches["writing-check"]
+            func open() {
+                app.launch()
+                app.buttons["tab-writing"].tap()
+                let row = app.buttons["doc-A quiet desk"]
+                XCTAssertTrue(row.waitForExistence(timeout: 10))
+                row.tap()
+                XCTAssertTrue(editor.waitForExistence(timeout: 10))
+                sleep(1)
+            }
+            /// The switch as it was, pressed or left alone.
+            func choose(press: Bool, _ name: String) -> String? {
+                app.buttons["writing-appearance"].tap()
+                XCTAssertTrue(app.buttons["typography"].waitForExistence(timeout: 5))
+                for _ in 0..<5 where !check.exists || !check.isHittable { app.swipeUp() }
+                XCTAssertTrue(check.isHittable)
+                let was = check.value as? String
+                if press { check.tap(); sleep(1); XCTAssertNotEqual(check.value as? String, was) }
+                capture("check-\(name)-\(tone)")
+                for _ in 0..<5 where check.exists { app.swipeDown(velocity: .fast); sleep(1) }
+                XCTAssertFalse(check.exists)
+                sleep(1)
+                return was
+            }
+            open()
+            let plain = pixels(app)
+            capture("check-off-\(tone)")
+            XCTAssertEqual(choose(press: true, "switch"), "0", "off until he turns it on")
+            XCTAssertTrue(pixels(app) != plain)
+            capture("check-on-\(tone)")
+
+            // The sentence he is typing is left alone until he is in the next one.
+            let end = editor.coordinate(withNormalizedOffset: .zero)
+            let arrows = marginArrows(app)
+            XCTAssertEqual(arrows.count, 2)
+            end.withOffset(CGVector(dx: 300, dy: arrows[1] + 46 - editor.frame.minY)).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            editor.typeText(" The letter was written in haste.")
+            sleep(1)
+            capture("check-typing-\(tone)")
+            editor.typeText(" Then")
+            sleep(1)
+            capture("check-left-\(tone)")
+            let written = body + " The letter was written in haste. Then"
+            XCTAssertEqual(editor.value as? String, written)
+            app.buttons["done-typing"].tap()
+            sleep(2)
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), written)
+
+            app.swipeDown()
+            // Until the scroll bar has faded.
+            sleep(3)
+            let arrow = marginArrows(app)
+            let marked = pixels(app)
+            func fold(_ y: CGFloat) { app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 8, dy: y)).tap(); sleep(1) }
+            fold(arrow[0])
+            capture("check-folded-\(tone)")
+            XCTAssertLessThan(marginArrows(app)[1], arrow[1], "the section is folded")
+            fold(marginArrows(app)[0])
+            capture("check-opened-\(tone)")
+            XCTAssertEqual(marginArrows(app), arrow, "a second tap opens it")
+            XCTAssertTrue(pixels(app) == marked, "its marks come back with the section")
+
+            XCTAssertEqual(choose(press: true, "switch-off"), "1")
+            XCTAssertTrue(pixels(app) != marked)
+            XCTAssertEqual(choose(press: true, "switch-again"), "0")
+            app.terminate()
+            open()
+            XCTAssertEqual(editor.value as? String, written)
+            capture("check-relaunched-\(tone)")
+            XCTAssertEqual(choose(press: true, "switch-kept"), "1", "the choice is kept")
+            app.terminate()
+        }
+    }
+
+    /// The page between the bars, in grays, to tell whether anything on it has changed.
+    @MainActor private func pixels(_ app: XCUIApplication) -> [UInt8] {
+        let image = app.screenshot().image, scale = image.scale
+        guard let cg = image.cgImage, let part = cg.cropping(to: CGRect(x: 0, y: 120 * scale, width: CGFloat(cg.width), height: CGFloat(cg.height) - 240 * scale)) else { return [] }
+        var gray = [UInt8](repeating: 0, count: part.width * part.height)
+        gray.withUnsafeMutableBytes {
+            CGContext(data: $0.baseAddress, width: part.width, height: part.height, bitsPerComponent: 8, bytesPerRow: part.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)?
+                .draw(part, in: CGRect(x: 0, y: 0, width: part.width, height: part.height))
+        }
+        return gray
+    }
+
     /// What leads to a note stays right under the last line that shows as its sections fold, and leaves an older version alone.
     @MainActor func testNoteLeadsUnderFolds() throws {
         continueAfterFailure = false

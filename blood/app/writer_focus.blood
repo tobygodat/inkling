@@ -13,16 +13,18 @@ pub fn writer_look_load(db: native.Obj) needs { native.Apple } {
     let prefs = native.preferences()
     save(db,"writer.fade",std.f64.max(0.0,std.f64.min(2.0,value(prefs,"inkling.writing.fade"))))
     save(db,"writer.hide",if value(prefs,"inkling.writing.hideMarks") == 1.0 { 1.0 } else { 0.0 })
+    save(db,"writer.check",if value(prefs,"inkling.writing.check") == 1.0 { 1.0 } else { 0.0 })
 }
 
 /// 455 to 457 fade nothing, all but the sentence, or all but the paragraph. 458 hides the marks or
-/// brings them back. It is one choice for everything he writes on, in whichever window.
+/// brings them back, and `CHECK` checks the style or stops. It is one choice for everything he writes on, in whichever window.
 pub fn writer_look_action(root: native.Obj, tag: u64) needs { native.Apple } {
     let db = store(root)
     let (key,pref,next) = if tag == 458 { ("writer.hide","inkling.writing.hideMarks",1.0-value(db,"writer.hide")) }
+        else if tag == CHECK { ("writer.check","inkling.writing.check",1.0-value(db,"writer.check")) }
         else { ("writer.fade","inkling.writing.fade",(tag-455).to_f64()) }
     if value(db,key) == next { return }
-    if native.phone() || !native.snapshots() { native.put(native.preferences(),pref,native.number(next)) }
+    if native.phone() || !native.snapshots() || value(db,"look.keep") == 1.0 { native.put(native.preferences(),pref,native.number(next)) }
     let front = loose_front()
     writer_look_set(db,key,next,front == native.nil())
     if native.phone() { return }
@@ -33,6 +35,7 @@ priv fn writer_look_set(db: native.Obj, key: str, next: f64, front: bool) needs 
     save(db,key,next)
     // The page he is on shows the choice at once.
     if key == "writer.fade" { writer_spot(db,if front { .Typed } else { .Moved }); return }
+    if key == "writer.check" { check_tend(db); return }
     let line = writer_line(db)
     if writer_body(db) is .Some(body) { restyle(db,body) }
     if line is .Some(was) { writer_settle(db,was.y) }
@@ -41,10 +44,16 @@ priv fn writer_look_set(db: native.Obj, key: str, next: f64, front: bool) needs 
 
 /// The sentence or the paragraph the selection is in.
 priv fn lit_range(db: native.Obj, editor: native.Obj) -> native.Range needs { native.Apple } {
+    if value(db,"writer.fade") != 2.0 { return sentence_span(editor) }
+    line_span(native.get(native.get(editor,c"textStorage"),c"string"),native.Apple.selection(editor,native.Apple.sel(c"selectedRange")))
+}
+
+/// The sentence the selection is in, or all of those it touches.
+pub fn sentence_span(editor: native.Obj) -> native.Range needs { native.Apple } {
     let string = native.get(native.get(editor,c"textStorage"),c"string")
     let sel = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
     let line = line_span(string,sel)
-    if value(db,"writer.fade") == 2.0 || line.length == 0 { return line }
+    if line.length == 0 { return line }
     let body = native.text(native.Apple.substring(string,native.Apple.sel(c"substringWithRange:"),line))
     let at = sel.location-std.num.min(sel.location,line.location)
     let within = native.convert_range(body,native.Range { location: at,length: std.num.min(sel.length,line.length-std.num.min(at,line.length)) },true)

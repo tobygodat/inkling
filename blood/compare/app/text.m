@@ -125,7 +125,7 @@ static void display(CALayer *layer) {
         NSScrollView *scroll = db[@"writer.scroll"];
         NSClipView *clip = scroll.contentView;
         NSMutableString *body = [NSMutableString stringWithString:@"# A long draft\n\n"];
-        NSString *line = @"The river was **slow** that morning, and *nobody* on the bank could say why it had chosen to be. We walked beside it for an hour, talking about nothing, and the light came down through the alders in pieces. By noon the boats had gone and the water kept the shape of them a little longer than it should have.";
+        NSString *line = env[@"TEXT_LINE"] ?: @"The river was **slow** that morning, and *nobody* on the bank could say why it had chosen to be. We walked beside it for an hour, talking about nothing, and the light came down through the alders in pieces. By noon the boats had gone and the water kept the shape of them a little longer than it should have.";
         NSInteger parts = [env[@"TEXT_PARAGRAPHS"] integerValue] ?: 360;
         for (int i = 0; i<parts; i++) {
             if (i%30==29) [body appendFormat:@"## Part %d\n\n",i/30+1];

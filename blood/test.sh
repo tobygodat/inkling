@@ -29,6 +29,9 @@ fi
 [[ $(uname) != Darwin ]] || bash app/resvg.sh mac || exit 1
 # A test that listens to a book must not be heard.
 export INKLING_SILENT_SPEECH=1
+# The note-link tests flush to the real disk, as they fail on the RAM one. Alone they take 6 to 12 s, but beside the
+# other parts they can pass the default 30 s. CI allows the same.
+export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-120000}
 part() { # name, then blood test's arguments
   local name=$1; shift
   blood --db "$out/$name.db" test "$@" >"$out/$name.log" 2>&1
