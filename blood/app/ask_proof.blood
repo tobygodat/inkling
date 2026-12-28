@@ -1,0 +1,73 @@
+namespace app
+
+priv fn ask_try(root: native.Obj,question: str) -> Option<core.conversation.Turn> needs { Library,Settings,Events,native.Apple,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    if value(db,"asking") == 0.0 { dispatch(root,4) }
+    text(node(db,"ask.field"),native.string(question))
+    dispatch(root,502)
+    if !settle_ask(db) || !Library.writer(db,.History) { return .None }
+    let history = std.json.decode<core.conversation.Conversation>(native.text(node(db,"ask.history"))) ?? return .None
+    history.turns.get_cloned(history.turns.len()-1)
+}
+priv fn ask_all(turn: core.conversation.Turn) -> Vec<core.conversation.Citation> {
+    let out = turn.citations.clone()
+    for c in turn.sent { out.push(c.clone()) }
+    out
+}
+
+/// Asks the demo library as he would on the Mac, and opens what the answers cite.
+pub fn ask_proof(root: native.Obj,win: native.Obj,preferences: native.Obj,frame: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    core.documents.Documents.new(dir).write("ask-proof","On keeping bees\n\nThe hive hums before rain.\n\nThe queen is marked with vermilion.") ?? return 2
+    let catalog = sources.SourceCatalog.load(dir) ?? return 3
+    let _ = catalog.notebooks.insert("ask-kindle",sources.SourceNotebook { id: "ask-kindle",title: "On Tides",marks: [sources.SourceMark { id: "1",text: "The moon pulls the estuary twice a day.",note: .Some("Private thought") }] })
+    catalog.save(dir) ?? return 3
+    draft_items(db,dir)
+    save(db,"find.due",1.0)
+    find_tick(root)
+    for _ in 0u64..600 { if value(db,"find.filling") == 0.0 { break }; proof_wait(0.05) }
+    for tone in 1u64..3 {
+        let name = if tone == 1 { "light" } else { "dark" }
+        native.appearance(win,tone == 2)
+        native.appearance(preferences,tone == 2)
+        dispatch(root,30+tone)
+        dispatch(root,1)
+        dispatch(root,507)
+        let turn = ask_try(root,"What do my books say about solitude in the woods?") ?? return 4
+        let all = ask_all(turn)
+        if turn.citations.is_empty() || turn.sent.is_empty() || all.len() > ASK_MOST { return 5 }
+        for c in all { if c.item.contains(":") { return 6 } }
+        if !native.render(frame,tone == 2,"$dir/ask-$name.png") { return 7 }
+        let was = value(db,"ask.turn0.tall")
+        native.put(db,"ask.chosen",native.string("0"))
+        dispatch(root,ASK_SENT)
+        if value(db,"ask.turn0.tall") <= was { return 8 }
+        if !native.render(frame,tone == 2,"$dir/ask-$name-sent.png") { return 7 }
+        dispatch(root,ASK_SENT)
+        if value(db,"ask.turn0.tall") != was { return 9 }
+        // Its words are in his draft alone, so nothing is sent.
+        if !ask_all(ask_try(root,"Which vermilion queen?") ?? return 4).is_empty() { return 10 }
+        let tide = ask_try(root,"What moves the estuary?") ?? return 4
+        if tide.citations.is_empty() || tide.citations[0].item != "marks:ask-kindle" || tide.citations[0].words.contains("Private") { return 11 }
+        settings_open(root,"provider")
+        if core.store.Settings.load(dir).ask_writing { return 12 }
+        dispatch(root,ASK_WRITING)
+        if !core.store.Settings.load(dir).ask_writing { return 13 }
+        if !native.render(native.get(preferences,c"contentView"),tone == 2,"$dir/ask-$name-settings.png") { return 7 }
+        let mine = ask_try(root,"Which vermilion queen?") ?? return 4
+        if mine.citations.len() != 1 || mine.citations[0].item != "draft:ask-proof" { return 14 }
+        native.put(db,"ask.chosen",native.string(std.json.encode(mine.citations[0])))
+        dispatch(root,520)
+        proof_wait(0.3)
+        if value(db,"tab") != 2.0 || native.text(node(db,"writer.id")) != "ask-proof" || value(db,"asking") != 0.0 { return 15 }
+        dispatch(root,ASK_WRITING)
+        if core.store.Settings.load(dir).ask_writing { return 16 }
+        dispatch(root,1)
+        native.put(db,"ask.chosen",native.string(std.json.encode(turn.citations[0])))
+        dispatch(root,520)
+        proof_wait(1.0)
+        if native.text(node(node(db,"loaded"),"id")) != turn.citations[0].item || value(node(db,"reader.model"),"reader.cited") == 0.0 { return 17 }
+        if !native.render(frame,tone == 2,"$dir/ask-$name-opened.png") { return 7 }
+    }
+    0
+}

@@ -57,6 +57,7 @@ pub fn load_settings(db: native.Obj, dir: str) needs { native.Apple, std.sys.Fs 
     let json = core.files.read("$dir/settings.json") ?? "{}"
     let s = core.store.Settings.decode(json)
     native.put(db,"settings.provider",native.string(s.provider.label()))
+    save(db,"settings.askWriting",if s.ask_writing { 1.0 } else { 0.0 })
     native.put(db,"settings.model",native.string(s.typed_model(s.provider) ?? ""))
     native.put(db,"settings.default",native.string(s.provider.default_model()))
     save(db,"settings.providerIndex",if s.provider == .Claude { 0.0 } else if s.provider == .Gemini { 1.0 } else { 2.0 })
@@ -105,7 +106,7 @@ pub fn patch_preference(json: str,key: str,raw: str) -> Option<str> {
     let check = root
     check.skip_value() ?? return .None
     if !check.at_end() { return .None }
-    if key == "provider" { return patch(root,key,raw) }
+    if key == "provider" || key == "ask_writing" { return patch(root,key,raw) }
     if key == "density" || key == "Claude" || key == "Gemini" || key == "ChatGpt" {
         let section = if key == "density" { "reading" } else { "models" }
         let obj = root.field(section) ?? std.json.Cursor.new("{}")
@@ -121,4 +122,10 @@ test "provider, model and density preserve the document and unfamiliar settings"
     assert s.model(.Claude) == "mine" && s.model(.Gemini) == "model"
     assert s.document == .Some("note") && s.reading.density == .Comfortable && out.contains("future")
     assert patch_preference("{}[]","provider","\"Claude\"") is .None
+    // His writing is out of Ask's reach unless the file says so in so many words.
+    assert !s.ask_writing && patch_preference("","ask_writing","true") is .None
+    let .Some(open) = patch_preference(out,"ask_writing","true") else { assert false; return }
+    let kept = core.store.Settings.decode(open)
+    assert kept.ask_writing && kept.document == .Some("note") && open.contains("future")
+    assert core.store.Settings.decode(kept.encode()?).ask_writing && !core.store.Settings.decode(s.encode()?).ask_writing
 }

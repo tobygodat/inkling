@@ -1,0 +1,179 @@
+/// What Ask reads before it answers: the few passages of the whole library that fit the question, picked on
+/// the device by the search index. Nothing else of the library goes with the question.
+namespace app
+
+pub struct AskReach {
+    dir: str
+    /// Whether his notes and drafts may be looked through. He switches it on in Settings.
+    writing: bool = false
+    /// The book that is open and the chapter he is in. What comes after isn't his to be told yet.
+    open: str = ""
+    chapter: u64 = 0
+    /// Whether the question was asked from a page, and so may be about that alone.
+    page: bool = false
+    /// Pieces whose passages are picked already.
+    had: Vec<str> = []
+}
+pub const ASK_MOST: u64 = 8
+priv const ASK_POOL: u64 = 80
+
+/// Words a question is made of, whatever it is about.
+priv fn ask_common(word: str) -> bool {
+    let words: Vec<str> = ["a","about","all","also","an","and","any","anything","are","article","articles","as","at","be","been","book","books","but","by","can","compare",
+        "could","did","do","does","draft","drafts","each","ever","every","everything","explain","find","for","from","get","give","had","has","have","he","her","here","highlight",
+        "highlighted","highlights","him","his","how","i","if","in","inkling","into","is","it","its","just","know","let","library","like","list","many","me","mean","means","mine",
+        "more","most","much","my","no","not","note","notes","of","on","one","or","other","our","out","passage","passages","please","quote","quotes","read","reading","really","s",
+        "said","saved","say","saying","says","she","should","show","so","some","something","summarise","summarize","t","tell","than","that","the","their","them","then","there",
+        "these","they","thing","things","think","this","those","to","up","us","was","we","were","what","when","where","whether","which","who","whom","whose","why","will","with",
+        "without","would","write","writer","writing","written","wrote","you","your"]
+    words.contains(word)
+}
+fn ask_terms(asked: str) -> Vec<FindTerm> {
+    let kept: Vec<str> = []
+    let at = 0u64
+    let word = ""
+    while kept.len() < FIND_TERMS {
+        let span = find_next(asked,at,mut word)
+        if span.end == span.start { break }
+        at = span.end
+        if !ask_common(word) && !kept.contains(word) { kept.push(word.clone()) }
+    }
+    find_read("${std.text.join(kept," ")} ")
+}
+
+pub fn ask_library(reach: AskReach,asked: str,most: u64) -> Vec<core.conversation.Citation> needs { native.Apple,std.sys.Fs } {
+    let file = find_file(reach.dir)
+    if !(std.sys.Fs.exists(file) ?? false) { return [] }
+    let conn = find_ready(file) ?? return []
+    defer find_close(conn)
+    if !(find_whole(conn) ?? false) { return [] }
+    ask_pick(conn,reach,asked,most) ?? []
+}
+
+priv struct AskFound { hit: FindHit, met: f64, score: f64 }
+/// How much a word says about where the answer is: the fewer passages have it, the more.
+priv fn ask_weight(conn: u64,t: FindTerm,all: f64) -> f64 needs { native.Apple } fails { NoteError } {
+    let words: Vec<str> = []
+    for w in if t.run.is_empty() { t.any } else { t.run } { words.push("'$w'") }
+    let n = note_number(find_one(conn,"SELECT coalesce(max(doc),0) FROM term WHERE term IN (${std.text.join(words,",")})")?).to_f64()
+    std.f64.ln(1.0+all/(1.0+n))
+}
+/// Passages that have more of the question's words come first, and the rarer ones count for more, then the ones the index finds likelier. A word
+/// in the name of a piece or its writer counts as said in every passage of it.
+priv fn ask_pick(conn: u64,reach: AskReach,asked: str,most: u64) -> Vec<core.conversation.Citation> needs { native.Apple,std.sys.Fs } fails { NoteError } {
+    let out: Vec<core.conversation.Citation> = []
+    let terms = find_mend(conn,ask_terms(asked))?
+    if terms.is_empty() { return out }
+    let any = find_all(terms," OR ")
+    let passages = note_number(find_one(conn,"SELECT count(*) FROM passage")?).to_f64()
+    let (weights,total): (Vec<f64>,f64) = ([],0.0)
+    for t in terms { let w = ask_weight(conn,t,passages)?; weights.push(w); total += w }
+    let kinds = if reach.writing { "1" } else { "(piece.key GLOB 'read:*' OR piece.key GLOB 'marks:*')" }
+    let named: Vec<str> = []
+    let names = agent_query(conn,"SELECT piece.pk FROM word JOIN piece ON piece.pk=word.rowid/$FIND_ROOM WHERE word MATCH ? AND $kinds LIMIT 40",["name : ($any)"])?
+    defer { let _ = native.Apple.sql_finalize(names) }
+    while note_step(names)? { named.push(note_column(names,0)?) }
+    let found: Vec<AskFound> = []
+    let seen: Set<u64> = Set.new()
+    for only in ["","AND piece.pk IN (${std.text.join(named,",")})"] {
+        if !only.is_empty() && named.is_empty() { continue }
+        let rows = agent_query(conn,"SELECT piece.pk,word.rowid,rank FROM word JOIN piece ON piece.pk=word.rowid/$FIND_ROOM WHERE word MATCH ? AND $kinds $only ORDER BY rank LIMIT $ASK_POOL",["words : ($any)"])?
+        defer { let _ = native.Apple.sql_finalize(rows) }
+        while note_step(rows)? {
+            let row = FindRow { piece: note_number(note_column(rows,0)?),row: note_number(note_column(rows,1)?),score: find_rank(note_column(rows,2)?) }
+            if !seen.insert(row.row) { continue }
+            let hit = find_hit(conn,row)? ?? continue
+            let id = if hit.key.starts_with("read:") { hit.key[5..].clone() } else { hit.key.clone() }
+            if reach.had.contains(id) { continue }
+            if id == reach.open && hit.chapter >= reach.chapter { continue }
+            let (met,said) = (0.0f64,Set.new<u64>())
+            for (_,t) in find_hits("${hit.title}\n${hit.byline}\n${find_plain(hit.raw)}",terms.view_of()) { if said.insert(t) { met += weights[t] } }
+            let score = met*100.0+hit.score
+            found.push(AskFound { hit,met,score })
+        }
+    }
+    found.sort_by { a,b => if a.score == b.score { a.hit.key.cmp(b.hit.key) } else if a.score > b.score { .Less } else { .Greater } }
+    if found.is_empty() { return out }
+    // What has only a stray word of a longer question isn't about it. From a page the question is likely about
+    // that page, so there the library has to have a good part of what it asks.
+    let least = std.f64.max(if reach.page { total*0.4 } else { 0.0 },found[0].met*0.4)
+    let from: Map<str,u64> = Map.new()
+    for f in found {
+        if out.len() >= most || f.met < least { break }
+        let had = from.get_cloned(f.hit.key) ?? 0u64
+        if had >= 3 { continue }
+        let made = ask_source_of(reach.dir,f.hit) ?? continue
+        let _ = from.insert(f.hit.key.clone(),had+1)
+        made.n = out.len().to_u32()+1
+        out.push(made)
+    }
+    out
+}
+/// Highlights from another service carry his own notes. Those are his writing, and stay behind.
+priv fn ask_source_of(dir: str,h: FindHit) -> Option<core.conversation.Citation> needs { std.sys.Fs } {
+    if h.key.starts_with("read:") {
+        return .Some(core.conversation.Citation { n: 0,item: h.key[5..].clone(),title: h.title.clone(),place: h.label.clone(),chapter: h.chapter.to_u32(),start: h.start,end: h.end,words: h.raw.clone() })
+    }
+    let (place,words) = (if h.key.starts_with("note:") { "Your note" } else { "Your draft" },h.raw.clone())
+    if h.key.starts_with("marks:") {
+        let catalog = sources.SourceCatalog.load(dir) ?? return .None
+        let book = catalog.notebooks.get_cloned(h.key[6..].clone())?
+        let marks: Vec<str> = []
+        for m in book.marks { if !m.text.trim().is_empty() && h.raw.contains(m.text.trim()) { marks.push(m.text.clone()) } }
+        if marks.is_empty() { return .None }
+        place = "Highlights"
+        words = std.text.join(marks,"\n\n")
+    }
+    .Some(core.conversation.Citation { n: 0,item: h.key.clone(),title: h.title.clone(),place: place.clone(),chapter: 0,start: h.start,end: h.end,words })
+}
+
+/// What went along with a question and isn't cited in its answer, short enough to keep.
+pub fn ask_uncited(all: Vec<core.conversation.Citation>,cited: Vec<core.conversation.Citation>) -> Vec<core.conversation.Citation> {
+    let out: Vec<core.conversation.Citation> = []
+    for c in all {
+        let had = for k in cited { if k.n == c.n { break true } } else { false }
+        if had { continue }
+        let short = c.clone()
+        let to = c.words.floor_char_boundary(std.num.min(240u64,c.words.len()))
+        if to < c.words.len() { short.words = c.words[..to].clone(); short.end = c.start+to }
+        out.push(short)
+    }
+    out
+}
+
+priv fn ask_put(conn: u64,key: str,title: str,by: str,texts: Vec<FindText>) needs { native.Apple } fails { NoteError } {
+    find_put(conn,0,FindPiece { key: key.clone(),stamp: "1",title: title.clone(),byline: by.clone() },texts,[])?
+}
+test "a question picks passages by what it is about, and leaves his writing out until he says so" {
+    provide { native.Apple,std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("ask-library")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path().clone()
+        let conn = find_ready(find_file(dir))?
+        ask_put(conn,"read:walden","Walden","Henry David Thoreau",[FindText { chapter: 0,name: "",words: "I find it wholesome to be alone. I never found the companion that was so companionable as solitude." }])?
+        ask_put(conn,"read:bees","On Bees","A. Keeper",[FindText { chapter: 0,name: "",words: "The hive is never in solitude, and its winter is long." }])?
+        ask_put(conn,"read:sea","The Sea","B. Sailor",[FindText { chapter: 0,name: "",words: "Tides and salt, and a long winter." }])?
+        ask_put(conn,"note:mine","Diary","",[FindText { chapter: 0,name: "",words: "My solitude this winter was a gift." }])?
+        ask_put(conn,"draft:mine","Letter","",[FindText { chapter: 0,name: "",words: "Dear friend, solitude suits me." }])?
+        ask_put(conn,"read:novel","A Novel","C. Writer",[FindText { chapter: 0,name: "One",words: "The gardener arrives at the manor." },FindText { chapter: 5,name: "Six",words: "The gardener did it, at the manor." }])?
+        let catalog = sources.SourceCatalog.new()
+        let _ = catalog.notebooks.insert("k",sources.SourceNotebook { id: "k",title: "On Tides",marks: [sources.SourceMark { id: "1",text: "The moon pulls twice.",note: .Some("moon secret") }] })
+        catalog.save(dir)?
+        ask_put(conn,"marks:k","On Tides","",[FindText { chapter: 0,name: "",words: "The moon pulls twice.\n\nmoon secret" }])?
+        note_exec(conn,"PRAGMA application_id=1")?
+        let all = ask_library(AskReach { dir: dir.clone() },"What does Thoreau say about solitude?",ASK_MOST)
+        assert all[0].item == "walden" && all[0].n == 1
+        for c in all { assert !c.item.contains(":") }
+        let mine = ask_library(AskReach { dir: dir.clone(),writing: true },"What have I written about solitude?",ASK_MOST)
+        assert mine.len() == 4
+        // Nothing goes with a question that is about nothing in particular, or about what isn't there.
+        assert ask_library(AskReach { dir: dir.clone() },"What does this mean?",ASK_MOST).is_empty() && ask_library(AskReach { dir: dir.clone() },"zeppelins?",ASK_MOST).is_empty()
+        // A stray shared word is not enough from a page, and a book under way gives nothing away.
+        assert ask_library(AskReach { dir: dir.clone(),page: true },"Is winter colder up in the mountains?",ASK_MOST).is_empty()
+        let novel = ask_library(AskReach { dir: dir.clone(),open: "novel",chapter: 3,page: true },"Who is the gardener at the manor?",ASK_MOST)
+        assert novel.len() == 1 && novel[0].chapter == 0
+        let moon = ask_library(AskReach { dir: dir.clone() },"moon",ASK_MOST)
+        assert moon.len() == 1 && moon[0].words == "The moon pulls twice." && moon[0].place == "Highlights"
+        find_close(conn)
+    }
+}

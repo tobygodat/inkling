@@ -107,6 +107,7 @@ pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,na
         // Ask comes down with the keyboard as a question goes. A second tap on Send would open a source.
         if native.phone() && value(db,"motion.sent") > native.Apple.media_time() { return }
         let .Ok(c) = (try std.json.decode<core.conversation.Citation>(native.text(node(db,"ask.chosen")))) else { return }
+        if c.item.contains(":") && find_cited(root,c) { return }
         for t in 0u64..2 {
             for i in 0u64..native.get(node(db,"items$t"),c"count").bits() {
                 let item = entry(db,t,i)
@@ -122,6 +123,8 @@ pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,na
         }
         native.put(db,"ask.problem",native.string("This source is no longer in the library."))
     }
+    if tag == ASK_SENT { let i = native.text(node(db,"ask.chosen")); save(db,"ask.turn$i.open",1.0-value(db,"ask.turn$i.open")) }
+    if tag == ASK_WRITING { ask_writing(root); return }
     if tag == 521 {
         let id = native.text(node(db,"ask.chosen"))
         let ids = std.json.decode<Vec<str>>(native.text(node(db,"ask.attached"))) ?? []
@@ -275,7 +278,10 @@ priv fn ask_turn(root: native.Obj, rows: native.Obj, i: u64, turn: core.conversa
     let group = node(db,part)
     let v = node(db,"$part.answer")
     let top = value(db,"$part.top")
-    let cards = std.json.encode(turn.citations)
+    let open = value(db,"$part.open") == 1.0
+    let shown = turn.citations.clone()
+    if open { for c in turn.sent { shown.push(c.clone()) } }
+    let cards = "$open ${turn.sent.len()} ${std.json.encode(shown)}"
     let said = native.string("$cards ${p.ink} ${p.link}\n${turn.answer}")
     if native.send(node(db,"$part.said"),c"isEqualToString:",said).bits() & 1 != 0 { return (value(db,"$part.tall"),value(db,"$part.end")) }
     native.put(db,"$part.said",said)
@@ -287,9 +293,10 @@ priv fn ask_turn(root: native.Obj, rows: native.Obj, i: u64, turn: core.conversa
         let _ = native.Apple.scalar(v,native.Apple.sel(c"setPreferredMaxLayoutWidth:"),w)
         height = std.f64.max(27.0,native.Apple.dimensions(v,native.Apple.sel(c"fittingSize")).h)
     }
-    let end = top+height+(if native.phone() { 5.0 } else if turn.citations.is_empty() { 0.0 } else { 10.0 })
+    let end = top+height+(if native.phone() { 5.0 } else if turn.citations.is_empty() && turn.sent.is_empty() { 0.0 } else { 10.0 })
     let step = citation_height()+4.0
-    let room = step*turn.citations.len().to_f64()
+    let line = if turn.sent.is_empty() { 0.0 } else { std.f64.max(if native.phone() { 44.0 } else { 30.0 },native.scaled_size(13.0)*2.2) }
+    let room = step*shown.len().to_f64()+line
     let tall = end+room
     if !native.phone() {
         // AppKit measures from the bottom. The question stays at the top.
@@ -319,9 +326,10 @@ priv fn ask_turn(root: native.Obj, rows: native.Obj, i: u64, turn: core.conversa
         let deck = native.view(.Box,native.frame(0.0,0.0,w,room))
         native.add(group,deck)
         native.put(db,"$part.cards",deck)
-        for n in 0u64..turn.citations.len() {
-            let c = turn.citations[n].clone()
-            ask_row(root,deck,step*n.to_f64(),w,if c.place.is_empty() { c.title.clone() } else { "${c.title} · ${c.place}" },"citation-${c.n}",std.json.encode(c),520,p)
+        if line > 0.0 { ask_sent_row(root,deck,step*turn.citations.len().to_f64(),w,line,ask_sent_words(turn.citations.len(),turn.sent.len(),open),i,open,p) }
+        for n in 0u64..shown.len() {
+            let c = shown[n].clone()
+            ask_row(root,deck,step*n.to_f64()+(if n >= turn.citations.len() { line } else { 0.0 }),w,if c.place.is_empty() { c.title.clone() } else { "${c.title} · ${c.place}" },"citation-${c.n}",std.json.encode(c),520,p)
         }
         if wait > 0.0 { native.linger(native.get(deck,c"layer"),"opacity",-1.0,wait,0.15) }
     }
@@ -331,12 +339,34 @@ priv fn ask_turn(root: native.Obj, rows: native.Obj, i: u64, turn: core.conversa
     (tall,end)
 }
 
+/// What went with a question and isn't cited in its answer waits behind this line.
+fn ask_sent_words(cited: u64,sent: u64,open: bool) -> str {
+    if open { return "Sent, not cited" }
+    let passages = if sent == 1 { "1 passage" } else { "$sent passages" }
+    if cited == 0 { "$passages sent, none cited" } else { "$sent more sent, not cited" }
+}
+priv fn ask_sent_row(root: native.Obj,deck: native.Obj,y: f64,w: f64,h: f64,title: str,i: u64,open: bool,p: native.Palette) needs { native.Apple } {
+    let v = native.button(deck,native.frame(0.0,0.0,w,h),title,p.ground,p.muted,"Inter-Medium",13.0)
+    native.identify(v,"ask-sent-$i",title)
+    native.set(v,if native.phone() { c"setAccessibilityHint:" } else { c"setAccessibilityHelp:" },native.string(if open { "Hides the passages that weren’t cited" } else { "Shows the passages that weren’t cited" }))
+    native.action(v,root,c"act:")
+    native.set(v,c"setTag:",native.num(ASK_SENT))
+    native.Apple.associate(v,native.Apple.sel(c"askPayload"),native.string("$i"),1)
+    native.set(native.get(v,c"layer"),c"setBackgroundColor:",native.nil())
+    let mark = image(store(root),v,"ask.sentMark",if open { "chevron.up" } else { "chevron.down" },true)
+    native.set(mark,if native.phone() { c"setTintColor:" } else { c"setContentTintColor:" },native.color(p.muted))
+    quiet(mark)
+    if native.phone() { native.set(v,c"setContentHorizontalAlignment:",native.num(1)) } else { native.set(v,c"setAlignment:",native.nil()) }
+    place(v,0.0,y,w,h)
+    place(mark,w-22.0,(h-12.0)/2.0,12.0,12.0)
+}
+
 priv fn ask_drop(db: native.Obj, i: u64) -> bool needs { native.Apple } {
     let part = "ask.turn$i"
     if node(db,part) == native.nil() { return false }
     let _ = native.get(node(db,part),c"removeFromSuperview")
     forget(db,part)
-    for key in ["look","said","shown","cards","answer","spin"] { forget(db,"$part.$key") }
+    for key in ["look","said","shown","cards","answer","spin","open"] { forget(db,"$part.$key") }
     true
 }
 

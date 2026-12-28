@@ -217,15 +217,45 @@ pub fn find_open_row(root: native.Obj,i: u64) needs { host.Secrets,std.sys.Clock
     }
     if !writer_leave(db) { return }
     find_carry(root,2)
-    if hit.key.starts_with("note:") {
-        if native.phone() { note_phone_open(root,id,hit.path) } else { note_open_item(root,id,hit.path) }
+    find_write(root,hit.key,hit.path)
+    find_land(db,hit,std.json.decode<Vec<FindTerm>>(native.text(node(db,"find.terms"))) ?? [])
+}
+priv fn find_write(root: native.Obj,key: str,path: str) needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let id = key[(key.find(":") ?? return)+1..].clone()
+    if key.starts_with("note:") {
+        if native.phone() { note_phone_open(root,id,path) } else { note_open_item(root,id,path) }
     } else {
         forget(db,"notes.item")
         select_draft(db,id)
         refresh(root,false)
         go(root,1.0)
     }
-    find_land(db,hit)
+}
+/// Opens the note, draft or imported highlights an answer cites. Gives back whether they are still there.
+pub fn find_cited(root: native.Obj,c: core.conversation.Citation) -> bool needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let id = c.item[(c.item.find(":") ?? return false)+1..].clone()
+    if c.item.starts_with("marks:") {
+        let catalog = sources.SourceCatalog.load(directory(db)) ?? return false
+        if catalog.notebooks.get_cloned(id).is_none() { return false }
+        ask_close(db)
+        native.put(db,"profile.value",native.string(id))
+        profile_event(root,758)
+        return true
+    }
+    let path = ""
+    if c.item.starts_with("note:") { path = (note_lookup(note_database(db),id) ?? return false).file.path }
+    else {
+        let file = core.documents.Documents.new(directory(db)).path(id) ?? return false
+        if !(std.sys.Fs.exists(file) ?? false) { return false }
+    }
+    if !writer_leave(db) { return true }
+    ask_close(db)
+    if value(db,"tab") != 2.0 || value(db,"pin") != 0.0 { switch_tab(root,3) }
+    find_write(root,c.item,path)
+    find_land(db,FindShown { key: c.item.clone(),title: "",path: "",near: "",label: "",chapter: 0,start: c.start,end: c.end,raw: c.words.clone(),at: 0,marked: false,named: false },[])
+    true
 }
 /// The reader finds the words the way it finds what an answer cites. A name has no place but the page he left.
 priv fn find_aim(db: native.Obj,item: native.Obj,h: FindShown) needs { native.Apple } {
@@ -247,12 +277,11 @@ priv fn find_carry(root: native.Obj,to: u64) needs { native.Apple,Library,Settin
     forget(db,"query$from")
 }
 /// Brings the words into view in a draft or note.
-priv fn find_land(db: native.Obj,h: FindShown) needs { native.Apple } {
+priv fn find_land(db: native.Obj,h: FindShown,terms: Vec<FindTerm>) needs { native.Apple } {
     if h.start >= h.end { return }
     let editor = node(db,"writer.editor")
     let body = native.text(native.get(editor,if native.phone() { c"text" } else { c"string" }))
     let at = if core.review.valid(body,h.start,h.end) && body[h.start..h.end] == h.raw { h.start } else { body.find(h.raw) ?? return }
-    let terms = std.json.decode<Vec<FindTerm>>(native.text(node(db,"find.terms"))) ?? []
     let hits = find_hits(h.raw,terms.view_of())
     let word = if hits.is_empty() { FindSpan { start: 0,end: 0 } } else { hits[0].0 }
     let idx = markup.Utf16Index.build(body)
