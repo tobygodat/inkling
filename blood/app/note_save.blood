@@ -119,15 +119,17 @@ priv fn note_write(index: str,folder: NoteRoot,id: str,path: str,base: str,body:
     for turn in 0..4 {
         let row = note_lookup(index,id)
         let at = note_known_path(row,path)
-        let .Some(file) = note_stat(folder,at) else {
-            // Perhaps only moved, and not seen yet.
-            if turn == 0 && row.is_some() && note_list(index,folder).is_some() { continue }
-            if note_absent(folder,at) || row.is_none() { return note_bring_back(index,folder,id,at,body) }
+        let .Some(known) = row else { return note_bring_back(index,folder,id,at,body) }
+        // Never the file at the path as such: another note's may have the name now.
+        let .Some((file,current)) = note_own(index,folder,known) else {
+            let there = note_stat(folder,at)
+            if there is .Some(same) && same.identity == known.file.identity { return .Failed }
+            // Deleted, or its new name is one the index still has for another note.
+            if turn == 0 && note_list(index,folder).is_some() { continue }
+            if note_absent(folder,at) { return note_bring_back(index,folder,id,at,body) }
             return .Failed
         }
-        // Another file has the name now.
-        if row.is_none() { return note_bring_back(index,folder,id,at,body) }
-        let current = note_read(folder,at) ?? return .Failed
+        at = file.path.clone()
         if current == body { return if note_preserve(index,id,body) { .Saved } else { .Failed } }
         let next = if current == base { body.clone() } else if sync.merge(base,body,current) is .Some(merged) && merged.len() <= NOTE_LIMIT { merged }
             else if ours {
@@ -162,8 +164,7 @@ priv fn note_bring_back(index: str,folder: NoteRoot,id: str,path: str,body: str)
 pub fn note_complete(index: str,folder: NoteRoot,intent: NoteIntent) -> NoteSave needs { native.Apple } {
     let displaced = note_displaced(intent.stage) ?? return .Failed
     if !note_preserve(index,intent.id,displaced) || !note_preserve(index,intent.id,intent.body) { return .Failed }
-    let file = note_stat(folder,intent.path) ?? return .Conflict
-    let current = note_read(folder,intent.path) ?? return .Conflict
+    let (file,current) = note_text(folder,intent.path) ?? return .Conflict
     if !note_update(index,NoteRow { id: intent.id.clone(),file },current) { return .Failed }
     if displaced != intent.base || current != intent.body { return .Conflict }
     if note_retire(index,intent) { .Saved } else { .Failed }

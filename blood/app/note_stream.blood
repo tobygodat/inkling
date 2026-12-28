@@ -78,10 +78,9 @@ priv fn note_incremental(job: native.Obj,folder: NoteRoot,index: str) -> bool ne
     for i in 0u64..n {
         let path = native.text(native.send(paths,c"objectAtIndex:",native.num(i)))
         let row = note_at(index,path) ?? return false
-        let file = note_stat(folder,path) ?? return false
-        if file.folder { return false }
-        let body = note_read(folder,path) ?? return false
-        if !note_update(index,NoteRow { id: row.id,file },body) { return false }
+        let (file,body) = note_own(index,folder,row) ?? return false
+        // Another file may have this path now, which only a listing knows what to do with.
+        if file.path != path || !note_update(index,NoteRow { id: row.id,file },body) { return false }
     }
     true
 }
@@ -141,39 +140,10 @@ pub fn note_scanned(move job: native.Obj) {
     }
 }
 
-/// The words of an open note, read from its file. Another app that saves by putting a new file in its place is
-/// known here before the folder's own event says so. If the file is renamed first, only this tells it is the same note.
-priv fn note_seen(index: str,folder: NoteRoot,row: NoteRow) -> Option<str> needs { native.Apple } {
-    let file = note_stat(folder,row.file.path)
-    let body = note_read(folder,row.file.path)?
-    if file is .Some(now) && !now.folder && now.identity != row.file.identity {
-        let _ = note_update(index,NoteRow { id: row.id.clone(),file: now.clone() },body)
-    }
-    .Some(body)
-}
-
-test "a note another app wrote anew and then renamed is the same note, before any event" {
-    provide { std.sys.Host, native.Apple } {
-        let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-seen")?
-        defer { let _ = try temp.close() }
-        let path = temp.join("Writing")?
-        std.sys.Fs.make_dir_all(path)?
-        std.sys.write_text("$path/a.md","first")?
-        let folder = NoteRoot { path: path.clone(),identity: note_root(path) ?? "" }
-        let index = temp.join("index.sqlite")?
-        assert note_list(index,folder).is_some() && note_catch_up(index,folder,10) == .Some(0)
-        let .Some(row) = note_at(index,"a.md") else { assert false; return }
-        std.sys.write_text("$path/a.new","second")?
-        std.sys.Fs.rename("$path/a.new","$path/a.md")?
-        assert note_seen(index,folder,row) == .Some("second")
-        std.sys.Fs.rename("$path/a.md","$path/b.md")?
-        assert note_list(index,folder).is_some()
-        assert note_lookup(index,row.id) is .Some(now) && now.file.path == "b.md"
-        assert note_versions(index,row.id).len() == 2
-        // One that is deleted is still gone.
-        std.sys.Fs.rename("$path/b.md",temp.join("elsewhere.md")?)?
-        assert note_list(index,folder).is_some() && note_lookup(index,row.id).is_none()
-    }
+priv fn note_named(item: native.Obj,path: str) needs { native.Apple } {
+    if path == native.text(node(item,"path")) { return }
+    native.put(item,"path",native.string(path))
+    native.put(item,"title",native.get(native.string(path),c"lastPathComponent"))
 }
 
 /// Shows what the open note says now, once nothing typed here is waiting to be saved: saving merges the two.
@@ -186,10 +156,7 @@ pub fn note_refresh(root: native.Obj) needs { native.Apple,Library } {
     let folder = note_local(db)
     let id = native.text(node(item,"note"))
     let row = note_lookup(index,id)
-    if row is .Some(latest) && latest.file.path != native.text(node(item,"path")) {
-        native.put(item,"path",native.string(latest.file.path))
-        native.put(item,"title",native.get(native.string(latest.file.path),c"lastPathComponent"))
-    }
+    if row is .Some(latest) { note_named(item,latest.file.path) }
     let editor = node(db,"writer.editor")
     if value(db,"writer.dirty") != 0.0 || composing(editor) || value(db,"review.active") != 0.0 || node(db,"ask.token") != native.nil() { return }
     if row.is_none() && value(db,"notes.queued") == 0.0 && node(db,"notes.scanning") == native.nil() &&
@@ -199,7 +166,9 @@ pub fn note_refresh(root: native.Obj) needs { native.Apple,Library } {
         go(root,0.0)
         return
     }
-    let body = (if row is .Some(known) { note_seen(index,folder,known) } else { note_read(folder,native.text(node(item,"path"))) }) ?? return
+    let .Some(known) = row else { return }
+    let (file,body) = note_own(index,folder,known) ?? return
+    note_named(item,file.path)
     if body == native.text(node(db,"writer.disk")) { return }
     if !note_preserve(index,id,body) { unsaved(db,"Couldn’t keep a copy of this version first, so nothing was changed."); return }
     if native.phone() {

@@ -1,0 +1,152 @@
+namespace app
+
+/// A folder with a.md, and c.md too if `other`, both listed and read.
+priv fn own_rig(path: str,other: bool) -> PageRig needs { native.Apple,std.sys.Fs } fails { std.sys.IoError } {
+    if other { return page_rig(path,[("a.md","First note"),("c.md","Different note")])? }
+    page_rig(path,[("a.md","First note")])?
+}
+priv fn own_history(index: str,id: str) -> Vec<str> needs { native.Apple } {
+    let all: Vec<str> = []
+    for version in note_versions(index,id) { all.push(note_version(index,id,version.seq) ?? "(gone)") }
+    all
+}
+priv fn own_words(f: PageRig,row: NoteRow) -> Option<str> needs { native.Apple } {
+    let (_,words) = note_own(f.index,f.folder,note_lookup(f.index,row.id) ?? return .None)?
+    .Some(words)
+}
+
+test "another file that takes an open note's name is never read or written as that note" {
+    provide { std.sys.Host,native.Apple } {
+        // A new file, a known note, and two notes that trade names; read before, after or without a listing.
+        for kind in ["fresh","known","traded"] {
+            for order in ["read","listed","scanned","saved"] {
+                let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-own")?
+                defer { let _ = try temp.close() }
+                let f = own_rig(temp.path(),kind != "fresh")?
+                let .Some(row) = note_at(f.index,"a.md") else { assert false; return }
+                let other = note_at(f.index,"c.md")
+                std.sys.Fs.rename("${f.folder.path}/a.md","${f.folder.path}/b.md")?
+                if kind == "fresh" { std.sys.write_text("${f.folder.path}/a.md","Different note")? } else { std.sys.Fs.rename("${f.folder.path}/c.md","${f.folder.path}/a.md")? }
+                let place = "b.md"
+                if kind == "traded" { std.sys.Fs.rename("${f.folder.path}/b.md","${f.folder.path}/c.md")?; place = "c.md" }
+                let words = "First note"
+                if order == "read" {
+                    let seen = own_words(f,row)
+                    // Of two that traded names, neither can be moved in the index alone. The listing does both.
+                    assert seen == (if kind == "traded" { .None } else { .Some("First note") })
+                }
+                if order == "listed" { assert note_list(f.index,f.folder).is_some() }
+                if order == "scanned" {
+                    let job = native.make(c"NSMutableDictionary")
+                    native.put(job,"paths",native.send(native.Apple.cls(c"NSArray"),c"arrayWithObject:",native.string("a.md")))
+                    assert !note_incremental(job,f.folder,f.index)
+                }
+                if order == "saved" {
+                    words = "First note, and more"
+                    assert note_put(f.index,f.folder,row.id,"a.md","First note",words) == .Saved
+                }
+                assert note_list(f.index,f.folder).is_some() && note_catch_up(f.index,f.folder,10) == .Some(0)
+                assert note_lookup(f.index,row.id) is .Some(now) && now.file.path == place
+                assert note_read(f.folder,place) == .Some(words.clone()) && note_read(f.folder,"a.md") == .Some("Different note")
+                assert own_words(f,row) == .Some(words.clone())
+                for version in own_history(f.index,row.id) { assert version.starts_with("First note") }
+                let .Some(second) = note_at(f.index,"a.md") else { assert false; return }
+                assert second.id != row.id && own_history(f.index,second.id) == ["Different note"]
+                if other is .Some(was) { assert second.id == was.id }
+                assert note_walk(f.folder) is .Some(walk) && walk.files.len() == 2
+            }
+        }
+    }
+}
+
+test "a note another app wrote anew is the same note, read, scanned or saved over before any event" {
+    provide { std.sys.Host,native.Apple } {
+        for order in ["read","scanned","saved"] {
+            let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-own")?
+            defer { let _ = try temp.close() }
+            let f = own_rig(temp.path(),false)?
+            let .Some(row) = note_at(f.index,"a.md") else { assert false; return }
+            // The way editors do it, one of them leaving the old file beside it under a name notes don't have.
+            if order == "scanned" { std.sys.Fs.rename("${f.folder.path}/a.md","${f.folder.path}/a.md~")? }
+            std.sys.write_text("${f.folder.path}/a.new","First note edited")?
+            std.sys.Fs.rename("${f.folder.path}/a.new","${f.folder.path}/a.md")?
+            let words = "First note edited"
+            if order == "read" { assert own_words(f,row) == .Some(words.clone()) }
+            if order == "scanned" {
+                let job = native.make(c"NSMutableDictionary")
+                native.put(job,"paths",native.send(native.Apple.cls(c"NSArray"),c"arrayWithObject:",native.string("a.md")))
+                assert note_incremental(job,f.folder,f.index)
+            }
+            if order == "saved" {
+                words = "Mine.\n\nFirst note edited"
+                assert note_put(f.index,f.folder,row.id,"a.md","First note edited",words) == .Saved
+            }
+            std.sys.Fs.rename("${f.folder.path}/a.md","${f.folder.path}/b.md")?
+            assert note_list(f.index,f.folder).is_some()
+            assert note_lookup(f.index,row.id) is .Some(now) && now.file.path == "b.md"
+            let kept = own_history(f.index,row.id)
+            assert kept[0] == words && kept.contains("First note")
+            // Deleted, it is gone, and its versions stay.
+            std.sys.Fs.rename("${f.folder.path}/b.md",temp.join("elsewhere.md")?)?
+            assert own_words(f,row).is_none()
+            assert note_list(f.index,f.folder).is_some() && note_lookup(f.index,row.id).is_none()
+            assert own_history(f.index,row.id) == kept
+        }
+    }
+}
+
+test "words typed in a note that another was put over are kept as a note of their own" {
+    provide { std.sys.Host,native.Apple } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-own")?
+        defer { let _ = try temp.close() }
+        let f = own_rig(temp.path(),true)?
+        let .Some(row) = note_at(f.index,"a.md") else { assert false; return }
+        let .Some(other) = note_at(f.index,"c.md") else { assert false; return }
+        std.sys.Fs.rename("${f.folder.path}/c.md","${f.folder.path}/a.md")?
+        assert own_words(f,row).is_none() && own_history(f.index,row.id) == ["First note"]
+        assert note_put(f.index,f.folder,row.id,"a.md","First note","First note, and more") == .Saved
+        assert note_read(f.folder,"a.md") == .Some("Different note") && own_history(f.index,other.id) == ["Different note"]
+        assert note_lookup(f.index,row.id) is .Some(now) && now.file.path != "a.md" && note_read(f.folder,now.file.path) == .Some("First note, and more")
+        assert note_lookup(f.index,other.id) is .Some(kept) && kept.file.path == "a.md"
+    }
+}
+
+test "a listing that saw the new file and missed the renamed note is not believed" {
+    provide { std.sys.Host,native.Apple } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-own")?
+        defer { let _ = try temp.close() }
+        let f = own_rig(temp.path(),false)?
+        let .Some(row) = note_at(f.index,"a.md") else { assert false; return }
+        std.sys.Fs.rename("${f.folder.path}/a.md","${f.folder.path}/b.md")?
+        std.sys.write_text("${f.folder.path}/a.md","Different note")?
+        let .Some(fresh) = note_stat(f.folder,"a.md") else { assert false; return }
+        let before: Option<str> = .None
+        for _ in 0..3 { assert !note_heed(f.index,[fresh.clone()],note_moment(f.index),mut before,.Some(f.folder.clone())) }
+        assert note_lookup(f.index,row.id) is .Some(still) && still.file == row.file
+        assert note_list(f.index,f.folder).is_some()
+        assert note_lookup(f.index,row.id) is .Some(now) && now.file.path == "b.md"
+        assert note_at(f.index,"a.md") is .Some(new) && new.id != row.id
+    }
+}
+
+test "a file is found by its identity through renames, and not once it is outside the notes" {
+    provide { std.sys.Host,native.Apple } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-own")?
+        defer { let _ = try temp.close() }
+        let f = own_rig(temp.path(),false)?
+        let .Some(row) = note_at(f.index,"a.md") else { assert false; return }
+        std.sys.Fs.make_dir_all("${f.folder.path}/Essays/Old")?
+        std.sys.Fs.rename("${f.folder.path}/a.md","${f.folder.path}/Essays/Old/é.md")?
+        assert note_where(f.folder,row.file.identity) is .Here(file) && file.path == "Essays/Old/é.md"
+        std.sys.Fs.rename("${f.folder.path}/Essays","${f.folder.path}/Poems")?
+        assert note_where(f.folder,row.file.identity) is .Here(file) && file.path == "Poems/Old/é.md"
+        for name in ["${f.folder.path}/.hidden.md","${f.folder.path}/a.txt",temp.join("a.md")?] {
+            std.sys.Fs.rename("${f.folder.path}/Poems/Old/é.md",name)?
+            assert note_where(f.folder,row.file.identity) is .Gone
+            std.sys.Fs.rename(name,"${f.folder.path}/Poems/Old/é.md")?
+        }
+        std.sys.Fs.remove("${f.folder.path}/Poems/Old/é.md")?
+        assert note_where(f.folder,row.file.identity) is .Gone
+        assert note_where(NoteRoot { path: f.folder.path.clone(),identity: "other:1:1:1" },row.file.identity) is .Unsure
+    }
+}

@@ -151,8 +151,9 @@ priv enum NoteTally { Kept, Moved, Missing(str) }
 
 /// A file renamed while the folder is listed can be in neither place. So one listing alone, with no `before`,
 /// never says that something is gone. Only what `before` lacked too is. When another file has the path of one that
-/// is not sure to be gone, nothing is changed and the folder is listed again.
-priv fn note_reconcile(db: str, files: Vec<NoteFile>, moment: str, before: Option<str>) -> NoteTally needs { native.Apple } fails { NoteError } {
+/// is not sure to be gone, nothing is changed and the folder is listed again. So it is when a file has the path of a
+/// note whose own file is still in `folder`: the listing was too early or too late to see it under its new name.
+priv fn note_reconcile(db: str, files: Vec<NoteFile>, moment: str, before: Option<str>, folder: Option<NoteRoot> = .None) -> NoteTally needs { native.Apple } fails { NoteError } {
     let conn = note_open(db)?
     defer { let _ = native.Apple.sql_close(conn) }
     note_exec(conn,r#"
@@ -186,6 +187,11 @@ priv fn note_reconcile(db: str, files: Vec<NoteFile>, moment: str, before: Optio
             AND EXISTS (SELECT 1 FROM agreed a WHERE a.id=notes.id AND a.trash='')
             ORDER BY pk DESC LIMIT 1
         ) WHERE pk IS NULL;"#)?
+    if folder is .Some(root) {
+        let other = note_prepare(conn,"SELECT n.identity FROM scan s JOIN notes n ON n.pk=s.pk WHERE n.identity<>'' AND n.identity<>s.identity")?
+        defer { let _ = native.Apple.sql_finalize(other) }
+        while note_step(other)? { if note_where(root,note_column(other,0)?) is .Here(_) { return .Moved } }
+    }
     note_exec(conn,r#"
         CREATE TEMP TABLE lacks AS SELECT pk,path,json_array(id,path,identity,stamp)||'' AS said FROM notes
             WHERE gone=0 AND NOT EXISTS (SELECT 1 FROM scan WHERE scan.pk=notes.pk);"#)?
@@ -222,8 +228,8 @@ priv fn note_reconcile(db: str, files: Vec<NoteFile>, moment: str, before: Optio
 }
 
 /// Takes one listing into the index. Returns whether it is in, and otherwise what `before` is for the next.
-priv fn note_heed(db: str, files: Vec<NoteFile>, moment: str, mut before: Option<str>) -> bool needs { native.Apple } {
-    match note_reconcile(db,files,moment,before) ?? .Moved {
+priv fn note_heed(db: str, files: Vec<NoteFile>, moment: str, mut before: Option<str>, folder: Option<NoteRoot> = .None) -> bool needs { native.Apple } {
+    match note_reconcile(db,files,moment,before,folder) ?? .Moved {
         .Kept => true,
         .Missing(rows) => { before = .Some(rows); false },
         .Moved => false,
@@ -237,7 +243,7 @@ pub fn note_list(db: str, folder: NoteRoot) -> Option<NoteWalk> needs { native.A
     for _ in 0..5 {
         let moment = note_moment(db)
         let walk = note_walk(folder)?
-        if note_heed(db,walk.files,moment,mut before) { return .Some(walk) }
+        if note_heed(db,walk.files,moment,mut before,.Some(folder.clone())) { return .Some(walk) }
     }
     .None
 }
@@ -257,12 +263,17 @@ pub fn note_catch_up(db: str, folder: NoteRoot, limit: u64) -> Option<u64> needs
         for row in rows {
             if left == 0 { break }
             left -= 1
-            let .Some(body) = note_read(folder,row.file.path) else {
+            let .Some((file,body)) = note_own(db,folder,row) else {
                 if note_root(folder.path) != .Some(folder.identity.clone()) || !note_skip(db,row) { return .None }
                 skipped += 1
                 continue
             }
             bytes += body.len()
+            if file.path != row.file.path || file.identity != row.file.identity {
+                // Renamed or saved anew since it was listed.
+                if !note_update(db,NoteRow { id: row.id.clone(),file },body) { return .None }
+                continue
+            }
             bodies.push(body)
             batch.push(row.clone())
             if bytes >= NOTE_LIMIT { break }

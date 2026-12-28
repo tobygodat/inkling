@@ -184,7 +184,8 @@ pub fn note_walk(root: NoteRoot) -> Option<NoteWalk> needs { native.Apple } {
     }
 }
 
-priv fn note_contents(slot: NoteSlot) -> Option<str> needs { native.Apple, std.mem.Arena } {
+/// What a file says, and which file that was at the time.
+priv fn note_held(slot: NoteSlot) -> Option<(native.NoteInfo,str)> needs { native.Apple, std.mem.Arena } {
     let info = note_info(slot.dir.fd, slot.name)?
     if info.device != slot.dir.device || info.folder != 0 || info.size > NOTE_LIMIT { return .None }
     let fd = native.Apple.note_file(slot.dir.fd, std.ffi.CStr.from_str(slot.name) ?? return .None, false, false)
@@ -199,16 +200,54 @@ priv fn note_contents(slot: NoteSlot) -> Option<str> needs { native.Apple, std.m
         at += n.to_u64()
     }
     if note_info(fd, "") != .Some(info) || note_info(slot.dir.fd, slot.name) != .Some(info) { return .None }
-    .Some(std.bytes.Bytes.into_str(move data) ?? return .None)
+    .Some((info,std.bytes.Bytes.into_str(move data) ?? return .None))
 }
-pub fn note_read(root: NoteRoot, path: str) -> Option<str> needs { native.Apple } {
+priv fn note_contents(slot: NoteSlot) -> Option<str> needs { native.Apple, std.mem.Arena } {
+    let (_,text) = note_held(slot)?
+    .Some(text)
+}
+/// The words at a path and the file they came from, as one: looked at apart, they could be of two files.
+pub fn note_text(root: NoteRoot, path: str) -> Option<(NoteFile,str)> needs { native.Apple } {
     provide { std.mem.Arena } {
         let slot = note_slot(root, path)?
         defer { let _ = native.Apple.note_close(slot.dir.fd) }
         if !note_markdown(slot.name) { return .None }
-        let text = note_contents(slot)?
+        let (info,text) = note_held(slot)?
         if !note_still_here(root, path, slot) { return .None }
-        .Some(text)
+        .Some((note_disk_entry(slot.dir, path, info),text))
+    }
+}
+pub fn note_read(root: NoteRoot, path: str) -> Option<str> needs { native.Apple } {
+    let (_,text) = note_text(root, path)?
+    .Some(text)
+}
+
+/// Where a file known by its identity is now: at a path a listing of the folder would find, not in the folder
+/// as a note, or not to be told.
+pub enum NotePlace { Here(NoteFile), Gone, Unsure }
+
+/// Asks the system for the one file, however large the folder is.
+pub fn note_where(root: NoteRoot, identity: str) -> NotePlace needs { native.Apple } {
+    if identity.is_empty() { return .Gone }
+    let parts = std.text.split_views(identity, ":")
+    if parts.len() < 2 { return .Unsure }
+    let inode = std.num.parse_u64(parts[1].to_owned()) ?? return .Unsure
+    provide { std.mem.Arena } {
+        let dir = note_directory(root.path, root.identity, false) ?? return .Unsure
+        defer { let _ = native.Apple.note_close(dir.fd) }
+        let buf = Vec.zeroed_u8(1024)
+        let last = ""
+        for _ in 0..4 {
+            let n = native.Apple.note_find(dir.fd, inode, mut buf)
+            if n < 0 { return .Unsure }
+            if n == 0 { return .Gone }
+            let path = std.bytes.to_str(buf[0..n.to_u64()]) ?? return .Gone
+            if note_stat(root, path) is .Some(file) && file.identity == identity { return .Here(file) }
+            // Twice at one path that is no note of this folder. A path that changed was only on its way.
+            if path == last { return .Gone }
+            last = path.clone()
+        }
+        .Unsure
     }
 }
 pub fn note_displaced(stage: str) -> Option<str> needs { native.Apple } {

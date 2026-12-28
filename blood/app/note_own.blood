@@ -1,0 +1,45 @@
+/// Which file is a note's own. A path is only a name: the file that had it can be renamed and another take it.
+namespace app
+
+/// The note's file and what it says. If the file was renamed, the index follows it there. A file at the note's path
+/// that is not the one the index knows is the note only if that one is no longer in the folder: another app saved
+/// by putting a new file in its place, and the index is told at once. Otherwise it is another note's file, or a new
+/// one, and is never read as this note. `.None` also when that can't be told, for a listing to sort out.
+pub fn note_own(index: str,folder: NoteRoot,row: NoteRow) -> Option<(NoteFile,str)> needs { native.Apple } {
+    let at = row.file.path.clone()
+    for _ in 0..3 {
+        let found = note_text(folder,at)
+        if found is .Some((file,_)) && file.identity == row.file.identity { return found }
+        match note_where(folder,row.file.identity) {
+            .Here(file) => {
+                if file.folder { return .None }
+                if file.path == at {
+                    // It can't be read, or it came back here just now.
+                    if found.is_none() { return .None }
+                    continue
+                }
+                if !note_relocate(index,NoteRow { id: row.id.clone(),file: file.clone() }) { return .None }
+                at = file.path.clone()
+            },
+            .Gone => {
+                let (file,body) = found?
+                if note_of_another(index,row.id,file.identity) ?? true { return .None }
+                let _ = note_update(index,NoteRow { id: row.id.clone(),file: file.clone() },body)
+                return .Some((file,body))
+            },
+            .Unsure => { return .None },
+        }
+    }
+    .None
+}
+
+/// Whether the index knows this file as another note, one that was deleted too.
+priv fn note_of_another(index: str,id: str,identity: str) -> bool needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let query = note_prepare(conn,"SELECT 1 FROM notes WHERE identity=? AND id<>?")?
+    defer { let _ = native.Apple.sql_finalize(query) }
+    note_bind(query,1,identity)?
+    note_bind(query,2,id)?
+    note_step(query)?
+}
