@@ -1783,7 +1783,7 @@ final class FoundationJourney: XCTestCase {
             let plain = pixels(app)
             capture("check-off-\(tone)")
             XCTAssertEqual(choose(press: true, "switch"), "0", "off until he turns it on")
-            XCTAssertNotEqual(pixels(app), plain)
+            XCTAssertTrue(pixels(app) != plain)
             capture("check-on-\(tone)")
 
             // The sentence he is typing is left alone until he is in the next one.
@@ -1805,19 +1805,21 @@ final class FoundationJourney: XCTestCase {
             XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), written)
 
             app.swipeDown()
-            sleep(1)
+            // Until the scroll bar has faded.
+            sleep(3)
             let arrow = marginArrows(app)
-            let margin = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 8, dy: arrow[0]))
             let marked = pixels(app)
-            margin.tap()
-            sleep(1)
+            func fold(_ y: CGFloat) { app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 8, dy: y)).tap(); sleep(1) }
+            fold(arrow[0])
             capture("check-folded-\(tone)")
-            margin.tap()
-            sleep(1)
-            XCTAssertEqual(pixels(app), marked, "its marks come back with the section")
+            XCTAssertLessThan(marginArrows(app)[1], arrow[1], "the section is folded")
+            fold(marginArrows(app)[0])
+            capture("check-opened-\(tone)")
+            XCTAssertEqual(marginArrows(app), arrow, "a second tap opens it")
+            XCTAssertTrue(pixels(app) == marked, "its marks come back with the section")
 
             XCTAssertEqual(choose(press: true, "switch-off"), "1")
-            XCTAssertNotEqual(pixels(app), marked)
+            XCTAssertTrue(pixels(app) != marked)
             XCTAssertEqual(choose(press: true, "switch-again"), "0")
             app.terminate()
             open()
