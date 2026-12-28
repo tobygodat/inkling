@@ -85,6 +85,8 @@ iphone)
   fi
   timeout 480 xcrun simctl bootstatus "$id"
   xcrun simctl status_bar "$id" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+  # The system's own look, which the share sheet follows. Setting it from inside a journey does nothing.
+  xcrun simctl ui "$id" appearance "${TEST_RUNNER_INKLING_SHARE_TONE:-light}"
   for domain in com.apple.Preferences com.apple.keyboard.preferences; do
     xcrun simctl spawn "$id" defaults write "$domain" DidShowContinuousPathIntroduction -bool true
   done

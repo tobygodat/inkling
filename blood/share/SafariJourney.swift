@@ -1,12 +1,13 @@
 import XCTest
 
 extension FoundationJourney {
+    /// `snap.sh` puts the phone itself in this tone.
+    private var shareTone: String { ProcessInfo.processInfo.environment["INKLING_SHARE_TONE"] ?? "light" }
+
     /// Opens inkling with an empty library that reads what the share sheet leaves.
     @MainActor private func shareReader(_ dir: URL) -> XCUIApplication {
-        let tone = ProcessInfo.processInfo.environment["INKLING_SHARE_TONE"] ?? "light"
-        XCUIDevice.shared.appearance = tone == "dark" ? .dark : .light
         let app = XCUIApplication()
-        app.launchEnvironment = ["INKLING_DATA_DIR": dir.path, "INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": tone,
+        app.launchEnvironment = ["INKLING_DATA_DIR": dir.path, "INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": shareTone,
                                  "INKLING_TEST_SHARE": "1", "INKLING_SNAPSHOTS": "YES"]
         app.launch()
         XCTAssertTrue(app.buttons["tab-inbox"].waitForExistence(timeout: 15))
@@ -31,8 +32,35 @@ extension FoundationJourney {
         XCTAssertTrue(card.waitForExistence(timeout: 25), host.debugDescription)
         usleep(300_000)
         capture(picture)
+        XCTAssertEqual(cardIsDark(above: card.frame), shareTone == "dark")
         if undo { host.buttons["share-undo"].tap() }
         XCTAssertTrue(card.waitForNonExistence(timeout: 8))
+    }
+
+    /// Whether the card is dark, from the screen itself just above its first line.
+    @MainActor private func cardIsDark(above words: CGRect) -> Bool {
+        let screen = XCUIScreen.main.screenshot().image
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        UIGraphicsPushContext(context)
+        context.translateBy(x: 0, y: 1)
+        context.scaleBy(x: 1, y: -1)
+        screen.draw(at: CGPoint(x: -words.midX, y: -(words.minY - 8)))
+        UIGraphicsPopContext()
+        return pixel[0] < 128
+    }
+
+    /// Short enough to run at the largest text sizes, where the system's sheet hides most of the apps.
+    @MainActor func testShareQuote() {
+        continueAfterFailure = false
+        let source = XCUIApplication(bundleIdentifier: "com.tobygodat.inkling.share-source")
+        source.launchEnvironment = ["INKLING_SHARE_URL": "http://127.0.0.1/pools"]
+        source.launch()
+        XCTAssertTrue(source.buttons["send-quote"].waitForExistence(timeout: 10))
+        source.buttons["send-quote"].tap()
+        pickInkling(source)
+        saved(source, "Saved to Writing", "share-quote-undo", undo: true)
     }
 
     @MainActor func testSafariShare() throws {
