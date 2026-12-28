@@ -1,8 +1,9 @@
 /// Listening from outside the app: how far the headphones, the car, the lock screen and Control
 /// Center skip, what they show of the piece, and how long the voice is silent between sentences.
 ///
-/// Actions: 372 opens the voice's settings from the iPhone's Settings, 373 and 374 choose how far a
-/// skip goes back and ahead, 375 how long the silences are, 376 opens the page with all three.
+/// Actions: 372 opens the voice's settings from the iPhone's Settings, and a row's menu in the Mac's, 373 and 374 choose how far a
+/// skip goes back and ahead, 375 how long the silences are, 376 opens the page with all three. 377 to
+/// 379 are the three lengths of silence side by side in the Mac's Settings.
 namespace app
 
 // ---------------------------------------------------------------------------
@@ -273,8 +274,69 @@ pub fn voice_fill_skips(root: native.Obj, page: native.Obj, p: native.Palette, w
     y
 }
 
+/// The Mac's Settings page. The voice's design, pronunciations and downloads stay in Voice and speed.
+pub fn voice_settings_form(f: Form, start: f64) -> f64 needs { native.Apple } {
+    let db = f.db
+    let y = start
+    if value(db, "voice.installed") == 1.0 {
+        native.Apple.associate(f.mac_choice("Voice", voice_name(voice_current(db)), "listening-voice", 372, y), native.Apple.sel(c"inkValue"), native.string("331"), 1)
+        y += MAC_ROW
+    } else {
+        quiet(f.mac_name("Voice", y))
+        let _ = f.mac_fact("System", f.w - MAC_EDGE, y)
+        y = f.mac_note("Other voices download from Voice and speed, the waveform over an article you listen to.", "", y + MAC_ROW)
+    }
+    let speed = voice_speed(db)
+    y = f.mac_steps("Speed", voice_speed_text(db), "listening-speed", 326, (speed > 0.751, speed < 1.999), y)
+    y = f.mac_segments("Pauses", PAUSE_NAMES[..], 377, voice_pauses(), y)
+    y = f.mac_note("Between sentences and paragraphs. The voice itself doesn’t speed up.", "", y)
+    y = f.mac_group("Headphones and media keys", y)
+    for i in 0u64..2 {
+        native.Apple.associate(f.mac_choice(["Skip back", "Skip ahead"][i], skip_name(voice_skip_length(i == 1)), ["listening-back", "listening-ahead"][i], 372, y), native.Apple.sel(c"inkValue"), native.string("${373 + i}"), 1)
+        y += MAC_ROW
+    }
+    y
+}
+/// What a row of that page can be. The one in use lies under the pointer.
+priv fn voice_settings_menu(root: native.Obj, tag: u64) needs { native.Apple } {
+    let db = store(root)
+    let pick = node(db, "voice.sender")
+    let menu = native.make(c"NSMenu")
+    let names: Vec<str> = []
+    let vals: Vec<str> = []
+    let now = ""
+    if tag == 331 {
+        for v in voice_options() { names.push(voice_name(v)); vals.push(speech.voice_id(v)) }
+        now = speech.voice_id(voice_current(db))
+    } else {
+        names.push(skip_name(0.0)); vals.push("-1")
+        for s in SKIPS { names.push(skip_name(s)); vals.push("${s.to_u64()}") }
+        let far = voice_skip_length(tag == 374)
+        now = if far == 0.0 { "-1" } else { "${far.to_u64()}" }
+    }
+    let chosen = native.nil()
+    for i in 0u64..names.len() {
+        command(menu, root, names[i], "", tag, false)
+        let item = native.send(menu, c"itemAtIndex:", native.num(i))
+        native.Apple.associate(item, native.Apple.sel(c"inkValue"), native.string(vals[i]), 1)
+        if vals[i] == now { chosen = item }
+    }
+    native.set(chosen, c"setState:", native.num(1))
+    native.put(db, "voice.rowMenu", menu)
+    if isolated() { return }
+    native.hold_down(pick, true)
+    let _ = native.Apple.show_menu(menu, native.Apple.sel(c"popUpMenuPositioningItem:atLocation:inView:"), chosen, native.Size { w: -14.0, h: 1.0 }, pick)
+    native.hold_down(pick, false)
+}
+/// Something was changed on that page, or from it.
+pub fn voice_settings_redraw(root: native.Obj) needs { native.Apple } {
+    if !native.phone() && route(root) == "listening" { redraw(root) }
+}
+
 pub fn voice_remote_action(root: native.Obj, tag: u64) needs { native.Apple, Library } {
     let db = store(root)
+    if tag >= 377 { voice_pauses_set(root, tag - 377); return }
+    if tag == 372 && !native.phone() { voice_settings_menu(root, std.num.parse_u64(voice_arg(db)) ?? return); return }
     if tag == 372 || tag == 376 {
         voice_audition_stop(root)
         if tag == 372 { save(db, "voice.alone", 1.0); save(db, "voice.home", 0.0) }
