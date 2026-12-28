@@ -264,3 +264,24 @@ test "a voice download carries on where it was cut, and never keeps a wrong file
         }
     }
 }
+
+test "a shorter silence takes only silence, and leaves the take whole" {
+    provide { Math } {
+        let samples = Vec.with_capacity<f32>(4800)
+        for _ in 0u64..4800 { samples.push(0.12f32) }
+        let d = Delivery { pace: 1.0, gain_db: 0.0, warmth: 0.0, brightness: 0.0, pause_ms: 410 }
+        let whole = wav(samples, d)?
+        let less = closer(whole.view_of(), 410, 0.35) ?? fail SpeechError.Failed { message: "not shortened" }
+        let (all, left) = (read_pcm(whole.clone()), read_pcm(less.clone()))
+        assert all.len() - left.len() == (410.0 * 0.65 * 24.0f64).to_u64()
+        for i in 0u64..left.len() { assert left[i] == all[i] }
+        assert less.len() == 44 + left.len() * 2
+        assert closer(whole.view_of(), 410, 1.0) is .None && closer(whole.view_of(), 0, 0.35) is .None
+        assert closer(b"RIFF", 410, 0.35) is .None
+        // A take that never fell silent loses nothing.
+        let loud = whole.clone()
+        let last = loud.len() - 1
+        loud[last] = 9
+        assert closer(loud.view_of(), 410, 0.35) is .None
+    }
+}

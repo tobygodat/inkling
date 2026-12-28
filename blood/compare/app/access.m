@@ -159,6 +159,9 @@ static void answer(Class c, SEL s, BOOL yes) {
         } else if ([verb isEqual:@"size"]) {
             NSArray *wide = [name componentsSeparatedByString:@"x"];
             [stage setContentSize:NSMakeSize([wide[0] doubleValue],[wide[1] doubleValue])];
+        } else if ([verb isEqual:@"set"]) {
+            // As it would stand, without what makes it so.
+            store[name] = @([part[2] doubleValue]);
         } else if ([verb isEqual:@"pick"]) {
             NSMenuItem *m = db[name];
             [m.menu performActionForItemAtIndex:[m.menu indexOfItem:m]];

@@ -20,7 +20,25 @@ priv fn side_fits(root: native.Obj,frame: native.Obj) -> u8 needs { native.Apple
     if value(db,"searching") == 1.0 && !panel_hit(frame,node(db,"tree.search")) { return 1 }
     if !panel_hit(frame,node(db,"tree.place")) { return 2 }
     // Frames here count from the foot.
-    if tree.h < 52.0 || tree.y+tree.h > all+0.5 { return 3 }
+    let strip = voice_strip_on(db)
+    if tree.h < (if strip { 26.0 } else { 52.0 }) || tree.y+tree.h > all+0.5 { return 3 }
+    if strip {
+        // What is playing has the foot of the list to itself: right of the rail, under the folder's name, over Ask.
+        let s = frame_of(node(db,"voice.strip"))
+        let least = native.Apple.convert_point(node(db,"tree.place"),native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 0.0,h: 0.0 },root)
+        let far = native.Apple.convert_point(node(db,"tree.place"),native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 0.0,h: bounds(node(db,"tree.place")).h },root)
+        if s.x < 44.0 || s.x+s.w > bounds(node(db,"panel")).w+0.5 || s.y+s.h > std.f64.min(least.h,far.h)+0.5 { return 18 }
+        if !side_clear(frame,db,["voice.stripPlay","voice.stripOpen","voice.stripQueue","voice.stripStop","tab-inbox","tab-library","tab-writing"]) { return 19 }
+        // Narrower than this the open list covers the whole window, Ask with it.
+        if bounds(root).w >= 674.0 && alpha_of(node(db,"ask")) > 0.0 && !panel_hit(frame,node(db,"ask")) { return 20 }
+        // The settings show their name and first choice, over the chosen row.
+        if value(db,"agent.panelOpen") == 1.0 {
+            for key in ["title","read"] { if !panel_hit(frame,node(db,"agent.$key")) { return 21 } }
+            let row = native.get(node(db,"tree.outline"),c"selectedRow")
+            let at = native.msg_two(node(db,"tree.outline"),native.Apple.sel(c"rowViewAtRow:makeIfNecessary:"),row,native.num(1))
+            if at == native.nil() || bounds(at).h > native.Apple.bounds(at,native.Apple.sel(c"visibleRect")).h+0.5 { return 22 }
+        }
+    }
     for key in ["tree.new","tree.folder"] { if native.yes(node(db,key),c"isEnabled") { return 4 } }
     if value(db,"agent.panelOpen") == 1.0 {
         let scroll = node(db,"agent.scroll")
@@ -73,27 +91,30 @@ priv fn side_sizes(root: native.Obj,frame: native.Obj,dir: str) -> u8 needs { na
         for (w,h) in [(1280.0f64,800.0f64),(700.0,420.0),(520.0,420.0),(420.0,420.0)] {
             native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w,h })
             refresh(root,false)
-            for query in ["","walk"] {
+            for (query,heard) in [("",0.0f64),("walk",0.0),("",1.0),("walk",if tone == 32 { 2.0 } else { 1.0 })] {
+                // The strip as it stands while something plays or is paused. No sound is made.
+                save(db,"reader.speech",heard)
                 if (value(db,"searching") == 1.0) != !query.is_empty() { dispatch(root,41) }
                 if !query.is_empty() { let _ = proof_search(db,query) }
-                let shot = "$dir/side-$name-${w.to_u64()}x${h.to_u64()}${if query.is_empty() { "" } else { "-search" }}"
+                let shot = "$dir/side-$name-${w.to_u64()}x${h.to_u64()}${if query.is_empty() { "" } else { "-search" }}${if heard > 0.0 { "-strip" } else { "" }}"
                 tree_select(tree,native.num(1))
                 agent_toggle(root)
                 refresh(root,false)
                 if !native.render(frame,tone == 32,"$shot-agents.png") { return 60 }
                 let bad = side_fits(root,frame)
-                if bad != 0 { return 60+bad }
+                if bad != 0 { return 110+bad }
                 agent_toggle(root)
                 if !native.yes(node(db,"tree.new"),c"isEnabled") { return 77 }
                 tree_begin(db,"new",native.nil())
                 refresh(root,false)
                 if !native.render(frame,tone == 32,"$shot-new.png") { return 60 }
                 bad = side_fits(root,frame)
-                if bad != 0 { return 60+bad }
+                if bad != 0 { return 110+bad }
                 tree_cancel(db)
                 refresh(root,false)
                 if !native.yes(node(db,"tree.new"),c"isEnabled") || !native.yes(node(db,"tree.folder"),c"isEnabled") { return 78 }
             }
+            save(db,"reader.speech",0.0)
             dispatch(root,41)
         }
     }
@@ -194,6 +215,79 @@ priv fn side_search(root: native.Obj,frame: native.Obj) -> u8 needs { native.App
     0
 }
 
+/// How far down its list the sidebar is.
+priv fn side_down(db: native.Obj) -> f64 needs { native.Apple } {
+    let c = bounds(native.get(node(db,"rows"),c"contentView"))
+    bounds(node(db,"doc")).h-c.h-c.y
+}
+/// The strip of what is playing at the foot of the inbox, with a search and without. The list stays where it was
+/// scrolled to as the strip comes and goes. Something plays, in silence, when listen_proof calls this.
+pub fn side_listening(root: native.Obj,frame: native.Obj,name: str,dark: bool) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let win = native.get(root,c"window")
+    let speech = value(db,"reader.speech")
+    dispatch(root,1)
+    side_widen(root,SIDE_LEAST)
+    // The made-up inbox several times over, so there is a list to scroll.
+    let items = node(db,"items0")
+    native.put(db,"side.items",items)
+    let long = native.make(c"NSMutableArray")
+    for _ in 0u64..6 { native.set(long,c"addObjectsFromArray:",items) }
+    native.put(db,"items0",long)
+    let moved = false
+    for (w,h) in [(1280.0f64,800.0f64),(700.0,420.0),(420.0,420.0)] {
+        native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w,h })
+        for query in ["","a"] {
+            if query.is_empty() { save(db,"panel.overlay",1.0); save(db,"searching",0.0) } else { search_reveal(root) }
+            text(node(db,"search"),native.string(query))
+            save(db,"dirty",1.0)
+            refresh(root,false)
+            if !panel_visible(db,measure(w,h,0.0,0.0,17.0,false,SIDE_LEAST)) { return 1 }
+            for state in [1.0f64,2.0] {
+                save(db,"reader.speech",state)
+                refresh(root,false)
+                if !voice_strip_on(db) { return 2 }
+                let s = frame_of(node(db,"voice.strip"))
+                let rows = native.Apple.convert_point(node(db,"rows"),native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 0.0,h: 0.0 },root)
+                let top = native.Apple.convert_point(node(db,"rows"),native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 0.0,h: bounds(node(db,"rows")).h },root)
+                if s.x < 44.0 || s.x+s.w > (if w < 674.0 { w } else { SIDE_LEAST })+0.5 || s.y+s.h > std.f64.min(rows.h,top.h)+0.5 { return 3 }
+                if !side_clear(frame,db,["voice.stripPlay","voice.stripOpen","voice.stripQueue","voice.stripStop","tab-inbox","tab-writing","panel.search"]) { return 4 }
+                if !query.is_empty() && !panel_hit(frame,node(db,"search")) { return 5 }
+                if w >= 674.0 && !panel_hit(frame,node(db,"ask")) { return 6 }
+            }
+            let clip = native.get(node(db,"rows"),c"contentView")
+            // Room to stay where it is when the list grows by the strip's height.
+            let far = bounds(node(db,"doc")).h-bounds(clip).h
+            let down = std.f64.min(37.0,far-STRIP)
+            if down > 0.0 {
+                moved = true
+                native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: far-down })
+                let high = bounds(clip).h
+                for state in [0.0f64,1.0,0.0,2.0] {
+                    save(db,"reader.speech",state)
+                    refresh(root,false)
+                    if std.f64.abs(side_down(db)-down) > 0.5 { return 7 }
+                    if std.f64.abs(bounds(clip).h-high-(if state == 0.0 { STRIP } else { 0.0 })) > 0.5 { return 8 }
+                }
+            }
+            if !native.render(frame,dark,"$name-side-${w.to_u64()}x${h.to_u64()}${if query.is_empty() { "" } else { "-search" }}.png") { return 9 }
+        }
+        text(node(db,"search"),native.string(""))
+        save(db,"dirty",1.0)
+    }
+    if !moved { return 10 }
+    native.put(db,"items0",node(db,"side.items"))
+    save(db,"reader.speech",speech)
+    save(db,"searching",0.0)
+    save(db,"panel.overlay",0.0)
+    native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w: 1280.0,h: 800.0 })
+    side_widen(root,SIDE_WIDE)
+    dispatch(root,2)
+    0
+}
+
+priv fn alpha_of(v: native.Obj) -> f64 needs { native.Apple } { native.Apple.d(v,native.Apple.sel(c"alphaValue")) }
+
 /// Where Tab goes among the agents' settings is walked by compare/app/access.m, with ACCESS_STEPS from side.py.
 priv fn side_keys(root: native.Obj) -> u8 needs { native.Apple,Library } {
     let db = store(root)
@@ -217,6 +311,9 @@ pub fn side_proof(root: native.Obj,frame: native.Obj,step: str,suite: str) -> u8
     save(db,"panel.width",0.0)
     refresh(root,false)
     let grip = node(db,"panel.grip")
+    let heard = native.make(c"NSMutableDictionary")
+    native.put(heard,"title",native.string("The harbour in winter, read slowly"))
+    native.put(db,"voice.item",heard)
     if step != "keep" && bounds(node(db,"panel")).w != SIDE_LEAST { return 51 }
     if step == "keys" { return side_keys(root) }
     if step == "again" {

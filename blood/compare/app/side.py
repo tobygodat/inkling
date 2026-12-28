@@ -2,6 +2,7 @@
 # Search Sidebar, and the width kept from one launch to the next, in a preferences domain of its own that is deleted after.
 #   python3 compare/app/side.py          NOTES_BUILT=1 reuses the build
 import os
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -10,16 +11,18 @@ from pathlib import Path
 
 from notes import binary, env, out, root
 
-# Every size in light and dark, with and without a search. Real Tab and Shift-Tab events, and nothing scrolls for them.
+# Every size in light and dark, with and without a search, and with the strip of what is playing. Real Tab and Shift-Tab events, and nothing scrolls for them.
 sizes = ["420x420", "520x420", "700x420", "1280x800"]
-cases = [(tone, size, search) for tone in ["light", "dark"] for size in sizes for search in ["", "-search"]]
+cases = [(tone, size, search, strip) for tone in ["light", "dark"] for size in sizes for search in ["", "-search"] for strip in ["", "-strip"]]
 order = ["parent", "read", "only", "ask", "allow", "copy", "done"]
 said = ["Use parent", "Allow reading", "Only me", "Ask me first", "Agents can edit", "Copy MCP config", "Done"]
 
 
 def steps():
-    for tone, size, search in cases:
-        name = f"{tone}-{size}{search}"
+    for tone, size, search, strip in cases:
+        name = f"{tone}-{size}{search}{strip}"
+        # Playing in light, paused in dark. Nothing is heard: only the strip is up.
+        yield f"set:reader.speech:{0 if not strip else 2 if tone == 'dark' else 1}"
         yield f"={32 if tone == 'dark' else 31} size:{size}"
         if search:
             yield "=74 type:tree.search:walk"
@@ -65,6 +68,8 @@ try:
         before = {p: p.read_bytes() for p in vault.rglob("*.md")}
         if "NOTES_BUILT" not in os.environ:
             subprocess.run([root / "build.sh", "mac"], cwd=root, env=env, check=True)
+        # Never the app itself, whose library and preferences are real.
+        assert plistlib.loads((binary.parents[1] / "Info.plist").read_bytes())["CFBundleIdentifier"] == "com.tobygodat.inkling.noteproof"
         frames = out / "side"
         frames.mkdir(exist_ok=True)
         try:
