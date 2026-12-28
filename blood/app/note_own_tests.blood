@@ -243,3 +243,45 @@ test "a file that took the name as the two traded places is put back" {
         assert note_read(f.folder,"c.md") == .Some("New words") && std.sys.Fs.read_text(stage)? == "Different note"
     }
 }
+
+test "a row read before a save is finished never gives the note another file" {
+    provide { std.sys.Host,native.Apple } {
+        for kind in ["still","moved","fresh","known","anew"] {
+            for swept in [false,true] {
+                let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-own")?
+                defer { let _ = try temp.close() }
+                let f = own_rig(temp.path(),kind == "known")?
+                let dir = f.folder.path
+                // A listing in the background has this row while all of the rest happens.
+                let .Some(row) = note_at(f.index,"a.md") else { assert false; return }
+                assert note_put(f.index,f.folder,row.id,"a.md","First note","First note edited") == .Saved
+                if swept { for _ in 0..3 { let _ = note_sweep(f.index,f.folder) } }
+                if kind == "moved" || kind == "fresh" || kind == "known" { std.sys.Fs.rename("$dir/a.md","$dir/b.md")? }
+                if kind == "fresh" { std.sys.write_text("$dir/a.md","Different note")? }
+                if kind == "known" { std.sys.Fs.rename("$dir/c.md","$dir/a.md")? }
+                if kind == "anew" {
+                    // Saved by another app, which puts a new file in its place.
+                    std.sys.write_text("$dir/a.new","Saved anew")?
+                    std.sys.Fs.rename("$dir/a.new","$dir/a.md")?
+                }
+                let words = if kind == "anew" { "Saved anew" } else { "First note edited" }
+                let past: Vec<str> = if kind == "anew" { ["Saved anew","First note edited","First note"] } else { ["First note edited","First note"] }
+                let place = if kind == "still" || kind == "anew" { "a.md" } else { "b.md" }
+                // The file that took the name, offered to the index with that old row.
+                if kind == "fresh" {
+                    let .Some(file) = note_stat(f.folder,"a.md") else { assert false; return }
+                    assert !note_update(f.index,NoteRow { id: row.id.clone(),file: file.clone() },"Different note")
+                    assert !(note_renew(f.index,row,file,"Different note") ?? true)
+                }
+                let .Some((file,seen)) = note_own(f.index,f.folder,row) else { assert false; return }
+                assert seen == words && file.path == place && own_history(f.index,row.id) == past
+                assert note_list(f.index,f.folder).is_some() && note_catch_up(f.index,f.folder,10) == .Some(0)
+                assert note_lookup(f.index,row.id) is .Some(now) && now.file.path == place && own_history(f.index,row.id) == past
+                if kind == "fresh" || kind == "known" {
+                    let .Some(second) = note_at(f.index,"a.md") else { assert false; return }
+                    assert second.id != row.id && own_history(f.index,second.id) == ["Different note"]
+                }
+            }
+        }
+    }
+}

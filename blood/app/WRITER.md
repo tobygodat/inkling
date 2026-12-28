@@ -50,6 +50,10 @@ afterwards. `note_swap` first writes the new file's identity beside the staged
 one, in `<stage>.id`. If the app stops, or the note is renamed or listed before
 the index is told, `note_settle` reads it and gives the note its new file.
 
+A row can be old by the time it is used: a save may have finished since. Only
+`note_renew` gives a note another file, and it checks in the same transaction
+that the index still has the one that is gone. `note_update` never does.
+
 Actions 400–406 are documents, 410–499 review (430–453 are the format tools,
 455–458 the page's own choices, 459–463 the outline and 464–468 versions) and 500–523 Ask. Only matching
 worker replies reach the UI. Review edits remain separate until confirmed.

@@ -6,33 +6,49 @@ namespace app
 /// by putting a new file in its place, and the index is told at once. Otherwise it is another note's file, or a new
 /// one, and is never read as this note. `.None` also when that can't be told, for a listing to sort out.
 pub fn note_own(index: str,folder: NoteRoot,row: NoteRow) -> Option<(NoteFile,str)> needs { native.Apple } {
-    let at = row.file.path.clone()
     let row = row.clone()
     for _ in 0..4 {
-        let found = note_text(folder,at)
+        let found = note_text(folder,row.file.path)
         if found is .Some((file,_)) && file.identity == row.file.identity { return found }
         match note_where(folder,row.file.identity) {
             .Here(file) => {
                 if file.folder { return .None }
-                if file.path == at {
+                if file.path == row.file.path {
                     // It can't be read, or it came back here just now.
                     if found.is_none() { return .None }
                     continue
                 }
-                if !note_relocate(index,NoteRow { id: row.id.clone(),file: file.clone() }) { return .None }
-                at = file.path.clone()
+                if note_relocate(index,NoteRow { id: row.id.clone(),file: file.clone() }) { row = NoteRow { id: row.id.clone(),file }; continue }
+                let now = note_lookup(index,row.id)?
+                if now.file.identity == row.file.identity { return .None }
+                row = now
             },
             .Gone => {
-                if note_settled(index,row.id) ?? return .None { row = note_lookup(index,row.id)?; at = row.file.path.clone(); continue }
+                let _ = note_settled(index,row.id) ?? return .None
+                // The row can be from before a save, whose file is the note's own by now.
+                let now = note_lookup(index,row.id)?
+                if now.file.identity != row.file.identity || now.file.path != row.file.path { row = now; continue }
                 let (file,body) = found?
                 if note_of_another(index,row.id,file.identity) ?? true { return .None }
-                let _ = note_update(index,NoteRow { id: row.id.clone(),file: file.clone() },body)
-                return .Some((file,body))
+                if note_renew(index,row,file,body) ?? return .None { return .Some((file,body)) }
+                row = note_lookup(index,row.id)?
             },
             .Unsure => { return .None },
         }
     }
     .None
+}
+
+/// Takes a new file for the note, but only while the index still has the one that is gone.
+priv fn note_renew(index: str,row: NoteRow,file: NoteFile,body: str) -> bool needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    agent_exec(conn,"UPDATE notes SET identity=?4 WHERE id=?1 AND path=?2 AND identity=?3 AND folder=0 AND gone=0",
+        [row.id.clone(),row.file.path.clone(),row.file.identity.clone(),file.identity.clone()])?
+    if native.Apple.sql_changes(conn) != 1 || !note_take_in(conn,[NoteRow { id: row.id.clone(),file: file.clone() }],[body.clone()],true)? { return false }
+    note_exec(conn,"COMMIT")?
+    true
 }
 
 /// A save trades the note's file for a new one, and only then can say so in the index. What finds the index in between,
