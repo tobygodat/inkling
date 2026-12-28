@@ -145,7 +145,12 @@ pub fn note_moment(db: str) -> str needs { native.Apple } {
     agent_scalar(db,"SELECT moved FROM sync_state") ?? ""
 }
 
-priv fn note_reconcile(db: str, files: Vec<NoteFile>, moment: str) -> bool needs { native.Apple } fails { NoteError } {
+/// What came of a listing: it is in the index, something moved during it, or it lacks these rows, as a JSON list.
+priv enum NoteTally { Kept, Moved, Missing(str) }
+
+/// A file renamed while the folder is listed can be in neither place. So one listing alone, with no `before`,
+/// never says that something is gone. Only what `before` lacked too is.
+priv fn note_reconcile(db: str, files: Vec<NoteFile>, moment: str, before: Option<str>) -> NoteTally needs { native.Apple } fails { NoteError } {
     let conn = note_open(db)?
     defer { let _ = native.Apple.sql_close(conn) }
     note_exec(conn,r#"
@@ -164,7 +169,7 @@ priv fn note_reconcile(db: str, files: Vec<NoteFile>, moment: str) -> bool needs
     if !moment.is_empty() {
         let now = note_prepare(conn,"SELECT moved FROM sync_state")?
         defer { let _ = native.Apple.sql_finalize(now) }
-        if !note_step(now)? || note_column(now,0)? != moment { return false }
+        if !note_step(now)? || note_column(now,0)? != moment { return .Moved }
     }
     note_exec(conn,r#"
         UPDATE scan SET pk=(SELECT pk FROM notes WHERE identity<>'' AND identity=scan.identity AND folder=scan.folder);
@@ -178,9 +183,22 @@ priv fn note_reconcile(db: str, files: Vec<NoteFile>, moment: str) -> bool needs
             AND NOT EXISTS (SELECT 1 FROM scan claimed WHERE claimed.pk=notes.pk)
             AND EXISTS (SELECT 1 FROM agreed a WHERE a.id=notes.id AND a.trash='')
             ORDER BY pk DESC LIMIT 1
-        ) WHERE pk IS NULL;
-        UPDATE notes SET gone=1,pending=1-folder
-            WHERE gone=0 AND NOT EXISTS (SELECT 1 FROM scan WHERE scan.pk=notes.pk);
+        ) WHERE pk IS NULL;"#)?
+    let lacks = note_prepare(conn,"SELECT json_group_array(pk) FROM notes WHERE gone=0 AND NOT EXISTS (SELECT 1 FROM scan WHERE scan.pk=notes.pk)")?
+    defer { let _ = native.Apple.sql_finalize(lacks) }
+    if !note_step(lacks)? { fail NoteError {} }
+    let missing = note_column(lacks,0)?
+    if missing != "[]" {
+        let .Some(twice) = before else { return .Missing(missing) }
+        let drop = note_prepare(conn,r#"
+            UPDATE notes SET gone=1,pending=1-folder
+            WHERE gone=0 AND NOT EXISTS (SELECT 1 FROM scan WHERE scan.pk=notes.pk)
+            AND (pk IN (SELECT value FROM json_each(?)) OR path IN (SELECT path FROM scan))"#)?
+        defer { let _ = native.Apple.sql_finalize(drop) }
+        note_bind(drop,1,twice)?
+        note_apply(drop)?
+    }
+    note_exec(conn,r#"
         UPDATE notes SET gone=1 WHERE gone=0 AND EXISTS (SELECT 1 FROM scan WHERE scan.pk=notes.pk AND scan.path<>notes.path);
         UPDATE notes SET path=s.path,parent=s.parent,name=s.name,identity=s.identity,stamp=s.stamp,gone=0,
             pending=CASE WHEN notes.identity<>s.identity OR notes.stamp<>s.stamp THEN 1-notes.folder ELSE notes.pending END
@@ -195,15 +213,21 @@ priv fn note_reconcile(db: str, files: Vec<NoteFile>, moment: str) -> bool needs
         note_apply(add)?
     }
     note_exec(conn,"COMMIT")?
-    true
+    .Kept
 }
 
-/// Puts what is in the folder now into the index. A listing that something moved during is made again.
+/// Puts what is in the folder now into the index. A listing that something moved during, or that lacks
+/// something known, is made again.
 pub fn note_list(db: str, folder: NoteRoot) -> Option<NoteWalk> needs { native.Apple } {
+    let before: Option<str> = .None
     for _ in 0..5 {
         let moment = note_moment(db)
         let walk = note_walk(folder)?
-        if note_reconcile(db,walk.files,moment) ?? false { return .Some(walk) }
+        match note_reconcile(db,walk.files,moment,before) ?? .Moved {
+            .Kept => return .Some(walk),
+            .Missing(rows) => before = .Some(rows),
+            .Moved => {},
+        }
     }
     .None
 }

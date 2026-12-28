@@ -227,3 +227,35 @@ test "note disk sends only files and genuinely empty folders to a simulated Tras
         assert std.sys.Fs.exists("$trash/folder")?
     }
 }
+
+test "a folder is listed whole while a file in it is renamed over and over" {
+    provide { std.sys.Host, native.Apple } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-note-disk")?
+        defer { let _ = try temp.close() }
+        let path = temp.join("Writing")?
+        std.sys.Fs.make_dir_all("$path/Essays")?
+        for name in ["one", "other"] { std.sys.write_text("$path/Essays/$name.md", name)? }
+        let root = NoteRoot { path: path.clone(), identity: note_root(path) ?? "" }
+        let index = temp.join("index.sqlite")?
+        assert note_list(index, root).is_some()
+        let .Some(other) = note_at(index, "Essays/other.md") else { assert false; return }
+        let task = native.make(c"NSTask")
+        native.set(task, c"setLaunchPath:", native.string("/usr/bin/perl"))
+        let args = native.make(c"NSMutableArray")
+        for a in ["-e", "chdir shift; for (1..700) { rename 'one.md','two.md'; select undef,undef,undef,.0007; rename 'two.md','one.md'; select undef,undef,undef,.0007 }", "$path/Essays"] {
+            native.set(args, c"addObject:", native.string(a))
+        }
+        native.set(task, c"setArguments:", args)
+        let _ = native.get(task, c"launch")
+        let walks = 0u64
+        while native.get(task, c"isRunning").bits() & 255 != 0 {
+            let .Some(walk) = note_walk(root) else { assert false; return }
+            let there = false
+            for file in walk.files { if file.path == "Essays/other.md" { there = true } }
+            assert there
+            walks += 1
+        }
+        assert walks > 100
+        assert note_list(index, root).is_some() && note_lookup(index, other.id).is_some()
+    }
+}

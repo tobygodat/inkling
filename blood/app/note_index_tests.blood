@@ -5,7 +5,44 @@ priv fn index_file(path: str, identity: str, stamp: str) -> NoteFile {
 }
 
 priv fn note_index(db: str, files: Vec<NoteFile>) -> bool needs { native.Apple } {
-    note_reconcile(db,files,"") ?? false
+    match note_reconcile(db,files,"",.None) ?? return false {
+        .Missing(rows) => (note_reconcile(db,files,"",.Some(rows)) ?? return false) is .Kept,
+        .Kept => true,
+        .Moved => false,
+    }
+}
+
+test "a note that one listing missed keeps its row, and one that two missed is gone" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-missed")?
+        defer { let _ = try temp.close() }
+        let db = temp.join("index.sqlite")?
+        let a = index_file("Essays/a.md","a","1")
+        let b = index_file("Essays/b.md","b","1")
+        assert note_index(db,[a.clone(),b.clone()])
+        let .Some(first) = note_at(db,a.path) else { assert false; return }
+        let .Some(second) = note_at(db,b.path) else { assert false; return }
+        assert note_record(db,first,"words") && note_record(db,second,"others")
+        // Renamed while the folder was read: in neither place, and still a note.
+        let .Missing(rows) = note_reconcile(db,[b.clone()],"",.None)? else { assert false; return }
+        assert note_lookup(db,first.id) is .Some(row) && row.file.path == a.path
+        // Seen where it went, it is the same one, with its versions.
+        a.path = "Essays/moved.md"
+        assert note_reconcile(db,[a.clone(),b.clone()],"",.Some(rows.clone()))? is .Kept
+        assert note_lookup(db,first.id) is .Some(row) && row.file.path == a.path
+        assert note_versions(db,first.id).len() == 1 && note_rows(db,"Essays","").len() == 2
+        // Another note that only the second listing lacks stays, too.
+        assert note_reconcile(db,[a.clone()],"",.Some(rows))? is .Kept
+        assert note_lookup(db,second.id).is_some()
+        // One that is really gone is, and its versions are kept.
+        assert note_index(db,[a.clone()])
+        assert note_lookup(db,second.id).is_none() && note_lookup(db,first.id).is_some() && note_versions(db,second.id).len() == 1
+        // A file put over another takes its place at once.
+        assert note_index(db,[a.clone(),b.clone()])
+        a.path = b.path.clone()
+        assert note_index(db,[a.clone()])
+        assert note_at(db,b.path) is .Some(row) && row.id == first.id && note_lookup(db,second.id).is_none()
+    }
 }
 
 test "note index gives identities priority over paths across swaps and moves" {
