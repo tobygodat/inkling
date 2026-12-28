@@ -13,16 +13,24 @@ pub fn collections_load(db: native.Obj) needs { native.Apple,std.sys.Fs } {
     let inside = native.make(c"NSMutableDictionary")
     native.put(db,"collections",all)
     native.put(db,"collections.inside",inside)
+    let why = native.make(c"NSMutableDictionary")
+    native.put(db,"collections.why",why)
     let s = books.collections.load("${directory(db)}/library") ?? { save(db,"collections.broken",1.0); return }
     forget(db,"collections.broken")
+    save(db,"collections.sorting",if s.sorting { 1.0 } else { 0.0 })
     for c in s.live() {
         let one = native.make(c"NSMutableDictionary")
         native.put(one,"id",native.string(c.id))
         native.put(one,"name",native.string(c.name))
+        save(one,"sorting",if !books.sorting.can_fill(s,c) { 0.0 } else if c.sorting { 1.0 } else { 2.0 })
         native.set(all,c"addObject:",one)
         native.put(inside,c.id,native.make(c"NSMutableSet"))
     }
-    for m in s.placed() { if m.inside { native.set(node(inside,m.collection),c"addObject:",native.string(m.item)) } }
+    for m in s.placed() {
+        if !m.inside { continue }
+        native.set(node(inside,m.collection),c"addObject:",native.string(m.item))
+        if !m.by_hand { native.put(why,"${m.collection}\n${m.item}",native.string("Added for “${m.why}”")) }
+    }
     for tab in 0u64..2 {
         let open = node(db,"collection$tab")
         if open == native.nil() { continue }
@@ -42,6 +50,7 @@ pub fn collection_edit(dir: str,verb: str,id: str,other: str,now: u64) -> Option
         "merge" => if s.remove(id,other,now) { .Some(other.clone()) } else { .None },
         "delete" => if s.remove(id,"",now) { .Some(id.clone()) } else { .None },
         "back" => if s.restore(id,now) { .Some(id.clone()) } else { .None },
+        "sort" => if s.set_sorting(id,other == "on",now) { .Some(id.clone()) } else { .None },
         _ => .None,
     }
     if done.is_some() { books.collections.save(dir,s)? }
@@ -62,7 +71,7 @@ test "each change is on disk once it is made, and one that can't be made saves n
         assert collection_edit("library","back","a","",7)? == .Some("a")
         assert books.collections.load("library")?.live().len() == 2
         std.sys.write_text("library/collections.json","{")?
-        assert (try collection_edit("library","delete","a","",8)) is .Err(_)
+        assert (try collection_edit("library","delete","a","",8)) is .Err(_) && (try collection_edit("library","sort","","off",8)) is .Err(_)
         assert std.sys.Fs.read_text("library/collections.json")? == "{"
     }
 }
@@ -204,13 +213,25 @@ pub fn collection_back(root: native.Obj) needs { native.Apple } {
 
 // --- Menus ---
 
+/// What sorting went by when it put a piece here, or "" when he did.
+priv fn collection_why(db: native.Obj,id: str,item: str) -> str needs { native.Apple } { native.text(node(node(db,"collections.why"),"$id\n$item")) }
+/// How sorting treats the open collection: 0 when it has nothing to go by, 1 on, 2 off.
+pub fn collection_sorting(db: native.Obj,id: str) -> f64 needs { native.Apple } {
+    let all = node(db,"collections")
+    for i in 0u64..native.get(all,c"count").bits() {
+        let c = native.send(all,c"objectAtIndex:",native.num(i))
+        if native.text(node(c,"id")) == id { return value(c,"sorting") }
+    }
+    0.0
+}
 /// One entry of a menu on either device.
-priv fn collection_entry(root: native.Obj,menu: native.Obj,title: str,symbol: str,words: str,on: bool) needs { native.Apple } {
+priv fn collection_entry(root: native.Obj,menu: native.Obj,title: str,symbol: str,words: str,on: bool,why: str = "") needs { native.Apple } {
     if !native.phone() {
         command(menu,root,title,"",COLLECT,false)
         let item = native.get(native.get(menu,c"itemArray"),c"lastObject")
         native.Apple.associate(item,native.Apple.sel(c"inkValue"),native.string(words),1)
         if on { native.set(item,c"setState:",native.num(1)) }
+        if !why.is_empty() { native.set(item,c"setSubtitle:",native.string(why)) }
         return
     }
     let ctx = native.make(c"NSObject")
@@ -221,6 +242,7 @@ priv fn collection_entry(root: native.Obj,menu: native.Obj,title: str,symbol: st
     let block = native.Apple.auto(native.Apple.context_block(native.Apple.form_callback(),ctx))
     let action = native.msg_four(native.Apple.cls(c"UIAction"),native.Apple.sel(c"actionWithTitle:image:identifier:handler:"),native.string(title),image,native.nil(),block)
     if on { native.set(action,c"setState:",native.num(1)) }
+    if !why.is_empty() { native.set(action,c"setSubtitle:",native.string(why)) }
     if words.starts_with("delete\n") { native.set(action,c"setAttributes:",native.num(2)) }
     native.set(menu,c"addObject:",action)
 }
@@ -252,7 +274,7 @@ pub fn collection_choices(root: native.Obj,menu: native.Obj,item: str) needs { n
         let c = native.send(all,c"objectAtIndex:",native.num(i))
         let id = native.text(node(c,"id"))
         let on = collection_has(db,id,native.string(item))
-        collection_entry(root,menu,native.text(node(c,"name")),"",if on { "take\n$id\n$item" } else { "put\n$id\n$item" },on)
+        collection_entry(root,menu,native.text(node(c,"name")),"",if on { "take\n$id\n$item" } else { "put\n$id\n$item" },on,collection_why(db,id,item))
     }
     collection_apart(root,menu,[("New Collection…","plus","new\n\n$item")])
 }
@@ -261,7 +283,7 @@ pub fn collection_offer(root: native.Obj,items: native.Obj,id: str) needs { nati
     let db = store(root)
     let open = collection_open(db)
     if !open.is_empty() && value(db,"page") == 0.0 && route(root).is_empty() && collection_has(db,open,native.string(id)) {
-        collection_entry(root,items,"Remove from “${collection_name(db,open)}”","minus.circle","take\n$open\n$id",false)
+        collection_entry(root,items,"Remove from “${collection_name(db,open)}”","minus.circle","take\n$open\n$id",false,collection_why(db,open,id))
     }
     let part = collection_part()
     collection_choices(root,part,id)
@@ -305,6 +327,9 @@ pub fn collection_filters(root: native.Obj,menu: native.Obj) needs { native.Appl
     if !open.is_empty() {
         collection_apart(root,menu,[(if collection_picking(db) { "Done" } else { "Add or Remove Items…" },"checklist",if collection_picking(db) { "close" } else { "pick" }),("Rename…","pencil","name\n$open")])
     }
+    let everywhere = value(db,"collections.sorting") == 1.0
+    let here = if open.is_empty() { 0.0 } else { collection_sorting(db,open) }
+    if everywhere && here > 0.0 { collection_entry(root,menu,"Add Automatically","wand.and.stars","sort\n$open\n${if here == 1.0 { "off" } else { "on" }}",here == 1.0) }
     let (list,into) = (collection_part(),collection_part())
     let all = node(db,"collections")
     for i in 0u64..native.get(all,c"count").bits() {
@@ -324,16 +349,17 @@ pub fn collection_filters(root: native.Obj,menu: native.Obj) needs { native.Appl
     if !lost.is_empty() { collection_apart(root,menu,[("Put Back “${native.text(node(db,"collection.lostName"))}”","arrow.uturn.backward","back\n$lost")]) }
     if !native.phone() { collection_line(menu) }
     collection_apart_new(root,list)
+    collection_entry(root,list,"Sort Automatically","","sort\n\n${if everywhere { "off" } else { "on" }}",everywhere)
     collection_under(menu,"Collections","square.stack",list)
 }
 priv fn collection_apart_new(root: native.Obj,list: native.Obj) needs { native.Apple } { collection_apart(root,list,[("New Collection…","plus","new")]) }
 /// Changes when the filter button's menu would.
 pub fn collection_state(db: native.Obj) -> str needs { native.Apple } {
-    let out = "${collection_open(db)} ${value(db,"collection.pick")} ${native.text(node(db,"collection.lost"))}"
+    let out = "${value(db,"collections.sorting")} ${collection_open(db)} ${value(db,"collection.pick")} ${native.text(node(db,"collection.lost"))}"
     let all = node(db,"collections")
     for i in 0u64..native.get(all,c"count").bits() {
         let c = native.send(all,c"objectAtIndex:",native.num(i))
-        out = "$out\n${native.text(node(c,"id"))} ${native.text(node(c,"name"))}"
+        out = "$out\n${value(c,"sorting")} ${native.text(node(c,"id"))} ${native.text(node(c,"name"))}"
     }
     out
 }
@@ -436,6 +462,7 @@ priv fn collection_change(root: native.Obj,verb: str,id: str,other: str) -> Opti
     let done = try collection_edit("${directory(db)}/library",verb,id,other,(wall()*1000.0).to_u64())
     unlock_index()
     collections_load(db)
+    sorting_soon(db)
     save(db,"dirty",2.0)
     match done {
         .Ok(at) => at,
@@ -480,6 +507,10 @@ pub fn collection_act(root: native.Obj,words: str) needs { native.Apple,Library,
                 if done.is_some() && verb == "take" && value(db,"page") == 0.0 && route(root).is_empty() { undo_say(root,"Removed from “${collection_name(db,id)}”",COLLECT,native.string("put\n$id\n$item")) }
             }
             if done.is_some() { feel(.Kept) }
+            refresh(root,false)
+        },
+        "sort" => {
+            if collection_change(root,"sort",id,item).is_some() { feel(.Step) }
             refresh(root,false)
         },
         "merge" | "delete" => {
