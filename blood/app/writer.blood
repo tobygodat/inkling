@@ -2,6 +2,7 @@ namespace app
 
 pub fn writer_mount(root: native.Obj) needs { native.Apple } {
     let db = store(root)
+    writer_look_load(db)
     let page = box(db,node(db,"detail"),"writer.page")
     native.put(db,"writer.gate",native.make(c"NSMutableDictionary"))
     let editor = native.send(writer_class(),c"textViewUsingTextLayoutManager:",native.num(1))
@@ -61,6 +62,9 @@ pub fn writer_mount(root: native.Obj) needs { native.Apple } {
         native.scroll(scroll,editor,native.Size { w: 400.0,h: 400.0 })
         native.set(scroll,c"setHasVerticalScroller:",native.num(1))
         native.set(scroll,c"setAutohidesScrollers:",native.num(1))
+        let clip = native.get(scroll,c"contentView")
+        native.set(clip,c"setPostsBoundsChangedNotifications:",native.num(1))
+        native.observe(root,c"writerScrolled:","NSViewBoundsDidChangeNotification",clip)
         let _ = label(db,node(db,"detail"),"writer.title","")
     }
     let placeholder = label(db,page,"writer.placeholder","Start writing…")
@@ -455,15 +459,54 @@ pub fn writer_event(root: native.Obj, cmd: native.Obj) needs { Library,native.Ap
     // own observers. UIKit's Done ends the actual focused editing session.
     if ended && native.phone() && !composing(editor) { let _ = writer_flush(db) }
     let typed = node(db,"writer.edited") != native.nil()
+    // The caret moves in the middle of the edit. The page follows once, when it is over.
+    if value(db,"writer.due") == 1.0 { typed = true }
+    let early = typed && cmd == native.Apple.sel(c"textViewDidChangeSelection:")
+    save(db,"writer.due",if early { 1.0 } else { 0.0 })
     let resting = if native.phone() { native.Apple.dimensions(editor,native.Apple.sel(c"contentOffset")) } else { native.Size { w: 0.0,h: 0.0 } }
-    if !composing(editor) { style_changes(db) }
+    if !composing(editor) { writer_restyle(root,typed) }
     if native.phone() && !ended { writer_tool_state(db) }
     // Until the restyled text is laid out, UIKit takes a tap on it for one past the last line.
     if native.phone() && (began || ended) {
         let _ = native.get(native.get(native.get(editor,c"textLayoutManager"),c"textViewportLayoutController"),c"layoutViewport")
         writer_bounce(editor,resting)
     }
-    if native.phone() && !ended { writer_caret(db,if typed { .Typed } else { .Moved }) }
+    if ended { writer_spot(db,.Scrolled); return }
+    if early { return }
+    writer_spot(db,if typed { .Typed } else { .Moved })
+    if native.phone() { writer_caret(db,if typed { .Typed } else { .Moved }) }
+    else if typed { writer_steady(db) }
+}
+
+/// Marks that take no room change where words are, so a click's come back once a second click could
+/// no longer miss its word. Then the caret's line stays where it is.
+priv fn writer_restyle(root: native.Obj, typed: bool) needs { native.Apple } {
+    let db = store(root)
+    if typed || value(db,"writer.hide") == 0.0 { style_changes(db); if !typed { writer_mark_line(db) }; return }
+    let sel = c"writerReveal:"
+    let _ = native.msg_three(native.Apple.cls(c"NSObject"),native.Apple.sel(c"cancelPreviousPerformRequestsWithTarget:selector:object:"),root,native.Apple.sel(sel),native.nil())
+    if native.phone() || native.get(native.Apple.cls(c"NSEvent"),c"pressedMouseButtons").bits() != 0 || clicked() {
+        writer_mark_line(db)
+        native.Apple.delayed(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(sel),native.nil(),0.3)
+        return
+    }
+    writer_reveal(db)
+}
+
+priv fn clicked() -> bool needs { native.Apple } {
+    let event = native.get(native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication"),c"currentEvent")
+    if event == native.nil() { return false }
+    let kind = native.get(event,c"type").bits()
+    kind == 1 || kind == 2 || kind == 6
+}
+
+pub fn writer_reveal(db: native.Obj) needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    // A selection is not shifted from under the hand that is making it.
+    if composing(editor) || native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).length > 0 { return }
+    let line = writer_line(db)
+    style_changes(db)
+    if line is .Some(was) { writer_keep(db,was.y) }
 }
 
 pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.Apple,Library } {
@@ -600,8 +643,8 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     if !writing { return }
     let detail = node(db,"detail")
     let w = bounds(detail).w
-    let h = bounds(detail).h-(if native.phone() { 0.0 } else { 54.0 })
-    place(page,0.0,if native.phone() { 0.0 } else { 54.0 },w,h)
+    let h = bounds(detail).h-(if native.phone() { 0.0 } else { MAC_PAGE_Y })
+    place(page,0.0,if native.phone() { 0.0 } else { MAC_PAGE_Y },w,h)
     native.fill(page,p.ground,0.0)
     let item = if note_browsing(db) { node(db,"notes.item") } else { entry(db,2,value(db,"selection").to_u64()) }
     let id = native.text(node(item,"id"))
@@ -638,23 +681,21 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
         let selection = native.make(c"NSMutableDictionary")
         native.put(selection,"NSBackgroundColor",native.color(p.selection))
         native.set(editor,c"setSelectedTextAttributes:",selection)
-        native.Apple.size(editor,native.Apple.sel(c"setTextContainerInset:"),native.Size { w: side,h: 44.0 })
+        native.Apple.size(editor,native.Apple.sel(c"setTextContainerInset:"),native.Size { w: side,h: (MAC_PAGE_TOP+std.f64.round((h-66.0)*0.58))/2.0 })
         native.Apple.size(editor,native.Apple.sel(c"setMinSize:"),native.Size { w: 0.0,h })
         native.Apple.size(editor,native.Apple.sel(c"setFrameSize:"),native.Size { w,h: std.f64.max(h,bounds(editor).h) })
-        place(node(db,"writer.title"),if l.compact { 104.0 } else { 18.0 },4.0,w-180.0,24.0)
         style(node(db,"writer.title"),"Inter-SemiBold",14.0,p.ink)
     }
     let status = node(db,"writer.status")
-    if !native.phone() { place(status,if l.compact { 104.0 } else { 18.0 },26.0,w-180.0,20.0) }
     if native.phone() {
         let (big,small) = reader_place_fonts(value(db,"size"))
         style(status,"Inter-Regular",small,p.muted)
         style(node(db,"writer.head"),"SourceSerif4-Semibold",big,p.ink)
         text(node(db,"writer.head"),row_name(item))
         writer_head(db)
-    } else { style(status,"Inter-Medium",13.0,p.muted) }
+    } else { style(status,"Inter-Regular",12.0,p.muted); lines(status,1); lines(node(db,"writer.title"),1) }
     let placeholder = node(db,"writer.placeholder")
-    place(placeholder,side+2.0,if native.phone() { 20.0 } else { 44.0 },w-side*2.0,size*1.5)
+    place(placeholder,side+2.0,if native.phone() { 20.0 } else { MAC_PAGE_TOP },w-side*2.0,size*1.5)
     style(placeholder,"SourceSerif4-Regular",size,p.muted)
     if native.phone() { native.set(placeholder,c"setFont:",reading_font(db,size,false,false)) }
     let different = native.text(node(db,"writer.id")) != id
@@ -687,7 +728,12 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
             if different || writer_body(db) != .Some(body.clone()) { writer_replace(db,body,false) }
             else { status_line(db,body,true) }
         }
-    } else if changed && writer_body(db) is .Some(body) { restyle(db,body) }
+    } else if changed && writer_body(db) is .Some(body) {
+        // The height of what is out of sight is a guess again, and the line on the page is not.
+        let line = writer_line(db)
+        restyle(db,body)
+        if line is .Some(was) { writer_settle(db,was.y) }
+    }
     let failed = node(db,"writer.disk") == native.nil()
     if !failed {
         if !native.phone() || value(db,"target") != 0.0 {

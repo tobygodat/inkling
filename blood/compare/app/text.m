@@ -89,8 +89,12 @@ static void display(CALayer *layer) {
         for (NSString *name in order) {
             double med[3] = {0}, top = 0; NSInteger late = 0;
             for (int k = 0; k<3; k++) med[k] = [[[seen[name] valueForKey:@"self"] sortedArrayUsingComparator:^(NSArray *x, NSArray *y) { return [x[k] compare:y[k]]; }][[seen[name] count]/2][k] doubleValue];
+            NSMutableArray *whole = [NSMutableArray new];
+            for (NSArray *r in seen[name]) [whole addObject:r[0]];
+            [whole sortUsingSelector:@selector(compare:)];
+            double most = [whole[(NSUInteger)(whole.count*0.95)] doubleValue];
             for (NSArray *r in seen[name]) { top = MAX(top,[r[0] doubleValue]); if ([r[0] doubleValue]>8.3) late++; }
-            printf("%-34s %4lu  %6.1f %6.1f   %5ld   %5.1f + %.1f\n",name.UTF8String,[seen[name] count],med[0],top,late,med[1],med[2]);
+            printf("%-34s %4lu  %6.2f %6.2f %6.1f   %5ld   %5.1f + %.1f\n",name.UTF8String,[seen[name] count],med[0],most,top,late,med[1],med[2]);
         }
         fflush(stdout);
         [order removeAllObjects];
@@ -111,7 +115,7 @@ static void display(CALayer *layer) {
         [coming removeAllObjects];
     };
     setvbuf(stdout,NULL,_IOLBF,0);
-    printf("%-34s %4s  %6s %6s   %5s   %s\n","ms","n","median","worst",">8.3","handle + draw");
+    printf("%-34s %4s  %6s %6s %6s   %5s   %s\n","ms","n","median","p95","worst",">8.3","handle + draw");
     db[@"film.live"] = @1;
     follow(300);
 
@@ -122,17 +126,27 @@ static void display(CALayer *layer) {
         NSClipView *clip = scroll.contentView;
         NSMutableString *body = [NSMutableString stringWithString:@"# A long draft\n\n"];
         NSString *line = @"The river was **slow** that morning, and *nobody* on the bank could say why it had chosen to be. We walked beside it for an hour, talking about nothing, and the light came down through the alders in pieces. By noon the boats had gone and the water kept the shape of them a little longer than it should have.";
-        for (int i = 0; i<360; i++) {
+        NSInteger parts = [env[@"TEXT_PARAGRAPHS"] integerValue] ?: 360;
+        for (int i = 0; i<parts; i++) {
             if (i%30==29) [body appendFormat:@"## Part %d\n\n",i/30+1];
             if (i==200 && [env[@"TEXT_FENCE"] boolValue]) [body appendString:@"```\nlet a = 1\n```\n\n"];
             if (i%17==5) [body appendString:@"- a thing to buy\n- another thing\n\n"];
             if (i%23==7) [body appendString:@"> Something someone said once, by the water.\n\n"];
             [body appendString:line]; [body appendString:@"\n\n"];
         }
+        for (NSString *tag in [env[@"TEXT_PRESS"] componentsSeparatedByString:@","]) act(tag.integerValue);
         [win makeFirstResponder:ed];
         [ed setSelectedRange:NSMakeRange(0,ed.string.length)];
-        time(@"write paste 20,000 words",^{ [ed insertText:body replacementRange:ed.selectedRange]; });
+        time(@"write paste the draft",^{ [ed insertText:body replacementRange:ed.selectedRange]; });
         printf("  longest hold in the next second %.1f\n",follow(1000));
+        // A paste leaves AppKit holding every paragraph, which slows each letter after it. A draft that
+        // is opened doesn't, and that is how a long one is written in.
+        if ([env[@"TEXT_REOPEN"] boolValue]) {
+            follow(1000);
+            act(1001); follow(500);
+            for (int i = 0; i<3 && ed.string.length<body.length; i++) { act(1000+i); follow(500); }
+            [win makeFirstResponder:ed];
+        }
         note([NSString stringWithFormat:@"%lu words, first responder %@",[[ed.string componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] count],win.firstResponder==ed ? @"editor" : [win.firstResponder description]]);
         for (NSString *where in @[@"start",@"middle",@"end"]) {
             if (!want([@"write " stringByAppendingString:where])) continue;
