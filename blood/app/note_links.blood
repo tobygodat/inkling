@@ -161,6 +161,14 @@ priv fn link_relative(dir: str,path: str) -> str {
     std.text.join(out,"/")
 }
 
+/// Whether a wiki link says the way from its own note's folder, and not a name or a path from the top.
+priv fn link_dotted(target: str) -> bool { target.starts_with("./") || target.starts_with("../") }
+/// The way from the folder `dir` to `path` as a link has it. Without its "./" a wiki link would be for a name anywhere.
+priv fn link_toward(dir: str,path: str,wiki: bool) -> str {
+    let way = link_relative(dir,path)
+    if wiki && !way.starts_with("../") { "./$way" } else { way }
+}
+
 /// `Now`, before the moves that aren't planned yet, or before all of `moves`.
 @derive(Copy,Eq,Show)
 priv enum LinkTime { Now, Before, Earliest }
@@ -187,7 +195,7 @@ priv fn link_find(mut names: LinkNames,target: str,wiki: bool,from: str) -> Opti
     let rows = link_named(mut names,link_key(target,false))?
     if rows.is_empty() { return .None }
     let dir = note_above(from)
-    if !wiki || target.starts_with("./") || target.starts_with("../") {
+    if !wiki || link_dotted(target) {
         if link_join(dir,target) is .Some(path) {
             let want = note_key(path)
             if !want.ends_with(".md") { want.push(".md") }
@@ -313,7 +321,7 @@ priv fn link_plan(conn: u64) needs { native.Apple } fails { NoteError } {
         let path = ""
         if row.file {
             // Files that aren't notes are in no index. Whether there is one is asked when the link is written.
-            let near = !row.wiki || row.target.starts_with(".")
+            let near = !row.wiki || link_dotted(row.target)
             if !near && !row.target.contains("/") { continue }
             if !near { way = .Path }
             let old = link_join(if near { note_above(row.was) } else { "" },row.target) ?? continue
@@ -359,7 +367,7 @@ priv fn link_plain(path: str) -> str {
 /// How a link in the note at `from` is written so that it finds the note `to` at `path`. A Markdown link always
 /// says the way there: only some apps would look for its name.
 priv fn link_spell(mut names: LinkNames,way: LinkWay,wiki: bool,from: str,to: str,path: str) -> str needs { native.Apple } fails { NoteError } {
-    if way == .Relative || !wiki { return link_relative(note_above(from),path) }
+    if way == .Relative || !wiki { return link_toward(note_above(from),path,wiki) }
     let name = std.path.file_name(path) ?? path.clone()
     if way == .Name && link_find(mut names,name,true,from)? is .Some(found) && found.pk == to { name } else { path.clone() }
 }
@@ -426,11 +434,24 @@ priv fn link_fixes(conn: u64,id: str) -> Vec<LinkFix> needs { native.Apple } fai
 /// note by its name: other apps wouldn't.
 priv fn link_holds(found: LinkFound,note: str,way: LinkWay) -> bool { found.pk == note && (way != .Relative || found.way == .Relative) }
 /// Whether a text says the way to `note` already. Then another device put its links right, and one written as
-/// before is a new one, for the note that is there now.
-priv fn link_has(mut names: LinkNames,text: str,from: str,note: str) -> bool needs { native.Apple } fails { NoteError } {
+/// before is a new one, for the note that is there now. A link that is itself to be put right only seems to say
+/// the way, unless the way to its own note is there too. Where that goes round in a ring nobody can tell, and the
+/// text is left as it is. `via` has the notes asked about on the way here, and `none` those it has no way to.
+priv fn link_has(mut names: LinkNames,text: str,from: str,note: str,fixes: [LinkFix],mut via: Vec<str>,mut none: Vec<str>) -> bool needs { native.Apple } fails { NoteError } {
+    if via.contains(note) { return true }
+    if none.contains(note) { return false }
+    via.push(note.clone())
     for link in markup.note_links(text) {
-        if link_find(mut names,link_target(text,link),link.kind == .Wiki,from)? is .Some(found) && link_holds(found,note,.Relative) { return true }
+        let target = link_target(text,link)
+        let wiki = link.kind == .Wiki
+        let .Some(found) = link_find(mut names,target,wiki,from)? else { continue }
+        // One from the top is never what another device wrote.
+        if target.starts_with("/") || !link_holds(found,note,.Relative) { continue }
+        let own = for i in 0u64..fixes.len() { if fixes[i].wiki == wiki && fixes[i].target == target { break i } } else { fixes.len() }
+        if own == fixes.len() || fixes[own].note == note || link_has(mut names,text,from,fixes[own].note,fixes,mut via,mut none)? { return true }
     }
+    let _ = try via.pop()
+    none.push(note.clone())
     false
 }
 
@@ -438,6 +459,8 @@ priv fn link_has(mut names: LinkNames,text: str,from: str,note: str) -> bool nee
 priv fn link_mended(conn: u64,folder: NoteRoot,from: str,text: str,fixes: [LinkFix]) -> str needs { native.Apple } fails { NoteError } {
     let names = link_names(conn,.Now)
     let edits: Vec<LinkEdit> = []
+    let via: Vec<str> = []
+    let none: Vec<str> = []
     for link in markup.note_links(text) {
         let target = link_target(text,link)
         let wiki = link.kind == .Wiki
@@ -447,11 +470,12 @@ priv fn link_mended(conn: u64,folder: NoteRoot,from: str,text: str,fixes: [LinkF
                 let near = fix.way == .Relative
                 let now = link_join(if near { note_above(from) } else { "" },target)
                 if (now is .Some(path) && link_there(folder,path)) || !link_there(folder,fix.path) { break }
-                edits.push(link_rewrite(text,link,target,if near { link_relative(note_above(from),fix.path) } else { fix.path.clone() },from,fix.path))
+                edits.push(link_rewrite(text,link,target,if near { link_toward(note_above(from),fix.path,wiki) } else { fix.path.clone() },from,fix.path))
                 break
             }
+            via.clear()
             if link_find(mut names,target,wiki,from)? is .Some(found) && (fix.late || link_holds(found,fix.note,fix.way) ||
-                (fix.way == .Relative && found.way == .Relative && link_has(mut names,text,from,fix.note)?)) { break }
+                (fix.way == .Relative && found.way == .Relative && link_has(mut names,text,from,fix.note,fixes,mut via,mut none)?)) { break }
             edits.push(link_rewrite(text,link,target,link_spell(mut names,fix.way,wiki,from,fix.note,fix.path)?,from,fix.path))
             break
         }
@@ -608,7 +632,7 @@ priv fn link_meant(mut past: LinkPast,target: str,wiki: bool) -> LinkMeant needs
         defer { let _ = native.Apple.sql_finalize(get) }
         while note_step(get)? { rows.push((note_column(get,0)?,note_column(get,1)?)) }
     }
-    if !wiki || target.starts_with("./") || target.starts_with("../") {
+    if !wiki || link_dotted(target) {
         for from in past.from {
             let want = note_key(link_join(note_above(from),target) ?? continue)
             if !want.ends_with(".md") { want.push(".md") }
