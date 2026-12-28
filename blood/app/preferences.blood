@@ -12,18 +12,16 @@ pub fn line_label(spacing: f64,phone: bool) -> str {
 
 pub fn appearance_form(f: Form) -> f64 needs { native.Apple } {
     let section = if route(f.root) == "writing" { "writing" } else { "reading" }
-    if !native.phone() { return mac_appearance(f,section) }
+    if !native.phone() { return mac_appearance(f,section,MAC_TOP) }
     reader_fill_appearance(f,native.scaled_size(17.0),false,value(f.db,"appearance.page").to_u64())
 }
 pub fn provider_form(f: Form) -> f64 needs { native.Apple } {
     let db = f.db
     let selected = value(db,"settings.providerIndex").to_u64()
     let labels = ["Claude","Gemini","ChatGPT"]
-    if native.phone() {
-        let h = reader_options_row(f.root,f.doc,f.p,f.w,8.0,"provider","Provider",700,labels[selected],labels,native.scaled_size(17.0))
-        f.grow(56.0,h-48.0)
-    }
-    else { segments(f,labels,700,selected,(f.w-334.0)/2.0,14.0,334.0) }
+    if !native.phone() { return mac_provider(f,labels,selected) }
+    let h = reader_options_row(f.root,f.doc,f.p,f.w,8.0,"provider","Provider",700,labels[selected],labels,native.scaled_size(17.0))
+    f.grow(56.0,h-48.0)
     f.heading("API Key",84.0,30.0)
     let has = value(db,"settings.hasKey") > 0.0
     let key = f.field(if has { "Saved in Keychain" } else { "Paste your ${labels[selected]} key" },"provider-key-field",true,114.0)
@@ -44,12 +42,40 @@ pub fn provider_form(f: Form) -> f64 needs { native.Apple } {
     let model = f.field(native.text(node(db,"settings.default")),"provider-model-field",false,y+30.0)
     text(model,node(db,"settings.model"))
     for field in [key,model] {
-        style(field,"Inter-Regular",if native.phone() { native.scaled_size(15.0) } else { 13.0 },f.p.ink)
-        native.observe(f.root,c"providerChanged:",if native.phone() { "UITextFieldTextDidChangeNotification" } else { "NSControlTextDidChangeNotification" },field)
+        style(field,"Inter-Regular",native.scaled_size(15.0),f.p.ink)
+        native.observe(f.root,c"providerChanged:","UITextFieldTextDidChangeNotification",field)
     }
-    native.observe(f.root,c"modelEnded:",if native.phone() { "UITextFieldTextDidEndEditingNotification" } else { "NSControlTextDidEndEditingNotification" },model)
+    native.observe(f.root,c"modelEnded:","UITextFieldTextDidEndEditingNotification",model)
     let _ = f.words(native.text(node(db,"settings.status")),y+88.0,60.0,true)
     y+150.0
+}
+
+/// Where the fields of the AI page start, clear of their names.
+const MAC_LABEL: f64 = 150.0
+priv fn mac_provider(f: Form,labels: [str],selected: u64) -> f64 needs { native.Apple } {
+    let db = f.db
+    let y = f.mac_segments("Provider",labels,700,selected,MAC_TOP)
+    let _ = f.mac_name("API key",y)
+    let has = value(db,"settings.hasKey") > 0.0
+    let end = f.w-MAC_EDGE
+    let save = f.mac_pill("Save","provider-save",703,end,y,true)
+    native.put(db,"settings.keySave",save)
+    native.put(db,"settings.keyRemove",f.mac_pill("Remove","provider-remove",704,end,y,false))
+    let key = f.mac_field(if has { "Saved in Keychain" } else { "Paste your ${labels[selected]} key" },"provider-key-field",true,MAC_LABEL,end,y)
+    native.identify(key,"provider-key-field","API key")
+    provider_changed(f.root,key)
+    y += MAC_ROW
+    let _ = f.mac_name("Model",y)
+    let model = f.mac_field(native.text(node(db,"settings.default")),"provider-model-field",false,MAC_LABEL,end,y)
+    native.identify(model,"provider-model-field","Model")
+    text(model,node(db,"settings.model"))
+    native.observe(f.root,c"modelEnded:","NSControlTextDidEndEditingNotification",model)
+    y = f.mac_note("Ask and writing help use your own key, kept in this Mac’s Keychain. Leave the model empty for the one inkling suggests.","",y+MAC_ROW)
+    y = f.mac_note(native.text(node(db,"settings.status")),"provider-status",y)
+    if !signed_in(db) { return y }
+    y = f.mac_group("Your library in other apps",y)
+    let _ = f.mac_deed("Agents",if value(db,"account.agents") > 0.0 { "Copied" } else { "Copy address" },"copy-agents-address",619,y)
+    f.mac_note("Connect Claude or ChatGPT to your library and drafts over MCP.","",y+MAC_ROW)
 }
 
 priv fn key_save_width(b: native.Obj) -> f64 needs { native.Apple } { if large_type() { std.f64.max(78.0,button_width(b)) } else { 78.0 } }
@@ -63,7 +89,12 @@ pub fn provider_changed(root: native.Obj,field: native.Obj) needs { native.Apple
         let width = bounds(native.get(field,c"superview")).w
         let r = frame_of(field)
         if native.phone() { place(field,20.0,r.y,width-(if empty { 40.0 } else { 48.0+key_save_width(button) }),std.f64.max(44.0,r.h)) }
-        else { place(field,20.0,114.0,width-(if empty { 40.0 } else { 126.0 }),44.0) }
+        else {
+            let saved = node(db,"settings.keyRemove")
+            hidden(saved,!empty || value(db,"settings.hasKey") == 0.0)
+            let end = if !empty { frame_of(button).x-10.0 } else if value(db,"settings.hasKey") > 0.0 { frame_of(saved).x-10.0 } else { width-MAC_EDGE }
+            mac_field_place(db,"provider-key-field",MAC_LABEL,end,MAC_TOP+MAC_ROW)
+        }
     } else if field == node(db,"settings.provider-model-field") {
         // Capture the provider with the pending value. A late notification
         // must never save the old text under the newly selected provider.
@@ -114,9 +145,9 @@ pub fn preferences_action(root: native.Obj,tag: u64) needs { native.Apple,std.sy
     if tag >= 713 && tag <= 715 { native.put(native.preferences(),"inkling.readerControls",native.string(["automatic","tap","visible"][tag-713])) }
     if tag == 718 || tag == 719 {
         let pref = if tag == 718 { "inkling.readerProgress" } else { "inkling.matchReadingPaper" }
-        let on = if tag == 718 { enabled(pref) } else { value(native.preferences(),pref) > 0.0 }
-        native.put(native.preferences(),pref,native.number(if on { 0.0 } else { 1.0 }))
-        save(db,"progressEnabled",if enabled("inkling.readerProgress") { 1.0 } else { 0.0 })
+        let on = if tag == 718 { value(db,"progressEnabled") != 0.0 } else { value(native.preferences(),pref) > 0.0 }
+        if native.phone() || !native.snapshots() { native.put(native.preferences(),pref,native.number(if on { 0.0 } else { 1.0 })) }
+        if tag == 718 { save(db,"progressEnabled",if on { 0.0 } else { 1.0 }) }
         // The switch is already on its way. A new one in its place would jump.
         if native.phone() { reader_preferences(db); return }
     }
