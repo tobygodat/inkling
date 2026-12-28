@@ -105,8 +105,30 @@ priv fn prose_close(b: [u8], from: u64, end: u64, open: u8, close: u8) -> Option
     .None
 }
 
-/// How far to look for the end of a tag, a label or a picture's words, so odd text stays cheap.
-priv const PROSE_LOOK: u64 = 2048
+/// The first `c` from `i` on, or `end`. `known` is the last answer, so a line is searched once however often it is asked.
+priv fn prose_next(b: [u8], mut known: u64, i: u64, end: u64, c: u8) -> u64 {
+    if known <= i { known = std.bytes.find_byte(b,i,end,c) }
+    known
+}
+
+/// Every [ of a line in order, with the ] that closes it, or `end`. Escaped ones don't count.
+priv fn prose_brackets(b: [u8], line: ByteRange) -> Vec<(u64,u64)> {
+    let out: Vec<(u64,u64)> = []
+    let open: Vec<u64> = []
+    let i = line.start
+    while i < line.end {
+        let c = b[i]
+        if c == 0x5c { i += 2; continue }
+        if c == '[' { open.push(out.len()); out.push((i,line.end)) }
+        if c == ']' && open.len() > 0 {
+            let k = open[open.len()-1]
+            open.truncate(open.len()-1)
+            out[k] = (out[k].0,i)
+        }
+        i += 1
+    }
+    out
+}
 
 priv fn prose_words(b: [u8], line: ByteRange) -> Vec<ProseWord> {
     let out: Vec<ProseWord> = []
@@ -115,9 +137,11 @@ priv fn prose_words(b: [u8], line: ByteRange) -> Vec<ProseWord> {
     let split = false
     // Up to here a run of text has been looked at and is plain.
     let plain = i
+    let (square,angle) = (0u64,0u64)
+    let brackets: Option<Vec<(u64,u64)>> = .None
+    let bracket = 0u64
     while i < end {
         let c = b[i]
-        let near = std.num.min(end,i+PROSE_LOOK)
         if c == ' ' || c == '\t' { i += 1; continue }
         if c == 0x5c && i+1 < end && is_ascii_punct(b[i+1]) { gap = prose_wider(gap,.Break); split = true; i += 2; continue }
         if c == '`' {
@@ -137,23 +161,31 @@ priv fn prose_words(b: [u8], line: ByteRange) -> Vec<ProseWord> {
                 continue
             }
             if i+1 < end && (is_word_byte(b[i+1]) || b[i+1] == '/' || b[i+1] == '!') {
-                let close = std.bytes.find_byte(b,i+1,near,'>')
-                if close < near { gap = prose_wider(gap,.Break); split = true; i = close+1; continue }
+                let close = prose_next(b,mut angle,i,end,'>')
+                if close < end { gap = prose_wider(gap,.Break); split = true; i = close+1; continue }
             }
         }
         if c == '!' && i+1 < end && b[i+1] == '[' {
-            if prose_close(b,i+2,near,'[',']') is .Some(close) { gap = prose_wider(gap,.Break); split = true; i = close; continue }
+            if brackets is .None { brackets = .Some(prose_brackets(b,line)) }
+            let close = end
+            if brackets is .Some(pairs) {
+                while bracket < pairs.len() && pairs[bracket].0 < i+1 { bracket += 1 }
+                if bracket < pairs.len() && pairs[bracket].0 == i+1 { close = pairs[bracket].1 }
+            }
+            if close < end { gap = prose_wider(gap,.Break); split = true; i = close; continue }
         }
         if c == '[' {
             split = true
-            // A footnote's number, or a task's box.
-            if i+2 < end && (b[i+1] == '^' || b[i+2] == ']') {
-                let close = std.bytes.find_byte(b,i+1,near,']')
-                if close < near {
-                    if b[i+1] != '^' { gap = prose_wider(gap,.Break) }
-                    i = close+1
-                    continue
-                }
+            // A footnote's number.
+            if i+1 < end && b[i+1] == '^' {
+                let close = prose_next(b,mut square,i,end,']')
+                if close < end { i = close+1; continue }
+            }
+            // A task's box. With an address after it, it is a link.
+            if i+2 < end && (b[i+1] == ' ' || b[i+1] == 'x' || b[i+1] == 'X') && b[i+2] == ']' && (i+3 == end || b[i+3] == ' ' || b[i+3] == '\t') {
+                gap = prose_wider(gap,.Break)
+                i += 3
+                continue
             }
             i += 1
             continue
@@ -165,8 +197,8 @@ priv fn prose_words(b: [u8], line: ByteRange) -> Vec<ProseWord> {
                 let .Some(close) = prose_close(b,i+1,end,'(',')') else { break }
                 i = close+1
             } else if i < end && b[i] == '[' {
-                let close = std.bytes.find_byte(b,i,std.num.min(end,i+PROSE_LOOK),']')
-                if close < end && b[close] == ']' { i = close+1 }
+                let close = prose_next(b,mut square,i,end,']')
+                if close < end { i = close+1 }
             }
             plain = i
             continue
@@ -219,7 +251,7 @@ priv fn prose_lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c+32 } else { c } }
 priv fn prose_is(b: [u8], w: ProseWord, known: [u8]) -> bool {
     let (i,j) = (w.start,0u64)
     while i < w.end && j < known.len {
-        if b[i] == 0xe2 && known[j] == '\'' { i += 3; j += 1; continue }
+        if known[j] == '\'' && b[i] == 0xe2 && i+2 < w.end && b[i+1] == 0x80 && b[i+2] == 0x99 { i += 3; j += 1; continue }
         if prose_lower(b[i]) != known[j] { return false }
         i += 1; j += 1
     }
@@ -353,7 +385,7 @@ priv fn prose_passive(b: [u8], words: Vec<ProseWord>, i: u64) -> u64 {
         let w = words[j]
         if w.before != .Space || w.habit is .Some(_) && w.habit != .Some(.Filler) || prose_after(words,j) == .Hyphen { return 0 }
         let by = j+1 < words.len() && words[j+1].before == .Space && prose_is(b,words[j+1],"by")
-        if prose_in(b,w,STATES) || prose_ends(b,w,"ed") && prose_lower(b[w.start]) == 'u' && b[w.start+1] == 'n' { return if by { j+1-i } else { 0 } }
+        if prose_in(b,w,STATES) || prose_ends(b,w,"ed") && prose_lower(b[w.start]) == 'u' && prose_lower(b[w.start+1]) == 'n' { return if by { j+1-i } else { 0 } }
         if prose_participle(b,w) { return j+1-i }
         if !prose_in(b,w,BETWEEN) && !(prose_ends(b,w,"ly") && !prose_in(b,w," family only ")) { return 0 }
         j += 1
