@@ -161,8 +161,14 @@ elsewhere: a damaged one, or one of another `FIND_VERSION`, is deleted and
 made again. `find_work.blood` brings it up to date on a worker after the
 library, a note or a draft changes, reading only what changed.
 `find_show.blood` puts the results in the list and opens one at its words,
-which leaves the saved reading place alone until he scrolls on. The Mac
-proof is `INKLING_FIND_PROOF=1`, and `INKLING_FIND_BENCH=<folder of notes>`
+which leaves the saved reading place alone until he scrolls on.
+`find_open.blood` opens anything that isn't in the reader: `find_open_place`
+takes a `FindPlace` and brings its words into view in a draft, a note or
+imported highlights, or gives back false if the piece is gone. A passage of
+the index holds many short highlights, so `find_mark` works out which
+highlight or comment a match is in from the notebook as it is now. The Mac
+proof is `INKLING_FIND_PROOF=1`, the iPhone's is
+`FoundationJourney/testSearchOpensAtTheWords`, and `INKLING_FIND_BENCH=<folder of notes>`
 writes timings to `timings.txt`.
 
 The iPhone build embeds InklingShare. Both bundles use the app's

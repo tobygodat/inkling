@@ -444,6 +444,14 @@ priv fn notebook_row(f: Form,name: str,detail: str) -> (native.Obj,f64) needs { 
     (row,h)
 }
 
+/// Gives a label on the Mac all the lines its words need. Returns their height.
+priv fn notebook_words(v: native.Obj,y: f64,w: f64) -> f64 needs { native.Apple } {
+    native.set(v,c"setMaximumNumberOfLines:",native.nil())
+    native.set(native.get(v,c"cell"),c"setWraps:",native.num(1))
+    let h = label_height(v,w)
+    place(v,20.0,y,w,h)
+    h
+}
 pub fn notebooks(f: Form,single: bool) -> f64 needs { native.Apple } {
     let cat = source_catalog(f.db)
     let y = 12.0f64
@@ -487,19 +495,25 @@ pub fn notebooks(f: Form,single: bool) -> f64 needs { native.Apple } {
             if native.phone() { y = notebook_head(f,book,y) }
             else { style(f.words(book.title,y,66.0,false),"SourceSerif4-Semibold",25.0,f.p.ink); y += 76.0 }
             let resolved = node(f.db,"sources.passages")
+            let aimed = find_aimed(f.db,book)
             let count = native.get(resolved,c"count").bits()
             for mi in 0u64..book.marks.len() {
                 let mark = book.marks[mi]
                 let payload = if mi < count { native.text(native.send(resolved,c"objectAtIndex:",native.num(mi))) } else { "" }
+                let (here,under) = if aimed is .Some((at,note)) && at == mi { (!note,note) } else { (false,false) }
                 if native.phone() {
                     let size = reader_scaled_pt(18.0,0.0)
-                    if payload.is_empty() { y += selectable(f.doc,f.p,mark.text,f.db,size,f.p.ink,20.0,y,f.w-40.0)+12.0 }
+                    if payload.is_empty() {
+                        y += selectable(f.doc,f.p,mark.text,f.db,size,f.p.ink,20.0,y,f.w-40.0)+12.0
+                        if here { find_hold(f.db,native.get(native.get(f.doc,c"subviews"),c"lastObject"),mark.text) }
+                    }
                     else {
                         let w = f.w-68.0
                         let quote = reader_text_label(f.doc,native.frame(20.0,y,w,44.0),mark.text,"SourceSerif4-Regular",size,f.p.ink,0,4)
                         native.set(quote,c"setAttributedText:",passage_text(f.db,mark.text,false,f.p))
                         let h = std.f64.max(44.0,std.f64.ceil(native.Apple.fit(quote,native.Apple.sel(c"sizeThatFits:"),native.Size { w,h:1e6 }).h))
                         place(quote,20.0,y,w,h)
+                        if here { find_hold(f.db,quote,mark.text) }
                         let arrow = image(f.db,f.doc,"profile.chevron","arrow.up.right",true)
                         native.set(arrow,c"setTintColor:",native.color(f.p.muted))
                         place(arrow,f.w-34.0,y+(h-14.0)/2.0,14.0,14.0)
@@ -520,16 +534,33 @@ pub fn notebooks(f: Form,single: bool) -> f64 needs { native.Apple } {
                         let line = reader_measure_label("A","Inter-Regular",body,f.w,1).h
                         let x = 28.0+reader_symbol_view(f.doc,icon,20.0,y,line,f.p.muted)
                         y += selectable(f.doc,f.p,note,native.nil(),body,f.p.muted,x,y,f.w-20.0-x)+12.0
+                        if under { find_hold(f.db,native.get(native.get(f.doc,c"subviews"),c"lastObject"),note) }
                     }
                     y += 12.0
                     continue
                 }
+                let quote = f.words(mark.text,y,1.0,false)
+                style(quote,"SourceSerif4-Regular",18.0,f.p.ink)
+                let h = notebook_words(quote,y,f.w-(if payload.is_empty() { 40.0 } else { 68.0 }))
+                if here { find_hold(f.db,quote,mark.text) }
                 if !payload.is_empty() {
-                    let jump = f.action(mark.text,"imported-passage",759,y)
+                    let arrow = image(f.db,f.doc,"profile.chevron","arrow.up.right",true)
+                    native.set(arrow,c"setContentTintColor:",native.color(f.p.muted))
+                    place(arrow,f.w-34.0,y+(h-14.0)/2.0,14.0,14.0)
+                    quiet(quote)
+                    let jump = f.action("","imported-passage",759,y)
+                    native.identify(jump,"imported-passage",mark.text)
+                    native.set(native.get(jump,c"layer"),c"setBackgroundColor:",native.get(native.get(native.Apple.cls(c"NSColor"),c"clearColor"),c"CGColor"))
+                    place(jump,8.0,y,f.w-16.0,h)
                     native.Apple.associate(jump,native.Apple.sel(c"inkValue"),native.string(payload),1)
-                } else { style(f.words(mark.text,y,60.0,false),"SourceSerif4-Regular",18.0,f.p.ink) }
-                y += 66.0
-                if mark.note is .Some(note) { let _ = f.words(note,y,56.0,true); y += 60.0 }
+                }
+                y += h+6.0
+                if mark.note is .Some(note) {
+                    let below = f.words(note,y,1.0,true)
+                    y += notebook_words(below,y,f.w-40.0)+4.0
+                    if under { find_hold(f.db,below,note) }
+                }
+                y += 14.0
             }
         }
     }

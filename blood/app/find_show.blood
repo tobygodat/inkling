@@ -203,11 +203,6 @@ pub fn find_open_row(root: native.Obj,i: u64) needs { host.Secrets,std.sys.Clock
     if native.phone() && value(db,"slide") == 1.0 && value(db,"target") == 1.0 { return }
     let _ = native.get(node(db,"search"),if native.phone() { c"resignFirstResponder" } else { c"self" })
     let id = hit.key[(hit.key.find(":") ?? return)+1..].clone()
-    if hit.key.starts_with("marks:") {
-        native.put(db,"profile.value",native.string(id))
-        profile_event(root,758)
-        return
-    }
     if hit.key.starts_with("read:") {
         for t in 0u64..2 {
             for n in 0u64..native.get(node(db,"items$t"),c"count").bits() {
@@ -222,17 +217,20 @@ pub fn find_open_row(root: native.Obj,i: u64) needs { host.Secrets,std.sys.Clock
         open_saved(root,id)
         return
     }
-    if !writer_leave(db) { return }
-    find_carry(root,2)
-    if hit.key.starts_with("note:") {
-        if native.phone() { note_phone_open(root,id,hit.path) } else { note_open_item(root,id,hit.path) }
-    } else {
-        forget(db,"notes.item")
-        select_draft(db,id)
+    let terms = std.json.decode<Vec<FindTerm>>(native.text(node(db,"find.terms"))) ?? []
+    let p = FindPlace { key: hit.key.clone(),path: hit.path.clone(),start: hit.start,end: hit.end,words: hit.raw.clone(),terms }
+    if !find_place_here(db,p) {
+        // Taken away since the index was made.
+        issue(db,"“${hit.title}” is no longer here.")
+        find_soon(db)
         refresh(root,false)
-        go(root,1.0)
+        return
     }
-    find_land(db,hit)
+    if !hit.key.starts_with("marks:") {
+        if !writer_leave(db) { return }
+        find_carry(root,2)
+    }
+    let _ = find_open_place(root,p)
 }
 /// The reader finds the words the way it finds what an answer cites. A name has no place but the page he left.
 priv fn find_aim(db: native.Obj,item: native.Obj,h: FindShown) needs { native.Apple } {
@@ -253,29 +251,11 @@ priv fn find_carry(root: native.Obj,to: u64) needs { native.Apple,Library,Settin
     save(db,"searching$from",0.0)
     forget(db,"query$from")
 }
-/// Brings the words into view in a draft or note.
-priv fn find_land(db: native.Obj,h: FindShown) needs { native.Apple } {
-    if h.start >= h.end { return }
-    let editor = node(db,"writer.editor")
-    let body = native.text(native.get(editor,if native.phone() { c"text" } else { c"string" }))
-    let at = if core.review.valid(body,h.start,h.end) && body[h.start..h.end] == h.raw { h.start } else { body.find(h.raw) ?? return }
-    let terms = std.json.decode<Vec<FindTerm>>(native.text(node(db,"find.terms"))) ?? []
-    let hits = find_hits(h.raw,terms.view_of())
-    let word = if hits.is_empty() { FindSpan { start: 0,end: 0 } } else { hits[0].0 }
-    let idx = markup.Utf16Index.build(body)
-    let start = idx.to_utf16(body,at+word.start)
-    let r = native.Range { location: start,length: idx.to_utf16(body,at+word.end)-start }
-    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),r)
-    native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),r)
-}
-
 // --- Inside a piece ---
 
 pub const FIND_HERE: u64 = 560
 /// What the find bar and a line of text take above the keyboard.
 priv const FIND_BAR_ROOM: f64 = 120.0
-/// The text kept in sight above a found word.
-priv const FIND_ABOVE: f64 = 90.0
 /// The iPhone's own find bar over the page, starting with what was searched for to get here.
 pub fn find_here(root: native.Obj) needs { native.Apple,Library } {
     let db = store(root)
