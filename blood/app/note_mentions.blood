@@ -1,0 +1,348 @@
+/// What leads to a note: the notes that link to it, and those that only say its name.
+///
+/// Both come from the index. A name is looked up in the search index first and then in the words themselves, so
+/// that "essays", a name in code or one that is a link already is never offered.
+namespace app
+
+/// One note that leads here, with the words around the place. `words` is what the link or the name says there. In a
+/// text whose sum is still `sum`, the place is the one at the byte `at`.
+pub struct NoteLead { id: str, path: str, before: str, words: str, after: str, at: u64, sum: str, near: str }
+/// A link made from a name in the note `id`, for Undo: just what was written, over which words, and where. `near` has
+/// a line for each place much like it that was there already.
+pub struct NoteMade { id: str, link: str, said: str, before: str, after: str, at: u64, sum: str, near: str }
+/// How many there are, with the last changed of them first.
+pub struct NoteLeads { links: Vec<NoteLead>, linked: u64, names: Vec<NoteLead>, named: u64 }
+
+/// So many notes with a common name in them are looked through. Reading every one would take longer than it helps.
+priv const NAMES_READ: u64 = 200
+
+/// What leads to the note `id`, at most `limit` of each kind.
+pub fn note_leads(index: str,id: str,limit: u64) -> NoteLeads needs { native.Apple } {
+    leads(index,id,limit) ?? NoteLeads { links: [],linked: 0,names: [],named: 0 }
+}
+priv fn leads(index: str,id: str,limit: u64) -> NoteLeads needs { native.Apple } fails { NoteError } {
+    let out = NoteLeads { links: [],linked: 0,names: [],named: 0 }
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let (pk,path,key) = ("","","")
+    {
+        let get = agent_query(conn,"SELECT pk,path,name FROM notes WHERE id=? AND gone=0 AND folder=0",[id.clone()])?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        if !note_step(get)? { return out }
+        pk = note_column(get,0)?
+        path = note_column(get,1)?
+        key = note_column(get,2)?
+    }
+    let names = link_names(conn,.Now)
+    let linking: Set<str> = Set.new()
+    {
+        let get = agent_query(conn,"SELECT n.pk,n.id,n.path,l.target,l.wiki FROM links l JOIN notes n ON n.pk=l.pk WHERE l.key=?1 AND l.file=0 AND n.gone=0 AND n.pk<>?2 ORDER BY CAST(substr(n.stamp,instr(n.stamp,':')+1) AS INTEGER) DESC,n.path",[key.clone(),pk.clone()])?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        while note_step(get)? {
+            let from = note_column(get,0)?
+            if linking.contains(from) { continue }
+            let at = note_column(get,2)?
+            let found = link_find(mut names,note_column(get,3)?,note_column(get,4)? == "1",at)?
+            if !(found is .Some(goal) && goal.pk == pk) { continue }
+            let _ = linking.insert(from.clone())
+            out.linked += 1
+            if out.links.len() >= limit { continue }
+            let body = lead_body(conn,from)?
+            let places = lead_links(mut names,body,at,pk,1)?
+            if !places.is_empty() { out.links.push(NoteLead { sum: lead_sum(body),..lead_linked(note_column(get,1)?,at,body,places[0]) }) }
+        }
+    }
+    let low = note_lower(note_stem(path))
+    if !lead_name(low) { return out }
+    let get = agent_query(conn,"SELECT n.pk,n.id,n.path FROM note_fts f JOIN notes n ON n.pk=f.rowid WHERE note_fts MATCH ?1 AND n.gone=0 AND n.folder=0 AND n.pk<>?2 ORDER BY CAST(substr(n.stamp,instr(n.stamp,':')+1) AS INTEGER) DESC,n.path LIMIT ${NAMES_READ+linking.len()}",["\"${low.replace("\"","\"\"")}\"",pk.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    while note_step(get)? {
+        let from = note_column(get,0)?
+        if linking.contains(from) { continue }
+        let body = lead_body(conn,from)?
+        let places = lead_names(body,low,1)
+        if places.is_empty() { continue }
+        out.named += 1
+        if out.names.len() < limit { out.names.push(NoteLead { sum: lead_sum(body),..lead_named(note_column(get,1)?,note_column(get,2)?,body,places[0]) }) }
+    }
+    out
+}
+/// The first links, at most `most`, in the text of the note at `path` that lead to the note `pk`.
+priv fn lead_links(mut names: LinkNames,body: str,path: str,pk: str,most: u64) -> Vec<markup.NoteLink> needs { native.Apple } fails { NoteError } {
+    let out: Vec<markup.NoteLink> = []
+    for link in markup.note_links(body) {
+        if out.len() >= most { break }
+        if link_find(mut names,link_target(body,link),link.kind == .Wiki,path)? is .Some(goal) && goal.pk == pk { out.push(link) }
+    }
+    out
+}
+priv fn lead_names(body: str,low: str,most: u64) -> Vec<markup.ByteRange> { markup.names_in(body,low,books.narration.unicode.to_lowercase,most) }
+priv fn lead_linked(id: str,path: str,body: str,link: markup.NoteLink) -> NoteLead {
+    let (before,after) = lead_around(body,link.whole)
+    NoteLead { id: id.clone(),path: path.clone(),before,words: lead_prose(body[link.label.start..link.label.end].clone()),after,at: link.whole.start,sum: "",near: "" }
+}
+priv fn lead_named(id: str,path: str,body: str,at: markup.ByteRange) -> NoteLead {
+    let (before,after) = lead_around(body,at)
+    NoteLead { id: id.clone(),path: path.clone(),before,words: body[at.start..at.end].clone(),after,at: at.start,sum: "",near: "" }
+}
+/// Whether two say the same words in the same place, however the place is written.
+priv fn lead_same(a: NoteLead,b: NoteLead) -> bool {
+    a.before == b.before && a.after == b.after && lead_plain(a.words) == lead_plain(b.words)
+}
+priv fn lead_plain(words: str) -> str { lead_prose(words.replace("\\[","[").replace("\\]","]")) }
+/// Tells one text from another.
+priv fn lead_sum(text: str) -> str {
+    let sum = 14695981039346656037u64
+    for b in std.bytes.of_str(text) { sum = (sum ^ b.to_u64()).wrapping_mul(1099511628211) }
+    "${text.len()} $sum"
+}
+priv fn note_lower(text: str) -> str { books.narration.unicode.to_lowercase(text) }
+/// Whether a name says enough to look for. "It" and "1" are in everything.
+priv fn lead_name(low: str) -> bool {
+    let letters = 0u64
+    let digits = true
+    for b in std.bytes.of_str(low) { if b >= 128 { return true }; if b > ' ' { letters += 1 }; if b < '0' || b > '9' { digits = false } }
+    letters > 2 && !digits
+}
+priv fn lead_body(conn: u64,pk: str) -> str needs { native.Apple } fails { NoteError } {
+    let get = agent_query(conn,"SELECT body FROM note_fts WHERE rowid=CAST(? AS INTEGER)",[pk.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    if note_step(get)? { note_column(get,0)? } else { "" }
+}
+
+/// A piece of a line as it reads, without its Markdown.
+priv fn lead_prose(raw: str) -> str {
+    let out = ""
+    let at = 0u64
+    for link in markup.note_links(raw) {
+        if link.whole.start < at { continue }
+        out.push(raw[at..link.whole.start])
+        out.push(raw[link.label.start..link.label.end])
+        at = link.whole.end
+    }
+    out.push(raw[at..raw.len()])
+    for mark in ["**","__","~~","==","`","*"] { out = out.replace(mark,"") }
+    out
+}
+/// The rest of the line on both sides of a place in a text, short enough to read at a glance. Where the place is
+/// all its line says, the next line with words follows.
+priv fn lead_around(body: str,at: markup.ByteRange) -> (str,str) {
+    let start = if (try body[..at.start].rfind("\n")) is .Ok(i) { i+1 } else { 0 }
+    let end = body.find_from("\n",at.end) ?? body.len()
+    let before = body[start..at.start].clone()
+    if before.ends_with("!") { before = before[..before.len()-1].clone() }
+    let i = 0u64
+    while i < before.len() && (before.byte(i) == ' ' || before.byte(i) == '\t' || before.byte(i) == '#' || before.byte(i) == '>' || before.byte(i) == '-' || before.byte(i) == '+' || before.byte(i) == '|') { i += 1 }
+    before = before[i..before.len()].clone()
+    for box in ["[ ] ","[x] ","[X] "] { if before.starts_with(box) { before = before[box.len()..before.len()].clone() } }
+    before = lead_prose(before)
+    let after = lead_prose(body[at.end..end].clone()).replace("\r","")
+    if before.trim().is_empty() && after.trim().is_empty() {
+        before = ""
+        for line in std.text.split_views(body[end..body.len()].clone(),"\n") {
+            if !line.trim().is_empty() { after = "  ${lead_prose(line.to_owned()).trim()}"; break }
+        }
+    }
+    if before.len() > 60 {
+        let from = before.len()-48
+        while from < before.len() && before.byte(from) != ' ' { from += 1 }
+        if from == before.len() { from = before.len()-48; while !before.is_char_boundary(from) { from += 1 } } else { from += 1 }
+        before = "…${before[from..before.len()]}"
+    }
+    if after.len() > 160 {
+        let to = after.floor_char_boundary(150)
+        let k = to
+        while k > 100 && after.byte(k) != ' ' { k -= 1 }
+        after = "${after[..(if k > 100 { k } else { to })]}…"
+    }
+    (before,after)
+}
+
+/// Where `body`, the text now of the note `seen.id`, has the place shown as `seen`, in bytes. Where those words have
+/// changed since, the first place that still leads to the note `to`.
+pub fn note_lead_at(index: str,body: str,to: str,seen: NoteLead) -> Option<u64> needs { native.Apple } { lead_at(index,body,to,seen) ?? .None }
+priv fn lead_at(index: str,body: str,to: str,seen: NoteLead) -> Option<u64> needs { native.Apple } fails { NoteError } {
+    let row = note_lookup(index,seen.id) ?? return .None
+    let goal = note_lookup(index,to) ?? return .None
+    if lead_sum(body) == seen.sum { return .Some(seen.at) }
+    let first: Option<u64> = .None
+    for link in lead_links_to(index,body,row.file.path,to)? {
+        if lead_same(lead_linked("","",body,link),seen) { return .Some(link.whole.start) }
+        if first.is_none() { first = .Some(link.whole.start) }
+    }
+    for at in lead_names(body,note_lower(note_stem(goal.file.path)),NAMES_READ) {
+        if lead_same(lead_named("","",body,at),seen) { return .Some(at.start) }
+        if first.is_none() { first = .Some(at.start) }
+    }
+    first
+}
+priv fn lead_links_to(index: str,body: str,path: str,to: str) -> Vec<markup.NoteLink> needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let get = agent_query(conn,"SELECT pk FROM notes WHERE id=? AND gone=0 AND folder=0",[to.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    if !note_step(get)? { return [] }
+    let names = link_names(conn,.Now)
+    lead_links(mut names,body,path,note_column(get,0)?,NAMES_READ)?
+}
+
+/// Every place in `text` that reads as the one shown: the name as plain words between the words before and after, or
+/// any link there, as that may be the same one written otherwise since. `near` has a sum of each that may be that place with
+/// the words around it changed too: of those words, and of the name or link just as it is written.
+priv struct LeadTwins { names: Vec<markup.ByteRange>, links: Vec<markup.NoteLink>, near: Vec<str> }
+/// `goals` are the names of the note it leads to, and `forms` the ways the link is written when nobody changed it.
+/// `.None` where there are too many to tell.
+priv fn lead_twins(text: str,seen: NoteLead,goals: Vec<str>,forms: Vec<str>) -> Option<LeadTwins> needs { native.Apple } {
+    let out = LeadTwins { names: [],links: [],near: [] }
+    let links = markup.note_links(text)
+    let low = note_lower(seen.words)
+    let names = lead_names(text,low,markup.NOTE_LINKS)
+    if links.len() >= markup.NOTE_LINKS || names.len() >= markup.NOTE_LINKS { return .None }
+    for link in links {
+        let raw = text[link.whole.start..link.whole.end].clone()
+        let (before,after) = lead_around(text,link.whole)
+        if before == seen.before && after == seen.after { out.links.push(link); continue }
+        let says = lead_plain(text[link.label.start..link.label.end].clone())
+        if note_lower(says) != low && !goals.contains(link_key(link_target(text,link),false)) { continue }
+        let changed = says == lead_plain(seen.words) && !forms.contains(raw)
+        if changed || lead_beside(seen,before,after) { out.near.push(lead_sum("$before\n$raw\n$after")) }
+    }
+    for at in names {
+        let (before,after) = lead_around(text,at)
+        if before == seen.before && after == seen.after { out.names.push(at) }
+        else if lead_beside(seen,before,after) { out.near.push(lead_sum("$before\n${text[at.start..at.end]}\n$after")) }
+    }
+    .Some(out)
+}
+/// Whether there is a place in `near` that wasn't there before. One that was accounts for one that is.
+priv fn lead_more(near: Vec<str>,known: str) -> bool {
+    let left: Map<str,u64> = Map.new()
+    for line in std.text.split_views(known,"\n") {
+        let one = line.to_owned()
+        let _ = left.insert(one.clone(),(left.get_cloned(one) ?? 0)+1)
+    }
+    for one in near {
+        let n = left.get_cloned(one) ?? 0
+        if n == 0 { return true }
+        let _ = left.insert(one.clone(),n-1)
+    }
+    false
+}
+/// Whether the words nearest to a place are the same as they were on one side of it, two of them if there were two.
+priv fn lead_beside(seen: NoteLead,before: str,after: str) -> bool {
+    let (left,right) = (lead_nearest(seen.before,true),lead_nearest(seen.after,false))
+    for (was,now) in [(left,lead_nearest(before,true)),(right,lead_nearest(after,false))] {
+        if was.is_empty() || now.len() < was.len() { continue }
+        if for i in 0u64..was.len() { if was[i] != now[i] { break false } } else { true } { return true }
+    }
+    false
+}
+priv fn lead_nearest(side: str,last: bool) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    for c in side.chars() {
+        let part = ""
+        std.text.push_char(mut part,c)
+        let b = part.byte(0)
+        if b >= 128 || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { word.push(part); continue }
+        if !word.is_empty() { words.push(note_lower(word)); word = "" }
+        if !last && words.len() == 2 { break }
+    }
+    if !word.is_empty() && words.len() < 1000 { words.push(note_lower(word)) }
+    if last { words.reverse() }
+    let out: Vec<str> = []
+    for w in words { if out.len() < 2 { out.push(w.clone()) } }
+    out
+}
+
+/// Makes the name shown as `seen` a link to the note `to`. His words stay as they are. Returns what it wrote, or
+/// nothing where the note has changed so that the place shown isn't there, or another may be the one.
+pub fn note_name_link(index: str,folder: NoteRoot,to: str,seen: NoteLead) -> Option<NoteMade> needs { native.Apple } {
+    let row = note_lookup(index,seen.id)?
+    let goal = note_lookup(index,to)?
+    let text = note_read(folder,row.file.path)?
+    let link = note_link_words(index,row.file.path,to)
+    let low = note_lower(note_stem(goal.file.path))
+    if link.is_empty() || note_lower(seen.words) != low { return .None }
+    let at = markup.ByteRange { start: seen.at,end: seen.at+seen.words.len() }
+    let twins = lead_twins(text,seen,[link_key(goal.file.path,false)],[])
+    if lead_sum(text) != seen.sum {
+        let all = twins.clone()?
+        if all.names.len() != 1 || !all.links.is_empty() || lead_more(all.near,seen.near) { return .None }
+        at = all.names[0]
+    }
+    if at.end > text.len() || !text.is_char_boundary(at.start) || !text.is_char_boundary(at.end) { return .None }
+    let said = text[at.start..at.end].clone()
+    if said != seen.words { return .None }
+    if link.starts_with("[[") {
+        let inner = link[2..link.len()-2].clone()
+        // In a table a bare "|" would end the cell.
+        let start = if (try text[..at.start].rfind("\n")) is .Ok(i) { i+1 } else { 0 }
+        let bar = if text[start..at.start].trim().starts_with("|") { "\\|" } else { "|" }
+        if inner != said { link = "[[$inner$bar$said]]" }
+    } else if (try link.find("](")) is .Ok(i) { link = "[${said.replace("[","\\[").replace("]","\\]")}${link[i..link.len()]}" }
+    let next = lead_write(index,folder,row,text,at,link)?
+    // What is there now, and not what was there for a link made earlier: one gone since must not account for a new one.
+    let near = if twins is .Some(all) { std.text.join(all.near,"\n") } else { "" }
+    .Some(NoteMade { id: seen.id.clone(),link,said,before: seen.before.clone(),after: seen.after.clone(),at: at.start,sum: lead_sum(next),near })
+}
+/// Takes that link away again and leaves his words. Only the link that was made goes: written as it was, or as the
+/// app itself has put it right since for a note that moved. One he changed stays, and so does one of several alike
+/// or one beside a place that may be it, changed, while this one is a copy.
+pub fn note_name_unlink(index: str,folder: NoteRoot,to: str,made: NoteMade) -> bool needs { native.Apple } {
+    let row = note_lookup(index,made.id) ?? return false
+    let text = note_read(folder,row.file.path) ?? return false
+    let at = markup.ByteRange { start: made.at,end: made.at+made.link.len() }
+    if lead_sum(text) != made.sum {
+        let mended = lead_mended(index,row.file.path,to,made.link) ?? ""
+        let goals: Vec<str> = []
+        for link in markup.note_links(made.link) { goals.push(link_key(link_target(made.link,link),false)) }
+        if note_lookup(index,to) is .Some(goal) { goals.push(link_key(goal.file.path,false)) }
+        let seen = NoteLead { id: "",path: "",before: made.before.clone(),words: made.said.clone(),after: made.after.clone(),at: 0,sum: "",near: "" }
+        let twins = lead_twins(text,seen,goals,[made.link.clone(),mended.clone()]) ?? return false
+        if twins.links.len() != 1 || !twins.names.is_empty() || lead_more(twins.near,made.near) { return false }
+        at = twins.links[0].whole
+        let now = text[at.start..at.end].clone()
+        if now != made.link && now != mended { return false }
+    } else if at.end > text.len() || !text.is_char_boundary(at.start) || !text.is_char_boundary(at.end) || text[at.start..at.end] != made.link { return false }
+    lead_write(index,folder,row,text,at,made.said).is_some()
+}
+/// What the link `made` in the note at `from` becomes when it is put right for where the note `to` is now. "" where
+/// it still leads there as it is, so that nothing but his own hand can have changed it.
+priv fn lead_mended(index: str,from: str,to: str,made: str) -> str needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let get = agent_query(conn,"SELECT pk,path FROM notes WHERE id=? AND gone=0 AND folder=0",[to.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    if !note_step(get)? { return "" }
+    let (pk,path) = (note_column(get,0)?,note_column(get,1)?)
+    let links = markup.note_links(made)
+    if links.len() != 1 { return "" }
+    let wiki = links[0].kind == .Wiki
+    let target = link_target(made,links[0])
+    let way: LinkWay = if !wiki { .Relative } else if target.contains("/") { .Path } else { .Name }
+    let names = link_names(conn,.Now)
+    if link_find(mut names,target,wiki,from)? is .Some(found) && link_holds(found,pk,way) { return "" }
+    link_edited(made,[link_rewrite(made,links[0],target,link_spell(mut names,way,wiki,from,pk,path)?,from,path)])
+}
+/// Writes `words` over a place in the note, whose text was `text`, and returns the text it then has. Where another
+/// app has written to the file since, nothing is written: this is no typing of his that has to be kept.
+priv fn lead_write(index: str,folder: NoteRoot,row: NoteRow,text: str,at: markup.ByteRange,words: str) -> Option<str> needs { native.Apple } {
+    let next = "${text[..at.start]}$words${text[at.end..text.len()]}"
+    if next.len() > NOTE_LIMIT || note_root(folder.path) != .Some(folder.identity.clone()) { return .None }
+    for state in [row.id.clone(),"kept:${row.id}","move:${row.id}","page:${row.id}"] { if note_intent(index,state).is_some() { return .None } }
+    let file = note_stat(folder,row.file.path)?
+    if file.identity != row.file.identity || note_read(folder,file.path) != .Some(text.clone()) { return .None }
+    let saved = note_exchange(index,folder,row.id,file,DraftChange { id: "note:${row.id}",base: text.clone(),body: next.clone() })
+    if saved == .Saved { note_trim(index,folder,row.id); return .Some(next) }
+    if saved != .Conflict { return .None }
+    let stopped = note_intent(index,row.id)?
+    let staged = note_displaced(stopped.stage)
+    if note_read(folder,file.path) != .Some(next.clone()) && (staged.is_none() || staged == .Some(next.clone())) {
+        // The file was never replaced.
+        if staged.is_none() || note_discard_stage(stopped.stage,next) { let _ = note_finish(index,row.id) }
+        return .None
+    }
+    // Both were written at the same moment, and are put together like any other two.
+    if note_reopen(index,folder,stopped) { .Some(next) } else { .None }
+}
