@@ -168,8 +168,8 @@ static void display(CALayer *layer) {
             press(i<0 ? nil : name(@"section"),long_one ? 1 : 2,110);
             act(long_one ? 2 : 1); act(long_one ? book : 1000); follow(long_one ? 140 : 110);
         }
-        if (want(@"tone")) for (NSInteger i = -warm; i<runs; i++) press(i<0 ? nil : name(@"tone"),i&1 ? 225 : 221,long_one ? 200 : 160);
-        act(220); follow(200);
+        if (want(@"tone")) for (NSInteger i = -warm; i<runs; i++) press(i<0 ? nil : name(@"tone"),i&1 ? 228 : 227,long_one ? 200 : 160);
+        act(227); follow(200);
         // An archived article leaves the Inbox, so put it back and open it again before the next.
         if (want(@"archive")) for (NSInteger i = -warm; i<runs; i++) {
             NSString *one = db[long_one ? @"items1" : @"items0"][[db[@"selection"] integerValue]][@"id"];

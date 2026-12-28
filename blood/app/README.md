@@ -255,6 +255,9 @@ picture's record, stays as it was made.
 - `INKLING_PROVE_ACCOUNT=1 app/snap.sh mac` also stages two demo feeds, a
   newsletter and a saved link. It exercises sign-in, settlement, feeds,
   Readwise and sign-out against the temporary fake server.
+- `app/snap.sh mac` also draws the lists, the reader, a draft, a quick note and Settings in several themes, light and
+  dark, and fails if the ground of any part isn't the theme's (`app/theme_proof.blood`). On the iPhone
+  `FoundationJourney/testOneTheme` does the same, starting from what an earlier build saved.
 - `app/snap.sh mac stress` renders Light, Dark, Settings and a compact resize,
   then runs 1,000 cycles with zombies and leaks on macOS.
 - With `../books/fetch-fixtures.sh` complete, `app/snap.sh iphone` runs

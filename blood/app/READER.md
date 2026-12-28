@@ -28,7 +28,7 @@ own editor. Open an item with `open_row` or dispatch.
 - `Library` supplies registration, typesetting, edits and metadata changes.
   Keep `ReaderEvents` in Services. Worker jobs carry an identity ticket.
   TextKit offsets are UTF-16, persisted highlight offsets are Markdown bytes.
-  Resolve moved chapters before matching. A paper change edits only colors.
+  Resolve moved chapters before matching. A theme change edits only colors.
 - Run `compare/app/reader-compare.sh` from blood for the Swift comparison.
   On the disposable reader lane run `blood/compare/app/reader-mac.sh` for
   offscreen smoke tests or `blood/compare/app/reader.sh PhoneSnapshots/testChaptersAndFootnotes`
@@ -36,9 +36,8 @@ own editor. Open an item with `open_row` or dispatch.
   from PhoneSnapshots to stay inside the 720-second Xcode timeout.
   `blood/compare/app/reader-controls.sh` exercises iPhone controls and a
   selection without the Rust bridge. `reader-journeys.sh` runs the
-  four bridge-free Swift journeys verbatim. Pass `long` followed by
-  `ReaderJourneys/testReaderKeepsItsPlace` or `MotionMetrics/testPaperWash`
-  for the public Pride fixture. Use demo fixtures only.
+  three bridge-free Swift journeys verbatim. Pass `long` followed by
+  `ReaderJourneys/testReaderKeepsItsPlace` for the public Pride fixture. Use demo fixtures only.
 
 Highlight edits parse and verify their source on a worker, then repaint just
 the marks. Profile needs its callers wired. The native sheet layout

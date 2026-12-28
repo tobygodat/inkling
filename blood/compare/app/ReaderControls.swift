@@ -99,14 +99,9 @@ final class ReaderControls: XCTestCase {
         XCTAssertTrue(controls.waitForExistence(timeout: 4))
         controls.tap()
         app.buttons["Tap only"].tap()
-        app.buttons["tone-night"].tap()
         XCTAssertEqual(controls.value as? String, "Tap only")
-        let link = app.switches["match-paper"].firstMatch
-        XCTAssertTrue(link.wait(for: \.isHittable, toEqual: true, timeout: 3))
-        link.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
-        XCTAssertEqual(link.value as? String, "1")
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        shot.name = "iphone-dark-matching-tabs"
+        shot.name = "iphone-reader-controls"
         shot.lifetime = .keepAlways
         add(shot)
         tabs.buttons["Inbox"].tap()

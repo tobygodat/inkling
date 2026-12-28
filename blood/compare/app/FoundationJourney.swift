@@ -1500,6 +1500,98 @@ final class FoundationJourney: XCTestCase {
         tap(app.buttons["Claude"])
     }
 
+    /// One theme colors every part of the app. Each part is looked at where only the ground shows, in papers carried
+    /// over from an earlier build, in themes he made, and as the system turns dark and light with the app open.
+    @MainActor func testOneTheme() throws {
+        let turn = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["INKLING_SNAP_DATA"])).appending(path: "turn")
+        // app/snap.sh turns the system. Setting it from inside a journey does nothing.
+        @MainActor func ask(_ what: String) throws {
+            try what.write(to: turn, atomically: true, encoding: .utf8)
+            for _ in 0..<50 where FileManager.default.fileExists(atPath: turn.path) { usleep(100_000) }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: turn.path), "app/snap.sh didn't hear \(what)")
+            sleep(1)
+        }
+        @MainActor func system(dark: Bool) throws { try ask(dark ? "dark" : "light") }
+        defer { try? system(dark: false) }
+        let own = #"{"light":6,"dark":6,"day":[{"name":"Peach","background":16770256,"text":3810328,"accent":10502160}],"night":[{"name":"Pine","background":1057820,"text":14543842,"accent":8376488}]}"#
+        // An argument is read as a property list, so the braces need quotes around them.
+        let starts: [(name: String, paper: String, tone: String, saved: [String], light: Int, dark: Int, names: (String, String))] = [
+            ("sepia", "sepia", "system", [], 0xF4ECD8, 0x1A1A1D, ("Sepia", "Ink")),
+            ("dusk", "dusk", "dark", [], 0xFDFDFC, 0x2B2D33, ("Cloud", "Dusk")),
+            ("own", "sepia", "system", ["-inkling.themes", "\"\(own.replacingOccurrences(of: "\"", with: "\\\""))\"", "-inkling.themePair", "1"], 0xFFE4D0, 0x10241C, ("Peach", "Pine")),
+        ]
+        for start in starts {
+            try system(dark: false)
+            try ask("new")
+            let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+            try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+            try #"{"provider":"Claude","reading":{"synced":false,"look":{"mode":"\#(start.paper)"}}}"#
+                .write(to: data.appending(path: "settings.json"), atomically: true, encoding: .utf8)
+            let app = XCUIApplication()
+            app.launchArguments = start.saved
+            app.launchEnvironment = ["INKLING_SNAPSHOTS": "YES", "INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": start.tone,
+                "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+            app.launch()
+            defer { app.terminate() }
+            let tabs = app.otherElements["tab-bar"], walking = app.buttons["item-Walking"]
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 45))
+            @MainActor func look(_ part: String, _ dark: Bool, _ places: [(String, CGFloat, CGFloat)]) {
+                sleep(1)
+                let name = "\(start.name)-\(dark ? "dark" : "light")-\(part)"
+                capture(name)
+                let want = dark ? start.dark : start.light
+                for (place, x, y) in places {
+                    let seen = color(x, y)
+                    for shift in [16, 8, 0] where abs((seen >> shift) & 255 - (want >> shift) & 255) > 3 {
+                        XCTFail("\(name): \(place) is \(String(seen, radix: 16)), not \(String(want, radix: 16))")
+                        break
+                    }
+                }
+            }
+            for dark in start.tone == "dark" ? [true] : [false, true] {
+                tabs.buttons["Inbox"].tap()
+                look("list", dark, [("the bar", 0.5, 0.075), ("the edge of the list", 0.01, 0.3), ("below the list", 0.5, 0.7), ("the foot", 0.01, 0.99)])
+                tabs.buttons["Library"].tap()
+                look("library", dark, [("the bar", 0.5, 0.075), ("below the list", 0.5, 0.7)])
+                tabs.buttons["Inbox"].tap()
+                (dark ? app.buttons["item-Self-Reliance"] : walking).tap()
+                XCTAssertTrue(app.textViews["reader"].waitForExistence(timeout: 10))
+                // With the page still open, the system turns and turns back.
+                look("reading", dark, [("the page", 0.01, 0.5), ("the head of the page", 0.01, 0.08), ("the foot of the page", 0.01, 0.99)])
+                if start.tone == "system" {
+                    try system(dark: !dark)
+                    look("turned", !dark, [("the page", 0.01, 0.5), ("the head of the page", 0.01, 0.08)])
+                    try system(dark: dark)
+                }
+                app.buttons["appearance"].tap()
+                XCTAssertTrue(app.buttons["light-theme"].waitForExistence(timeout: 5))
+                XCTAssertEqual(app.buttons[dark ? "dark-theme" : "light-theme"].value as? String, dark ? start.names.1 : start.names.0)
+                look("sheet", dark, [("the page behind the sheet", 0.01, 0.3)])
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap()
+                app.buttons["BackButton"].tap()
+                tabs.buttons["Writing"].tap()
+                look("notes", dark, [("the bar", 0.5, 0.075), ("below the list", 0.5, 0.75)])
+                app.buttons["new-document"].tap()
+                XCTAssertTrue(app.textViews["editor"].waitForExistence(timeout: 5))
+                look("writing", dark, [("the page", 0.01, 0.3), ("the head of the page", 0.01, 0.08), ("the empty page", 0.5, 0.35)])
+                app.buttons["BackButton"].tap()
+                tabs.buttons["Appearance"].tap()
+                look("appearance", dark, [("the edge of the page", 0.01, 0.5), ("the head of the page", 0.01, 0.08)])
+                if start.tone == "system", !dark { try system(dark: true) }
+            }
+        }
+    }
+
+    /// The color on the screen at a part of its width and height, as sRGB.
+    @MainActor private func color(_ x: CGFloat, _ y: CGFloat) -> Int {
+        guard let cg = XCUIScreen.main.screenshot().image.cgImage,
+              let one = cg.cropping(to: CGRect(x: Int(CGFloat(cg.width) * x), y: Int(CGFloat(cg.height) * y), width: 1, height: 1)) else { return -1 }
+        var rgba = [UInt8](repeating: 0, count: 4)
+        CGContext(data: &rgba, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?
+            .draw(one, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return Int(rgba[0]) << 16 | Int(rgba[1]) << 8 | Int(rgba[2])
+    }
+
     @MainActor func testBrowseAndDiscover() throws {
         let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
         try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)

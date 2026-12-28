@@ -174,24 +174,21 @@ extension PhoneSnapshots {
         if wants("appearance-form", "appearance-switches") {
             profile()
             tap(at(app.buttons["profile-appearance"]))
-            shown(app.buttons["tone-sepia"])
+            shown(app.buttons["appearance-mode"])
             rest(0.7)
             func pick(_ row: String, _ name: String) { tap(at(app.buttons[row])); rest(0.5); tap(at(app.buttons[name])); rest(0.7) }
-            let sepia = at(app.buttons["tone-sepia"]), auto = at(app.buttons["tone-auto"]), sage = at(app.buttons["tone-sage"])
             let more = at(app.buttons["step-0-1"]), less = at(app.buttons["step-0-0"])
             try film("appearance-form") {
                 pick("list-density", "Comfortable"); pick("list-density", "Compact")
-                tap(sepia, sage, auto, apart: 0.12); rest(0.6)
                 tap(more, more, less, less, apart: 0.1); rest(0.6)
                 pick("appearance-mode", "Dark"); pick("appearance-mode", "Light")
             }
-            let line = app.switches["reader-progress"].firstMatch, match = app.switches["match-paper"].firstMatch
-            reveal(match)
+            let line = app.switches["reader-progress"].firstMatch
+            reveal(line)
             if wants("appearance-switches") {
-                let one = at(line), two = at(match)
+                let one = at(line)
                 try film("appearance-switches") {
                     tap(one, one, apart: 0.1); rest(0.7)
-                    tap(two, two, apart: 0.1); rest(0.7)
                     tap(one); rest(0.6)
                     tap(one); rest(0.6)
                 }

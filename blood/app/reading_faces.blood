@@ -53,22 +53,22 @@ priv fn reset_appearance(root:native.Obj) -> bool needs { native.Apple,std.sys.F
     let writing=editing_draft(root)
     let exists=std.sys.Fs.exists("$dir/settings.json") ?? return false
     let raw=if exists { core.files.read("$dir/settings.json") ?? return false } else { r#"{"provider":"Claude"}"# }
-    for pair in [("mode","\"light\""),("text_size","21"),("line_spacing","175"),("face","\"Source Serif 4\"")] {
+    for pair in [("text_size","21"),("line_spacing","175"),("face","\"Source Serif 4\"")] {
         let (key,setting)=pair
         raw=change_setting(raw,writing,key,setting) ?? return false
     }
     if !writing { raw=patch_preference(raw,"density","\"compact\"") ?? return false }
     core.files.atomic(core.files.Destination { dir:dir.clone(),leaf:"settings.json",temp:"settings.tmp" },raw) ?? return false
     let prefs=native.preferences()
-    let book=theme_book()
+    let book=theme_book(db)
     book.light=0
     book.dark=0
-    native.put(prefs,"inkling.themes",native.string(std.json.encode(book)))
+    apply_themes(db,book)
     for draft in [true,false] {
         if draft!=writing && value(db,"appearance.separate")!=0.0 { continue }
         for key in [face_key(draft),detail_key(draft)] { native.set(prefs,c"removeObjectForKey:",native.string(key)) }
     }
-    for key in ["inkling.themePair","inkling.readerMargin","inkling.readerProgress","inkling.matchReadingPaper","inkling.readerControls"] {
+    for key in ["inkling.readerMargin","inkling.readerProgress","inkling.readerControls"] {
         native.set(prefs,c"removeObjectForKey:",native.string(key))
     }
     native.put(prefs,"appearance",native.string("system"))
@@ -96,8 +96,9 @@ pub fn appearance_action(root:native.Obj,sender:native.Obj) needs { native.Apple
         "theme-Background" | "theme-Text" | "theme-Accent" => { preview_colors(db); return }
         "theme-copy" | "theme-delete" | "theme-rename" | "appearance-reset" => { theme_prompt(root,id); return }
         _ if id.starts_with("theme-") => {
-            let book=theme_book()
-            let dark=previous==3.0
+            let book=theme_book(db)
+            let side=native.Apple.associated(sender,native.Apple.sel(c"inkThemeDark"))
+            let dark=if side==native.nil() { previous==3.0 } else { native.get(side,c"boolValue").bits()&1!=0 }
             let items=themes(book,dark)
             if id=="theme-save" {
                 let t=edited_theme(db,items[theme_index(book,dark)].name)
@@ -106,7 +107,10 @@ pub fn appearance_action(root:native.Obj,sender:native.Obj) needs { native.Apple
             } else {
                 let index=native.get(native.Apple.associated(sender,native.Apple.sel(c"inkThemeIndex")),c"unsignedIntegerValue").bits()
                 if index>=items.len() { return }
-                if index!=theme_index(book,dark) { feel(.Step) }
+                if index!=theme_index(book,dark) {
+                    feel(.Step)
+                    if value(db,"reader.panel")==21.0 && value(db,"tab")!=2.0 && dark==theme_dark(db) { reader_capture(root,sender) }
+                }
                 theme_choose(mut book,dark,index)
             }
             apply_themes(db,book)

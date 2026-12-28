@@ -73,10 +73,9 @@ pub fn reader_update(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys
         if native.phone() || !native.snapshots() { native.put(native.preferences(),"inkling.readerControls",native.string(["automatic","tap","visible"][next])) }
         return true
     }
-    if tag==236 || tag==237 {
-        let key=if tag==236 { "progressEnabled" } else { "reader.match" }
-        save(db,key,1.0-value(db,key))
-        if native.phone() || !native.snapshots() { native.put(native.preferences(),if tag==236 { "inkling.readerProgress" } else { "inkling.matchReadingPaper" },node(db,key)) }
+    if tag==236 {
+        save(db,"progressEnabled",1.0-value(db,"progressEnabled"))
+        if native.phone() || !native.snapshots() { native.put(native.preferences(),"inkling.readerProgress",node(db,"progressEnabled")) }
         return true
     }
     let s=core.store.Settings.load(dir)
@@ -85,10 +84,9 @@ pub fn reader_update(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys
     let a=s.look(if writing { .Writing } else { .Reading })
     let path="$dir/settings.json"
     let old=if std.sys.Fs.exists(path) ?? return false { core.files.read(path) ?? return false } else { r#"{"provider":"Claude"}"# }
-    let key="mode"
+    let key=""
     let raw=""
-    if tag<=225 { raw="\"${["light","paper","sepia","sage","dusk","night"][tag-220]}\"" }
-    else if tag==229 || tag==230 {
+    if tag==229 || tag==230 {
         key="text_size"
         raw="${std.num.clamp(a.text_size+(if tag==230 { 2u64 } else { 0u64 })-1,15u64,32u64)}"
     } else if tag==231 || tag==232 {
@@ -111,10 +109,6 @@ pub fn reader_update(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys
     let .Some(next)=change_setting(old,writing,key,raw) else { return false }
     // A full flush held the press for a frame.
     core.files.ordered(core.files.Destination { dir: dir.clone(),leaf: "settings.json",temp: "settings.tmp" },next) ?? return false
-    if native.phone() && tag>=220 && tag<=225 {
-        let paired=tag==220 && node(native.preferences(),"inkling.themes")!=native.nil()
-        native.put(native.preferences(),"inkling.themePair",native.number(if paired { 1.0 } else { 0.0 }))
-    }
     if writing {
         load_settings(db,dir)
         // The draft takes its new face and line height with its size.
@@ -123,7 +117,6 @@ pub fn reader_update(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys
         let settings=core.store.Settings.decode(next)
         reader_look(db,settings)
         save(db,"zoom",settings.look(.Reading).text_size.to_f64()-21.0)
-        save(db,"paperTone",0.0)
     }
     if next!=old { feel(.Step) }
     true
@@ -745,32 +738,32 @@ priv fn reader_fill_details(root:native.Obj,page:native.Obj,p:native.Palette,w:f
 }
 
 /// The same choices in Profile, on a tab of their own and in the reader's sheet. A choice among a few words is a row
-/// with a menu, a number has its two steps, and on or off is a switch. Papers and themes show themselves.
+/// with a menu, a number has its two steps, and on or off is a switch. Themes show themselves.
 priv fn reader_fill_appearance(f:Form,scale_size:f64,sheet:bool,subpage:u64) -> f64 needs { native.Apple } {
     let (root,db,page,w)=(f.root,f.db,f.doc,f.w)
     let p=f.p
-    let grid=reader_large_type(scale_size) || w<332.0
     let writing=if sheet { value(db,"tab")==2.0 } else { route(root)=="writing" }
     let y=if sheet { 24.0 } else { 8.0 }
     let face=native.text(node(db,if writing { "settings.writing.face" } else { "reader.face" }))
     if subpage==1 { return face_picker(f,face,y) }
     if subpage==2 || subpage==3 { return theme_editor(f,y,writing,subpage==3) }
     if subpage==4 { return detail_page(f,y,writing) }
-    if !sheet { y=appearance_preview(f,y,writing,if writing { surfaces(root).paper } else { reader_palette(db,app_palette(db)) },0) }
+    if !sheet { y=appearance_preview(f,y,writing,app_palette(db),0) }
 
-    y=f.appearance_heading(y,if writing { "Writing paper" } else { "Reading paper" })
-    let swatch_h=56.0+reader_measure_label("Paper","Inter-SemiBold",reader_scaled_pt(10.5,0.0),80.0,1).h
-    let row_gap=12.0f64
-    let cols=if grid { 3u64 } else { 6u64 }
-    let mode=native.text(node(db,"settings.writing.mode"))
-    for i in 0u64..6 {
-        let name=["Auto","Paper","Sepia","Sage","Dusk","Night"][i].clone()
-        let active=if active_theme(db)!=native.nil() { i==0 } else if writing { mode==name || (i==0 && (mode=="Light" || mode=="Dark")) } else { value(db,"reader.tone")==i.to_f64() }
-        let sy=y+(if grid && i>=3 { swatch_h+row_gap } else { 0.0 })
-        reader_swatch(root,page,p,w,sy,i,cols,name,active)
+    // One choice for the whole app, the same here for reading and for writing.
+    y=f.appearance_heading(y,"App")
+    let tones:Vec<str> = ["System","Light","Dark"]
+    y+=reader_options_row(root,page,p,w,y,"appearance-mode","Light or dark",226,tones[std.num.min(2u64,value(db,"tone").to_u64())],tones.view_of(),scale_size)
+    for dark in [false,true] {
+        let book=theme_book(db)
+        y+=reader_options_row(root,page,p,w,y,if dark { "dark-theme" } else { "light-theme" },if dark { "Dark theme" } else { "Light theme" },995,themes(book,dark)[theme_index(book,dark)].name,[],scale_size)
     }
-    y+=(if grid { swatch_h*2.0+row_gap } else { swatch_h })+12.0
+    if !writing {
+        let densities:Vec<str> = ["Compact","Comfortable"]
+        y+=reader_options_row(root,page,p,w,y,"list-density","List density",683,densities[std.num.min(1u64,value(db,"settings.density").to_u64())],densities.view_of(),scale_size)
+    }
 
+    y=f.appearance_heading(y+24.0,if writing { "Writing" } else { "Reading" })
     y+=reader_options_row(root,page,p,w,y,"reader-face","Face",995,face,[],scale_size)
     let raw_size=if sheet { (21.0+value(db,"zoom")).to_u64() } else { value(db,if writing { "settings.writing.size" } else { "settings.reading.size" }).to_u64() }
     let spacing=value(db,if writing { "settings.writing.spacing" } else { "reader.spacing" })
@@ -784,16 +777,7 @@ priv fn reader_fill_appearance(f:Form,scale_size:f64,sheet:bool,subpage:u64) -> 
     }
     y+=reader_options_row(root,page,p,w,y,"typography","Typography",995,"",[],scale_size)
 
-    y=f.appearance_heading(y+24.0,"App")
-    let tones:Vec<str> = ["System","Light","Dark"]
-    y+=reader_options_row(root,page,p,w,y,"appearance-mode","Light or dark",226,tones[std.num.min(2u64,value(db,"tone").to_u64())],tones.view_of(),scale_size)
-    let book=theme_book()
-    y+=reader_options_row(root,page,p,w,y,"light-theme","Light theme",995,themes(book,false)[book.light].name,[],scale_size)
-    y+=reader_options_row(root,page,p,w,y,"dark-theme","Dark theme",995,themes(book,true)[book.dark].name,[],scale_size)
     if !writing {
-        let densities:Vec<str> = ["Compact","Comfortable"]
-        y+=reader_options_row(root,page,p,w,y,"list-density","List density",683,densities[std.num.min(1u64,value(db,"settings.density").to_u64())],densities.view_of(),scale_size)
-        y+=reader_switch_row(root,page,p,w,y,"match-paper","Use reading paper on lists",237,value(db,"reader.match")==1.0,scale_size)
         y=f.appearance_heading(y+24.0,"While reading")
         let controls:Vec<str> = ["Automatic","Tap only","Always visible"]
         y+=reader_options_row(root,page,p,w,y,"reader-controls","Reader controls",235,controls[value(db,"reader.controls").to_u64()],controls.view_of(),scale_size)

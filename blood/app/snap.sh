@@ -39,6 +39,10 @@ mac)
   # Presses every control and opens Ask, which the stills above don't.
   mkdir "$temp/panel"
   INKLING_PANEL_PROOF=1 INKLING_DATA_DIR="$temp/panel" timeout 60 "$binary"
+  # Draws everything in several themes, light and dark, and samples the ground of each part.
+  mkdir "$temp/theme"
+  INKLING_THEME_PROOF=1 INKLING_DATA_DIR="$temp/theme" timeout 60 "$binary" ||
+    { cat "$temp/theme/misses.txt"; mkdir "$temp/shots"; cp "$temp/theme"/*.png "$temp/shots"; exit 1; }
   # Fills Up Next from the menus and listens with the page closed.
   mkdir "$temp/listen"
   INKLING_LISTEN_PROOF=1 INKLING_DATA_DIR="$temp/listen" timeout 60 "$binary"
@@ -96,6 +100,18 @@ iphone)
   xcrun simctl status_bar "$id" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
   # The system's own look, which the share sheet follows. Setting it from inside a journey does nothing.
   xcrun simctl ui "$id" appearance "${TEST_RUNNER_INKLING_SHARE_TONE:-light}"
+  # A journey turns the system by writing light or dark to this file, and has the app forget its theme with new.
+  (while [[ -d $temp ]] && kill -0 $$ 2>/dev/null; do
+    if [[ -s $temp/turn ]]; then
+      case $(cat "$temp/turn") in
+      new) xcrun simctl spawn "$id" defaults delete "$(xcrun simctl get_app_container "$id" "$INKLING_BUNDLE_ID" data)/Library/Preferences/$INKLING_BUNDLE_ID" inkling.theme || true ;;
+      dark) xcrun simctl ui "$id" appearance dark ;;
+      *) xcrun simctl ui "$id" appearance light ;;
+      esac
+      rm -f "$temp/turn"
+    fi
+    sleep 0.2
+  done) &
   for domain in com.apple.Preferences com.apple.keyboard.preferences; do
     xcrun simctl spawn "$id" defaults write "$domain" DidShowContinuousPathIntroduction -bool true
   done
