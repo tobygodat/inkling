@@ -1,3 +1,4 @@
+import Vision
 import XCTest
 
 final class FoundationJourney: XCTestCase {
@@ -549,6 +550,60 @@ final class FoundationJourney: XCTestCase {
         XCTAssertEqual(field.value as? String, "quiet desk")
         close.tap()
         XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+    }
+
+    /// Finds words far into a book, one after another, with the page following.
+    /// What the screen shows between two heights, read from its picture. Asking for elements takes
+    /// half a minute with a whole book open, and gives its words whether or not they are in sight.
+    @MainActor func wordsShown(from top: CGFloat, to foot: CGFloat) -> String {
+        guard let image = XCUIScreen.main.screenshot().image.cgImage else { return "" }
+        let high = CGFloat(image.height)
+        guard let shown = image.cropping(to: CGRect(x: 0, y: high * top, width: CGFloat(image.width), height: high * (foot - top))) else { return "" }
+        let read = VNRecognizeTextRequest()
+        try? VNImageRequestHandler(cgImage: shown).perform([read])
+        return (read.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ").lowercased()
+    }
+
+    @MainActor func testFindInsideABook() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let env = ProcessInfo.processInfo.environment
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": env["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled",
+                                 "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "", "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
+        app.launch()
+        defer { app.terminate() }
+        let austen = app.buttons["item-Pride and Prejudice"]
+        XCTAssertTrue(app.buttons["tab-library"].waitForExistence(timeout: 15))
+        app.buttons["tab-library"].tap()
+        XCTAssertTrue(austen.waitForExistence(timeout: 5))
+        austen.tap()
+        @MainActor func touch(_ x: Double, _ y: Double) { app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y)).tap() }
+        sleep(4)
+        XCTAssertTrue(wordsShown(from: 0.07, to: 0.13).contains("30%"))
+        touch(0.48, 0.096)
+        let find = app.buttons["find-from-reader"]
+        XCTAssertTrue(find.waitForExistence(timeout: 60))
+        capture("find-details")
+        find.tap()
+        XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 60))
+        app.typeText("saloon")
+        sleep(4)
+        capture("find-first")
+        let first = wordsShown(from: 0.14, to: 0.58)
+        XCTAssertTrue(first.contains("saloon"), "the found word is on the page: \(first)")
+        XCTAssertFalse(wordsShown(from: 0.07, to: 0.13).contains("30%"), "the bar says where it is")
+        app.typeText("\n")
+        sleep(2)
+        touch(0.908, 0.957)
+        sleep(4)
+        capture("find-next")
+        let next = wordsShown(from: 0.14, to: 0.92)
+        XCTAssertTrue(next.contains("saloon"), "so is the next one: \(next)")
+        XCTAssertNotEqual(first, next)
+        touch(0.1, 0.957)
+        sleep(2)
+        capture("find-done")
+        XCTAssertTrue(app.buttons["tab-library"].isHittable, "the tab bar is back")
     }
 
     /// Collections made, filled, opened, renamed, merged and deleted by hand, and still there the next time.

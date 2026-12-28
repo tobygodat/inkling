@@ -253,3 +253,88 @@ priv fn find_land(db: native.Obj,h: FindShown) needs { native.Apple } {
     native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),r)
     native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),r)
 }
+
+// --- Inside a piece ---
+
+pub const FIND_HERE: u64 = 560
+/// What the find bar and a line of text take above the keyboard.
+priv const FIND_BAR_ROOM: f64 = 120.0
+/// The text kept in sight above a found word.
+priv const FIND_ABOVE: f64 = 90.0
+/// The iPhone's own find bar over the page, starting with what was searched for to get here.
+pub fn find_here(root: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    if !native.phone() { return }
+    reader_action(root,209)
+    let page = node(db,"reader")
+    let find = native.get(page,c"findInteraction")
+    let words = find_query(db)
+    if !words.is_empty() { native.set(find,c"setSearchText:",native.string(words)) }
+    let _ = native.get(page,c"becomeFirstResponder")
+    native.set(find,c"presentFindNavigatorShowingReplace:",native.nil())
+}
+
+/// The iPhone's page. UIKit scrolls to a found word by its guess at the height of text it has not
+/// laid out, which in a long book stops short of it. The page goes there its own way instead.
+pub fn find_page_class() -> bool needs { native.Apple,Events } {
+    if native.Apple.cls(c"InkReaderText") != native.nil() { return true }
+    let base = native.Apple.cls(c"UITextView")
+    let cls = native.Apple.create(base,c"InkReaderText",0)
+    if cls == native.nil() { return false }
+    for (own,name) in [(c"inkFindBegan:session:",c"findInteraction:didBeginFindSession:"),(c"inkFindEnded:session:",c"findInteraction:didEndFindSession:")] {
+        let original = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(name))
+        if !native.Apple.method(cls,native.Apple.sel(own),original.bits(),c"v@:@@") { return false }
+    }
+    if !native.method(cls,c"findInteraction:didBeginFindSession:",Events.find_began(),c"v@:@@") ||
+        !native.method(cls,c"findInteraction:didEndFindSession:",Events.find_ended(),c"v@:@@") ||
+        !native.method(cls,c"scrollRangeToVisible:inDocument:",Events.find_scroll(),c"v@:@@") { return false }
+    native.Apple.register(cls)
+    true
+}
+
+/// The find bar takes the tab bar's place while it is open.
+priv fn find_bar_open(root: native.Obj,open: bool) needs { native.Apple,Library } {
+    let db = store(root)
+    if db == native.nil() { return }
+    save(db,"reader.finding",if open { 1.0 } else { 0.0 })
+    if open { save(db,"folded",0.0) }
+    travel(root)
+    reader_fold_edges(db,value(db,"reader.hidden")==1.0)
+}
+
+@c_fn("ink_find_began")
+pub fn find_began(move page: native.Obj,move cmd: native.Obj,move find: native.Obj,move session: native.Obj) {
+    provide { Services,native.Apple } {
+        let _ = native.msg_two(page,native.Apple.sel(c"inkFindBegan:session:"),find,session)
+        find_bar_open(native.get(page,c"delegate"),true)
+    }
+}
+
+@c_fn("ink_find_ended")
+pub fn find_ended(move page: native.Obj,move cmd: native.Obj,move find: native.Obj,move session: native.Obj) {
+    provide { Services,native.Apple } {
+        let _ = native.msg_two(page,native.Apple.sel(c"inkFindEnded:session:"),find,session)
+        find_bar_open(native.get(page,c"delegate"),false)
+    }
+}
+
+@c_fn("ink_find_scroll")
+pub fn find_scroll(move page: native.Obj,move cmd: native.Obj,move range: native.Obj,move document: native.Obj) {
+    provide { Services,native.Apple } {
+        let root = native.get(page,c"delegate")
+        let db = store(root)
+        let m = node(db,"reader.model")
+        if m == native.nil() { return }
+        let at = native.msg_two(page,native.Apple.sel(c"offsetFromPosition:toPosition:"),native.get(page,c"beginningOfDocument"),native.get(range,c"start")).bits()
+        // A word already in sight stays where it is.
+        if node(m,"reader.goal") == native.nil() && value(m,"reader.laid") > at.to_f64() {
+            let y = reader_top(native.get(page,c"textLayoutManager"),at,0.0)-bounds(page).y
+            let keys = native.Apple.bounds(native.get(root,c"keyboardLayoutGuide"),native.Apple.sel(c"layoutFrame")).y
+            if y >= 0.0 && y+value(db,"reader.insetTop") < keys-FIND_BAR_ROOM { return }
+        }
+        // Looking for a word is not reading on: his place waits until he scrolls.
+        save(m,"reader.peek",1.0)
+        save(m,"reader.lift",FIND_ABOVE)
+        reader_jump(root,at,0.0,.Open)
+    }
+}
