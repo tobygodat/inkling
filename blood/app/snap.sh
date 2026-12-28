@@ -42,6 +42,8 @@ mac)
   # Fills Up Next from the menus and listens with the page closed.
   mkdir "$temp/listen"
   INKLING_LISTEN_PROOF=1 INKLING_DATA_DIR="$temp/listen" timeout 60 "$binary"
+  # Opens again, and Settings says what the first launch chose.
+  INKLING_LISTEN_PROOF=2 INKLING_DATA_DIR="$temp/listen" timeout 60 "$binary"
   if [[ ${2:-} == stress ]]; then
     export INKLING_CYCLES=1000
     NSZombieEnabled=YES timeout 180 "$binary"
