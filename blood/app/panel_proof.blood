@@ -23,6 +23,28 @@ priv fn panel_filter(frame: native.Obj, db: native.Obj, i: u64) -> bool needs { 
     true
 }
 
+/// Every font is on this Mac with a bold and an italic of its own, and the type rows change what the page is set in and take it back.
+priv fn type_proof(root:native.Obj) -> bool needs { native.Apple,Library,std.sys.Fs } {
+    let db = store(root)
+    let seen: Vec<str> = []
+    for face in type_faces() {
+        let plain = reader_face_font(face,false,false,17.0)
+        let family = native.text(native.get(plain,c"familyName"))
+        if family.is_empty() || seen.contains(family) { return false }
+        seen.push(family)
+        if native.yes_to(plain,c"isEqual:",reader_face_font(face,true,false,17.0)) || native.yes_to(plain,c"isEqual:",reader_face_font(face,false,true,17.0)) { return false }
+    }
+    let wide = value(db,"reader.width")
+    for tag in [TYPE_FACE+1,TYPE_WEIGHT+1,TYPE_PARAGRAPHS+1,TYPE_LETTERS+1,TYPE_WORDS+1,TYPE_ALIGN+1,TYPE_WIDE] { mac_type(root,tag) }
+    let d = reading_detail(db)
+    if native.text(node(db,"reader.face"))!="Literata" || value(db,"reader.width")!=wide+40.0 { return false }
+    if d.weight!=1 || d.paragraphs!=2 || d.letters!=1 || d.words!=1 || d.alignment!=1 { return false }
+    for tag in [TYPE_FACE,TYPE_WEIGHT,TYPE_PARAGRAPHS,TYPE_LETTERS,TYPE_WORDS,TYPE_ALIGN,TYPE_WIDE-1] { mac_type(root,tag) }
+    let after = reading_detail(db)
+    after.weight==0 && after.paragraphs==1 && after.letters==0 && after.words==0 && after.alignment==0 &&
+        value(db,"reader.width")==wide && native.text(node(db,"reader.face"))=="Source Serif 4"
+}
+
 pub fn panel_proof(root:native.Obj,frame:native.Obj,dir:str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
     let db = store(root)
     let win = native.get(root,c"window")
@@ -41,6 +63,7 @@ pub fn panel_proof(root:native.Obj,frame:native.Obj,dir:str) -> u8 needs { nativ
             if !native.render(shell,dark,"$dir/$name-$key.png") { return 47 }
         }
         settings_open(root,"appearance")
+        if !type_proof(root) { return 51 }
         dispatch(root,10)
         // The rows' pictures come from a worker.
         proof_wait(0.1)

@@ -1,6 +1,6 @@
-# iPhone reading faces
+# Reading faces
 
-The main iPhone app registers these unmodified fonts for its own process. It ships
+The iPhone and Mac apps register these unmodified fonts for their own process. It ships
 the license files alongside the fonts. The Share extension does not need them.
 
 | Family | Files | Source | SIL Open Font License 1.1 |
@@ -10,5 +10,6 @@ the license files alongside the fonts. The Share extension does not need them.
 | Source Serif 4.005 | Bold and bold italic supplement the existing regular, italic and semibold | [Adobe](https://github.com/adobe-fonts/source-serif/tree/release/TTF) | [Adobe](../../apple/fonts/SourceSerif4-OFL.md) |
 
 [Inter](../../apple/fonts/Inter-OFL.txt) remains the bundled interface face.
-The other reading families come from iOS. TextKit supplies missing glyphs
+The Mac does not register the two bold Source Serif files. The other reading families come
+with iOS and macOS. TextKit supplies missing glyphs
 through the system cascade, including Greek and Cyrillic for Atkinson.

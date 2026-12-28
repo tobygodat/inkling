@@ -70,6 +70,14 @@ static NSView *named(NSView *view, NSString *name) {
     __block NSScrollView *rolled = nil;
     NSDictionary *keys = @{@"space":@[@" ",@49],@"pagedown":@[@"\uF72D",@121],@"pageup":@[@"\uF72C",@116],@"home":@[@"\uF729",@115],@"end":@[@"\uF72B",@119],@"tab":@[@"\t",@48],@"backtab":@[@"\x19",@48],@"up":@[@"\uF700",@126],@"down":@[@"\uF701",@125],@"return":@[@"\r",@36],@"delete":@[@"\x7f",@51]};
     NSScrollView *(^sheet)(void) = ^NSScrollView *{
+        if (stage!=root.window) {
+            NSMutableArray *left = [NSMutableArray arrayWithObject:stage.contentView];
+            while (left.count) {
+                NSView *v = left.firstObject; [left removeObjectAtIndex:0];
+                if ([v isKindOfClass:NSScrollView.class]) return (NSScrollView *)v;
+                [left addObjectsFromArray:v.subviews];
+            }
+        }
         for (NSString *k in @[@"review.scroll",@"writer.scroll",@"paper"]) if (db[k] && ![db[k] isHiddenOrHasHiddenAncestor]) return db[k];
         return nil;
     };
@@ -201,7 +209,7 @@ static NSView *named(NSView *view, NSString *name) {
         if (resizing>=0) { [root.window setContentSize:NSMakeSize(1280-40*MIN(resizing,28-resizing),800)]; if (++resizing>28) resizing = -1; }
         if (rolling>0) {
             NSScrollView *v = rolled;
-            NSRect to = v.contentView.bounds; to.origin.y += roll;
+            NSRect to = v.contentView.bounds; to.origin.y += v.documentView.isFlipped ? roll : -roll;
             [v.contentView scrollToPoint:[v.contentView constrainBoundsRect:to].origin];
             [v reflectScrolledClipView:v.contentView];
             [NSNotificationCenter.defaultCenter postNotificationName:NSScrollViewDidLiveScrollNotification object:v];

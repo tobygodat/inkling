@@ -19,7 +19,7 @@ res="$base"
 if [[ $1 = mac ]]; then base="$app/Contents"; bin="$base/MacOS"; res="$base/Resources"; fi
 mkdir -p "$bin" "$res/fonts" "$res/speech"
 cp ../apple/fonts/* "$res/fonts/"
-if [[ $1 != mac ]]; then cp fonts/*.{ttf,txt} "$res/fonts/"; fi
+cp fonts/*.{ttf,txt} "$res/fonts/"
 cp ../apple/Demo/demo.json ../apple/Demo/*.html "$res/"
 cp ../apple/Demo/pictures/* "$res/"
 cp speech/resources/* "$res/speech/"
