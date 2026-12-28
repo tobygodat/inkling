@@ -37,6 +37,34 @@ extension FoundationJourney {
         XCTAssertTrue(card.waitForNonExistence(timeout: 8))
     }
 
+    /// The notes in Writing, as they are on disk.
+    private func notes(_ dir: URL) -> [String] {
+        var out: [String] = []
+        for case let file as URL in FileManager.default.enumerator(at: dir, includingPropertiesForKeys: nil)! where file.pathExtension == "md" {
+            if !file.path.contains("/library/"), let text = try? String(contentsOf: file, encoding: .utf8) { out.append(text) }
+        }
+        return out.sorted()
+    }
+
+    /// The titles in the library, and all the text it holds.
+    private func library(_ dir: URL) -> (titles: [String], text: String) {
+        let library = dir.appending(path: "library")
+        var text = ""
+        if let files = FileManager.default.enumerator(at: library, includingPropertiesForKeys: nil) {
+            for case let file as URL in files { text += (try? String(contentsOf: file, encoding: .utf8)) ?? "" }
+        }
+        let data = (try? Data(contentsOf: library.appending(path: "library.json"))) ?? Data()
+        let index = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return (((index?["books"] as? [[String: Any]]) ?? []).compactMap { $0["title"] as? String }.sorted(), text)
+    }
+
+    /// Waits for inkling to take in what was shared, and checks that this is all there is.
+    @MainActor private func holds(_ dir: URL, notes expected: [String], titles: [String]) {
+        for _ in 0..<150 where notes(dir) != expected.sorted() || library(dir).titles != titles.sorted() { usleep(200_000) }
+        XCTAssertEqual(notes(dir), expected.sorted())
+        XCTAssertEqual(library(dir).titles, titles.sorted())
+    }
+
     /// Whether the card is dark, from the screen itself just above its first line.
     @MainActor private func cardIsDark(above words: CGRect) -> Bool {
         let screen = XCUIScreen.main.screenshot().image
@@ -61,6 +89,72 @@ extension FoundationJourney {
         source.buttons["send-quote"].tap()
         pickInkling(source)
         saved(source, "Saved to Writing", "share-quote-undo", undo: true)
+        source.buttons["send-page"].tap()
+        pickInkling(source)
+        saved(source, "Saved to Inbox and Writing", "share-mixed-undo", undo: true)
+        // Neither reached inkling.
+        let dir = URL(filePath: NSTemporaryDirectory()).appending(path: UUID().uuidString)
+        _ = shareReader(dir)
+        sleep(5)
+        holds(dir, notes: [], titles: [])
+    }
+
+    /// Shares from an app with the site down, so an article can only come from its copy.
+    @MainActor private func sharing(_ run: (_ dir: URL, _ link: String, _ server: SharedPageServer, _ app: XCUIApplication, _ send: (String, String, String, Bool) -> Void) -> Void) throws {
+        continueAfterFailure = false
+        let server = try SharedPageServer()
+        defer { server.stop() }
+        for _ in 0..<100 where server.port == nil { usleep(50_000) }
+        let port = try XCTUnwrap(server.port)
+        let link = "http://127.0.0.1:\(port)/pools"
+        let dir = URL(filePath: NSTemporaryDirectory()).appending(path: UUID().uuidString)
+        let app = shareReader(dir)
+        let source = XCUIApplication(bundleIdentifier: "com.tobygodat.inkling.share-source")
+        source.launchEnvironment = ["INKLING_SHARE_URL": link]
+        source.launch()
+        run(dir, link, server, app) { id, words, picture, undo in
+            source.activate()
+            XCTAssertTrue(source.buttons[id].waitForExistence(timeout: 10))
+            source.buttons[id].tap()
+            self.pickInkling(source)
+            self.saved(source, words, picture, undo: undo)
+            app.activate()
+        }
+    }
+
+    @MainActor func testSharePageAndNote() throws {
+        try sharing { dir, _, _, app, send in
+            let title = "Notes from the tidal pools"
+            send("send-page", "Saved to Inbox and Writing", "share-mixed-undo", true)
+            sleep(3)
+            holds(dir, notes: [], titles: [])
+            send("send-page", "Saved to Inbox and Writing", "share-mixed", false)
+            holds(dir, notes: ["Call Mi\n"], titles: [title])
+            XCTAssertTrue(library(dir).text.contains("ninety-one lanterns"))
+            XCTAssertTrue(app.buttons["item-\(title)"].waitForExistence(timeout: 10), app.debugDescription)
+            XCTAssertFalse(app.buttons["share-retry"].exists)
+        }
+    }
+
+    /// Several things at once, as other apps hand them over.
+    @MainActor func testShareTogether() throws {
+        try sharing { dir, link, server, app, send in
+            let guide = link.replacingOccurrences(of: "/pools", with: "/guide")
+            send("send-reminders", "Saved to Writing", "share-reminders", false)
+            let reminders = "Ask Jo about \(link)\n\nCall Mi\n\n\(guide)\n"
+            holds(dir, notes: [reminders], titles: [])
+            send("send-items", "Saved to Writing", "share-items", false)
+            let items = "Reading the shore\n\nCall Mi\r\nBring notes\r\n\(link)\n\n\(guide)\n"
+            holds(dir, notes: [reminders, items], titles: [])
+            XCTAssertFalse(app.buttons["share-retry"].exists)
+            app.buttons["tab-writing"].tap()
+            XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'doc-Ask Jo about'")).firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+            capture("share-together-writing")
+            // A link with its own title is only that.
+            server.restore()
+            send("send-titled", "Saved to Inbox", "share-titled", false)
+            holds(dir, notes: [reminders, items], titles: ["Reading the shore"])
+        }
     }
 
     @MainActor func testSafariShare() throws {
@@ -104,11 +198,8 @@ extension FoundationJourney {
         XCTAssertTrue(article.waitForExistence(timeout: 30), app.debugDescription)
         XCTAssertFalse(app.buttons["share-retry"].exists)
         capture("share-page-saved")
-        let library = dir.appending(path: "library")
-        var pages = ""
-        for case let file as URL in FileManager.default.enumerator(at: library, includingPropertiesForKeys: nil)! {
-            pages += (try? String(contentsOf: file, encoding: .utf8)) ?? ""
-        }
+        holds(dir, notes: [], titles: [title])
+        let pages = library(dir).text
         XCTAssertTrue(pages.contains("brass instrument"))
         XCTAssertFalse(pages.contains("private-session-value"))
         XCTAssertFalse(pages.contains("getElementById"))
@@ -156,11 +247,7 @@ extension FoundationJourney {
         saved(source, "Saved to Writing", "share-quote")
         app.activate()
         XCTAssertTrue(app.buttons["item-Reading the shore"].waitForExistence(timeout: 30), app.debugDescription)
-        let data = try Data(contentsOf: dir.appending(path: "library/library.json"))
-        let index = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        let books = try XCTUnwrap(index["books"] as? [[String: Any]])
-        XCTAssertEqual(Set(books.compactMap { $0["title"] as? String }), [title, "Reading the shore"])
-        XCTAssertEqual(books.count, 2)
+        holds(dir, notes: ["“The water settles, a shell shifts, and another crab edges out.”\n"], titles: [title, "Reading the shore"])
         app.buttons["tab-writing"].tap()
         let quote = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'doc-“The water settles'")).firstMatch
         XCTAssertTrue(quote.waitForExistence(timeout: 10), app.debugDescription)

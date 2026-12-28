@@ -309,9 +309,119 @@ test "a shared page doesn't stay when its link can't be saved" {
         defer { let _ = try temp.close() }
         let queue = sources.SharedArticleQueue.new(temp.path())
         let page = sources.SharedArticle { url: "https://coast.example/members" }
-        std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { deny_path: ".link" } }
-        provide { FaultFs(ctrl) } { assert (try queue.take(page,"<p>Private</p>")).is_err() }
-        assert queue.page(page).is_none() && queue.pending()?.is_empty()
+        for kind in [FaultKind.DiskFull,.PermDenied,.ShortWrite,.FailRename] {
+            let failed = 0u64
+            for n in 1u64..10u64 {
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind,target_op: n } }
+                let was = provide { FaultFs(ctrl) } { try queue.take(page,"<p>Private</p>") }
+                if was.is_ok() { queue.remove(page)? } else { failed += 1u64 }
+                assert std.sys.Fs.list(temp.path())?.is_empty()
+            }
+            // The page's write, then the link's.
+            assert failed > 1
+        }
+    }
+}
+/// Everything in the queue's folder, to the byte. A disk that also refuses to delete can keep a hidden half-written
+/// file, which nothing reads.
+priv fn left_there(q: sources.SharedArticleQueue) -> Vec<(str,Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str,Vec<u8>)> = []
+    for e in std.sys.Fs.list(q.folder)? { if e.name.starts_with(".") { continue }; out.push((e.name.clone(),std.sys.Fs.read(std.path.join(q.folder,e.name))?)) }
+    out.sort_by { a, b => std.text.cmp(a.0,b.0) }
+    out
+}
+priv fn half_written(q: sources.SharedArticleQueue) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(q.folder)? { if e.name.starts_with(".") { return true } }
+    false
+}
+test "a waiting page is the same to the byte after any failed write of another" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-page")?
+        defer { let _ = try temp.close() }
+        let q = sources.SharedArticleQueue.new(temp.path())
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let _ = q.take(a,"\u{FEFF}<p>First 🌊</p>\r\n\0")?
+        let first = left_there(q)?
+        assert first.len() == 2
+        for kind in [FaultKind.DiskFull,.PermDenied,.ShortWrite,.FailRename] {
+            let failed = 0u64
+            for n in 1u64..12u64 {
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind,target_op: n } }
+                let was = provide { FaultFs(ctrl) } { try q.take(a,"<p>Second</p>") }
+                let tripped = std.sync.Shared.with_mutex(ctrl) { st => st.tripped }
+                if was is .Ok(before) {
+                    assert q.page(a) == .Some("<p>Second</p>")
+                    q.give_back(before)?
+                } else { failed += 1u64 }
+                assert !tripped || failed > 0
+                assert left_there(q)? == first && !half_written(q)?
+            }
+            assert failed > 0
+        }
+        // Undo that can't bring the first page back says so, and leaves what is there.
+        let before = q.take(a,"<p>Second</p>")?
+        let second = left_there(q)?
+        for kind in [FaultKind.DiskFull,.PermDenied,.ShortWrite,.FailRename] {
+            std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind,target_op: if kind == .ShortWrite { 2 } else { 1 } } }
+            provide { FaultFs(ctrl) } { assert (try q.give_back(before)).is_err() }
+            assert left_there(q)? == second && !half_written(q)?
+        }
+        // A page that can't be read can't be given back, so it isn't replaced.
+        let odd: Vec<u8> = [0xFFu8,0xFEu8]
+        std.sys.Fs.write(std.path.join(q.folder,"${host.sha256_hex(a.url)}.page"),odd)?
+        let third = left_there(q)?
+        assert (try q.take(a,"<p>Third</p>")).is_err() && left_there(q)? == third
+    }
+}
+test "a share that fails anywhere takes its words back, or says that some are left" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-whole")?
+        defer { let _ = try temp.close() }
+        let q = sources.SharedArticleQueue.new(temp.path())
+        let (a,b) = (sources.SharedArticle { url: "https://coast.example/members" },sources.SharedArticle { url: "https://coast.example/guide" })
+        let (one,two) = ("<p>First 🌊</p>\r\n","<p>Second</p>")
+        let _ = q.take(a,one)?
+        let _ = q.enqueue_words("Waiting\n")?
+        let first = left_there(q)?
+        let orders: Vec<Vec<sources.SharedArticle>> = [[a.clone(),b.clone()],[b.clone(),a.clone()]]
+        let (nothing,part,stuck) = (0u64,0u64,0u64)
+        for links in orders {
+            // CrashBefore is a disk that takes nothing more from there on. The others fail once.
+            for kind in [FaultKind.DiskFull,.PermDenied,.ShortWrite,.FailRename,.CrashBefore] {
+                for n in 1u64..24u64 {
+                    std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind,target_op: n } }
+                    let (kept,done) = provide { FaultFs(ctrl) } { q.keep("Call Mi\n",links,.Some(a.clone()),two) }
+                    let tripped = std.sync.Shared.with_mutex(ctrl) { st => st.tripped }
+                    let same = left_there(q)? == first
+                    match kept {
+                        .All => { assert !tripped && q.words().len() == 2 && q.has(b) && q.page(a) == .Some(two.clone()) }
+                        .Nothing => { assert same; nothing += 1u64 }
+                        .Part => { assert !same && kind == .CrashBefore; part += 1u64 }
+                    }
+                    assert kind == .CrashBefore || !half_written(q)?
+                    assert q.has(a) && q.words().len() > 0 && (q.page(a) == .Some(one.clone()) || q.page(a) == .Some(two.clone()))
+                    if kept == .All {
+                        // Undo, failing in the same places.
+                        std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind,target_op: n } }
+                        let back = provide { FaultFs(ctrl) } { q.take_back(done) }
+                        assert back == (left_there(q)? == first)
+                        assert q.has(a) && (q.page(a) == .Some(one.clone()) || q.page(a) == .Some(two.clone()))
+                        if !back { stuck += 1u64 }
+                    }
+                    for e in std.sys.Fs.list(q.folder)? { std.sys.Fs.remove(std.path.join(q.folder,e.name))? }
+                    for (name,bytes) in first { std.sys.Fs.write(std.path.join(q.folder,name),bytes)? }
+                }
+            }
+        }
+        assert nothing > 0 && part > 0 && stuck > 0
+        // The link's receipt is what fails: his new words go, and the page that waited is as it was.
+        std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { deny_path: "${host.sha256_hex(b.url)}.link" } }
+        let (kept,_) = provide { FaultFs(ctrl) } { q.keep("Call Mi\n",[a.clone(),b.clone()],.Some(a),two) }
+        assert kept == .Nothing && left_there(q)? == first
     }
 }
 test "shared text becomes a draft named by its words" {
