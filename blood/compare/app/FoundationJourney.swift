@@ -1776,6 +1776,7 @@ final class FoundationJourney: XCTestCase {
             sleep(1)
             let open = head.frame.minY
             XCTAssertGreaterThan(open, app.frame.height)
+            XCTAssertFalse(app.buttons["retry-draft"].exists, "VoiceOver finds only what shows")
             choose("Fold All Sections")
             let arrows = marginArrows(app)
             XCTAssertEqual(arrows.count, 2)
@@ -1823,6 +1824,7 @@ final class FoundationJourney: XCTestCase {
             XCTAssertTrue(head.waitForExistence(timeout: 5))
             sleep(1)
             XCTAssertEqual(head.frame.minY, before, accuracy: 2)
+            XCTAssertFalse(app.buttons["restore-version"].exists, "VoiceOver finds only what shows")
             app.terminate()
         }
     }
