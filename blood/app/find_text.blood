@@ -230,7 +230,7 @@ test "a passage reads as words, without marks or addresses" {
 // --- What he typed ---
 
 /// One word he typed, or a few in quotes that must follow each other.
-@derive(Eq,Show)
+@derive(Eq,Show,std.Json)
 pub struct FindTerm {
     /// The word and its near forms. One of them is enough.
     any: Vec<str> = []
@@ -364,10 +364,6 @@ test "a slip of the finger is one mistake" {
 
 // --- The words a row shows ---
 
-/// A few words around a match, and which of them matched, in UTF-16 for the label.
-@derive(Eq,Show)
-pub struct FindNear { words: str, marks: Vec<markup.Utf16Range> }
-
 /// Every place one of the words is in the text, and which word it is.
 pub fn find_hits(text: str,terms: [FindTerm]) -> Vec<(FindSpan,u64)> {
     let out: Vec<(FindSpan,u64)> = []
@@ -413,7 +409,8 @@ pub fn find_best(hits: [(FindSpan,u64)],reach: u64) -> u64 {
 const NEAR_BEFORE: u64 = 36
 const NEAR_ALL: u64 = 240
 
-pub fn find_near(text: str,terms: [FindTerm]) -> FindNear {
+/// A few words around the best match in a text.
+pub fn find_near(text: str,terms: [FindTerm]) -> str {
     let hits = find_hits(text,terms)
     let first = if hits.is_empty() { 0u64 } else { hits[find_best(hits.view_of(),NEAR_ALL-NEAR_BEFORE)].0.start }
     let start = 0u64
@@ -434,34 +431,35 @@ pub fn find_near(text: str,terms: [FindTerm]) -> FindNear {
         end = if end <= start+NEAR_ALL/2 { high } else { end-1 }
     }
     let lead = if start > 0 && !(start > 1 && text.byte(start-2) == '.') { "…" } else { "" }
-    let words = "$lead${text[start..end]}${if end < text.len() { "…" } else { "" }}"
+    "$lead${text[start..end]}${if end < text.len() { "…" } else { "" }}"
+}
+/// Which letters of a label to mark, as the label counts them.
+pub fn find_marks(text: str,terms: [FindTerm]) -> Vec<markup.Utf16Range> {
     let marks: Vec<markup.Utf16Range> = []
-    let seen = start
-    let units = markup.utf16_len(lead)
-    for (hit,_) in hits {
-        if hit.start < seen { continue }
-        if hit.end > end { break }
+    let seen = 0u64
+    let units = 0u64
+    for (hit,_) in find_hits(text,terms) {
         units += markup.utf16_len(text[seen..hit.start])
         let n = markup.utf16_len(text[hit.start..hit.end])
         marks.push(markup.Utf16Range { location: units,length: n })
         units += n
         seen = hit.end
     }
-    FindNear { words,marks }
+    marks
 }
 
 test "a row shows the words around the match, and marks each of them" {
     let text = "Call me Ishmael. Some years ago, never mind how long precisely, having little money, I thought I would sail about a little and see the watery part of the world. 🌊 The whale rose, and the white whale sank. Then all was quiet, and the ship went on across the wide water."
-    let near = find_near(text,find_read("white whale").view_of())
-    assert near.words.contains("white whale sank.") && near.marks.len() >= 2
-    let idx = markup.Utf16Index.build(near.words)
-    for m in near.marks { assert find_words(near.words[idx.to_utf8(near.words,m.location)..idx.to_utf8(near.words,m.location+m.length)]).starts_with("wh") }
+    let q = find_read("white whale")
+    let near = find_near(text,q.view_of())
+    let marks = find_marks(near,q.view_of())
+    assert near.contains("white whale sank.") && marks.len() == 3
+    let idx = markup.Utf16Index.build(near)
+    for m in marks { assert find_words(near[idx.to_utf8(near,m.location)..idx.to_utf8(near,m.location+m.length)]).starts_with("wh") }
     let start = find_near(text,find_read("Ishmael").view_of())
-    assert start.words.starts_with("Call me Ishmael. Some") && start.marks.len() == 1 && start.marks[0].location == 8 && start.marks[0].length == 7
-    assert start.words.ends_with("…") && start.words.len() <= NEAR_ALL+6
-    let none = find_near("Nothing here",find_read("zebra").view_of())
-    assert none.words == "Nothing here" && none.marks.is_empty()
+    assert start.starts_with("Call me Ishmael. Some") && start.ends_with("…") && start.len() <= NEAR_ALL+6
+    assert find_near("Nothing here",find_read("zebra").view_of()) == "Nothing here"
     let solid = "漢".repeat(500)
-    assert find_near("$solid 読",find_read("読").view_of()).marks.len() == 1
-    assert find_near("",find_read("a").view_of()).words == ""
+    assert find_near("$solid 読",find_read("読").view_of()).ends_with("読")
+    assert find_near("",find_read("a").view_of()) == "" && find_marks("",find_read("a").view_of()).is_empty()
 }
