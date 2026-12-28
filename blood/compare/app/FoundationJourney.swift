@@ -1764,6 +1764,236 @@ final class FoundationJourney: XCTestCase {
         }
     }
 
+    /// Asks the whole library, reads what was sent, and lets Ask into his drafts.
+    @MainActor func testAskTheLibrary() {
+        continueAfterFailure = false
+        let app = demo(ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light")
+        defer { app.terminate() }
+        let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+        let inbox = app.buttons["tab-inbox"]
+        @MainActor func ask(_ question: String) {
+            XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            inbox.press(forDuration: 1.5)
+            app.buttons["Ask"].tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            field.tap()
+            field.typeText(question)
+            app.buttons["ask-send"].tap()
+        }
+        // The index is made in the seconds after the library is here.
+        sleep(8)
+        ask("What do my books say about solitude in the woods?")
+        let sent = app.buttons["ask-sent-0"]
+        XCTAssertTrue(sent.waitForExistence(timeout: 20))
+        sleep(2)
+        capture("ask-library")
+        XCTAssertTrue(app.buttons["citation-1"].exists)
+        XCTAssertFalse(app.buttons["citation-3"].exists)
+        sent.tap()
+        XCTAssertTrue(app.buttons["citation-3"].waitForExistence(timeout: 5))
+        sleep(1)
+        capture("ask-sent")
+        // It opens at its start, under the line that was tapped.
+        XCTAssertTrue(sent.isHittable && app.buttons["citation-3"].isHittable && app.buttons["citation-4"].isHittable)
+        app.buttons["ask-close"].tap()
+        XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        app.navigationBars.buttons["open-profile"].tap()
+        let provider = app.buttons["profile-provider"]
+        XCTAssertTrue(provider.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        provider.tap()
+        let writing = app.switches["ask-writing"]
+        XCTAssertTrue(writing.waitForExistence(timeout: 5))
+        XCTAssertEqual(writing.value as? String, "0")
+        writing.tap()
+        sleep(1)
+        XCTAssertEqual(writing.value as? String, "1")
+        sleep(1)
+        capture("ask-writing")
+    }
+
+    /// Every word that was sent can be read, and what an answer cites opens at the very highlight or line.
+    @MainActor func testWhatAnAnswerCites() throws {
+        continueAfterFailure = false
+        let moon = "The moon pulls the estuary twice a day."
+        // The same words were highlighted twice, far apart. His own comment stays behind.
+        var marks: [[String: Any]] = (0..<40).map { ["id": "s\($0)", "text": "Highlight \($0) is about sandbanks, channels and the buoys that mark them, and it goes on for a line or two."] }
+        marks.insert(["id": "again", "text": moon], at: 3)
+        marks.append(["id": "last", "text": moon, "note": "Private thought"])
+        let none: [String: Any] = [:]
+        let catalog: [String: Any] = ["connections": [], "destinations": none, "channels": none, "references": none, "defaults": none,
+                                      "notebooks": ["ask-kindle": ["id": "ask-kindle", "title": "On Tides", "marks": marks]]]
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        try FileManager.default.createDirectory(at: data.appending(path: "documents"), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: catalog).write(to: data.appending(path: "sources.json"))
+        let rows = String(repeating: String(repeating: "Rows of beans and a line for each bed, turned twice before the frost. ", count: 6) + "\n\n", count: 30)
+        try "Beds\n\n\(rows)The vermilion trellis wants rope and patience.\n".write(to: data.appending(path: "documents/beds.md"), atomically: true, encoding: .utf8)
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light",
+                                 "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+        let inbox = app.buttons["tab-inbox"]
+        @MainActor func open() {
+            XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 20))
+            inbox.press(forDuration: 1.5)
+            app.buttons["Ask"].tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+        @MainActor func ask(_ question: String) {
+            open()
+            field.tap()
+            field.typeText(question)
+            app.buttons["ask-send"].tap()
+        }
+        XCTAssertTrue(app.buttons["item-Walking"].waitForExistence(timeout: 20))
+        sleep(8)
+        ask("What pulls the estuary?")
+        XCTAssertTrue(app.buttons["citation-2"].waitForExistence(timeout: 20))
+        sleep(2)
+        var cards: [String: Int] = [:]
+        for n in 1...2 {
+            let card = app.buttons["citation-\(n)"], more = app.buttons["citation-whole-\(n)"]
+            XCTAssertTrue(card.label.hasSuffix("…"), card.label)
+            more.tap()
+            XCTAssertTrue(more.wait(for: \.label, toEqual: "Show less", timeout: 5))
+            XCTAssertTrue(card.label.contains(moon) && !card.label.contains("Private") && !card.label.hasSuffix("…"), card.label)
+            cards[card.label.contains("Highlight 39 is") ? "last" : "again"] = n
+            sleep(1)
+            if n == 1 { capture("ask-whole") }
+            more.tap()
+            XCTAssertTrue(more.wait(for: \.label, toEqual: "Show the whole passage", timeout: 5))
+        }
+        // Each opens at its own of the two, not at the first that reads the same.
+        for (which, name) in ["last", "again"].enumerated() {
+            if which > 0 { open() }
+            let card = app.buttons["citation-\(try XCTUnwrap(cards[name]))"]
+            XCTAssertTrue(card.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            sleep(1)
+            card.tap()
+            let said = app.textViews.matching(NSPredicate(format: "label == %@", moon))
+            XCTAssertTrue(said.element(boundBy: 1).waitForExistence(timeout: 10))
+            sleep(2)
+            capture("ask-highlight-\(name)")
+            let window = app.windows.firstMatch.frame
+            let seen = (0..<2).map { window.contains(said.element(boundBy: $0).frame) && said.element(boundBy: $0).isHittable }
+            XCTAssertEqual(seen, name == "last" ? [false, true] : [true, false])
+            app.buttons["BackButton"].firstMatch.tap()
+            sleep(1)
+        }
+        app.navigationBars.buttons["open-profile"].tap()
+        let provider = app.buttons["profile-provider"]
+        XCTAssertTrue(provider.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        provider.tap()
+        let writing = app.switches["ask-writing"]
+        XCTAssertTrue(writing.waitForExistence(timeout: 5))
+        writing.tap()
+        sleep(1)
+        XCTAssertEqual(writing.value as? String, "1")
+        for _ in 0..<2 { app.buttons["BackButton"].firstMatch.tap(); sleep(1) }
+        ask("What does the vermilion trellis want?")
+        let draft = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'citation-' AND label CONTAINS 'Beds · Your note'")).firstMatch
+        XCTAssertTrue(draft.wait(for: \.isHittable, toEqual: true, timeout: 20))
+        sleep(2)
+        draft.tap()
+        sleep(3)
+        capture("ask-draft")
+        // The passage is taller than the screen. The line he asked about is the one that shows.
+        XCTAssertTrue(try onScreen().contains("trellis"))
+        // The notebook comes back the other way round, without one of the two. The other opens where it is now,
+        // and the one that is gone doesn't pass for it.
+        app.terminate()
+        let fewer = Array(marks.reversed().filter { $0["id"] as? String != "again" })
+        var next = catalog
+        next["notebooks"] = ["ask-kindle": ["id": "ask-kindle", "title": "On Tides", "marks": fewer] as [String: Any]]
+        try JSONSerialization.data(withJSONObject: next).write(to: data.appending(path: "sources.json"))
+        app.launch()
+        XCTAssertTrue(app.buttons["item-Walking"].waitForExistence(timeout: 20))
+        let turns = app.descendants(matching: .any).matching(identifier: "ask-turn")
+        for name in ["again", "last"] {
+            if name == "again" { open() }
+            let card = turns.element(boundBy: 0).buttons["citation-\(try XCTUnwrap(cards[name]))"]
+            XCTAssertTrue(card.waitForExistence(timeout: 5))
+            for _ in 0..<4 where !card.isHittable { turns.firstMatch.swipeDown() }
+            card.tap()
+            sleep(2)
+            capture("ask-changed-\(name)")
+            if name == "again" {
+                XCTAssertTrue(field.exists, "Ask stays open")
+                XCTAssertTrue(try onScreen().contains("no longer in the library"))
+            } else {
+                XCTAssertTrue(try onScreen().contains("The moon pulls the estuary"))
+            }
+        }
+    }
+
+    /// The words that can be read on the page, above the tab bar.
+    @MainActor func onScreen() throws -> String {
+        let request = VNRecognizeTextRequest()
+        try VNImageRequestHandler(cgImage: XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)).perform([request])
+        return (request.results ?? []).filter { $0.boundingBox.minY > 0.12 }.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+    }
+
+    /// Two questions bring the same passage of a note, for words at its two ends. Each card opens at its own, also after a relaunch.
+    @MainActor func testTheSamePassageForTwoQuestions() throws {
+        continueAfterFailure = false
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        try FileManager.default.createDirectory(at: data.appending(path: "documents"), withIntermediateDirectories: true)
+        let rows = String(repeating: String(repeating: "Rows of beans and a line for each bed, turned twice before the frost. ", count: 12) + "\n\n", count: 12)
+        let ends = "Cinnabar pots stand by the door. " + String(repeating: "They are filled in spring and emptied when the leaves have gone. ", count: 12) + "Heliotrope closes the row."
+        try "Pots\n\n\(rows)\(ends)\n\n\(rows)".write(to: data.appending(path: "documents/pots.md"), atomically: true, encoding: .utf8)
+        try #"{"provider":"Claude","ask_writing":true}"#.write(to: data.appending(path: "settings.json"), atomically: true, encoding: .utf8)
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light",
+                                 "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+        let inbox = app.buttons["tab-inbox"]
+        let turns = app.descendants(matching: .any).matching(identifier: "ask-turn")
+        @MainActor func open() {
+            XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 20))
+            inbox.press(forDuration: 1.5)
+            app.buttons["Ask"].tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+        @MainActor func check(_ turn: Int, _ word: String, not other: String, _ shot: String) throws {
+            open()
+            let card = turns.element(boundBy: turn).buttons["citation-1"]
+            XCTAssertTrue(card.waitForExistence(timeout: 5))
+            for _ in 0..<4 where !card.isHittable { turns.firstMatch.swipeDown() }
+            card.tap()
+            sleep(3)
+            capture(shot)
+            let seen = try onScreen()
+            XCTAssertTrue(seen.contains(word), seen)
+            XCTAssertFalse(seen.contains(other), seen)
+            app.buttons["BackButton"].firstMatch.tap()
+            sleep(1)
+            inbox.tap()
+            sleep(1)
+        }
+        XCTAssertTrue(app.buttons["item-Walking"].waitForExistence(timeout: 20))
+        sleep(8)
+        for (n, word) in ["cinnabar", "heliotrope"].enumerated() {
+            open()
+            field.tap()
+            field.typeText("Where is the \(word)?")
+            app.buttons["ask-send"].tap()
+            XCTAssertTrue(turns.element(boundBy: n).buttons["citation-1"].waitForExistence(timeout: 20))
+            sleep(2)
+            app.buttons["ask-close"].tap()
+        }
+        try check(0, "Cinnabar", not: "Heliotrope", "ask-first-card")
+        try check(1, "Heliotrope", not: "Cinnabar", "ask-second-card")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["item-Walking"].waitForExistence(timeout: 20))
+        sleep(2)
+        try check(0, "Cinnabar", not: "Heliotrope", "ask-first-card-again")
+        try check(1, "Heliotrope", not: "Cinnabar", "ask-second-card-again")
+    }
+
     @MainActor func capture(_ name: String) {
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         shot.name = name

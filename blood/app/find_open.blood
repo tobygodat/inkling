@@ -3,7 +3,8 @@ namespace app
 
 /// A piece and the words in it. `key` is the index's own, `marks:`, `note:` or `draft:` and an id. The
 /// words are what was between `start` and `end` when it was read, and the terms say which of them matter.
-pub struct FindPlace { key: str, path: str = "", start: u64 = 0, end: u64 = 0, words: str = "", terms: Vec<FindTerm> = [] }
+/// What an answer `cited` has the words of highlights without the notes on them, and may name its highlight.
+pub struct FindPlace { key: str, path: str = "", start: u64 = 0, end: u64 = 0, words: str = "", terms: Vec<FindTerm> = [], cited: bool = false, mark: str = "" }
 
 /// The text kept in sight above a found word.
 pub const FIND_ABOVE: f64 = 90.0
@@ -53,6 +54,7 @@ pub struct FindMark { id: str, index: u64, note: bool, start: u64, end: u64 }
 /// One passage of the index holds many short highlights, so the passage alone doesn't say which was
 /// found. The one with the most of the words is it, whatever changed around it since.
 pub fn find_mark(book: sources.SourceNotebook,p: FindPlace) -> Option<FindMark> {
+    if p.cited { return find_quoted(book,p) }
     let (text,parts) = find_notebook(book)
     let place = find_where(text,p.words,p.start)
     let (low,high) = if place is .Some(at) { (at,at+p.words.len()) } else { (0u64,text.len()) }
@@ -76,11 +78,54 @@ pub fn find_mark(book: sources.SourceNotebook,p: FindPlace) -> Option<FindMark> 
     best
 }
 
-/// Whether the piece is still there to open.
+/// The highlight an answer cites. One that is named is that one or none, whatever else says the same and
+/// wherever it stands now. Otherwise it is the one with the most of the words, among those the passage holds.
+priv fn find_quoted(book: sources.SourceNotebook,p: FindPlace) -> Option<FindMark> {
+    let best: Option<FindMark> = .None
+    let (most,wide,off) = (0u64,0u64,0u64)
+    let (_,parts) = find_notebook(book)
+    for part in parts {
+        let mark = book.marks[part.mark]
+        if part.note || (!p.mark.is_empty() && mark.id != p.mark) { continue }
+        // The passage may have only a stretch of a long highlight.
+        let (low,high) = (mark.text.len(),0u64)
+        for piece in p.words.split("\n\n") {
+            let at = find_where(mark.text,piece.trim(),if p.start > part.span.start { p.start-part.span.start } else { 0 }) ?? continue
+            low = std.num.min(low,at)
+            high = std.num.max(high,at+piece.trim().len())
+        }
+        if low >= high {
+            if p.mark.is_empty() { continue }
+            // Its words were corrected since.
+            low = 0
+            high = mark.text.len()
+        }
+        let (at,end,said,across) = (low,low,0u64,0u64)
+        if find_spot(mark.text[low..high],p.terms.view_of(),high-low) is .Some(s) { at = low+s.span.start; end = low+s.span.end; said = s.said; across = s.across }
+        let from = part.span.start+at
+        let away = if from < p.start { p.start-from } else if from > p.end { from-p.end } else { 0u64 }
+        if best is .Some(_) && (said < most || (said == most && (across > wide || (across == wide && away >= off)))) { continue }
+        most = said
+        wide = across
+        off = away
+        best = .Some(FindMark { id: mark.id.clone(),index: part.mark,note: false,start: at,end })
+    }
+    best
+}
+
+/// Whether the piece is still there to open, and the very highlight an answer cites.
 pub fn find_place_here(db: native.Obj,p: FindPlace) -> bool needs { native.Apple,std.sys.Fs } {
     let id = p.key[(p.key.find(":") ?? return false)+1..].clone()
-    if p.key.starts_with("marks:") { return source_catalog(db).notebooks.get_cloned(id) is .Some(_) }
-    if p.key.starts_with("note:") { return note_enabled(db) && note_lookup(note_database(db),id) is .Some(_) }
+    if p.key.starts_with("marks:") {
+        let book = source_catalog(db).notebooks.get_cloned(id) ?? return false
+        return !p.cited || find_mark(book,p) is .Some(_)
+    }
+    if p.key.starts_with("note:") {
+        if !note_enabled(db) { return false }
+        let row = note_lookup(note_database(db),id) ?? return false
+        // The index of the folder can be behind.
+        return !p.cited || note_read(note_local(db),row.file.path) is .Some(_)
+    }
     if !p.key.starts_with("draft:") { return false }
     let file = core.documents.Documents.new(directory(db)).path(id) ?? return false
     std.sys.Fs.exists(file) ?? false
@@ -121,8 +166,21 @@ pub fn find_open_place(root: native.Obj,p: FindPlace) -> bool needs { host.Secre
         refresh(root,false)
         go(root,1.0)
     }
-    find_land(db,p)
+    if !find_land(db,p) && p.cited {
+        issue(db,"This passage has changed since the answer. The answer is still saved.")
+        refresh(root,false)
+    }
     true
+}
+/// Opens the note, draft or imported highlights an answer to `asked` cites, at the words of that question.
+/// False, with Ask still open, if what it cites is gone. Ask also stays while what he wrote can't be saved.
+pub fn find_cited(root: native.Obj,c: core.conversation.Citation,asked: str) -> bool needs { host.Secrets,std.sys.Clock,std.sys.Fs,Library,Settings,native.Apple,Events } {
+    let db = store(root)
+    let p = FindPlace { key: c.item.clone(),start: c.start,end: c.end,words: c.words.clone(),terms: ask_terms(asked),cited: true,mark: c.mark.clone() }
+    if !find_place_here(db,p) { return false }
+    if !p.key.starts_with("marks:") && !writer_leave(db) { return true }
+    ask_close(db)
+    find_open_place(root,p)
 }
 
 /// Which highlight of the notebook being drawn is to be in view, and whether it is the note on it.
@@ -178,19 +236,21 @@ pub fn find_held(db: native.Obj,height: f64) -> Option<f64> needs { native.Apple
     .Some((if native.phone() { r.y } else { height-r.y-r.h })+line-FIND_ABOVE)
 }
 
-/// Brings the words into view in a draft or note, clear of the bars.
-priv fn find_land(db: native.Obj,p: FindPlace) needs { native.Apple } {
-    if p.words.is_empty() { return }
+/// Brings the words into view in a draft or note, clear of the bars. False if the passage isn't there as it
+/// was; then it is the best match that is left, if any.
+priv fn find_land(db: native.Obj,p: FindPlace) -> bool needs { native.Apple } {
+    if p.words.is_empty() { return true }
     let editor = node(db,"writer.editor")
     let body = native.text(native.get(editor,if native.phone() { c"text" } else { c"string" }))
     let terms = p.terms.view_of()
-    let (at,end) = (0u64,0u64)
+    let (at,end,same) = (0u64,0u64,false)
     if find_where(body,p.words,p.start) is .Some(from) {
+        same = true
         at = from
         end = from
         if find_spot(p.words,terms,NEAR_REACH) is .Some(s) { at = from+s.span.start; end = from+s.span.end }
     } else if find_spot(body,terms,NEAR_REACH) is .Some(s) { at = s.span.start; end = s.span.end }
-    else { return }
+    else { return false }
     let idx = markup.Utf16Index.build(body)
     let start = idx.to_utf16(body,at)
     native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: start,length: idx.to_utf16(body,end)-start })
@@ -200,9 +260,9 @@ priv fn find_land(db: native.Obj,p: FindPlace) needs { native.Apple } {
         // A scroll to the top that was asked for as the text came in waits for the next layout, and
         // would undo this one.
         let _ = native.get(native.get(native.get(editor,c"textLayoutManager"),c"textViewportLayoutController"),c"layoutViewport")
-        let line = page_line(scroll,start) ?? return
+        let line = page_line(scroll,start) ?? return same
         if line < 0.0 || line > bounds(scroll).h/3.0 { scroll_line(scroll,start,FIND_ABOVE) }
-        return
+        return same
     }
     let lm = native.get(editor,c"textLayoutManager")
     native.set(lm,c"ensureLayoutForRange:",native.get(lm,c"documentRange"))
@@ -210,4 +270,5 @@ priv fn find_land(db: native.Obj,p: FindPlace) needs { native.Apple } {
     let line = native.Apple.bounds(editor,native.Apple.sel(c"textContainerInset")).x+reader_top(lm,start,0.0)
     let last = native.Apple.dimensions(editor,native.Apple.sel(c"contentSize")).h+value(db,"writer.room")-bounds(editor).h
     native.Apple.size(editor,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: std.f64.max(0.0,std.f64.min(line-FIND_ABOVE,last)) })
+    same
 }

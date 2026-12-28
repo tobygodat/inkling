@@ -55,3 +55,36 @@ test "words that moved are found nearest to where they were" {
     assert find_where(text,"tide",17) == .Some(20) && find_where(text,"tide",900) == .Some(20)
     assert find_where(text,"ebb",0) is .None && find_where(text,"",0) is .None
 }
+test "a highlight an answer names is that one or none" {
+    let book = find_tides(80)
+    for i in [2u64,75] { book.marks[i].text = "The same words about an estuary." }
+    book.marks[74].note = .Some("My own words about the estuary.")
+    let (text,parts) = find_notebook(book)
+    let at = for part in parts { if part.mark == 73 { break part.span.start } } else { 0u64 }
+    // What was sent has no comments in it, so it isn't in the notebook's text as it stands.
+    let words = "Passage 73 on the tide.\n\nPassage 74 on the tide.\n\nThe same words about an estuary."
+    assert !text.contains(words)
+    let p = FindPlace { key: "marks:tides",start: at,end: at+words.len()+33,words,terms: find_read("estuary "),cited: true,mark: "m75" }
+    let m = find_marked(book,p)
+    assert m.id == "m75" && !m.note && book.marks[75].text[m.start..m.end] == "estuary"
+    // One kept before highlights were named is found among those the passage holds, and never in a comment.
+    let old = FindPlace { mark: "",..p.clone() }
+    assert find_marked(book,old).id == "m75" && !find_marked(book,old).note
+    book.marks.reverse()
+    assert find_marked(book,p).id == "m75" && find_marked(book,p).index == 4
+    assert find_marked(book,FindPlace { mark: "m2",..p.clone() }).index == 77
+    let _ = book.marks.remove(4)?
+    assert find_mark(book,p) is .None && find_marked(book,FindPlace { mark: "m2",..p.clone() }).id == "m2"
+    // Corrected since, it is still the one.
+    book.marks[76].text = "The same words, about the estuary."
+    assert find_marked(book,FindPlace { mark: "m2",..p.clone() }).id == "m2"
+}
+test "a stretch of a long highlight opens at its own words" {
+    let long = "${"A line about the shore. ".repeat(80)}Then an estuary.\n\n${"And a line about the hills. ".repeat(80)}The estuary again."
+    let book = sources.SourceNotebook { id: "tides",title: "On Tides",marks: [sources.SourceMark { id: "a",text: "Short." },sources.SourceMark { id: "b",text: long.clone() }] }
+    for from in [long.find("Then an") ?? 0,long.find("The estuary") ?? 0] {
+        let words = long[from-200..from+16].trim().clone()
+        let m = find_marked(book,FindPlace { key: "marks:tides",start: 8+from-200,end: 8+from+16,words,terms: find_read("estuary "),cited: true,mark: "b" })
+        assert m.id == "b" && m.start >= from && m.start < from+16 && long[m.start..m.end] == "estuary"
+    }
+}

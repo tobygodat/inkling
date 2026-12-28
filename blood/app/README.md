@@ -193,6 +193,28 @@ Opening the composer does not send anything. Live submission uses the
 selected provider, native Keychain and URLSession. Headless submission
 uses a fake answer. Headless link fetches accept only loopback fixtures.
 
+`ask_library.blood` picks the passages from the search index, at most
+`ASK_MOST` in all and `ASK_EACH` from one piece. The index can be behind,
+so each passage is looked for word for word in the live book, draft, note
+or highlight, and one that isn't there is left out. Comments on imported
+highlights are never sent. `ask_writing` in `settings.json` lets notes and
+drafts in; it is off at first and doesn't sync. `Turn.sent` keeps what went
+without being cited, whole, as `Turn.citations` does for the rest: at most
+200 turns, in `conversation.json` alone, which Clear empties. The words
+that went from the page itself (`reader_ask_body`, cut at the end of its
+chapter) are not kept there. A card carries its own question (`AskCard`),
+so the same passage under two questions opens at the words of each.
+`find_cited` opens notes, drafts and highlights through `find_open_place`.
+`Citation.mark` is the id of the imported highlight, and only that one is
+opened, wherever it stands in its notebook now. A conversation from before
+`mark` goes by the words. When what a card cites is gone, or his writing
+can't be saved, Ask stays open. A note or draft whose passage has changed
+opens and says so. A cited book opens like a search result: his place stays
+until he scrolls on. Earlier turns are never part of a request. The Mac proof is `INKLING_ASK_PROOF=1` with `INKLING_FAKE_AI=1`: it writes each
+request to `asked.json` in the data folder instead of sending it, and
+rebuilds the whole body from the kept turn, which has to match byte for
+byte apart from the page's own words, which it hands back to be checked.
+
 Native UI handles stay on the main thread. `submit` copies immutable input,
 retains a job for the dispatch queue, and passes the root as an opaque
 return address. `complete` consumes the retain from `native.post` on the
