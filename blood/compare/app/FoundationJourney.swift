@@ -1120,6 +1120,7 @@ final class FoundationJourney: XCTestCase {
             XCTAssertEqual(marginArrows(app).count, 2)
             at(200, marginArrows(app)[1]).tap()
             XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            sleep(1)
             app.typeKey("f", modifierFlags: .command)
             let find = app.searchFields.firstMatch
             XCTAssertTrue(find.waitForExistence(timeout: 5))
