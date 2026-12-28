@@ -145,25 +145,38 @@ pub fn draw_lit(part: native.Obj, at: native.Size, ctx: native.Obj) needs { nati
         let box = native.Apple.bounds(line,native.Apple.sel(c"typographicBounds"))
         let spot = native.Size { w: at.w+box.x,h: at.h+box.y }
         let (a,b) = (std.num.max(from,start+r.location),std.num.min(to,start+r.location+r.length))
-        if a >= b { draw_ink(line,spot,ctx,FAINT,-REACH,REACH); continue }
-        let edge = native.Apple.sel(c"locationForCharacterAtIndex:")
-        // On whole points the clip stays a plain rectangle.
-        let left = if a == start+r.location { -REACH } else { std.f64.round(spot.w+native.Apple.character(line,edge,a-start).w) }
-        let right = if b == start+r.location+r.length { REACH } else { std.f64.round(spot.w+native.Apple.character(line,edge,b-start).w) }
-        draw_ink(line,spot,ctx,FAINT,-REACH,left)
-        draw_ink(line,spot,ctx,1.0,left,right)
-        draw_ink(line,spot,ctx,FAINT,right,REACH)
+        if a >= b || (a == start+r.location && b == start+r.location+r.length) {
+            draw_ink(line,spot,ctx,if a >= b { FAINT } else { 1.0 },.None)
+            continue
+        }
+        let sheet = native.Apple.svg_clip(ctx)
+        let (low,high) = lit_edges(line,r,a-start,b-start,spot.w,sheet)
+        draw_ink(line,spot,ctx,FAINT,.Some(native.frame(sheet.x,sheet.y,low-sheet.x,sheet.h)))
+        draw_ink(line,spot,ctx,1.0,.Some(native.frame(low,sheet.y,high-low,sheet.h)))
+        draw_ink(line,spot,ctx,FAINT,.Some(native.frame(high,sheet.y,sheet.x+sheet.w-high,sheet.h)))
     }
 }
 
-/// Further than any line goes to either side.
-priv const REACH: f64 = 10000.0
+/// Where the letters from `a` to `b` start and end across the sheet, on whole points so the clip stays a
+/// plain rectangle. In Hebrew or Arabic the first of them is the one furthest right.
+priv fn lit_edges(line: native.Obj, r: native.Range, a: u64, b: u64, x: f64, sheet: native.Rect) -> (f64,f64) needs { native.Apple } {
+    let sel = native.Apple.sel(c"locationForCharacterAtIndex:")
+    let (first,last) = (a == r.location,b == r.location+r.length)
+    let from = native.Apple.character(line,sel,a).w
+    let to = if last { from } else { native.Apple.character(line,sel,b).w }
+    let back = if last { native.Apple.character(line,sel,r.location).w > from } else { from > to }
+    let (left,right) = (sheet.x,sheet.x+sheet.w)
+    let one = if !first { std.f64.round(x+from) } else if back { right } else { left }
+    let two = if !last { std.f64.round(x+to) } else if back { left } else { right }
+    let low = std.f64.max(left,std.f64.min(right,std.f64.min(one,two)))
+    (low,std.f64.max(low,std.f64.min(right,std.f64.max(one,two))))
+}
 
-/// The part of a line between two places across the page.
-priv fn draw_ink(line: native.Obj, at: native.Size, ctx: native.Obj, ink: f64, left: f64, right: f64) needs { native.Apple,native.Graphics } {
-    if left >= right { return }
+/// A line of text, or the part of it inside `only`.
+priv fn draw_ink(line: native.Obj, at: native.Size, ctx: native.Obj, ink: f64, only: Option<native.Rect>) needs { native.Apple,native.Graphics } {
+    if only is .Some(r) && (r.w <= 0.0 || r.h <= 0.0) { return }
     native.Graphics.save_state(ctx)
-    if left > -REACH || right < REACH { native.Graphics.clip(ctx,native.frame(left,-REACH,right-left,2.0*REACH)) }
+    if only is .Some(r) { native.Graphics.clip(ctx,r) }
     if ink < 1.0 { native.Graphics.alpha(ctx,ink) }
     native.Apple.draw_fragment(line,native.Apple.sel(c"drawAtPoint:inContext:"),at,ctx)
     native.Graphics.restore_state(ctx)
