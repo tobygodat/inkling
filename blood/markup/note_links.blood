@@ -109,6 +109,53 @@ priv fn inline_link(bytes: [u8], at: u64, end: u64) -> Option<NoteLink> {
 
 /// Every link in a text, in the order they start. A picture that is itself a link counts as two.
 pub fn note_links(text: str) -> Vec<NoteLink> {
+    let code: Vec<ByteRange> = []
+    links_and_code(text,mut code)
+}
+
+/// The first place where a text says `name` as plain words, in any case: not in a link, in code, in a web address
+/// or inside a longer word. `low` is `name` in lowercase.
+pub fn name_in(text: str, low: str, lower: fn(str) -> str) -> Option<ByteRange> {
+    if low.is_empty() { return .None }
+    let whole = lower(text)
+    // A few letters take more or fewer bytes in lowercase, and then the places would be wrong.
+    if whole.len() != text.len() { whole = std.text.lower(text) }
+    if !whole.contains(low) { return .None }
+    let code: Vec<ByteRange> = []
+    for link in links_and_code(text,mut code) { code.push(link.whole) }
+    let owned = std.bytes.of_str(text)
+    let bytes = owned.view_of()
+    let at = 0u64
+    while at < whole.len() {
+        let i = whole.find_from(low,at) ?? return .None
+        let end = i+low.len()
+        at = end
+        if !text.is_char_boundary(i) || !text.is_char_boundary(end) || joined(text[..i].clone(),true) || joined(text[end..text.len()].clone(),false) { continue }
+        let taken = for r in code { if i < r.end && end > r.start { break true } } else { false }
+        if taken { continue }
+        let start = i
+        while start > 0 && bytes[start-1] > ' ' { start -= 1 }
+        let web = false
+        while start <= i { if web_address(bytes,start,bytes.len()) is .Some(stop) && stop > i { web = true; break }; start += 1 }
+        if !web { return .Some(ByteRange.new(i,end)) }
+    }
+    .None
+}
+/// Whether the letter beside a name makes it part of a longer word. Words in Chinese and Japanese have nothing
+/// between them, so there it never does.
+priv fn joined(side: str, last: bool) -> bool {
+    if side.is_empty() { return false }
+    let at = side.len()-1
+    if last { while at > 0 && !side.is_char_boundary(at) { at -= 1 } }
+    for c in side[(if last { at } else { 0 })..side.floor_char_boundary(std.num.min(side.len(),(if last { at } else { 0 })+4))].chars() {
+        let n = c.to_u64()
+        if n < 128 { return n == 95 || is_word_byte(n.to_u8()) }
+        return n >= 0xC0 && !(n >= 0x2000 && n < 0x2C00) && n < 0x2E80
+    }
+    false
+}
+
+priv fn links_and_code(text: str, mut code: Vec<ByteRange>) -> Vec<NoteLink> {
     let owned = std.bytes.of_str(text)
     let bytes = owned.view_of()
     let out: Vec<NoteLink> = []
@@ -118,13 +165,15 @@ pub fn note_links(text: str) -> Vec<NoteLink> {
         let line = next_line_range(bytes,pos)
         let row = trimmed_newline(bytes,line)
         pos = line.end
+        let inside = fence.is_some()
         if parse_fence(bytes,row) is .Some(mark) {
             if fence is .Some(open) {
                 if mark.ch == open.ch && mark.count >= open.count && mark.rest_is_blank { fence = .None }
             } else { fence = .Some(mark) }
+            code.push(row)
             continue
         }
-        if fence.is_some() { continue }
+        if inside { code.push(row); continue }
         if definition(bytes,row) is .Some(link) { out.push(link); continue }
         let i = row.start
         while i < row.end && out.len() < NOTE_LINKS {
@@ -133,7 +182,9 @@ pub fn note_links(text: str) -> Vec<NoteLink> {
             if c == '`' {
                 let ticks = 1u64
                 while i+ticks < row.end && bytes[i+ticks] == '`' { ticks += 1 }
-                i = if find_matching_ticks(bytes,i+ticks,row.end,ticks) is .Some(close) { close+ticks } else { i+ticks }
+                let after = i+ticks
+                if find_matching_ticks(bytes,after,row.end,ticks) is .Some(close) { after = close+ticks; code.push(ByteRange.new(i,after)) }
+                i = after
                 continue
             }
             if c == '[' {
@@ -261,6 +312,13 @@ test "links are found as Obsidian and Markdown write them, and code is passed ov
     let seen: Vec<str> = []
     for l in note_links(text) { seen.push("${text[l.target.start..l.target.end]}${text[l.part.start..l.part.end]}=${text[l.label.start..l.label.end]}") }
     assert std.text.join(seen,"; ") == "Essay=Essay; Work/Essay#Part=that one; ../A%20b.md#x=here; Pic=Pic; <Deep one.md>=1; Cell=c; Q.md=![p](p.png); p.png=p; https://a.b/c=w; My note.md=s; A b.md#Part=b"
+}
+
+test "a name is found where a text says it, and not in links, code, addresses and longer words" {
+    let find: fn(str) -> str = { text => if name_in(text,"essay",{ t => std.text.lower(t) }) is .Some(r) { "${r.start}" } else { "" } }
+    assert find("The Essay's end") == "4" && find("“essay”") == "3" && find("essays essay") == "7" && find("我essay") == "3"
+    for no in ["[[Essay]] [Essay](a.md) `essay` essays my_essay éessay https://a.b/essay","```\nessay\n```",""] { assert find(no).is_empty() }
+    assert find("[[Essay]] and essay") == "14"
 }
 
 test "no text makes the link reader stop, and every place it gives is in the text" (seed: u64) {

@@ -1,0 +1,154 @@
+/// What leads to a note: the notes that link to it, and those that only say its name.
+///
+/// Both come from the index. A name is looked up in the search index first and then in the words themselves, so
+/// that "essays", a name in code or one that is a link already is never offered.
+namespace app
+
+/// One note that leads here, with the words around the place. `words` is what the link or the name says there, and `at` is
+/// where it is in the note, in bytes.
+pub struct NoteLead { id: str, path: str, before: str, words: str, after: str, at: u64 }
+/// How many there are, with the last changed of them first.
+pub struct NoteLeads { links: Vec<NoteLead>, linked: u64, names: Vec<NoteLead>, named: u64 }
+
+/// So many notes with a common name in them are looked through. Reading every one would take longer than it helps.
+priv const NAMES_READ: u64 = 200
+
+/// What leads to the note `id`, at most `limit` of each kind.
+pub fn note_leads(index: str,id: str,limit: u64) -> NoteLeads needs { native.Apple } {
+    leads(index,id,limit) ?? NoteLeads { links: [],linked: 0,names: [],named: 0 }
+}
+priv fn leads(index: str,id: str,limit: u64) -> NoteLeads needs { native.Apple } fails { NoteError } {
+    let out = NoteLeads { links: [],linked: 0,names: [],named: 0 }
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let (pk,path,key) = ("","","")
+    {
+        let get = agent_query(conn,"SELECT pk,path,name FROM notes WHERE id=? AND gone=0 AND folder=0",[id.clone()])?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        if !note_step(get)? { return out }
+        pk = note_column(get,0)?
+        path = note_column(get,1)?
+        key = note_column(get,2)?
+    }
+    let names = link_names(conn,.Now)
+    let linking: Set<str> = Set.new()
+    {
+        let get = agent_query(conn,"SELECT n.pk,n.id,n.path,l.target,l.wiki FROM links l JOIN notes n ON n.pk=l.pk WHERE l.key=?1 AND l.file=0 AND n.gone=0 AND n.pk<>?2 ORDER BY CAST(substr(n.stamp,instr(n.stamp,':')+1) AS INTEGER) DESC,n.path",[key.clone(),pk.clone()])?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        while note_step(get)? {
+            let from = note_column(get,0)?
+            if linking.contains(from) { continue }
+            let at = note_column(get,2)?
+            let found = link_find(mut names,note_column(get,3)?,note_column(get,4)? == "1",at)?
+            if !(found is .Some(goal) && goal.pk == pk) { continue }
+            let _ = linking.insert(from.clone())
+            out.linked += 1
+            if out.links.len() >= limit { continue }
+            let body = lead_body(conn,from)?
+            for link in markup.note_links(body) {
+                if link_find(mut names,link_target(body,link),link.kind == .Wiki,at)? is .Some(goal) && goal.pk == pk {
+                    let (before,after) = lead_around(body,link.whole)
+                    out.links.push(NoteLead { id: note_column(get,1)?,path: at.clone(),before,words: lead_prose(body[link.label.start..link.label.end].clone()),after,at: link.whole.start })
+                    break
+                }
+            }
+        }
+    }
+    let low = note_lower(note_stem(path))
+    if !lead_name(low) { return out }
+    let get = agent_query(conn,"SELECT n.pk,n.id,n.path FROM note_fts f JOIN notes n ON n.pk=f.rowid WHERE note_fts MATCH ?1 AND n.gone=0 AND n.folder=0 AND n.pk<>?2 ORDER BY CAST(substr(n.stamp,instr(n.stamp,':')+1) AS INTEGER) DESC,n.path LIMIT ${NAMES_READ+linking.len()}",["\"${low.replace("\"","\"\"")}\"",pk.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    while note_step(get)? {
+        let from = note_column(get,0)?
+        if linking.contains(from) { continue }
+        let body = lead_body(conn,from)?
+        let .Some(at) = markup.name_in(body,low,books.narration.unicode.to_lowercase) else { continue }
+        out.named += 1
+        if out.names.len() >= limit { continue }
+        let (before,after) = lead_around(body,at)
+        out.names.push(NoteLead { id: note_column(get,1)?,path: note_column(get,2)?,before,words: body[at.start..at.end].clone(),after,at: at.start })
+    }
+    out
+}
+priv fn note_lower(text: str) -> str { books.narration.unicode.to_lowercase(text) }
+/// Whether a name says enough to look for. "It" and "1" are in everything.
+priv fn lead_name(low: str) -> bool {
+    let letters = 0u64
+    let digits = true
+    for b in std.bytes.of_str(low) { if b >= 128 { return true }; if b > ' ' { letters += 1 }; if b < '0' || b > '9' { digits = false } }
+    letters > 2 && !digits
+}
+priv fn lead_body(conn: u64,pk: str) -> str needs { native.Apple } fails { NoteError } {
+    let get = agent_query(conn,"SELECT body FROM note_fts WHERE rowid=CAST(? AS INTEGER)",[pk.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    if note_step(get)? { note_column(get,0)? } else { "" }
+}
+
+/// A piece of a line as it reads, without its Markdown.
+priv fn lead_prose(raw: str) -> str {
+    let out = ""
+    let at = 0u64
+    for link in markup.note_links(raw) {
+        if link.whole.start < at { continue }
+        out.push(raw[at..link.whole.start])
+        out.push(raw[link.label.start..link.label.end])
+        at = link.whole.end
+    }
+    out.push(raw[at..raw.len()])
+    for mark in ["**","__","~~","==","`","*"] { out = out.replace(mark,"") }
+    out
+}
+/// The rest of the line on both sides of a place in a text, short enough to read at a glance. Where the place is
+/// all its line says, the next line with words follows.
+priv fn lead_around(body: str,at: markup.ByteRange) -> (str,str) {
+    let start = if (try body[..at.start].rfind("\n")) is .Ok(i) { i+1 } else { 0 }
+    let end = body.find_from("\n",at.end) ?? body.len()
+    let before = body[start..at.start].clone()
+    if before.ends_with("!") { before = before[..before.len()-1].clone() }
+    let i = 0u64
+    while i < before.len() && (before.byte(i) == ' ' || before.byte(i) == '\t' || before.byte(i) == '#' || before.byte(i) == '>' || before.byte(i) == '-' || before.byte(i) == '+' || before.byte(i) == '|') { i += 1 }
+    before = before[i..before.len()].clone()
+    for box in ["[ ] ","[x] ","[X] "] { if before.starts_with(box) { before = before[box.len()..before.len()].clone() } }
+    before = lead_prose(before)
+    let after = lead_prose(body[at.end..end].clone()).replace("\r","")
+    if before.trim().is_empty() && after.trim().is_empty() {
+        before = ""
+        for line in std.text.split_views(body[end..body.len()].clone(),"\n") {
+            if !line.trim().is_empty() { after = "  ${lead_prose(line.to_owned()).trim()}"; break }
+        }
+    }
+    if before.len() > 60 {
+        let from = before.len()-48
+        while from < before.len() && before.byte(from) != ' ' { from += 1 }
+        if from == before.len() { from = before.len()-48; while !before.is_char_boundary(from) { from += 1 } } else { from += 1 }
+        before = "…${before[from..before.len()]}"
+    }
+    if after.len() > 160 {
+        let to = after.floor_char_boundary(150)
+        let k = to
+        while k > 100 && after.byte(k) != ' ' { k -= 1 }
+        after = "${after[..(if k > 100 { k } else { to })]}…"
+    }
+    (before,after)
+}
+
+/// Makes the first place where the note `from` says the name of the note `to` a link to it. His words stay as they
+/// are. Returns whether it did: the note may have changed since.
+pub fn note_name_link(index: str,folder: NoteRoot,from: str,to: str) -> bool needs { native.Apple } {
+    let row = note_lookup(index,from) ?? return false
+    let goal = note_lookup(index,to) ?? return false
+    let text = note_read(folder,row.file.path) ?? return false
+    let at = markup.name_in(text,note_lower(note_stem(goal.file.path)),books.narration.unicode.to_lowercase) ?? return false
+    let link = note_link_words(index,row.file.path,to)
+    let said = text[at.start..at.end].clone()
+    if link.is_empty() { return false }
+    if link.starts_with("[[") {
+        let inner = link[2..link.len()-2].clone()
+        // In a table a bare "|" would end the cell.
+        let start = if (try text[..at.start].rfind("\n")) is .Ok(i) { i+1 } else { 0 }
+        let bar = if text[start..at.start].trim().starts_with("|") { "\\|" } else { "|" }
+        if inner != said { link = "[[$inner$bar$said]]" }
+    } else if (try link.find("](")) is .Ok(i) { link = "[$said${link[i..link.len()]}" }
+    let next = "${text[..at.start]}$link${text[at.end..text.len()]}"
+    next.len() <= NOTE_LIMIT && note_put(index,folder,from,row.file.path,text,next) == .Saved
+}

@@ -1,0 +1,40 @@
+namespace app
+
+test "what leads to a note, with the words around it, and a name made a link in his own words" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-leads")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Low tide.md","Me: [[Low tide]]"),("Work","/"),("Work/Low tide.md","other"),
+            ("A.md","x\n\n- [ ] I saw **it** at [[Low tide|the low]] with [[B]] there."),("B.md","[l](Low%20tide.md)\n\nMore words."),
+            ("Work/C.md","[[Work/Low tide]] and a low tide"),("D.md","# Low TIDE again\n"),("E.md","low tides `low tide`"),("F.md","| low tide |")])?
+        let id = page_id(r,"Low tide.md")
+        let all = note_leads(r.index,id,10)
+        let said: Vec<str> = []
+        for l in all.links { said.push("${l.path}: ${l.before}[${l.words}]${l.after}") }
+        said.sort()
+        assert all.linked == 2 && std.text.join(said,"; ") == "A.md: I saw it at [the low] with B there.; B.md: [l]  More words."
+        said = []
+        for l in all.names { said.push("${l.path}: ${l.before}[${l.words}]${l.after}") }
+        said.sort()
+        assert all.named == 3 && std.text.join(said,"; ") == "D.md: [Low TIDE] again; F.md: [low tide] |; Work/C.md: Work/Low tide and a [low tide]"
+        assert note_leads(r.index,id,1).links.len() == 1 && note_leads(r.index,id,1).linked == 2
+        assert note_name_link(r.index,r.folder,page_id(r,"D.md"),id) && note_read(r.folder,"D.md") == .Some("# [[Low tide|Low TIDE]] again\n")
+        assert note_name_link(r.index,r.folder,page_id(r,"F.md"),id) && note_read(r.folder,"F.md") == .Some("| [[Low tide\\|low tide]] |")
+        assert !note_name_link(r.index,r.folder,page_id(r,"D.md"),id) && !note_name_link(r.index,r.folder,page_id(r,"E.md"),id)
+        assert note_leads(r.index,id,10).linked == 4 && note_leads(r.index,id,10).named == 1
+        assert note_leads(r.index,"none",10).linked == 0
+    }
+}
+
+test "the words around a place are cut at a word, whatever letters they have" {
+    let long = "ééé ååå ".repeat(60)
+    let text = "${long}X${long}"
+    let at = markup.ByteRange { start: long.len(),end: long.len()+1 }
+    let (before,after) = lead_around(text,at)
+    assert before.starts_with("…") && before.len() < 60 && after.ends_with("…") && after.len() < 170
+    let solid = "é".repeat(300)
+    let (b,a) = lead_around("${solid}X${solid}",markup.ByteRange { start: 600,end: 601 })
+    assert b.starts_with("…é") && a.ends_with("é…")
+    for no in ["it","12","2026"] { assert !lead_name(no) }
+    assert lead_name("tide") && lead_name("海")
+}

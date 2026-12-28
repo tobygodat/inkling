@@ -1,0 +1,39 @@
+# What leads to a note, at the foot of its page in the Mac app: the links, the names, one made a link, and Back.
+#   python3 compare/app/note_leads.py          NOTES_BUILT=1 reuses the build
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from notes import binary, env, out, root
+
+with tempfile.TemporaryDirectory(prefix="inkling-notes.", dir="/private/tmp") as tmp:
+    work = Path(tmp)
+    data = work / "Data"
+    (data / "documents").mkdir(parents=True)
+    vault = work / "Field notes"
+    (vault / "Essays").mkdir(parents=True)
+    (vault / "Essays" / "A walk at dusk.md").write_text(
+        "# A walk at dusk\n\nA kingfisher dips below the bridge, and the river takes the last of the light with it.")
+    (vault / "The harbour in winter.md").write_text(
+        "# The harbour in winter\n\n" + "It freezes in January, and the ferries stop.\n\n" * 60
+        + "I wrote about the light here in [[A walk at dusk]], the year before the bridge was closed for good.\n\n"
+        + "Nobody crosses now.\n\n" * 30)
+    (vault / "Birds I have seen.md").write_text("- [x] The kingfisher, on [[A walk at dusk|the walk]] by the old bridge")
+    (vault / "Letters.md").write_text("You asked about a walk at DUSK, and I never answered.")
+    (vault / "Plans for spring.md").write_text("Finish **A walk at dusk** and send it to Maya before the clocks change.")
+    (vault / "Tides.md").write_text("# Tides\n\n" + "The water comes back twice a day, whatever else happens.\n\n" * 80)
+    (vault / "Days").mkdir()
+    for n in range(30):
+        (vault / "Days" / f"Day {n + 1}.md").write_text(f"High water at {n % 12 + 1} by the [[Tides]].")
+    if "NOTES_BUILT" not in os.environ:
+        subprocess.run([root / "build.sh", "mac"], cwd=root, env=env, check=True)
+    code = subprocess.run([binary], env=dict(env, INKLING_DATA_DIR=str(data), INKLING_NOTE_LEADS="1"), timeout=180).returncode
+    frames = out / "leads"
+    frames.mkdir(exist_ok=True)
+    for image in data.glob("leads*.png"):
+        shutil.copyfile(image, frames / image.name)
+    if code:
+        raise SystemExit(f"stopped at {code}")
+    print("Mac leads: the links, the names, one made a link, the place it opens at and the way back passed")

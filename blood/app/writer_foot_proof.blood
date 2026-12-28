@@ -1,0 +1,90 @@
+/// What leads to a note, at the foot of its page in the Mac app: compare/app/note_leads.py.
+namespace app
+
+/// Waits until the foot shows so many of each kind.
+priv fn leads_shown(root: native.Obj,links: u64,names: u64) -> bool needs { native.Apple } {
+    let db = store(root)
+    for _ in 0u64..200 {
+        if value(db,"foot.linked") == links.to_f64() && value(db,"foot.named") == names.to_f64() && (links+names == 0 || value(db,"foot.on") == 1.0) { return true }
+        proof_wait(0.05)
+    }
+    false
+}
+priv fn leads_foot(db: native.Obj) needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let end = native.Range { location: native.get(native.get(editor,c"textStorage"),c"length").bits(),length: 0 }
+    native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),end)
+    let _ = native.get(editor,c"layoutSubtreeIfNeeded")
+    native.set(node(db,"foot.view"),c"scrollRectToVisible:",native.nil())
+    let clip = native.get(node(db,"writer.scroll"),c"contentView")
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.max(0.0,bounds(editor).h-bounds(clip).h) })
+    native.set(node(db,"writer.scroll"),c"reflectScrolledClipView:",clip)
+}
+/// Presses a control on the foot where it is, through the window.
+priv fn leads_press(root: native.Obj,id: str) -> bool needs { native.Apple } {
+    let db = store(root)
+    let views = native.get(node(db,"foot.view"),c"subviews")
+    for i in 0u64..native.get(views,c"count").bits() {
+        let v = native.send(views,c"objectAtIndex:",native.num(i))
+        if native.text(native.get(v,c"accessibilityIdentifier")) == id { let _ = native.set(v,c"performClick:",native.nil()); proof_wait(0.05); return true }
+    }
+    false
+}
+/// Whether the foot is under the last line and inside the page.
+priv fn leads_placed(db: native.Obj) -> bool needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let end = link_box(editor,native.Range { location: native.get(native.get(editor,c"textStorage"),c"length").bits(),length: 0 })
+    let foot = frame_of(node(db,"foot.view"))
+    std.f64.abs(foot.y-(end.y+end.h)) < 24.0 && foot.y+foot.h <= bounds(editor).h+1.0
+}
+
+priv fn note_leads_proof(root: native.Obj,frame: native.Obj) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    let dir = directory(db)
+    let index = note_database(db)
+    let folder = note_local(db)
+    let editor = node(db,"writer.editor")
+    let dusk = (note_at(index,"Essays/A walk at dusk.md") ?? return 170).id.clone()
+    note_show(root,dusk)
+    if !leads_shown(root,2,2) || !leads_placed(db) { return 171 }
+    if !native.render(frame,false,"$dir/leads.png") { return 172 }
+    dispatch(root,32)
+    if !leads_shown(root,2,2) || !native.render(frame,true,"$dir/leads-dark.png") { return 173 }
+    dispatch(root,31)
+    // Its first line stays where it was, and a line typed at the end moves it down.
+    let top = link_box(editor,native.Range { location: 0,length: 1 }).y
+    let was = frame_of(node(db,"foot.view")).y
+    proof_type(editor,"\n\nOne more line.",false)
+    proof_wait(0.1)
+    if !leads_placed(db) || frame_of(node(db,"foot.view")).y < was+20.0 || std.f64.abs(link_box(editor,native.Range { location: 0,length: 1 }).y-top) > 0.5 { return 174 }
+    if !writer_leave(db) || !note_await(db) || !leads_shown(root,2,2) { return 175 }
+    // A name is made a link with one press, in his own words, and joins the others.
+    if !leads_press(root,"link-Letters") || !leads_shown(root,3,1) { return 176 }
+    if note_read(folder,"Letters.md") != .Some("You asked about [[A walk at dusk|a walk at DUSK]], and I never answered.") { return 177 }
+    if !native.render(frame,false,"$dir/leads-linked.png") { return 178 }
+    // One opens at the place, far down a long note, and Back returns.
+    if !leads_press(root,"linked-The harbour in winter") || native.text(node(node(db,"writer.item"),"path")) != "The harbour in winter.md" { return 179 }
+    let clip = bounds(native.get(node(db,"writer.scroll"),c"contentView"))
+    let body = writer_body(db) ?? return 180
+    let at = native.convert_range(body,native.Range { location: body.find("[[A walk") ?? return 180,length: 2 },false) ?? return 180
+    let line = link_box(editor,at)
+    if line.y < clip.y || line.y+line.h > clip.y+clip.h { return 181 }
+    if !leads_shown(root,0,0) || value(db,"foot.on") != 0.0 { return 182 }
+    dispatch(root,810)
+    if link_from(db) != dusk || !leads_shown(root,3,1) { return 183 }
+    // Another app writes one more.
+    std.sys.write_text("${folder.path}/New.md","[[A walk at dusk]]") ?? return 184
+    note_schedule(root,true)
+    if !leads_shown(root,4,1) { return 185 }
+    // Many of them, and a long page: what is left is behind one button.
+    let tides = (note_at(index,"Tides.md") ?? return 186).id.clone()
+    note_show(root,tides)
+    if !leads_shown(root,30,0) || native.get(node(db,"foot.links"),c"count").bits() != 4 { return 187 }
+    leads_foot(db)
+    proof_wait(0.1)
+    if !leads_placed(db) || !native.render(frame,false,"$dir/leads-many.png") { return 188 }
+    if !leads_press(root,"foot.more") { return 189 }
+    for _ in 0u64..100 { if native.get(node(db,"foot.links"),c"count").bits() == 30 { break }; proof_wait(0.05) }
+    if native.get(node(db,"foot.links"),c"count").bits() != 30 || !leads_placed(db) { return 190 }
+    0
+}
