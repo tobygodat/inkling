@@ -922,7 +922,7 @@ pub fn asked_mark(db: native.Obj) needs { native.Apple } {
             native.Apple.later(mark, native.Apple.sel(c"performSelector:withObject:afterDelay:"), native.Apple.sel(c"removeFromSuperview"), native.nil(), 0.4)
         }
         if value(db, "asking") == 0.0 && node(db, "ask.pageWas") != native.nil() {
-            if value(db, "page") == 1.0 && std.f64.abs(bounds(v).y - value(db, "ask.pageNow")) < 1.0 { asked_scroll(db, value(db, "ask.pageWas")) }
+            if value(db, "page") == 1.0 && std.f64.abs(asked_at(db) - value(db, "ask.pageNow")) < 1.0 { asked_scroll(db, value(db, "ask.pageWas")) }
             forget(db, "ask.pageWas")
         }
         return
@@ -934,17 +934,23 @@ pub fn asked_mark(db: native.Obj) needs { native.Apple } {
         let rects = voice_cue_lines(v, db, start, end - start)
         if rects.is_empty() { return }
         let at = mark_bounds(rects.view_of())
-        mark = native.view(.Box, at)
-        native.set(mark, c"setUserInteractionEnabled:", native.nil())
-        native.add(v, mark)
+        if native.phone() {
+            mark = native.view(.Box, at)
+            native.set(mark, c"setUserInteractionEnabled:", native.nil())
+            native.add(v, mark)
+        } else { mark = pass_box(v, at) }
         native.put(db, "ask.mark", mark)
         native.put(db, "ask.markKey", native.string(key))
         mark_lines(db, mark, rects.view_of(), at)
     }
     let at = frame_of(mark)
-    let y = bounds(v).y
-    let foot = frame_of(node(db, "ask-panel")).y - 44.0
-    let top = value(db, if value(db, "folded") == 1.0 { "reader.glassTop" } else { "reader.barsTop" }) + 8.0
+    let y = asked_at(db)
+    let panel = frame_of(node(db, "ask-panel"))
+    // On the Mac the page fades over 62 points above the panel, and lies under a bar of its own.
+    let foot = if native.phone() { panel.y - 44.0 } else {
+        native.Apple.convert_point(node(db, "mac.root"), native.Apple.sel(c"convertPoint:toView:"), native.Size { w: panel.x, h: panel.y + panel.h }, v).h - y - 48.0
+    }
+    let top = if native.phone() { value(db, if value(db, "folded") == 1.0 { "reader.glassTop" } else { "reader.barsTop" }) + 8.0 } else { 32.0 }
     // A long passage keeps its first line.
     let to = std.f64.min(at.y + at.h - foot, at.y - top)
     if to <= y + 1.0 { return }
@@ -953,10 +959,23 @@ pub fn asked_mark(db: native.Obj) needs { native.Apple } {
     else if std.f64.abs(y - value(db, "ask.pageNow")) > 1.0 { return }
     asked_scroll(db, to)
 }
+/// How far down the page is.
+priv fn asked_at(db: native.Obj) -> f64 needs { native.Apple } {
+    bounds(if native.phone() { node(db, "reader") } else { native.get(node(db, "paper"), c"contentView") }).y
+}
 priv fn asked_scroll(db: native.Obj, to: f64) needs { native.Apple } {
     let v = node(db, "reader")
-    let y = bounds(v).y
+    let y = asked_at(db)
     save(db, "ask.pageNow", to)
+    if !native.phone() {
+        let paper = node(db, "paper")
+        let clip = native.get(paper, c"contentView")
+        native.Apple.size(clip, native.Apple.sel(c"scrollToPoint:"), native.Size { w: 0.0, h: to })
+        native.set(paper, c"reflectScrolledClipView:", clip)
+        save(db, "ask.pageNow", bounds(clip).y)
+        if !mac_still(db) && !mac_direct(db) { mac_settle(clip, "bounds.origin.y", y - bounds(clip).y, 0.20) }
+        return
+    }
     native.Apple.size(v, native.Apple.sel(c"setContentOffset:"), native.Size { w: 0.0, h: to })
     if value(db, "reduced") == 0.0 { native.settle(native.get(v, c"layer"), "bounds.origin.y", y - to, native.INKLINGMOTION_PLACESPRING) }
 }

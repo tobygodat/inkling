@@ -196,7 +196,6 @@ static void display(CALayer *layer) {
         NSString *before = [ed.string copy];
         printf("  the draft shows %.0f of %.0f, caret %lu\n",clip.bounds.origin.y,ed.frame.size.height,ed.selectedRange.location);
         act(4); follow(200);
-        NSButton *b = db[@"ask.b3"]; [b sendAction:b.action to:b.target]; follow(200);
         act(510);
         for (double end = now()+8000; [db[@"review.active"] doubleValue]!=2 && now()<end;) follow(20);
         follow(300);

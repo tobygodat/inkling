@@ -45,13 +45,15 @@ What is true of every screen today, on the iPhone first and then on the Mac. Cha
 
 ## The Mac
 
-The Mac shares the colors, the accent, the faces and what a row says. What follows is its own. Ask, Writing and Settings have not been redrawn yet.
+The Mac shares the colors, the accent, the faces and what a row says. What follows is its own. Writing and Settings have not been redrawn yet.
 
 **Window** (`app/sidebar.blood`). The list is the same paper as the page beside it, from the top of the window to the foot, with one hairline between them. The theme of that page colors both, and Ask over it. Writing brings its own when its look is kept apart from reading. Settings stays light or dark. The list has a shadow only while it lies over a draft. The chosen section is a filled symbol in the accent on the wash, and so is the open row while the window is in front; in a window behind others the row turns gray.
 
 **The page you left** (`app/mac_page.blood`). With no page open, the big page shows the last one you began and have not finished: its title, seven lines from where you stopped, and Continue reading in the accent. They are set in the reader's own column, so opening it leaves those lines where they are and brings the rest in around them. Without one, a single line says what to do, where a page would begin.
 
 **Reader** (`app/reader_mac.blood`). Its buttons lie on the paper with no plate under them. The title and the place come into the bar once the page's own title has gone under it; a book has none on its page, so its name is always there. The line under the bar is how far you are, in the accent.
+
+**Ask** (`app/ask_mac.blood`). One line at the foot of the page, on the page's own paper inside a hairline, and as wide as the page's column so an answer lines up with what it is about. Above the line is a quiet row: what Ask can do with this page, or what has been added to the question, and at the far end whether it is about the selection. + opens the library to choose from. The answer comes in above that and fades out where it runs past the panel. The words you asked about take the mark they have on the iPhone and stay above the panel; the selection comes back when Ask closes. Right-click over a selection offers what the iPhone's menu does, and ⌘J opens Ask. What goes wrong is one line, with the button that puts it right beside it.
 
 **Rows** (`app/mac_rows.blood`). What the iPhone's rows say, in the same places, on a margin of 20 pt: title in serif 16, the small line in Inter 12, the picture on the right, 60 by 46 for an article and 36 by 54 for a cover. Every row of a list has one height, so a long list measures only what it shows. Pointing at a row lays a gray plate behind it.
 
