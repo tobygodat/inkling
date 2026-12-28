@@ -146,6 +146,18 @@ pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,na
         native.put(db,"ask.problem",native.string("This source is no longer in the library."))
     }
     if tag == ASK_SENT { let i = native.text(node(db,"ask.chosen")); save(db,"ask.turn$i.open",1.0-value(db,"ask.turn$i.open")); save(db,"ask.opened",1.0) }
+    if tag == ASK_WHOLE {
+        let parts = native.text(node(db,"ask.chosen")).split(" ")
+        if parts.len() != 2 { return }
+        let key = "ask.turn${parts[0]}.whole"
+        let n = std.num.parse_u64(parts[1]) ?? return
+        let next: Vec<u64> = []
+        let had = std.json.decode<Vec<u64>>(native.text(node(db,key))) ?? []
+        for k in had { if k != n { next.push(k) } }
+        if !had.contains(n) { next.push(n) }
+        native.put(db,key,native.string(std.json.encode(next)))
+        save(db,"ask.opened",1.0)
+    }
     if tag == ASK_WRITING { ask_writing(root); return }
     if tag == 521 {
         let id = native.text(node(db,"ask.chosen"))
@@ -303,7 +315,8 @@ priv fn ask_turn(root: native.Obj, rows: native.Obj, i: u64, turn: core.conversa
     let open = value(db,"$part.open") == 1.0
     let shown = turn.citations.clone()
     if open { for c in turn.sent { shown.push(c.clone()) } }
-    let cards = "$open ${turn.sent.len()} ${std.json.encode(shown)}"
+    let whole = std.json.decode<Vec<u64>>(native.text(node(db,"$part.whole"))) ?? []
+    let cards = "$open ${turn.sent.len()} $whole ${std.json.encode(shown)}"
     let said = native.string("$cards ${p.ink} ${p.link}\n${turn.answer}")
     if native.send(node(db,"$part.said"),c"isEqualToString:",said).bits() & 1 != 0 { return (value(db,"$part.tall"),value(db,"$part.end")) }
     native.put(db,"$part.said",said)
@@ -316,9 +329,19 @@ priv fn ask_turn(root: native.Obj, rows: native.Obj, i: u64, turn: core.conversa
         height = std.f64.max(27.0,native.Apple.dimensions(v,native.Apple.sel(c"fittingSize")).h)
     }
     let end = top+height+(if native.phone() { 5.0 } else if turn.citations.is_empty() && turn.sent.is_empty() { 0.0 } else { 10.0 })
-    let step = citation_height()+4.0
     let line = if turn.sent.is_empty() { 0.0 } else { std.f64.max(if native.phone() { 44.0 } else { 30.0 },native.scaled_size(13.0)*2.2) }
-    let room = step*shown.len().to_f64()+line
+    let cited = turn.citations.len()
+    // Where each card is, and how tall. One he opened has room for all of its words.
+    let (spots,talls): (Vec<f64>,Vec<f64>) = ([],[])
+    let (room,sent_at) = (0.0f64,0.0f64)
+    for n in 0u64..shown.len()+1 {
+        if n == cited { sent_at = room; room += line }
+        if n == shown.len() { break }
+        let h = if whole.contains(shown[n].n.to_u64()) { citation_whole(shown[n],w) } else { citation_height() }
+        spots.push(room)
+        talls.push(h)
+        room += h+4.0
+    }
     let tall = end+room
     if !native.phone() {
         // AppKit measures from the bottom. The question stays at the top.
@@ -348,10 +371,11 @@ priv fn ask_turn(root: native.Obj, rows: native.Obj, i: u64, turn: core.conversa
         let deck = native.view(.Box,native.frame(0.0,0.0,w,room))
         native.add(group,deck)
         native.put(db,"$part.cards",deck)
-        if line > 0.0 { ask_sent_row(root,deck,step*turn.citations.len().to_f64(),w,line,ask_sent_words(turn.citations.len(),turn.sent.len(),open),i,open,p) }
+        if line > 0.0 { ask_sent_row(root,deck,sent_at,w,line,ask_sent_words(turn.citations.len(),turn.sent.len(),open),i,open,p) }
         for n in 0u64..shown.len() {
             let c = shown[n].clone()
-            ask_row(root,deck,step*n.to_f64()+(if n >= turn.citations.len() { line } else { 0.0 }),w,if c.place.is_empty() { c.title.clone() } else { "${c.title} · ${c.place}" },"citation-${c.n}",std.json.encode(c),520,p)
+            let title = if c.place.is_empty() { c.title.clone() } else { "${c.title} · ${c.place}" }
+            ask_card(root,deck,native.frame(0.0,spots[n],w,talls[n]),c,title,i,whole.contains(c.n.to_u64()),p)
         }
         if wait > 0.0 { native.linger(native.get(deck,c"layer"),"opacity",-1.0,wait,0.15) }
     }
@@ -359,9 +383,9 @@ priv fn ask_turn(root: native.Obj, rows: native.Obj, i: u64, turn: core.conversa
     save(db,"$part.tall",tall)
     save(db,"$part.end",end)
     // Where the list of what else was sent begins, and where its second passage ends.
-    let list = end+step*turn.citations.len().to_f64()
-    save(db,"$part.list",list)
-    save(db,"$part.listed",list+line+step*std.num.min(turn.sent.len(),2).to_f64())
+    save(db,"$part.list",end+sent_at)
+    let second = std.num.min(shown.len(),cited+2)
+    save(db,"$part.listed",end+(if second > cited { spots[second-1]+talls[second-1] } else { sent_at+line })+4.0)
     (tall,end)
 }
 
@@ -392,8 +416,33 @@ priv fn ask_drop(db: native.Obj, i: u64) -> bool needs { native.Apple } {
     if node(db,part) == native.nil() { return false }
     let _ = native.get(node(db,part),c"removeFromSuperview")
     forget(db,part)
-    for key in ["look","said","shown","cards","answer","spin","open"] { forget(db,"$part.$key") }
+    for key in ["look","said","shown","cards","answer","spin","open","whole"] { forget(db,"$part.$key") }
     true
+}
+
+/// A passage that was sent. The card opens its piece, and where it is too short for the words, a second button shows them all.
+priv fn ask_card(root: native.Obj, deck: native.Obj, at: native.Rect, c: core.conversation.Citation, title: str, turn: u64, whole: bool, p: native.Palette) needs { native.Apple } {
+    let v = native.button(deck,at,title,p.segment,p.ink,"Inter-Medium",13.0)
+    native.identify(v,"citation-${c.n}",title)
+    native.action(v,root,c"act:")
+    native.set(v,c"setTag:",native.num(520))
+    native.Apple.associate(v,native.Apple.sel(c"askPayload"),native.string(std.json.encode(c)),1)
+    place(v,at.x,at.y,at.w,at.h)
+    citation_card(v,c,title,whole,p)
+    if !whole && !citation_long(c,at.w) { return }
+    let more = native.button(deck,native.frame(0.0,0.0,44.0,44.0),"",p.segment,p.muted,"Inter-Medium",13.0)
+    let name = if whole { "Show less" } else { "Show the whole passage" }
+    native.identify(more,"citation-whole-${c.n}",name)
+    native.action(more,root,c"act:")
+    native.set(more,c"setTag:",native.num(ASK_WHOLE))
+    native.Apple.associate(more,native.Apple.sel(c"askPayload"),native.string("$turn ${c.n}"),1)
+    native.set(native.get(more,c"layer"),c"setBackgroundColor:",native.nil())
+    let mark = image(store(root),more,"ask.wholeMark",if whole { "chevron.up" } else { "chevron.down" },true)
+    native.set(mark,if native.phone() { c"setTintColor:" } else { c"setContentTintColor:" },native.color(p.muted))
+    quiet(mark)
+    let side = if native.phone() { 44.0 } else { 28.0 }
+    place(more,at.w-side,at.y+at.h-side,side,side)
+    place(mark,side-20.0,side-20.0,12.0,12.0)
 }
 
 priv fn ask_row(root: native.Obj, parent: native.Obj, y: f64, w: f64, title: str, id: str, payload: str, tag: u64, p: native.Palette) needs { native.Apple } {
@@ -402,12 +451,6 @@ priv fn ask_row(root: native.Obj, parent: native.Obj, y: f64, w: f64, title: str
     native.action(v,root,c"act:")
     native.set(v,c"setTag:",native.num(tag))
     native.Apple.associate(v,native.Apple.sel(c"askPayload"),native.string(payload),1)
-    if tag == 520 {
-        let c = std.json.decode<core.conversation.Citation>(payload) ?? return
-        place(v,0.0,y,w,citation_height())
-        citation_card(v,c,title,p)
-        return
-    }
     place(v,0.0,y,w,44.0)
     if native.phone() {
         native.set(v,c"setContentHorizontalAlignment:",native.num(1))

@@ -110,18 +110,46 @@ pub fn citation_height() -> f64 needs { native.Apple } {
     let (line,quote) = citation_lines()
     line+quote+18.0
 }
-pub fn citation_card(button: native.Obj, citation: core.conversation.Citation, title: str, p: native.Palette) needs { native.Apple } {
-    let excerpt = core.words.trim(citation.words).replace("\n"," ")
-    let end = excerpt.floor_char_boundary(std.num.min(176u64,excerpt.len()))
+/// Where a card's quote starts and how wide it is. Past the sizes that leave room for the indent, it takes the whole card.
+priv fn citation_across(w: f64) -> (f64,f64) needs { native.Apple } {
+    let more = native.scaled_size(13.0)/13.0
+    if more > 1.4 { (12.0,w-24.0) } else { (12.0+22.0*more,w-34.0-22.0*more) }
+}
+/// How tall some words are in a card, all of them.
+priv fn citation_fit(words: str,face: str,w: f64) -> f64 needs { native.Apple } {
+    let size = native.scaled_size(15.0)
+    let v = native.label(native.view(.Box,native.frame(0.0,0.0,w,1.0)),native.frame(0.0,0.0,w,1.0),words,face,15.0,0)
+    native.set(v,c"setFont:",measured_font(face,size))
+    wrapping(v)
+    let (_,across) = citation_across(w)
+    if native.phone() { return words_height(v,across) }
+    let _ = native.Apple.scalar(v,native.Apple.sel(c"setPreferredMaxLayoutWidth:"),across)
+    std.f64.ceil(native.Apple.dimensions(v,native.Apple.sel(c"fittingSize")).h)
+}
+priv fn citation_line(c: core.conversation.Citation) -> str { core.words.trim(c.words).replace("\n"," ") }
+/// Whether the two lines on a card leave out some of the passage.
+pub fn citation_long(c: core.conversation.Citation,w: f64) -> bool needs { native.Apple } {
+    let words = citation_line(c)
+    words.len() > 176 || citation_fit(words,"SourceSerif4-It",w) > citation_lines().1
+}
+/// The height of a card with every word of its passage on it, as they were sent.
+pub fn citation_whole(c: core.conversation.Citation,w: f64) -> f64 needs { native.Apple } {
+    citation_lines().0+citation_fit(core.words.trim(c.words),"SourceSerif4-Regular",w)+(if native.phone() { 38.0 } else { 34.0 })
+}
+pub fn citation_card(button: native.Obj, citation: core.conversation.Citation, title: str, whole: bool, p: native.Palette) needs { native.Apple } {
+    let excerpt = if whole { core.words.trim(citation.words) } else { citation_line(citation) }
+    let end = if whole { excerpt.len() } else { excerpt.floor_char_boundary(std.num.min(176u64,excerpt.len())) }
     let quote = if end < excerpt.len() { "${excerpt[0..end]}…" } else { excerpt.clone() }
     let w = bounds(button).w
     caption(button,"",p.ink)
+    let face = if whole { "SourceSerif4-Regular" } else { "SourceSerif4-It" }
     let num = native.label(button,native.frame(0.0,0.0,1.0,1.0),"${citation.n}","Inter-Medium",13.0,p.link)
     let name = native.label(button,native.frame(0.0,0.0,1.0,1.0),title,"Inter-Medium",13.0,p.ink)
-    let excerpt_view = native.label(button,native.frame(0.0,0.0,1.0,1.0),quote,"SourceSerif4-It",15.0,p.muted)
+    let excerpt_view = native.label(button,native.frame(0.0,0.0,1.0,1.0),quote,face,15.0,if whole { p.ink } else { p.muted })
     let arrow = native.label(button,native.frame(0.0,0.0,1.0,1.0),"↗","Inter-Medium",14.0,p.muted)
-    native.set(excerpt_view,if native.phone() { c"setNumberOfLines:" } else { c"setMaximumNumberOfLines:" },native.num(2))
-    if native.phone() { native.set(excerpt_view,c"setLineBreakMode:",native.num(4)) }
+    native.set(excerpt_view,if native.phone() { c"setNumberOfLines:" } else { c"setMaximumNumberOfLines:" },native.num(if whole { 0 } else { 2 }))
+    if whole { native.set(excerpt_view,c"setLineBreakMode:",native.nil()) }
+    else if native.phone() { native.set(excerpt_view,c"setLineBreakMode:",native.num(4)) }
     else {
         let cell = native.get(excerpt_view,c"cell")
         native.set(cell,c"setUsesSingleLineMode:",native.nil())
@@ -137,17 +165,17 @@ pub fn citation_card(button: native.Obj, citation: core.conversation.Citation, t
     if native.phone() {
         native.set(arrow,c"setFont:",measured_font("Inter-Medium",form_size(14.0)))
         for v in [num,name] { native.set(v,c"setFont:",measured_font("Inter-Medium",native.scaled_size(13.0))) }
-        native.set(excerpt_view,c"setFont:",measured_font("SourceSerif4-It",native.scaled_size(15.0)))
+        native.set(excerpt_view,c"setFont:",measured_font(face,native.scaled_size(15.0)))
     }
+    if whole { lines = citation_fit(excerpt,face,w) }
     let more = native.scaled_size(13.0)/13.0
     let indent = 12.0+22.0*more
     let mark = if more > 1.0 { form_size(14.0)+6.0 } else { 20.0 }
     place(num,12.0,row,indent-12.0,line)
     place(name,indent,row,w-indent-mark-12.0,line)
     place(arrow,w-mark-4.0,row,mark,line)
-    // Past the sizes that leave room for the indent, the quote takes the whole card.
-    let quoted = if more > 1.4 { 12.0 } else { indent }
-    place(excerpt_view,quoted,if flipped { bounds(button).h-72.0 } else { line+12.0 },w-quoted-(if more > 1.4 { 12.0 } else { 22.0 }),lines)
+    let (quoted,across) = citation_across(w)
+    place(excerpt_view,quoted,if flipped { bounds(button).h-30.0-lines } else { line+12.0 },across,lines)
     native.set(button,c"setAccessibilityLabel:",native.string("${citation.n}. $title. $quote"))
 }
 
