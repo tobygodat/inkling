@@ -2,7 +2,7 @@
 namespace sources
 
 /// The page is kept beside its link's receipt, under the same name. The link is written last and removed
-/// first, so a page is never waiting without one for longer than it takes to share it.
+/// first, so a page without one is being shared right now, under `hold`, or was left by a share that was stopped.
 fn SharedArticleQueue.page_path(q: SharedArticleQueue, article: SharedArticle) -> str needs { host.Hash } {
     std.path.join(q.folder, "${host.sha256_hex(article.url)}.page")
 }
@@ -10,29 +10,38 @@ fn SharedArticleQueue.page_path(q: SharedArticleQueue, article: SharedArticle) -
 @derive(Eq, Show)
 pub struct Receipt { article: SharedArticle, had: bool, page: Option<str> }
 
-/// Fails if there is something here that can't be read, because it couldn't be given back either.
+/// Fails if the page of a waiting link can't be read, because it couldn't be given back either.
 fn SharedArticleQueue.now(q: SharedArticleQueue, article: SharedArticle) -> Receipt needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
     let path = q.page_path(article)
+    let had = std.sys.Fs.exists(q.file_path(article))?
     let page = q.page(article)
-    if page.is_none() && std.sys.Fs.exists(path)? { fail std.sys.IoError { kind: .Denied, path } }
-    Receipt { article: article.clone(), had: std.sys.Fs.exists(q.file_path(article))?, page }
+    if had && page.is_none() && std.sys.Fs.exists(path)? { fail std.sys.IoError { kind: .Denied, path } }
+    Receipt { article: article.clone(), had, page }
 }
 /// Saves a link, with its page unless `html` is empty. A link that is waiting already keeps its receipt.
 /// If it fails, what waited before still does.
 pub fn SharedArticleQueue.take(q: SharedArticleQueue, article: SharedArticle, html: str) -> Receipt needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(q.folder)?
+    let folder = q.hold()?
+    defer { let _ = try std.sys.Fs.close(move folder) }
+    q.add(article, html)?
+}
+fn SharedArticleQueue.add(q: SharedArticleQueue, article: SharedArticle, html: str) -> Receipt needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
     let before = q.now(article)?
+    // A page without a link is from a share that was stopped. It isn't this one's.
+    if !before.had { SharedArticleQueue.gone(q.page_path(article))?; before.page = .None }
     if !html.is_empty() { std.sys.Fs.write_atomic(q.page_path(article), html)? }
-    // The app may have taken it in meanwhile, so this looks again.
-    if !q.has(article) {
-        // No link, so no page either.
-        if (try q.enqueue(article)) is .Err(e) { q.remove(article) ?? {}; fail e }
-    }
+    // No link, so no page either.
+    if !before.had && (try std.sys.Fs.write_atomic(q.file_path(article), article.url)) is .Err(e) { q.drop(article) ?? {}; fail e }
     before
 }
 /// Undo. What waited before still waits, with the page it had. If that page can't be written, the newer one stays.
 pub fn SharedArticleQueue.give_back(q: SharedArticleQueue, before: Receipt) needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
-    if !before.had { q.remove(before.article)?; return }
+    let folder = q.hold()?
+    defer { let _ = try std.sys.Fs.close(move folder) }
+    q.put_back(before)?
+}
+fn SharedArticleQueue.put_back(q: SharedArticleQueue, before: Receipt) needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+    if !before.had { q.drop(before.article)?; return }
     let path = q.page_path(before.article)
     if before.page is .Some(html) { if std.sys.Fs.exists(q.file_path(before.article))? { std.sys.Fs.write_atomic(path, html)?; return } }
     SharedArticleQueue.gone(path)?
@@ -46,6 +55,8 @@ pub struct Taken { words: str = "", links: Vec<Receipt> = [] }
 
 /// Saves words and links, all or nothing. `html` is the page of `seen` and of no other link.
 pub fn SharedArticleQueue.keep(q: SharedArticleQueue, words: str, links: Vec<SharedArticle>, seen: Option<SharedArticle>, html: str) -> (Kept, Taken) needs { std.sys.Fs, std.sys.Clock, host.Hash } {
+    let folder = q.hold() ?? return (.Nothing, Taken {})
+    defer { let _ = try std.sys.Fs.close(move folder) }
     let done = Taken {}
     if !words.is_empty() {
         let was = q.words()
@@ -54,9 +65,11 @@ pub fn SharedArticleQueue.keep(q: SharedArticleQueue, words: str, links: Vec<Sha
     for a in links {
         let copied = !html.is_empty() && (if seen is .Some(p) { p == a } else { false })
         let was = try q.now(a)
-        let before = q.take(a, if copied { html } else { "" }) ?? {
-            let same = (try q.now(a)) == was
-            return (if q.take_back(done) && same { .Nothing } else { .Part }, Taken {})
+        let before = q.add(a, if copied { html } else { "" }) ?? {
+            let is = try q.now(a)
+            // An old page that no share would use may have gone meanwhile.
+            let same = is == was || (is is .Ok(n) && !n.had && n.page.is_none() && was is .Ok(w) && !w.had)
+            return (if q.let_go(done) && same { .Nothing } else { .Part }, Taken {})
         }
         // One that was waiting already, and got nothing new, isn't his to take back here.
         if !before.had || copied { done.links.push(before) }
@@ -65,9 +78,14 @@ pub fn SharedArticleQueue.keep(q: SharedArticleQueue, words: str, links: Vec<Sha
 }
 /// Whether all of it is gone. What can be taken back is, whatever else fails.
 pub fn SharedArticleQueue.take_back(q: SharedArticleQueue, done: Taken) -> bool needs { std.sys.Fs, host.Hash } {
+    let folder = q.hold() ?? return false
+    defer { let _ = try std.sys.Fs.close(move folder) }
+    q.let_go(done)
+}
+fn SharedArticleQueue.let_go(q: SharedArticleQueue, done: Taken) -> bool needs { std.sys.Fs, host.Hash } {
     let all = true
     if !done.words.is_empty() && (try q.remove_words(done.words)).is_err() { all = false }
-    for before in done.links { if (try q.give_back(before)).is_err() { all = false } }
+    for before in done.links { if (try q.put_back(before)).is_err() { all = false } }
     all
 }
 pub fn SharedArticleQueue.has(q: SharedArticleQueue, article: SharedArticle) -> bool needs { std.sys.Fs, host.Hash } {
@@ -82,16 +100,40 @@ fn SharedArticleQueue.gone(path: str) needs { std.sys.Fs } fails { std.sys.IoErr
         _ => ?,
     }
 }
-/// Pages whose link has gone hold what he may have been signed in to see, so they don't stay.
+fn is_hex(t: str, n: u64) -> bool {
+    if t.len() != n { return false }
+    for c in t.chars() { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+fn is_digits(t: str) -> bool {
+    for c in t.chars() { if c < '0' || c > '9' { return false } }
+    !t.is_empty()
+}
+/// The name `write_atomic` gives a file of the queue until it is whole: `.<name>.blood-tmp-<process>-<number>`.
+fn is_partial(name: str) -> bool {
+    let parts = name.split(".blood-tmp-")
+    if parts.len() != 2 || !parts[0].starts_with(".") { return false }
+    let run = parts[1].split("-")
+    if run.len() != 2 || !is_digits(run[0]) || !is_digits(run[1]) { return false }
+    let whole = parts[0][1..]
+    for end in [".link", ".page"] { if whole.ends_with(end) { return is_hex(whole[..whole.len()-end.len()], 64) } }
+    let at = whole.find("-") ?? return false
+    is_digits(whole[..at]) && whole.ends_with(".words") && whole.len() == at+23 && is_hex(whole[at+1..at+17], 16)
+}
+/// What a stopped share left can hold a page he was signed in to see, so it doesn't stay: a page without its link,
+/// and a file only half written.
 pub fn SharedArticleQueue.tidy(q: SharedArticleQueue) needs { std.sys.Fs, std.sys.Clock } {
+    let folder = q.hold() ?? return
+    defer { let _ = try std.sys.Fs.close(move folder) }
     let now = std.sys.Clock.wall().ns
     for e in std.sys.Fs.list(q.folder) ?? [] {
-        if !e.name.ends_with(".page") { continue }
         let path = std.path.join(q.folder, e.name)
-        if std.sys.Fs.exists("${path[..path.len()-5]}.link") ?? true { continue }
+        if e.name.ends_with(".page") {
+            if !is_hex(e.name[..e.name.len()-5], 64) || (std.sys.Fs.exists("${path[..path.len()-5]}.link") ?? true) { continue }
+        } else if !is_partial(e.name) { continue }
         let st = std.sys.Fs.stat(path) ?? continue
-        // One being shared right now has its link in a moment.
-        if now-st.modified.ns < 3600000000000 { continue }
+        // An extension of an older version shares without holding the folder.
+        if st.kind != .File || now-st.modified.ns < 3600000000000 { continue }
         SharedArticleQueue.gone(path) ?? continue
     }
 }
@@ -121,14 +163,6 @@ pub fn SharedArticleQueue.words(q: SharedArticleQueue) -> Vec<SharedWords> needs
 }
 pub fn SharedArticleQueue.remove_words(q: SharedArticleQueue, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     SharedArticleQueue.gone(std.path.join(q.folder, name))?
-}
-
-/// Text shared with a link in it is mostly the page's title. Longer than that, or in quotation marks, it is
-/// something he wants to keep.
-pub fn shared_words_matter(rest: str) -> bool {
-    let t = trim_ws(rest)
-    for mark in ["“", "\"", "‘", "«", "„", "「", "> "] { if t.starts_with(mark) { return true } }
-    std.text.char_count(t) > 200
 }
 
 /// Words from a page as a quote, with where they are from.

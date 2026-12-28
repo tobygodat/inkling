@@ -1,4 +1,5 @@
 import SwiftUI
+import Synchronization
 import UIKit
 
 /// A second sandbox to drive the system share sheet without using the
@@ -7,7 +8,7 @@ import UIKit
     var body: some Scene {
         WindowGroup {
             if let link = ProcessInfo.processInfo.environment["INKLING_SHARE_URL"], let url = URL(string: link) {
-                VStack(spacing: 32) {
+                VStack(spacing: 20) {
                     ShareLink(item: url) { Text("Share article") }
                         .accessibilityIdentifier("send-article")
                     ShareLink(item: "Notes from the tidal pools\n\(link)#crabs") { Text("Share as text") }
@@ -20,6 +21,22 @@ import UIKit
                     // Two reminders and a link, as an app hands over plain values.
                     Button("Share reminders") { share(["Ask Jo about \(link)", "Call Mi", guide]) }
                         .accessibilityIdentifier("send-reminders")
+                    // Nothing says whether the first line is a title.
+                    ShareLink(item: "Call Mi\n\(guide)") { Text("Share a reminder") }
+                        .accessibilityIdentifier("send-reminder")
+                    ShareLink(item: "\(link)\n\(guide)") { Text("Share a list") }
+                        .accessibilityIdentifier("send-list")
+                    // A good link beside a text that can't be read the first time.
+                    Button("Share unread") { share([guide, Whole(as: "Call Mi", item([Self.flaky("Call Mi")]))]) }
+                        .accessibilityIdentifier("send-unread")
+                    // A link that only its text form still gives.
+                    Button("Share fallback") {
+                        let provider = NSItemProvider()
+                        provider.registerDataRepresentation(forTypeIdentifier: "public.url", visibility: .all) { $0(nil, CocoaError(.fileReadUnknown)); return nil }
+                        provider.registerObject(guide.absoluteString as NSString, visibility: .all)
+                        share([Whole(as: guide, item([provider]))])
+                    }
+                        .accessibilityIdentifier("send-fallback")
                     // Whole items: one names its link, the other has two notes above one.
                     Button("Share items") {
                         share([Whole(as: guide, item(title: "Reading the shore", said: "Reading the shore", [NSItemProvider(object: guide as NSURL)])),
@@ -46,6 +63,17 @@ import UIKit
     <p>Only this copy says that the keeper counted ninety-one lanterns along the wall, and wrote each one down before the lamps went out for the night.</p>
     </article></body></html>
     """
+
+    private static func flaky(_ text: String) -> NSItemProvider {
+        let failed = Mutex(false)
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: "public.utf8-plain-text", visibility: .all) { done in
+            let again = failed.withLock { before in defer { before = true }; return before }
+            if again { done(Data(text.utf8), nil) } else { done(nil, CocoaError(.fileReadUnknown)) }
+            return nil
+        }
+        return provider
+    }
 
     private func item(title: String? = nil, said: String? = nil, _ attachments: [NSItemProvider]) -> NSExtensionItem {
         let item = NSExtensionItem()

@@ -424,6 +424,116 @@ test "a share that fails anywhere takes its words back, or says that some are le
         assert kept == .Nothing && left_there(q)? == first
     }
 }
+test "a page left by a share that was stopped never joins another share" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-stopped")?
+        defer { let _ = try temp.close() }
+        let q = sources.SharedArticleQueue.new(temp.path())
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let own = std.path.join(q.folder,host.sha256_hex(a.url))
+        let left = 0u64
+        for n in 1u64..12u64 {
+            // Stopped before its nth write: nothing after it happens, the cleanup neither.
+            std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind: .CrashBefore,target_op: n } }
+            let _ = provide { FaultFs(ctrl) } { q.keep("",[a.clone()],.Some(a.clone()),"<p>Private</p>") }
+            let whole = q.has(a)
+            if !whole && q.page(a) is .Some(_) { left += 1u64 }
+            let (kept,done) = q.keep("",[a.clone()],.None,"")
+            // A share that got as far as its link is whole. Anything less isn't used.
+            assert kept == .All && q.has(a) && q.page(a) == (if whole { .Some("<p>Private</p>") } else { .None })
+            assert q.take_back(done) && q.has(a) == whole
+            for e in std.sys.Fs.list(q.folder)? { std.sys.Fs.remove(std.path.join(q.folder,e.name))? }
+        }
+        assert left > 0
+        // One that can't be read, or that isn't text, is no different.
+        let odd: Vec<u8> = [0xFFu8,0xFEu8]
+        std.sys.Fs.write("$own.page",odd)?
+        assert q.keep("",[a.clone()],.None,"").0 == .All && !std.sys.Fs.exists("$own.page")?
+        q.remove(a)?
+        // Only the link fails: the old page is gone, and so is all of this share.
+        std.sys.write_text("$own.page","<p>Private</p>")?
+        std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind: .FailRename,target_op: 1 } }
+        assert provide { FaultFs(ctrl) } { q.keep("Call Mi\n",[a.clone()],.None,"").0 } == .Nothing
+        std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind: .FailRename,target_op: 2 } }
+        assert provide { FaultFs(ctrl) } { q.keep("Call Mi\n",[a.clone()],.None,"").0 } == .Nothing
+        assert !q.has(a) && q.page(a).is_none() && q.words().is_empty()
+        // A page that waits beside its link is his, and a link shared again keeps it.
+        let _ = q.take(a,"<p>Waiting</p>")?
+        assert q.keep("",[a.clone()],.None,"").0 == .All && q.page(a) == .Some("<p>Waiting</p>")
+    }
+}
+priv fn aged(q: sources.SharedArticleQueue,minutes: i64) needs { std.sys.Fs,std.sys.Clock } fails { std.sys.IoError } {
+    let then = std.time.Timestamp { ns: std.sys.Clock.wall().ns-minutes*60000000000 }
+    for e in std.sys.Fs.list(q.folder)? { std.sys.Fs.set_times(std.path.join(q.folder,e.name),.Omit,.At(then))? }
+}
+test "what stopped shares left goes after an hour, and nothing else does" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-tidy")?
+        defer { let _ = try temp.close() }
+        let q = sources.SharedArticleQueue.new(temp.path())
+        let (a,b) = (sources.SharedArticle { url: "https://coast.example/members" },sources.SharedArticle { url: "https://coast.example/guide" })
+        // Real half-written files, of words, a page and a link, from shares stopped in the middle of each.
+        for (words,html) in [("Call Mi\n",""),("","<p>Private</p>"),("","")] {
+            std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind: .CrashBefore,target_op: 3 } }
+            let _ = provide { FaultFs(ctrl) } { q.keep(words,[b.clone()],.Some(b.clone()),html) }
+        }
+        let partial: Vec<str> = []
+        for e in std.sys.Fs.list(q.folder)? { if e.name.starts_with(".") { partial.push(e.name.clone()) } }
+        assert partial.len() == 3
+        for end in [".words",".page",".link"] { assert std.text.join(partial," ").contains("$end.blood-tmp-") }
+        for e in std.sys.Fs.list(q.folder)? { if !e.name.starts_with(".") { std.sys.Fs.remove(std.path.join(q.folder,e.name))? } }
+        let orphan = "${host.sha256_hex(b.url)}.page"
+        std.sys.write_text(std.path.join(q.folder,orphan),"<p>Private</p>")?
+        let _ = q.take(a,"<p>Waiting</p>")?
+        let _ = q.enqueue_words("Waiting\n")?
+        let hex = host.sha256_hex("x")
+        for other in [".DS_Store","notes.page","$hex.page.txt",".notes.page.blood-tmp-1-2",".$hex.page.blood-tmp-1-b",".$hex.page.blood-tmp-1",".$hex.page.other-tmp-1-2","$hex.page.blood-tmp-1-2",".$hex.txt.blood-tmp-1-2"] { std.sys.write_text(std.path.join(q.folder,other),"Other")? }
+        let folder = std.path.join(q.folder,".$hex.page.blood-tmp-3-4")
+        std.sys.Fs.make_dir_all(folder)?
+        let count = std.sys.Fs.list(q.folder)?.len()
+        aged(q,55)?
+        q.tidy()
+        assert std.sys.Fs.list(q.folder)?.len() == count
+        aged(q,65)?
+        // One of them is being written again right now.
+        std.sys.write_text(std.path.join(q.folder,partial[0]),"Fresh")?
+        q.tidy()
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(q.folder)? { names.push(e.name.clone()) }
+        assert names.len() == count-3 && names.contains(partial[0]) && !names.contains(partial[1]) && !names.contains(partial[2]) && !names.contains(orphan)
+        assert q.page(a) == .Some("<p>Waiting</p>") && q.pending()? == [a.clone()] && q.words().len() == 1
+    }
+}
+test "a link shared while its page is still being saved waits, and leaves that page alone" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,std.tasks.PoolTasks,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-both")?
+        defer { let _ = try temp.close() }
+        let q = sources.SharedArticleQueue.new(temp.path())
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let own = std.path.join(q.folder,host.sha256_hex(a.url))
+        // Another share holds the folder: its page is there and its link isn't yet.
+        let folder = std.sys.Fs.open(q.folder,.Read)?
+        defer { let _ = try std.sys.Fs.close(move folder) }
+        std.sys.Fs.lock(folder,.Exclusive)?
+        std.sys.write_text("$own.page","<p>Private</p>")?
+        scope {
+            let second = fork { provide { host.PureHash,FaultFs(ctrl) } { q.keep("",[a.clone()],.None,"").0 } }
+            // It asks for the folder, which it can't have yet, or it is wrong and is done.
+            while std.sync.Shared.with_mutex(ctrl,{ st => st.locks }) == 0 && !q.has(a) {}
+            let alone = q.page(a) == .Some("<p>Private</p>") && !q.has(a)
+            let linked = (try std.sys.write_text("$own.link",a.url)).is_ok()
+            let _ = try std.sys.Fs.lock(folder,.Unlock)
+            let kept = std.tasks.Task.join_ok(move second)
+            assert kept == .All && linked && alone && q.page(a) == .Some("<p>Private</p>") && q.pending()? == [a.clone()]
+        }
+    }
+}
 test "shared text becomes a draft named by its words" {
     provide { std.sys.MemFs,std.sys.Clock.Live } {
         assert words_draft("data","> Nobody waits for it.\n") && words_draft("data","Another")

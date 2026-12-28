@@ -24,24 +24,8 @@ priv fn state(c: native.Obj) -> native.Obj needs { native.Apple } {
 priv fn items(c: native.Obj) -> native.Obj needs { native.Apple } {
     native.get(native.get(c,c"extensionContext"),c"inputItems")
 }
-priv fn has_words(t: str) -> bool {
-    for c in t.chars() { if std.text.is_alphabetic(c) || (c >= '0' && c <= '9') { return true } }
-    false
-}
-/// `titled` is whether all its words are titles, one to each link.
-struct Found { links: Vec<sources.SharedArticle> = [], rest: str = "", titled: bool = false }
-/// Whether what stands between a link and the one before it, if there is one, is the link's title and nothing else:
-/// one short line right above it. Anything more could be something he wrote.
-priv fn is_title(between: str,first: bool) -> bool {
-    let lines = between.replace("\r\n","\n").replace("\r","\n").replace("\u{2028}","\n").replace("\u{2029}","\n").split("\n")
-    let n = lines.len()
-    let from = if first { 0u64 } else { 1u64 }
-    if n < from+2 || has_words(lines[n-1]) || !has_words(lines[n-2]) || sources.shared_words_matter(lines[n-2]) { return false }
-    if !first && has_words(lines[0]) { return false }
-    for i in from..n-2 { if !lines[i].trim().is_empty() { return false } }
-    true
-}
-/// The web links in a text, the text without them, and whether that is only their titles.
+struct Found { links: Vec<sources.SharedArticle> = [], rest: str = "" }
+/// The web links in a text, and the text without them.
 priv fn detect(original: str) -> Found needs { native.Apple,Callbacks } {
     let out = Found {}
     if sources.SharedArticle.parse(original) is .Some(a) { out.links.push(a); return out }
@@ -49,23 +33,18 @@ priv fn detect(original: str) -> Found needs { native.Apple,Callbacks } {
     let detector = native.msg_two(native.Apple.cls(c"NSDataDetector"),native.Apple.sel(c"dataDetectorWithTypes:error:"),native.num(32),native.nil())
     let matches = Callbacks.matches(detector,native.Apple.sel(c"matchesInString:options:range:"),text,0,native.Range { location: 0,length: native.get(text,c"length").bits() })
     let at = 0u64
-    let titled = true
     for i in 0u64..native.get(matches,c"count").bits() {
         let found = native.send(matches,c"objectAtIndex:",native.num(i))
-        let .Some(a) = sources.SharedArticle.parse(native.text(native.get(native.get(found,c"URL"),c"absoluteString"))) else { titled = false; continue }
-        let .Some(r) = native.convert_range(original,native.Apple.selection(found,native.Apple.sel(c"range")),true) else { titled = false; continue }
+        let .Some(a) = sources.SharedArticle.parse(native.text(native.get(native.get(found,c"URL"),c"absoluteString"))) else { continue }
+        let .Some(r) = native.convert_range(original,native.Apple.selection(found,native.Apple.sel(c"range")),true) else { continue }
         let raw = original[r.location..r.location+r.length]
         // NSDataDetector takes a bare domain for http. Only a link that says http is one.
         if a.url.starts_with("http://") && !std.text.lower(raw).starts_with("http:") { a = sources.SharedArticle { url: "https:${a.url[5..a.url.len()]}" } }
-        let between = original[at..r.location]
-        if !is_title(between,out.links.is_empty()) { titled = false }
-        out.rest.push(between)
+        out.rest.push(original[at..r.location])
         at = r.location+r.length
         if !out.links.contains(a) { out.links.push(a) }
     }
-    let last = original[at..original.len()]
-    out.titled = titled && !out.links.is_empty() && !has_words(last)
-    out.rest.push(last)
+    out.rest.push(original[at..original.len()])
     out
 }
 /// An item as it came: its title and text, and room for what its attachments hold.
@@ -74,7 +53,8 @@ priv fn described(item: native.Obj) -> native.Obj needs { native.Apple } {
     for key in ["links","texts"] { native.put(out,key,native.make(c"NSMutableArray")) }
     for (key,said) in [("title",native.get(item,c"attributedTitle")),("said",native.get(item,c"attributedContentText"))] {
         let text = native.get(said,c"string")
-        if is(text,c"NSString") && native.get(text,c"length").bits() <= 1048576 { native.put(out,key,text) }
+        if !is(text,c"NSString") { continue }
+        if native.get(text,c"length").bits() <= 1048576 { native.put(out,key,text) } else { native.put(out,"unread",native.string(key)) }
     }
     out
 }
@@ -84,22 +64,23 @@ priv fn read(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.Cl
     let todo = native.make(c"NSMutableArray")
     let all = native.make(c"NSMutableArray")
     let input = items(c)
+    if native.get(input,c"count").bits() > 128 { native.put(db,"unread",native.number(1.0)) }
     for i in 0u64..std.num.min(128u64,native.get(input,c"count").bits()) {
         let whole = native.send(input,c"objectAtIndex:",native.num(i))
         let into = described(whole)
         native.set(all,c"addObject:",into)
         let list = native.get(whole,c"attachments")
+        if native.get(list,c"count").bits() > 128 { native.put(db,"unread",native.number(1.0)) }
         for j in 0u64..std.num.min(128u64,native.get(list,c"count").bits()) {
             let item = native.send(list,c"objectAtIndex:",native.num(j))
+            let kinds = native.make(c"NSMutableArray")
             for kind in ["com.apple.property-list","public.url","public.plain-text"] {
-                if native.send(item,c"hasItemConformingToTypeIdentifier:",native.string(kind)).bits()&255 == 0 { continue }
-                let one = native.make(c"NSMutableDictionary")
-                native.put(one,"provider",item)
-                native.put(one,"kind",native.string(kind))
-                native.put(one,"into",into)
-                native.set(todo,c"addObject:",one)
-                break
+                if native.send(item,c"hasItemConformingToTypeIdentifier:",native.string(kind)).bits()&255 != 0 { native.set(kinds,c"addObject:",native.string(kind)) }
             }
+            if native.get(kinds,c"count").bits() == 0 { continue }
+            let one = native.make(c"NSMutableDictionary")
+            for (key,v) in [("provider",item),("kinds",kinds),("into",into)] { native.put(one,key,v) }
+            native.set(todo,c"addObject:",one)
         }
     }
     native.put(db,"todo",todo)
@@ -111,10 +92,8 @@ priv fn next(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.Cl
     let one = native.get(todo,c"firstObject")
     if one == native.nil() { settle(c); return }
     let block = native.Apple.auto(native.Apple.pair_block(native.Apple.retain(c),Callbacks.loaded()))
-    native.put(state(c),"into",native.lookup(one,"into"))
-    let (provider,kind) = (native.lookup(one,"provider"),native.lookup(one,"kind"))
+    let (provider,kind) = (native.lookup(one,"provider"),native.get(native.lookup(one,"kinds"),c"firstObject"))
     let _ = native.msg_three(provider,native.Apple.sel(c"loadItemForTypeIdentifier:options:completionHandler:"),kind,native.nil(),block)
-    native.set(todo,c"removeObjectAtIndex:",native.nil())
 }
 priv fn is(o: native.Obj,cls: std.ffi.CStr) -> bool needs { native.Apple } { o != native.nil() && native.send(o,c"isKindOfClass:",native.Apple.cls(cls)).bits()&255 != 0 }
 /// The page, link or text in what an attachment loaded as.
@@ -162,12 +141,43 @@ pub fn ready(move result: native.Obj) {
         let c = native.lookup(result,"controller")
         let db = state(c)
         if native.lookup(db,"closed") != native.nil() { return }
-        if native.lookup(result,"page") != native.nil() { native.put(db,"page",native.lookup(result,"page")) }
-        for (key,list) in [("link","links"),("text","texts")] {
-            if native.lookup(result,key) != native.nil() { native.set(native.lookup(native.lookup(db,"into"),list),c"addObject:",native.lookup(result,key)) }
-        }
+        take_in(db,result)
         next(c)
     }
+}
+/// Puts what an attachment held with its item. If it couldn't be read it is tried again as the next kind it comes in,
+/// and with none left the item is marked.
+priv fn take_in(db: native.Obj,result: native.Obj) needs { native.Apple,Callbacks } {
+    let todo = native.lookup(db,"todo")
+    let one = native.get(todo,c"firstObject")
+    let (into,kinds) = (native.lookup(one,"into"),native.lookup(one,"kinds"))
+    let (page,link,text) = (native.lookup(result,"page"),native.lookup(result,"link"),native.lookup(result,"text"))
+    let first = native.lookup(one,"failed") == native.nil()
+    let read = true
+    if !native.text(native.lookup(page,"url")).is_empty() { native.put(db,"page",page) }
+    else if link != native.nil() { native.set(native.lookup(into,"links"),c"addObject:",link) }
+    // In place of a link, a text that has none may be only its title.
+    else if text != native.nil() && (first || !detect(native.text(text)).links.is_empty()) { native.set(native.lookup(into,"texts"),c"addObject:",text) }
+    else { read = false }
+    if !read {
+        if first { native.put(one,"failed",native.get(kinds,c"firstObject")) }
+        native.set(kinds,c"removeObjectAtIndex:",native.nil())
+        if native.get(kinds,c"count").bits() > 0 { return }
+        let page = native.text(native.lookup(one,"failed")) == "com.apple.property-list"
+        native.put(into,if page { "unseen" } else { "unread" },native.number(1.0))
+    }
+    native.set(todo,c"removeObjectAtIndex:",native.nil())
+}
+/// Whether something he shared couldn't be read. Without its copy, a page is still its link, which inkling downloads.
+priv fn missing(db: native.Obj) -> bool needs { native.Apple } {
+    if native.lookup(db,"unread") != native.nil() { return true }
+    let all = native.lookup(db,"items")
+    for i in 0u64..native.get(all,c"count").bits() {
+        let one = native.send(all,c"objectAtIndex:",native.num(i))
+        if native.lookup(one,"unread") != native.nil() { return true }
+        if native.lookup(one,"unseen") != native.nil() && native.get(native.lookup(one,"links"),c"count").bits() == 0 { return true }
+    }
+    false
 }
 
 /// `page` is the copy of `seen` and of no other link. Links beside words are in the words, not in `links`.
@@ -193,9 +203,10 @@ priv fn within(some: Vec<sources.SharedArticle>,all: Vec<sources.SharedArticle>)
     for a in some { if !all.contains(a) { return false } }
     true
 }
-/// What to save. A text is his, and makes a note, unless it is shown to be something else: the title its own item
-/// gives the link, one title right above each of its links, or what Safari's page already says. Every item is read
-/// before anything is decided, so their order and number don't matter.
+/// What to save. A text of links alone is those pages. Any other is his, and makes a note with its links, unless it is
+/// the title its own item gives the link, or what Safari's page already says. How it looks proves nothing: a title above
+/// a link and a reminder above a link are the same. Every item is read before anything is decided, so their order and
+/// number don't matter.
 priv fn sort(items: Vec<Item>,page: native.Obj) -> Shared needs { native.Apple,Callbacks } {
     let out = Shared {}
     let kept: Vec<str> = []
@@ -246,8 +257,7 @@ priv fn sort(items: Vec<Item>,page: native.Obj) -> Shared needs { native.Apple,C
             if bare.is_empty() { for a in found.links { others.push(a.clone()) }; continue }
             if known.contains(bare) && within(found.links,seen) { continue }
             let named = !own.is_empty() && bare == plain(item.title) && within(found.links,own)
-            let above = found.titled || (!found.links.is_empty() && !has_words(found.rest))
-            if !named && !above { note = true }
+            if !named { note = true }
             texts.push((t.trim().clone(),found.links.clone()))
         }
     }
@@ -302,6 +312,7 @@ priv fn told_him(s: Shared,place: str) -> (str,str) needs { native.Apple } {
 }
 priv fn settle(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.Clock,host.Hash } {
     let db = state(c)
+    if missing(db) { compose(c,"Not everything here could be read, so nothing was saved. Try sharing it again."); return }
     let s = sort(given(native.lookup(db,"items")),native.lookup(db,"page"))
     if s.links.is_empty() && s.words.is_empty() { compose(c,"There’s nothing here inkling can save. It takes web pages, links and text."); return }
     let dir = native.text(native.get(native.group(),c"path"))
@@ -504,14 +515,13 @@ test "what he shared becomes a page, links or words" {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         let none = native.nil()
-        let titled = one([],["Notes from the tidal pools\nhttps://coast.example/pools#crabs"],none)
-        assert titled.words.is_empty() && titled.links == [sources.SharedArticle { url: "https://coast.example/pools" }]
         let several = one(["https://a.example/1","https://a.example/2","https://a.example/1","file:///private/x"],[],none)
         assert several.links.len() == 2 && several.words.is_empty()
         assert one([],["Ask Maren about the lighthouse"],none).words == "Ask Maren about the lighthouse\n"
-        // Words on a link's line are his, wherever the link stands. A title has a line of its own.
+        // Words beside a link are his, wherever they stand and however short. Nothing in them shows that they are a title.
         for own in ["Ask Jo about https://example.org before lunch","https://example.org is what Jo meant","Ask Jo about https://a.example and https://b.example","見て https://example.org これ","Ask Jo about\nhttps://example.org\nbefore lunch",
-            // More than a title above a link could be anything, so all of it stays.
+            "Call Mi\nhttps://example.org","Call Mi\r\nhttps://example.org","Notes from the tidal pools\nhttps://coast.example/pools#crabs","Tides\r\n  https://example.org","灯台\nhttps://example.org","https://example.org\nCall Mi",
+            "Tides\nhttps://a.example/1\nPools\nhttps://a.example/2","Tides\r\nhttps://a.example/1\r\n\r\nPools\r\n https://a.example/2","Call Mi:\nhttps://example.org","🔎 https://example.org !","🌊\nhttps://example.org","https://example.org ❤️","- https://a.example/1\n- https://a.example/2",
             "Call Mi\nBring notes\nhttps://example.org","Call Mi\r\nBring notes\r\nhttps://example.org","https://a.example/1\nCall Mi\nBring notes\nhttps://b.example/2","https://a.example/1\r\nCall Mi\r\nBring notes\r\nhttps://b.example/2",
             "Call Mi\rBring notes\nhttps://example.org","Call Mi\u{2028}Bring notes\r\nhttps://example.org","Tides\nhttps://a.example/1\nCall Mi\nPools\nhttps://a.example/2","Reading\nhttps://a.example/1\nhttps://a.example/2","Call Mi\n\nhttps://example.org","Call Mi\n---\nhttps://example.org","Call Mi\n\nBring notes\nhttps://example.org",
             "mailto:mi@example.org\nhttps://example.org","“The tide waits.”\nhttps://a.example/1\nPools\nhttps://a.example/2",
@@ -519,14 +529,14 @@ test "what he shared becomes a page, links or words" {
             let s = one([],[own.clone()],none)
             assert s.links.is_empty() && s.words == "$own\n"
         }
-        for link in ["https://example.org","Tides\nhttps://example.org","Tides\r\n  https://example.org\n","灯台\nhttps://example.org","🔎 https://example.org !"] {
+        for link in ["https://example.org","  https://example.org\r\n","\nhttps://example.org#top\n","https://example.org\nhttps://example.org"] {
             let s = one([],[link.clone()],none)
             assert s.words.is_empty() && s.links == [sources.SharedArticle { url: "https://example.org" }]
         }
-        let pairs = one([],["Tides\nhttps://a.example/1\nPools\nhttps://a.example/2"],none)
-        assert pairs.words.is_empty() && pairs.links.len() == 2
-        let spaced = one([],["\r\nTides\r\nhttps://a.example/1\r\n\r\nPools\r\n https://a.example/2\r\n"],none)
-        assert spaced.words.is_empty() && spaced.links.len() == 2
+        for list in ["https://a.example/1\nhttps://a.example/2","https://a.example/1\r\n\r\nhttps://a.example/2\r\n","https://a.example/1 https://a.example/2"] {
+            let both = one([],[list.clone()],none)
+            assert both.words.is_empty() && both.links == [sources.SharedArticle { url: "https://a.example/1" },sources.SharedArticle { url: "https://a.example/2" }]
+        }
         let quote = one(["https://a.example/1"],["“The tide waits.”"],none)
         assert quote.links.is_empty() && quote.words == "“The tide waits.”\n\nhttps://a.example/1\n"
         let page = native.make(c"NSMutableDictionary")
@@ -578,11 +588,12 @@ test "nothing shared beside a note takes its words, in any order" {
         assert one([a.clone()],[jo.clone()],none).words == "$jo\n"
         assert one([a.clone(),b.clone()],["Call Mi","Tides"],none).words == "Call Mi\n\nTides\n\n$a\n\n$b\n"
         assert one([a.clone(),b.clone()],["Call Mi"],none).words == "Call Mi\n\n$a\n\n$b\n"
-        // In a note a title is worth as much as the rest.
         assert one([],["Tides\n$a","Call Mi"],none).words == "Tides\n$a\n\nCall Mi\n"
         assert one([],["Call Mi","Tides\n$a"],none).words == "Call Mi\n\nTides\n$a\n"
         let titled = one([],["Tides\n$a","Pools\n$b",c.clone()],none)
-        assert titled.words.is_empty() && titled.links.len() == 3
+        assert titled.links.is_empty() && titled.words == "Tides\n$a\n\nPools\n$b\n\n$c\n"
+        let apart = one([],[a.clone(),"$b\n$c"],none)
+        assert apart.words.is_empty() && apart.links.len() == 3
     }
 }
 test "a link is read in each form the system loads it as" {
@@ -600,6 +611,58 @@ test "a link is read in each form the system loads it as" {
         assert native.text(native.lookup(loaded_from(native.url(to)),"link")) == to
         assert native.text(native.lookup(loaded_from(native.data(to)),"text")) == to
         assert native.text(native.lookup(loaded_from(native.string("Call Mi")),"text")) == "Call Mi"
+    }
+}
+/// Loads one attachment that comes in `kinds`, answered in turn by `answers`, beside a link that was read already.
+/// What is left to try, and the state.
+priv fn loads(kinds: Vec<str>,answers: Vec<native.Obj>) -> (u64,native.Obj) needs { native.Apple,Callbacks } {
+    let (db,one) = (native.make(c"NSMutableDictionary"),native.make(c"NSMutableDictionary"))
+    let (todo,all,left) = (native.make(c"NSMutableArray"),native.make(c"NSMutableArray"),native.make(c"NSMutableArray"))
+    let into = sent("","",[],[])
+    for o in [sent("","",["https://good.example/1"],[]),into] { native.set(all,c"addObject:",o) }
+    for k in kinds { native.set(left,c"addObject:",native.string(k)) }
+    for (key,v) in [("kinds",left),("into",into)] { native.put(one,key,v) }
+    native.set(todo,c"addObject:",one)
+    for (key,v) in [("todo",todo),("items",all)] { native.put(db,key,v) }
+    for a in answers { take_in(db,loaded_from(a)) }
+    (native.get(todo,c"count").bits(),db)
+}
+test "what can't be read is tried in its other forms, and is never passed over" {
+    provide { native.Apple,Callbacks } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let (none,url,words,plist) = (native.nil(),"public.url","public.plain-text","com.apple.property-list")
+        let link = native.url("https://a.example/1")
+        let junk = native.make(c"NSMutableDictionary")
+        // Nothing, or something no one can read, beside a good link.
+        let bad: Vec<(Vec<str>,Vec<native.Obj>)> = [([url.clone()],[none]),([words.clone()],[none]),([words.clone()],[junk]),([url.clone(),words.clone()],[none,none]),([plist.clone()],[junk]),([plist.clone(),url.clone()],[junk,none]),
+            // The text beside a link that failed could be its title, and the link is what he shared.
+            ([url.clone(),words.clone()],[none,native.string("Tides")])]
+        for (kinds,answers) in bad {
+            let (left,db) = loads(kinds,answers)
+            assert left == 0 && missing(db)
+        }
+        let good: Vec<(Vec<str>,Vec<native.Obj>)> = [([url.clone()],[link]),([url.clone(),words.clone()],[none,native.string("https://a.example/1")]),([plist.clone(),url.clone()],[junk,link])]
+        for (kinds,answers) in good {
+            let (left,db) = loads(kinds,answers)
+            let s = sort(given(native.lookup(db,"items")),none)
+            assert left == 0 && !missing(db) && s.words.is_empty() && s.links.len() == 2
+        }
+        let (_,db) = loads([url.clone(),words.clone()],[none,native.string("Tides\nhttps://a.example/1")])
+        assert !missing(db) && sort(given(native.lookup(db,"items")),none).words == "Tides\nhttps://a.example/1\n\nhttps://good.example/1\n"
+        // It waits for each form.
+        assert loads([url.clone(),words.clone()],[none]).0 == 1
+        // A page whose copy didn't come is still the link beside it.
+        let (_,db) = loads([plist.clone()],[none])
+        let into = native.send(native.lookup(db,"items"),c"objectAtIndex:",native.num(1))
+        native.set(native.lookup(into,"links"),c"addObject:",native.string("https://a.example/1"))
+        assert !missing(db)
+        // A text too long to keep is not left out in silence.
+        let long = native.make(c"NSMutableDictionary")
+        let all = native.make(c"NSMutableArray")
+        native.set(all,c"addObject:",sent("",std.text.repeat("a",1048577),[],[]))
+        native.put(long,"items",all)
+        assert missing(long)
     }
 }
 /// An item as another app makes it. No attachment is loaded: what they held is put in as `ready` does.
@@ -642,7 +705,7 @@ test "only the item that brings a link can name it" {
         let none = native.nil()
         let (a,b) = ("https://a.example/1","https://b.example/2")
         // Its title, however it is repeated, is no note.
-        let named = [sent("Приливы",""  ,[a.clone()],["Приливы"]),sent("Tides","Tides",[a.clone()],[]),sent("Tides","Tides",[a.clone()],["Tides $a"]),sent("Tides","Tides $a",[a.clone()],["Tides\n$a"]),sent("Tides",a,[a.clone()],["  Tides "]),sent("","Tides",[],["Tides\n$a"])]
+        let named = [sent("Приливы",""  ,[a.clone()],["Приливы"]),sent("Tides","Tides",[a.clone()],[]),sent("Tides","Tides",[a.clone()],["Tides $a"]),sent("Tides","Tides $a",[a.clone()],["Tides\n$a"]),sent("Tides",a,[a.clone()],["  Tides "])]
         for o in named {
             let s = just(o,none)
             assert s.words.is_empty() && s.links.len() == 1 && s.links[0].url == a
@@ -650,6 +713,9 @@ test "only the item that brings a link can name it" {
         // Anything else is, and so is a title that names no link of its own.
         assert just(sent("Tides","",[a.clone()],["Ask Jo about $a"]),none).words == "Ask Jo about $a\n"
         assert just(sent("","Call Mi",[a.clone()],[]),none).words == "Call Mi\n\n$a\n"
+        assert just(sent("","Tides",[],["Tides\n$a"]),none).words == "Tides\n$a\n"
+        assert just(sent("","",[a.clone()],["Tides\r\n$a"]),none).words == "Tides\r\n$a\n"
+        assert just(sent("Tides","",[],["Call Mi\n$a"]),none).words == "Call Mi\n$a\n"
         assert just(sent("Tides","",[a.clone()],["Tides $b"]),none).words == "Tides $b\n\n$a\n"
         // An item with only a text, beside one with a link.
         let (x,y) = both_ways(sent("","Call Mi",[],[]),sent("Tides","Tides",[a.clone()],[]),none)

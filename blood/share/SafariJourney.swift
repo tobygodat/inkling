@@ -136,6 +136,38 @@ extension FoundationJourney {
         }
     }
 
+    /// One thing that can't be read stops the share before anything is saved, and he can try again.
+    @MainActor func testShareUnread() throws {
+        try sharing { dir, link, server, app, send in
+            let source = XCUIApplication(bundleIdentifier: "com.tobygodat.inkling.share-source")
+            source.activate()
+            XCTAssertTrue(source.buttons["send-unread"].waitForExistence(timeout: 10))
+            source.buttons["send-unread"].tap()
+            pickInkling(source)
+            let card = source.staticTexts["Not everything here could be read, so nothing was saved. Try sharing it again."]
+            XCTAssertTrue(card.waitForExistence(timeout: 25), source.debugDescription)
+            usleep(300_000)
+            capture("share-unread")
+            XCTAssertEqual(cardIsDark(above: card.frame), shareTone == "dark")
+            source.buttons["share-cancel"].tap()
+            XCTAssertTrue(card.waitForNonExistence(timeout: 8))
+            app.activate()
+            sleep(3)
+            holds(dir, notes: [], titles: [])
+            XCTAssertFalse(app.buttons["share-retry"].exists)
+            // The system's sheet is still there.
+            source.activate()
+            pickInkling(source)
+            saved(source, "Saved to Writing", "share-unread-again")
+            app.activate()
+            let guide = link.replacingOccurrences(of: "/pools", with: "/guide")
+            holds(dir, notes: ["Call Mi\n\n\(guide)\n"], titles: [])
+            server.restore()
+            send("send-fallback", "Saved to Inbox", "share-fallback", false)
+            holds(dir, notes: ["Call Mi\n\n\(guide)\n"], titles: ["Reading the shore"])
+        }
+    }
+
     /// Several things at once, as other apps hand them over.
     @MainActor func testShareTogether() throws {
         try sharing { dir, link, server, app, send in
@@ -146,6 +178,9 @@ extension FoundationJourney {
             send("send-items", "Saved to Writing", "share-items", false)
             let items = "Reading the shore\n\nCall Mi\r\nBring notes\r\n\(link)\n\n\(guide)\n"
             holds(dir, notes: [reminders, items], titles: [])
+            send("send-reminder", "Saved to Writing", "share-reminder", false)
+            let reminder = "Call Mi\n\(guide)\n"
+            holds(dir, notes: [reminders, items, reminder], titles: [])
             XCTAssertFalse(app.buttons["share-retry"].exists)
             app.buttons["tab-writing"].tap()
             XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'doc-Ask Jo about'")).firstMatch.waitForExistence(timeout: 10), app.debugDescription)
@@ -153,7 +188,9 @@ extension FoundationJourney {
             // A link with its own title is only that.
             server.restore()
             send("send-titled", "Saved to Inbox", "share-titled", false)
-            holds(dir, notes: [reminders, items], titles: ["Reading the shore"])
+            holds(dir, notes: [reminders, items, reminder], titles: ["Reading the shore"])
+            send("send-list", "2 links saved to Inbox", "share-list", false)
+            holds(dir, notes: [reminders, items, reminder], titles: ["Reading the shore", "Notes from the tidal pools"])
         }
     }
 
@@ -224,9 +261,12 @@ extension FoundationJourney {
         // Taken back, it never reaches inkling.
         send("send-article")
         saved(source, "Saved to Inbox", "share-undo", undo: true)
+        // Text with its link is his, whole, and nothing is downloaded.
+        send("send-text")
+        saved(source, "Saved to Writing", "share-text")
         // Kept through a site that is down, and through closing the app.
         let title = "Notes from the tidal pools"
-        send("send-text")
+        send("send-article")
         saved(source, "Saved to Inbox", "share-link")
         app.activate()
         let retry = app.buttons["share-retry"]
@@ -247,7 +287,7 @@ extension FoundationJourney {
         saved(source, "Saved to Writing", "share-quote")
         app.activate()
         XCTAssertTrue(app.buttons["item-Reading the shore"].waitForExistence(timeout: 30), app.debugDescription)
-        holds(dir, notes: ["“The water settles, a shell shifts, and another crab edges out.”\n"], titles: [title, "Reading the shore"])
+        holds(dir, notes: ["“The water settles, a shell shifts, and another crab edges out.”\n", "\(title)\nhttp://127.0.0.1:\(port)/pools#crabs\n"], titles: [title, "Reading the shore"])
         app.buttons["tab-writing"].tap()
         let quote = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'doc-“The water settles'")).firstMatch
         XCTAssertTrue(quote.waitForExistence(timeout: 10), app.debugDescription)
