@@ -1,0 +1,146 @@
+namespace books.sorting
+
+priv fn piece(item: str, to: str) -> Reading { Reading { item: item.clone(), found: [Finding { to: to.clone(), why: "dough, oven" }] } }
+priv fn cooking(n: u64) -> Vec<Reading> {
+    let out: Vec<Reading> = []
+    for i in 0u64..n { out.push(piece("bread$i", "sort-food")) }
+    out
+}
+priv fn inside(s: books.collections.Shelf, id: str) -> u64 {
+    let n = 0u64
+    for m in s.placed() { if m.collection == id && m.inside { n += 1 } }
+    n
+}
+
+test "a piece goes by its words, and says which" {
+    let s = Sorter.new([("k", "Kubernetes papers")])
+    let bread = "Mix the flour, salt and butter into a dough. Rest the dough. Bake the bread in a hot oven until the bread sounds hollow. "
+    let found = s.read("How to Bake Bread", bread.repeat(4))
+    assert found.len() == 1 && found[0].to == "sort-food"
+    assert found[0].why == "butter, flour, oven"
+    assert s.read("Notes", "I went out and came back again, and nothing much happened.").is_empty()
+    assert s.read("", "").is_empty()
+    assert s.read("Why Kubernetes", "It was a long day.")[0].to == "k"
+    assert s.read("A long day", "kubernetes ".repeat(5)).is_empty() && s.read("A long day", "kubernetes ".repeat(6)).len() == 1
+    // Any bytes at all, and a cut inside a long run of wide letters.
+    let _ = s.read("é–日本", "日本語-".repeat(9000))
+}
+
+test "a collection is made only for enough pieces, and once" {
+    let s = books.collections.Shelf {}
+    assert !sort(mut s, cooking(2), 5) && s.live().is_empty()
+    assert sort(mut s, cooking(3), 5)
+    assert s.live().len() == 1 && s.live()[0].name == "Cooking" && s.live()[0].named == 0 && inside(s, "sort-food") == 3
+    assert !sort(mut s, cooking(3), 9)
+    assert sort(mut s, cooking(4), 9) && inside(s, "sort-food") == 4
+    let many = cooking(3)
+    for i in 0u64..177 { many.push(Reading { item: "other$i", found: [] }) }
+    let big = books.collections.Shelf {}
+    assert sort(mut big, many, 5)
+    many.push(Reading { item: "one more", found: [] })
+    for i in 0u64..60 { many.push(Reading { item: "more$i", found: [] }) }
+    big = books.collections.Shelf {}
+    assert !sort(mut big, many, 5)
+}
+
+test "sorting makes a dozen collections at most, for the subjects with the most pieces" {
+    let all = cooking(4)
+    for k in subjects() { if k.key != "food" { for i in 0u64..3 { all.push(piece("${k.key}$i", "sort-${k.key}")) } } }
+    let s = books.collections.Shelf {}
+    assert sort(mut s, all, 5)
+    assert s.live().len() == 12 && inside(s, "sort-food") == 4
+}
+
+test "what he took out, renamed or deleted stays so" {
+    let s = books.collections.Shelf {}
+    let _ = sort(mut s, cooking(5), 5)
+    assert s.put("sort-food", ["bread0"], false, 6) == 1
+    assert !sort(mut s, cooking(5), 7) && inside(s, "sort-food") == 4
+    assert s.rename("sort-food", "Weekend", 8)
+    assert sort(mut s, cooking(6), 9) && s.live()[0].name == "Weekend" && inside(s, "sort-food") == 5
+    // A name about something else makes it that, and nothing new appears for the old subject.
+    assert s.rename("sort-food", "Design", 10)
+    let art = cooking(7)
+    art.push(piece("chair", "sort-des"))
+    assert sort(mut s, art, 11) && s.live().len() == 1 && inside(s, "sort-food") == 6
+    assert s.remove("sort-food", "", 12)
+    assert !sort(mut s, cooking(9), 13) && s.live().is_empty()
+}
+
+test "his own collection comes first, with the one sorting had made joined into it" {
+    let s = books.collections.Shelf {}
+    let _ = s.make("mine", "Recipes", 1)
+    // One he made takes even a single piece.
+    assert sort(mut s, cooking(1), 5) && s.live().len() == 1 && inside(s, "mine") == 1
+    let other = books.collections.Shelf {}
+    let _ = sort(mut other, cooking(4), 6)
+    let both = s.merge(other)
+    assert both.live().len() == 2
+    assert sort(mut both, cooking(4), 7) && both.live().len() == 1 && inside(both, "mine") == 4
+    // Merged away, its pieces go where it went. Taken out of it, they don't come back that way.
+    let _ = both.make("home", "Around the house", 8)
+    let _ = both.put("mine", ["bread1"], false, 9)
+    assert both.remove("mine", "home", 10)
+    assert sort(mut both, cooking(5), 11) && inside(both, "home") == 4
+}
+
+test "sorting is off for one collection or for all when he says so" {
+    let s = books.collections.Shelf {}
+    let _ = sort(mut s, cooking(3), 5)
+    let _ = s.set_sorting("sort-food", false, 6)
+    assert !sort(mut s, cooking(5), 7) && inside(s, "sort-food") == 3
+    let _ = s.set_sorting("sort-food", true, 8)
+    let _ = s.set_sorting("", false, 9)
+    assert !sort(mut s, cooking(5), 10)
+    let _ = s.set_sorting("", true, 11)
+    assert sort(mut s, cooking(5), 12) && inside(s, "sort-food") == 5
+}
+
+test "names that are no subject are looked for, and only his" {
+    let s = books.collections.Shelf {}
+    let _ = s.make("k", "Kubernetes", 1)
+    let _ = s.make("d", "Design papers", 2)
+    let _ = s.make("r", "To read", 3)
+    let _ = sort(mut s, cooking(3), 5)
+    let all = wanted(s)
+    assert all.len() == 1 && all[0].0 == "k"
+    assert sort(mut s, [piece("pods", "k")], 6) && inside(s, "k") == 1
+}
+
+priv fn next(mut seed: u64, n: u64) -> u64 { seed = (seed*1103515245+12345) % 2147483648; (seed/65536) % n }
+test "two devices that sort and change things by themselves settle on the same, and then rest" {
+    let seed = 11u64
+    for _ in 0u64..200 {
+        let (a, b) = (books.collections.Shelf {}, books.collections.Shelf {})
+        let all: Vec<Reading> = []
+        for i in 0u64..12 { all.push(piece("p$i", ["sort-food", "sort-des", "sort-law"][next(mut seed, 3)])) }
+        for t in 1u64..14 {
+            let first = next(mut seed, 2) == 0
+            let s = if first { a.clone() } else { b.clone() }
+            let ids: Vec<str> = []
+            for c in s.live() { ids.push(c.id.clone()) }
+            let what = next(mut seed, 6)
+            if what < 2 || ids.is_empty() { let _ = sort(mut s, all, t) }
+            else {
+                let id = ids[next(mut seed, ids.len())].clone()
+                let item = "p${next(mut seed, 12)}"
+                match what {
+                    2 => { let _ = s.put(id, [item.clone()], false, t) },
+                    3 => { let _ = s.make("h$t", ["Design", "Recipes", "Odds"][next(mut seed, 3)], t) },
+                    4 => { let _ = s.remove(id, "", t) },
+                    _ => { let _ = s.rename(id, "Name $t", t) },
+                }
+            }
+            if first { a = s } else { b = s }
+        }
+        let (x, y) = (a.merge(b), b.merge(a))
+        assert x == y
+        let _ = sort(mut x, all, 50)
+        let _ = sort(mut y, all, 60)
+        let (p, q) = (x.merge(y), y.merge(x))
+        assert p == q
+        // Nothing is left to do, on either.
+        assert !sort(mut p, all, 70)
+        for m in p.placed() { if m.by_hand && !m.inside { for n in x.members { assert !(n.collection == m.collection && n.item == m.item && n.inside) } } }
+    }
+}
