@@ -69,6 +69,7 @@ text or a reading list row. Reading progress is independent of tab selection.
 | article_page.blood, shared_inbox.blood, ../share | Page downloads, article repair, App Group queue and extension |
 | list.blood, list_metrics.blood, catalog.blood | Visible rows, filtering and on-disk metadata |
 | detail.blood, writer.blood, writer_model.blood | Chapter preview, native editor and document storage |
+| note_mentions.blood, writer_foot.blood, writer_foot_proof.blood | What leads to a note, at the foot of its page. See [WRITER.md](WRITER.md#what-leads-to-a-note) |
 | overlays.blood, jobs.blood, ask.blood, ask_model.blood | Save Link, Ask and request completion |
 | settings.blood, demo.blood | Lossless settings edits and opt-in demo imports |
 

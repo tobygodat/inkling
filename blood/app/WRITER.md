@@ -30,3 +30,34 @@ benchmark with five Mac rounds and three iPhone rounds. Both platforms
 alternate the order and use fresh demo data.
 Use `writer-mac-bench.sh verify` for five alternating Mac rounds before
 booting the Simulator.
+
+## What leads to a note
+
+Under a note's last line are the notes that link to it, in *Linked from*, and
+those that only say its name, in *Mentioned in*. Each shows its line, last
+changed first, and opens at that place. Four of each are shown, and *Show
+more* adds up to 40. A draft outside the notes folder has none.
+
+Both come from the notes index on a worker, and only for this page: no agent
+tool reads them. A mention is the note's file name in any case, as whole
+words. Names in links, code and web addresses don't count, nor do names under
+three letters (unless they aren't Latin) or all digits. A note that links here
+isn't listed as a mention too. For a common name, the 200 notes that said it
+last are looked through.
+
+*Link* makes the name a link and keeps his words, as `[[Low tide|low tide]]`.
+On the Mac, ⌘Z takes it back and ⇧⌘Z makes it again, along with his typing. On
+the iPhone a notice offers Undo for six seconds, or twenty with VoiceOver.
+There the foot hides while the keyboard is up, and opening a row leaves the
+keyboard down. A tap between the last line and the foot goes on writing.
+
+*Link* returns a `NoteMade`: the link as written, his words, the place and a
+sum of the text. While the sum holds, Undo goes to that place. Otherwise the
+words around it must be found once in the note, and the link there must be
+the one written, or what `link_rewrite` makes of it for a note that moved. A
+new heading, label or form is his, and is left with a message. *Link* and Redo
+ask the same of the name. Neither writes over a file that differs from what
+was just read.
+
+`python3 compare/app/note_leads.py` proves it on the Mac, `note_leads_speed.py`
+times it among 20,000 notes, and `testNoteLeads` is the iPhone's journey.

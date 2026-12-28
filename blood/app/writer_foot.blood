@@ -76,8 +76,9 @@ priv fn foot_rows(leads: [NoteLead],names: bool) -> native.Obj needs { native.Ap
     let rows = native.make(c"NSMutableArray")
     for lead in leads {
         let row = native.make(c"NSMutableDictionary")
-        for (key,words) in [("id",lead.id.clone()),("name",note_stem(lead.path)),("before",lead.before.clone()),("words",lead.words.clone()),("after",lead.after.clone())] { native.put(row,key,native.string(words)) }
+        for (key,words) in [("id",lead.id.clone()),("name",note_stem(lead.path)),("before",lead.before.clone()),("words",lead.words.clone()),("after",lead.after.clone()),("sum",lead.sum.clone())] { native.put(row,key,native.string(words)) }
         save(row,"named",if names { 1.0 } else { 0.0 })
+        save(row,"at",lead.at.to_f64())
         native.set(rows,c"addObject:",row)
     }
     rows
@@ -337,7 +338,11 @@ priv fn foot_reach(db: native.Obj,place: native.Range) needs { native.Apple } {
     if line.h > 0.0 && line.y >= top && line.y+line.h*2.0 <= top+high { native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),place) } else { link_scroll(db,place) }
 }
 priv fn foot_lead(row: native.Obj) -> NoteLead needs { native.Apple } {
-    NoteLead { id: native.text(node(row,"id")),path: "",before: native.text(node(row,"before")),words: native.text(node(row,"words")),after: native.text(node(row,"after")) }
+    NoteLead { id: native.text(node(row,"id")),path: "",before: native.text(node(row,"before")),words: native.text(node(row,"words")),after: native.text(node(row,"after")),at: value(row,"at").to_u64(),sum: native.text(node(row,"sum")) }
+}
+/// The link a row was made into, as Undo has it.
+priv fn foot_made(row: native.Obj) -> NoteMade needs { native.Apple } {
+    NoteMade { id: native.text(node(row,"id")),link: native.text(node(row,"made.link")),said: native.text(node(row,"made.said")),before: native.text(node(row,"before")),after: native.text(node(row,"after")),at: value(row,"made.at").to_u64(),sum: native.text(node(row,"made.sum")) }
 }
 
 pub fn foot_action(root: native.Obj,tag: u64) needs { native.Apple,Library } {
@@ -383,7 +388,8 @@ pub fn foot_link(root: native.Obj,row: native.Obj) needs { native.Apple } {
     let name = native.text(node(row,"name"))
     let made = value(row,"made") == 1.0
     lock_index()
-    let did = if made { note_name_unlink(note_database(db),note_local(db),to,seen) } else { note_name_link(note_database(db),note_local(db),to,seen) }
+    let link: Option<NoteMade> = if made { .None } else { note_name_link(note_database(db),note_local(db),to,seen) }
+    let did = if made { note_name_unlink(note_database(db),note_local(db),to,foot_made(row)) } else { link.is_some() }
     unlock_index()
     foot_ask(root,true)
     if !did {
@@ -395,6 +401,10 @@ pub fn foot_link(root: native.Obj,row: native.Obj) needs { native.Apple } {
     let back = native.make(c"NSMutableDictionary")
     native.set(back,c"addEntriesFromDictionary:",row)
     save(back,"made",if made { 0.0 } else { 1.0 })
+    if link is .Some(now) {
+        for (key,words) in [("made.link",now.link.clone()),("made.said",now.said.clone()),("made.sum",now.sum.clone())] { native.put(back,key,native.string(words)) }
+        save(back,"made.at",now.at.to_f64())
+    }
     if native.phone() {
         if !made { feel(.Kept); undo_say(root,"Linked in “$name”",825,back) }
         return
