@@ -239,7 +239,86 @@ pub fn quick_proof(root: native.Obj,env: native.Obj) -> u8 needs { native.Apple,
     if step != 0 { return step }
     step = gone_proof(root,dir,place)
     if step != 0 { return step }
-    file_proof(root,dir)
+    step = file_proof(root,dir)
+    if step != 0 { return step }
+    dispatch(root,QUICK+1)
+    step = click_proof(root,page)
+    if step != 0 { return step }
+    proof_erase(editor)
+    if !quick_hide(root) { return 150 }
+    if notes { way_proof(root,page,place) } else { 0 }
+}
+
+/// Which window would have the keyboard.
+priv fn proof_front(win: native.Obj) needs { native.Apple } {
+    native.Apple.associate(native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication"),native.Apple.sel(c"inkFront"),win,1)
+}
+priv fn proof_can(root: native.Obj,tag: u64) -> bool needs { native.Apple } {
+    let item = native.make(c"NSMenuItem")
+    native.set(item,c"setTag:",native.num(tag))
+    native.yes_to(root,c"validateMenuItem:",item)
+}
+
+/// Clicks in a page of its own do one thing each, and the Link button stays in that page.
+priv fn click_proof(root: native.Obj,page: native.Obj) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let own = store(page)
+    let editor = node(own,"writer.editor")
+    let rest = "\n\nSee [map](https://kingfisher.org/map?at=1#north) and words.\n"
+    proof_erase(editor)
+    proof_type(editor,"- [ ] Rope$rest",false)
+    if writer_body(own) != .Some("- [ ] Rope$rest") { return 140 }
+    let opens = value(own,"links.opens")
+    for mark in ["x"," "] {
+        let was = if mark == "x" { "[ ]" } else { "[x]" }
+        if !proof_click(page,was) || writer_body(own) != .Some("- [$mark] Rope$rest") { return 141 }
+    }
+    if !proof_again(page,"[ ]") || writer_body(own) != .Some("- [x] Rope$rest") { return 142 }
+    if value(own,"links.opens") != opens { return 143 }
+    for n in 1u64..3 {
+        if !proof_click(page,"map") || value(own,"links.opens") != opens+n.to_f64() { return 144 }
+        if native.text(node(own,"links.opened")) != "https://kingfisher.org/map?at=1#north" { return 145 }
+    }
+    // Words are only selected, in a link too.
+    if !proof_click(page,"words") || native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).length != 0 { return 146 }
+    for (word,at) in [("words",0u64),("map",1)] {
+        if !proof_again(page,word) { return 146 }
+        let place = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+        let storage = native.get(native.get(editor,c"textStorage"),c"string")
+        if native.text(native.Apple.substring(storage,native.Apple.sel(c"substringWithRange:"),place)) != word { return 146+at.to_u8() }
+    }
+    if value(own,"links.opens") != opens+2.0 || writer_body(own) != .Some("- [x] Rope$rest") { return 148 }
+    // The Link button, with the draft behind it left alone.
+    let db = store(root)
+    let behind = writer_body(db)
+    let dirty = value(db,"writer.dirty")
+    proof_type(editor,"",false)
+    proof_front(native.get(page,c"window"))
+    dispatch(root,436)
+    let back = proof_can(root,810) || proof_can(root,811)
+    proof_front(native.nil())
+    if back || writer_body(own) == .Some("- [x] Rope$rest") || behind.is_none() || writer_body(db) != behind || value(db,"writer.dirty") != dirty || value(db,"links.on") != 0.0 { return 149 }
+    0
+}
+
+/// Back and Forward are off while the quick note is in front, and work again in the app's own window.
+priv fn way_proof(root: native.Obj,page: native.Obj,place: str) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    dispatch(root,960)
+    if !note_await(db) { return 151 }
+    let ids: Vec<str> = []
+    for name in proof_files(place) { if ids.len() < 2 && note_at(note_database(db),name) is .Some(row) { ids.push(row.id.clone()) } }
+    if ids.len() < 2 { return 152 }
+    for id in ids { note_show(root,id); if !note_await(db) || link_from(db) != id { return 153 } }
+    if !proof_can(root,810) || proof_can(root,811) { return 154 }
+    proof_front(native.get(page,c"window"))
+    let off = !proof_can(root,810) && !proof_can(root,811)
+    proof_front(native.nil())
+    if !off { return 155 }
+    dispatch(root,810)
+    if link_from(db) != ids[0] || !proof_can(root,811) { return 156 }
+    dispatch(root,811)
+    if link_from(db) != ids[1] || !proof_can(root,810) { return 157 }
+    0
 }
 
 priv fn proof_said(page: native.Obj) -> str needs { native.Apple } { native.text(native.get(node(store(page),"quick.said"),c"stringValue")) }
@@ -396,6 +475,10 @@ priv fn file_proof(root: native.Obj,dir: str) -> u8 needs { native.Apple,native.
     proof_write(path,"# Rewritten again\n")
     for _ in 0u64..500 { proof_wait(0.01); if writer_body(own) == .Some("# Rewritten again\n") { break } }
     if writer_body(own) != .Some("# Rewritten again\n") { return 241 }
+    let clicks = click_proof(root,page)
+    if clicks != 0 { return clicks+20 }
+    let _ = native.send(doc,c"saveDocument:",native.nil())
+    for _ in 0u64..200 { proof_wait(0.01); if !native.yes(doc,c"isDocumentEdited") { break } }
     let _ = native.get(doc,c"close")
     // His own drafts open as drafts.
     let docs = core.documents.Documents.new(dir)
