@@ -1,7 +1,7 @@
 namespace app
 
-// The extension writes one file per canonical address. Only the foreground
-// app downloads the article. A failed import leaves the file in place.
+// The extension writes one file per canonical address, and beside it the page if Safari gave one. Text
+// has files of its own. Only the foreground app reads them. A failed import leaves the file in place.
 pub fn share_enabled() -> bool needs { native.Apple } {
     if !native.phone() { return false }
     let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),c"environment")
@@ -34,7 +34,10 @@ pub fn receive_pending(dir: str,queue: sources.SharedArticleQueue) -> SharedPass
         if sources.Cancellation.is_cancelled() { pass.stopped = true; return pass }
         ArticleEvents.downloading(link.url)
         let reason = ""
-        let .Some(saved) = save_link("$dir/library",link.url,mut reason) else {
+        // The page as he saw it, when he was signed in or not. A download is only for one that can't be read.
+        let seen: Option<SavedLink> = if queue.page(link) is .Some(html) { store_page("$dir/library",link,html) } else { .None }
+        if seen.is_none() { seen = save_link("$dir/library",link.url,mut reason) }
+        let .Some(saved) = seen else {
             pass.failures.push((link.url.clone(),if reason.is_empty() { "Couldn’t save this page. Try again." } else { reason.clone() }))
             continue
         }
@@ -43,6 +46,7 @@ pub fn receive_pending(dir: str,queue: sources.SharedArticleQueue) -> SharedPass
         ArticleEvents.changed()
         queue.remove(link) ?? fail error
     }
+    queue.tidy()
     // A share can arrive while a previous URL is still in flight. Compare
     // against the outstanding failures so we do not immediately retry them.
     let remaining = queue.pending() ?? fail error
@@ -59,6 +63,7 @@ pub fn receive(job: native.Obj) needs { IndexGuard,Pages,ArticleEvents,native.Ap
         queue.remove(link) ?? fail sources.SourceFailure { message: "Couldn’t open your shared links. They’re still waiting. Open inkling again to retry." }
         return
     }
+    receive_words(job,queue)
     let pass = receive_pending(directory(job),queue)?
     if pass.received { save(job,"sources.received",1.0) }
     if pass.stopped { return }
@@ -73,7 +78,47 @@ pub fn receive(job: native.Obj) needs { IndexGuard,Pages,ArticleEvents,native.Ap
     native.put(job,"sources.failures",errors)
 }
 
-pub fn finished_receiving(db: native.Obj,job: native.Obj) needs { native.Apple } {
+/// Text he shared becomes a note where new notes go. One that can't be saved now waits for the next time.
+priv fn receive_words(job: native.Obj,queue: sources.SharedArticleQueue) needs { IndexGuard,native.Apple,std.sys.Fs,std.sys.Clock,host.Hash } {
+    for one in queue.words() {
+        IndexGuard.acquire()
+        let kept = (note_enabled(job) && words_note(job,one.body)) || words_draft(directory(job),one.body)
+        IndexGuard.release()
+        if !kept { continue }
+        save(job,"sources.received",1.0)
+        save(job,"sources.words",1.0)
+        queue.remove_words(one.name) ?? continue
+    }
+}
+pub fn words_draft(dir: str,body: str) -> bool needs { std.sys.Fs,std.sys.Clock } {
+    let docs = core.documents.Documents.new(dir)
+    docs.write(docs.new_id() ?? return false,body) ?? return false
+    true
+}
+priv fn words_note(job: native.Obj,body: str) -> bool needs { native.Apple } {
+    let (index,folder) = (note_database(job),note_local(job))
+    let name = note_title_name(words_title(body))
+    let path = note_free(folder,"","$name.md",false) ?? return false
+    if !note_create(folder,path,false,body) { return false }
+    // The file is his note now. The next look through the folder finds it if this can't.
+    let file = note_stat(folder,path) ?? return true
+    let row = note_add(index,file) ?? note_at(index,path) ?? return true
+    let _ = note_record(index,row,body)
+    true
+}
+/// A quote is named by its words, not by the mark in front of them.
+pub fn words_title(body: str) -> str {
+    let t = core.documents.title(body)
+    while t.starts_with(">") { t = core.words.trim(t[1..]) }
+    t
+}
+
+pub fn finished_receiving(db: native.Obj,job: native.Obj) needs { native.Apple,std.sys.Fs } {
+    if value(job,"sources.words") > 0.0 {
+        let open = native.text(node(db,"writer.id"))
+        draft_items(db,directory(db))
+        if !open.is_empty() { select_draft(db,open) }
+    }
     native.set(db,c"removeObjectForKey:",native.string("sources.importing"))
     native.set(db,c"removeObjectForKey:",native.string("sources.shareTask"))
     if node(job,"sources.error") != native.nil() { issue(db,native.text(node(job,"sources.error"))); return }

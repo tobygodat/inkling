@@ -270,6 +270,45 @@ test "shared receipt remains on failure and is removed only after indexing the r
     }
 }
 
+test "a page he was signed in to see is saved whole, and one that can't be read is downloaded" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled } {
+        let queue = sources.SharedArticleQueue.new("group/PendingArticles")
+        let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move downloads)
+        provide { QueuePages(queue),QueueEvents(downloads) } {
+            let start = "The tide comes in twice a day, and every fisherman along this shore keeps his own book of it. Mine begins in the winter my father sold the second boat."
+            let rest = "Members read on from here. The harbour was still then, and nobody had thought to measure it until the engineers arrived with their poles and their patience."
+            // The site refuses a download of this one, so only his own copy can save it.
+            let members = sources.SharedArticle { url: "https://coast.example/failed" }
+            queue.enqueue_page(members,"<html><head><title>The tide book</title></head><body><article><h1>The tide book</h1><p>$start</p><p>$rest</p></article></body></html>")?
+            assert receive_pending("data",queue)?.received && queue.pending()?.is_empty() && queue.page(members).is_none()
+            let id = books.import.article_id(members.url)
+            assert open_library("data/library")?.load(id)?.chapters[0].text.contains("engineers arrived")
+            // Cut short when he saved it first, whole once he shares it signed in.
+            let short = sources.SharedArticle { url: "https://coast.example/cut" }
+            let .Some(one) = store_page("data/library",short,"<html><head><title>Cut</title></head><body><article><h1>Cut</h1><p>$start</p></article></body></html>") else { assert false; return }
+            let cut = books.import.article_id(short.url)
+            assert one.added && !open_library("data/library")?.load(cut)?.chapters[0].text.contains("engineers arrived")
+            queue.enqueue_page(short,"<html><head><title>Cut</title></head><body><article><h1>Cut</h1><p>$start</p><p>$rest</p></article></body></html>")?
+            assert receive_pending("data",queue)?.received
+            let _ = reread_article("data/library",cut)
+            assert open_library("data/library")?.load(cut)?.chapters[0].text.contains("engineers arrived")
+            // Nothing to read in it, so the site is asked.
+            let canonical = sources.SharedArticle { url: "https://coast.example/shore" }
+            queue.enqueue_page(canonical,"")?
+            assert receive_pending("data",queue)?.received && queue.pending()?.is_empty()
+            assert open_library("data/library")?.entry(books.import.article_id(canonical.url)) is .Some(_)
+        }
+    }
+}
+test "shared text becomes a draft named by its words" {
+    provide { std.sys.MemFs,std.sys.Clock.Live } {
+        assert words_draft("data","> Nobody waits for it.\n") && words_draft("data","Another")
+        assert core.documents.Documents.new("data").list().len() == 2
+        assert words_title("> > Nobody waits for it.\n") == "Nobody waits for it." && words_title("Plain\nmore") == "Plain"
+    }
+}
+
 test "offline article finishing defers the site, failed pages do not retry, and the reading place survives" {
     provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled } {
         let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
