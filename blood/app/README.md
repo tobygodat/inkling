@@ -181,6 +181,17 @@ Opening the composer does not send anything. Live submission uses the
 selected provider, native Keychain and URLSession. Headless submission
 uses a fake answer. Headless link fetches accept only loopback fixtures.
 
+`ask_library.blood` picks the passages from the search index, at most
+`ASK_MOST` in all and `ASK_EACH` from one piece. The index can be behind,
+so each passage is looked for word for word in the live book, draft, note
+or highlight, and one that isn't there is left out. Comments on imported
+highlights are never sent. `ask_writing` in `settings.json` lets notes and
+drafts in; it is off at first and doesn't sync. `Turn.sent` keeps what went
+without being cited. Earlier turns are never part of a request. The Mac
+proof is `INKLING_ASK_PROOF=1` with `INKLING_FAKE_AI=1`: it writes each
+request to `asked.json` in the data folder instead of sending it, and
+compares it with what the answer shows.
+
 Native UI handles stay on the main thread. `submit` copies immutable input,
 retains a job for the dispatch queue, and passes the root as an opaque
 return address. `complete` consumes the retain from `native.post` on the
