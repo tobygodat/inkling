@@ -8,7 +8,7 @@ namespace app
 /// text whose sum is still `sum`, the place is the one at the byte `at`.
 pub struct NoteLead { id: str, path: str, before: str, words: str, after: str, at: u64, sum: str, near: str }
 /// A link made from a name in the note `id`, for Undo: just what was written, over which words, and where. `near` has
-/// the places much like it that were there already.
+/// a line for each place much like it that was there already.
 pub struct NoteMade { id: str, link: str, said: str, before: str, after: str, at: u64, sum: str, near: str }
 /// How many there are, with the last changed of them first.
 pub struct NoteLeads { links: Vec<NoteLead>, linked: u64, names: Vec<NoteLead>, named: u64 }
@@ -187,8 +187,8 @@ priv fn lead_links_to(index: str,body: str,path: str,to: str) -> Vec<markup.Note
 }
 
 /// Every place in `text` that reads as the one shown: the name as plain words between the words before and after, or
-/// any link there, as that may be the same one written otherwise since. `near` has those that may be that place with
-/// the words around it changed too, but for the ones `known` from before.
+/// any link there, as that may be the same one written otherwise since. `near` has a sum of each that may be that place with
+/// the words around it changed too: of those words, and of the name or link just as it is written.
 priv struct LeadTwins { names: Vec<markup.ByteRange>, links: Vec<markup.NoteLink>, near: Vec<str> }
 /// `goals` are the names of the note it leads to, and `forms` the ways the link is written when nobody changed it.
 /// `.None` where there are too many to tell.
@@ -199,23 +199,34 @@ priv fn lead_twins(text: str,seen: NoteLead,goals: Vec<str>,forms: Vec<str>) -> 
     let names = lead_names(text,low,markup.NOTE_LINKS)
     if links.len() >= markup.NOTE_LINKS || names.len() >= markup.NOTE_LINKS { return .None }
     for link in links {
+        let raw = text[link.whole.start..link.whole.end].clone()
         let (before,after) = lead_around(text,link.whole)
         if before == seen.before && after == seen.after { out.links.push(link); continue }
         let says = lead_plain(text[link.label.start..link.label.end].clone())
         if note_lower(says) != low && !goals.contains(link_key(link_target(text,link),false)) { continue }
-        let changed = says == lead_plain(seen.words) && !forms.contains(text[link.whole.start..link.whole.end].clone())
-        if changed || lead_beside(seen,before,after) { lead_add(mut out,seen.near,before,after) }
+        let changed = says == lead_plain(seen.words) && !forms.contains(raw)
+        if changed || lead_beside(seen,before,after) { out.near.push(lead_sum("$before\n$raw\n$after")) }
     }
     for at in names {
         let (before,after) = lead_around(text,at)
         if before == seen.before && after == seen.after { out.names.push(at) }
-        else if lead_beside(seen,before,after) { lead_add(mut out,seen.near,before,after) }
+        else if lead_beside(seen,before,after) { out.near.push(lead_sum("$before\n${text[at.start..at.end]}\n$after")) }
     }
     .Some(out)
 }
-priv fn lead_add(mut all: LeadTwins,known: str,before: str,after: str) {
-    let one = "\n$before\t$after\n"
-    if !known.contains(one) { all.near.push(one) }
+/// Whether there is a place in `near` that wasn't there before. One that was accounts for one that is.
+priv fn lead_more(near: Vec<str>,known: str) -> bool {
+    let left: Map<str,u64> = Map.new()
+    for line in std.text.split_views(known,"\n") {
+        let one = line.to_owned()
+        let _ = left.insert(one.clone(),(left.get_cloned(one) ?? 0)+1)
+    }
+    for one in near {
+        let n = left.get_cloned(one) ?? 0
+        if n == 0 { return true }
+        let _ = left.insert(one.clone(),n-1)
+    }
+    false
 }
 /// Whether the words nearest to a place are the same as they were on one side of it, two of them if there were two.
 priv fn lead_beside(seen: NoteLead,before: str,after: str) -> bool {
@@ -257,7 +268,7 @@ pub fn note_name_link(index: str,folder: NoteRoot,to: str,seen: NoteLead) -> Opt
     let twins = lead_twins(text,seen,[link_key(goal.file.path,false)],[])
     if lead_sum(text) != seen.sum {
         let all = twins.clone()?
-        if all.names.len() != 1 || !all.links.is_empty() || !all.near.is_empty() { return .None }
+        if all.names.len() != 1 || !all.links.is_empty() || lead_more(all.near,seen.near) { return .None }
         at = all.names[0]
     }
     if at.end > text.len() || !text.is_char_boundary(at.start) || !text.is_char_boundary(at.end) { return .None }
@@ -271,8 +282,8 @@ pub fn note_name_link(index: str,folder: NoteRoot,to: str,seen: NoteLead) -> Opt
         if inner != said { link = "[[$inner$bar$said]]" }
     } else if (try link.find("](")) is .Ok(i) { link = "[${said.replace("[","\\[").replace("]","\\]")}${link[i..link.len()]}" }
     let next = lead_write(index,folder,row,text,at,link)?
-    let near = seen.near.clone()
-    if twins is .Some(all) { near.push(std.text.join(all.near,"")) }
+    // What is there now, and not what was there for a link made earlier: one gone since must not account for a new one.
+    let near = if twins is .Some(all) { std.text.join(all.near,"\n") } else { "" }
     .Some(NoteMade { id: seen.id.clone(),link,said,before: seen.before.clone(),after: seen.after.clone(),at: at.start,sum: lead_sum(next),near })
 }
 /// Takes that link away again and leaves his words. Only the link that was made goes: written as it was, or as the
@@ -287,9 +298,9 @@ pub fn note_name_unlink(index: str,folder: NoteRoot,to: str,made: NoteMade) -> b
         let goals: Vec<str> = []
         for link in markup.note_links(made.link) { goals.push(link_key(link_target(made.link,link),false)) }
         if note_lookup(index,to) is .Some(goal) { goals.push(link_key(goal.file.path,false)) }
-        let seen = NoteLead { id: "",path: "",before: made.before.clone(),words: made.said.clone(),after: made.after.clone(),at: 0,sum: "",near: made.near.clone() }
+        let seen = NoteLead { id: "",path: "",before: made.before.clone(),words: made.said.clone(),after: made.after.clone(),at: 0,sum: "",near: "" }
         let twins = lead_twins(text,seen,goals,[made.link.clone(),mended.clone()]) ?? return false
-        if twins.links.len() != 1 || !twins.names.is_empty() || !twins.near.is_empty() { return false }
+        if twins.links.len() != 1 || !twins.names.is_empty() || lead_more(twins.near,made.near) { return false }
         at = twins.links[0].whole
         let now = text[at.start..at.end].clone()
         if now != made.link && now != mended { return false }

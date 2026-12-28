@@ -58,7 +58,9 @@ the one written, or what `link_rewrite` makes of it for a note that moved. A
 new heading, label or form is his, and is left with a message. So is the link
 when another place since may be the one that was made and this a copy: one on
 the same words or to the same note, with the nearest words on one side as they
-were or the link written otherwise. *Link* and Redo ask the same of the name. Neither writes over a file that differs from what
+were or the link written otherwise. Each such place that was there when the link
+was made accounts for one there now, written the same. *Link* and Redo ask the
+same of the name. Neither writes over a file that differs from what
 was just read.
 
 `python3 compare/app/note_leads.py` proves it on the Mac, `note_leads_speed.py`
