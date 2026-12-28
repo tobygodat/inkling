@@ -52,10 +52,18 @@ test "settings preserve unrelated, nested and numeric values, and refuse damaged
     assert change_setting("{\"appearance\":[]}",true,"text_size","20") is .None
 }
 
+priv fn whole_json(json: str) -> bool {
+    let c = std.json.Cursor.new(json)
+    try { c.skip_value()?; c.at_end() } catch { std.json.Bad { .. } => false }
+}
+
 pub fn load_settings(db: native.Obj, dir: str) needs { native.Apple, std.sys.Fs } {
     if dir.is_empty() { return }
-    let json = core.files.read("$dir/settings.json") ?? "{}"
+    let path = "$dir/settings.json"
+    let there = std.sys.Fs.exists(path) ?? true
+    let json = if there { core.files.read(path) ?? "" } else { "{}" }
     let s = core.store.Settings.decode(json)
+    load_themes(db,s,whole_json(json))
     native.put(db,"settings.provider",native.string(s.provider.label()))
     save(db,"settings.askWriting",if s.ask_writing { 1.0 } else { 0.0 })
     native.put(db,"settings.model",native.string(s.typed_model(s.provider) ?? ""))
@@ -69,7 +77,6 @@ pub fn load_settings(db: native.Obj, dir: str) needs { native.Apple, std.sys.Fs 
         save(db,"settings.$section.size",form.text_size.to_f64())
         save(db,"settings.$section.width",form.page_width.to_f64())
         native.put(db,"settings.$section.face",native.string(chosen_face(db,form.face,i==1)))
-        native.put(db,"settings.$section.mode",native.string(form.mode.label()))
     }
     reader_look(db,s)
     let look = s.look(if value(db,"tab") == 2.0 { .Writing } else { .Reading })
@@ -79,25 +86,14 @@ pub fn load_settings(db: native.Obj, dir: str) needs { native.Apple, std.sys.Fs 
     save(db,"writer.width",look.page_width.to_f64())
     save(db,"writer.leading",look.line_spacing.to_f64()/100.0*(if native.phone() { 1.65/1.75 } else { 1.0 }))
     save(db,"zoom",look.text_size.to_f64()-21.0)
-    // Swift treats both legacy light and dark as Auto, following the app scheme.
-    save(db,"paperTone",0.0)
-    if look.mode != .Dark && look.mode != .Light {
-        let colors = look.palette()
-        save(db,"paperTone",3.0)
-        save(db,"paperBackground",colors.background.to_f64())
-        save(db,"paperForeground",colors.foreground.to_f64())
-        save(db,"paperText",colors.text.to_f64())
-    }
 }
-pub fn persist(db: native.Obj, paper: bool) -> bool needs { native.Apple, std.sys.Fs } {
+pub fn persist(db: native.Obj) -> bool needs { native.Apple, std.sys.Fs } {
     let dir = directory(db)
     if dir.is_empty() { return false }
     let path = "$dir/settings.json"
     let before = if std.sys.Fs.exists(path) ?? return false { core.files.read(path) ?? return false } else { r#"{"provider":"Claude"}"# }
-    let key = if paper { "mode" } else { "text_size" }
     let size = (21.0+value(db,"zoom")).to_u64()
-    let raw = if paper { if value(db,"paperTone") == 2.0 { "\"dark\"" } else { "\"light\"" } } else { "$size" }
-    let .Some(after) = change_setting(before,value(db,"tab") == 2.0,key,raw) else { return false }
+    let .Some(after) = change_setting(before,value(db,"tab") == 2.0,"text_size","$size") else { return false }
     core.files.atomic(core.files.Destination { dir,leaf: "settings.json",temp: "settings.tmp" },after) ?? return false
     true
 }

@@ -5,6 +5,7 @@ namespace app
 pub struct SettingsPage { key: str, title: str, icon: str, group: bool = false }
 pub fn settings_pages() -> Vec<SettingsPage> {
     [
+        SettingsPage { key: "theme",title: "Appearance",icon: "circle.lefthalf.filled" },
         SettingsPage { key: "appearance",title: "Reading",icon: "textformat.size" },
         SettingsPage { key: "writing",title: "Writing",icon: "doc.text" },
         SettingsPage { key: "listening",title: "Listening",icon: "headphones" },
@@ -50,7 +51,7 @@ pub fn mac_redraw(root: native.Obj,parent: native.Obj,key: str) needs { native.A
     let editor = mac_editor(win)
     let caret = if editor != native.nil() { native.text_range(editor,c"selectedRange") } else { native.Range { location: 0,length: 0 } }
     let left = if same { mac_scrolled(parent) } else { 0.0 }
-    mac_toolbar(root,key,app_palette(db))
+    mac_toolbar(root,key,home_palette(db))
     render_form(root,parent,key)
     native.put(db,"settings.drawn",native.string(key))
     if !same { return }
@@ -161,58 +162,53 @@ pub fn mac_word(b: native.Obj, title: str, face: str, size: f64, ink: u64, p: na
     native.word(b,over)
 }
 
-priv fn swatches(f: Form,section: str,top: f64) needs { native.Apple } {
+/// The themes for light or for dark in a row, the chosen one ringed. Settings has both rows and the reader's panel
+/// the one that shows. Returns the buttons, for the Tab key.
+pub fn Form.mac_themes(f: Form,book: Themes,dark: bool,edge: f64,top: f64) -> Vec<native.Obj> needs { native.Apple } {
     let db = f.db
-    let mode = native.text(node(db,"settings.$section.mode"))
-    for i in 0u64..6 {
-        let name = ["Auto","Paper","Sepia","Sage","Dusk","Night"][i].clone()
-        let x = MAC_EDGE+3.0+std.f64.floor((f.w-2.0*MAC_EDGE-50.0)/5.0*i.to_f64())
-        let b = f.action("Aa","tone-${core.words.lower(name)}",685+i,0.0)
-        let selected = mode == name || (i == 0 && (mode == "Light" || mode == "Dark"))
-        let look = core.appearance.Appearance { mode: core.appearance.modes()[if i == 0 { 0 } else { i+2 }] }
-        let paper = look.palette()
-        native.identify(b,"tone-${core.words.lower(name)}",name)
+    let made: Vec<native.Obj> = []
+    let items = themes(book,dark)
+    let side = if dark { "dark" } else { "light" }
+    let pitch = (f.w-2.0*edge-50.0)/(items.len()-1).to_f64()
+    let size = std.f64.min(44.0,pitch-10.0)
+    for i in 0u64..items.len() {
+        let t = items[i]
+        let selected = theme_index(book,dark) == i
+        let x = edge+3.0+std.f64.floor(pitch*i.to_f64())
+        let b = f.action("Aa","theme-$side-$i",995,0.0)
+        native.identify(b,"theme-$side-$i","${t.name}, $side theme")
         native.set(b,c"setAccessibilitySelected:",native.num(if selected { 1 } else { 0 }))
+        native.Apple.associate(b,native.Apple.sel(c"inkThemeIndex"),native.number(i.to_f64()),1)
+        native.Apple.associate(b,native.Apple.sel(c"inkThemeDark"),native.number(if dark { 1.0 } else { 0.0 }),1)
         let disk = box(db,f.doc,"settings.disk")
-        place(disk,x,top+3.0,44.0,44.0)
-        native.fill(disk,paper.background.to_u64(),22.0)
+        place(disk,x,top+3.0,size,size)
+        native.fill(disk,t.background.to_u64(),size/2.0)
         native.set(native.get(disk,c"layer"),c"setMasksToBounds:",native.num(1))
-        outline(disk,if i == 0 && native.dark(f.p) { 0x494a4c } else { look.tokens().hairline.to_u64() },1.0)
+        outline(disk,theme_tokens(t).hairline.to_u64(),1.0)
         let ring = box(db,f.doc,"settings.ring")
-        place(ring,x-3.0,top,50.0,50.0)
-        let _ = native.Apple.scalar(native.get(ring,c"layer"),native.Apple.sel(c"setCornerRadius:"),25.0)
-        swatch_ring(db,ring,"$section$i",selected,native.navigation(f.p))
-        if i == 0 {
-            for j in 0u64..2 {
-                let clip = box(db,disk,"settings.half")
-                place(clip,j.to_f64()*22.0,0.0,22.0,44.0)
-                native.fill(clip,if j == 0 { native.LIGHT.ground } else { native.DARK.ground },0.0)
-                native.set(native.get(clip,c"layer"),c"setMasksToBounds:",native.num(1))
-                let sample = label(db,clip,"settings.sample","Aa")
-                style(sample,"SourceSerif4-Regular",15.0,if j == 0 { native.LIGHT.ink } else { native.DARK.ink })
-                quiet(sample)
-                native.set(sample,c"setAlignment:",native.num(1))
-                baseline(sample,0.0-j.to_f64()*22.0,27.0,44.0,24.0)
-            }
-        } else {
-            let sample = label(db,disk,"settings.sample","Aa")
-            quiet(sample)
-            style(sample,"SourceSerif4-Regular",15.0,paper.text.to_u64())
-            native.set(sample,c"setAlignment:",native.num(1))
-            baseline(sample,0.0,27.0,44.0,24.0)
-        }
-        let title = f.words(name,top,24.0,true)
+        place(ring,x-3.0,top,size+6.0,size+6.0)
+        let _ = native.Apple.scalar(native.get(ring,c"layer"),native.Apple.sel(c"setCornerRadius:"),size/2.0+3.0)
+        swatch_ring(db,ring,"$side$i",selected,native.navigation(f.p))
+        let sample = label(db,disk,"settings.sample","Aa")
+        quiet(sample)
+        style(sample,"SourceSerif4-Regular",15.0,t.text.to_u64())
+        native.set(sample,c"setAlignment:",native.num(1))
+        baseline(sample,0.0,size/2.0+5.0,size,24.0)
+        let title = f.words(t.name,top,24.0,true)
         quiet(title)
+        lines(title,1)
         style(title,if selected { "Inter-SemiBold" } else { "Inter-Medium" },11.0,if selected { native.navigation(f.p) } else { f.p.muted })
         native.set(title,c"setAlignment:",native.num(1))
-        baseline(title,x-25.0,top+66.0,94.0,24.0)
+        baseline(title,x+size/2.0-pitch/2.0,top+size+22.0,pitch,24.0)
         let _ = native.get(b,c"removeFromSuperview")
         native.add(f.doc,b)
         mac_caption(b,"","Inter-Regular",13.0,f.p.ink)
-        place(b,x-20.0,top-2.0,84.0,76.0)
+        place(b,x+size/2.0-pitch/2.0,top-2.0,pitch,size+32.0)
         native.ringed(b,ring)
         native.set(native.get(b,c"layer"),c"setBackgroundColor:",native.nil())
+        made.push(b)
     }
+    made
 }
 
 const SAMPLE: str = "To be awake is to be alive.\nI have never yet met a man who was quite awake. How could I have looked him in the face? We must learn to reawaken and keep ourselves awake, not by mechanical aids, but by an infinite expectation of the dawn, which does not forsake us in our soundest sleep. I know of no more encouraging fact than the unquestionable ability of man to elevate his life by a conscious endeavor."
@@ -229,14 +225,11 @@ pub fn Form.mac_title(f: Form,title: str) needs { native.Apple } {
 }
 pub fn mac_sampled(key: str) -> bool { key == "appearance" || key == "writing" }
 
-/// A page seen through a window: the paper and the type as they will be.
+/// A page seen through a window, as it will be.
 pub fn Form.mac_sample(f: Form,writing: bool) needs { native.Apple } {
     let db = f.db
     let section = if writing { "writing" } else { "reading" }
-    let modes = core.appearance.modes()
-    let which = 0u64
-    for i in 3u64..modes.len() { if modes[i].label() == native.text(node(db,"settings.$section.mode")) { which = i-2 } }
-    let paper = paper_palette(which,app_palette(db))
+    let paper = app_palette(db)
     let (w,h) = (f.w-2.0*MAC_EDGE,SAMPLE_HIGH)
     let page = box(db,f.doc,"settings.sample.page")
     native.fill(page,paper.ground,12.0)
@@ -273,10 +266,16 @@ const TYPE_LETTERS: u64 = 888
 const TYPE_WORDS: u64 = 890
 pub const TYPE_WIDE: u64 = 893
 
-pub fn mac_appearance(f: Form,section: str) -> f64 needs { native.Apple } {
+/// What the whole app looks like. Reading and Writing differ only in type.
+pub fn mac_theme_form(f: Form) -> f64 needs { native.Apple } {
+    let y = f.mac_segments("Light or dark",["System","Light","Dark"],680,value(f.db,"tone").to_u64(),MAC_TOP)
+    let book = theme_book(f.db)
+    for dark in [false,true] { let _ = f.mac_themes(book,dark,MAC_EDGE,y+12.0); y += 92.0 }
+    f.mac_segments("List density",["Compact","Comfortable"],683,value(f.db,"settings.density").to_u64(),y+12.0)
+}
+pub fn mac_type_form(f: Form,section: str) -> f64 needs { native.Apple } {
     let db = f.db
-    swatches(f,section,6.0)
-    let y = 90.0f64
+    let y = 6.0f64
     let detail = if section == "writing" { draft_detail(db) } else { reading_detail(db) }
     let pick = f.mac_choice("Font",native.text(node(db,"settings.$section.face")),"face",691,y)
     native.put(db,"settings.facePick",pick)
@@ -304,10 +303,8 @@ pub fn mac_appearance(f: Form,section: str) -> f64 needs { native.Apple } {
         y = f.mac_switch("Check style","writing-check",CHECK,value(db,"writer.check") == 1.0,y)
         return quick_settings(f,y)
     }
-    y = f.mac_group("App",y)
-    y = f.mac_segments("Light or dark",["System","Light","Dark"],680,value(db,"tone").to_u64(),y)
-    y = f.mac_segments("List density",["Compact","Comfortable"],683,value(db,"settings.density").to_u64(),y)
-    f.mac_switch("Progress line while reading","reader-progress",718,value(db,"progressEnabled") == 1.0,y)
+    y = f.mac_group("While reading",y)
+    f.mac_switch("Progress line","reader-progress",718,value(db,"progressEnabled") == 1.0,y)
 }
 
 pub fn mac_type(root: native.Obj,tag: u64) needs { native.Apple,Library,std.sys.Fs } {

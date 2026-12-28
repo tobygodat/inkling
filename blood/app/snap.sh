@@ -39,6 +39,9 @@ mac)
   # Presses every control and opens Ask, which the stills above don't.
   mkdir "$temp/panel"
   INKLING_PANEL_PROOF=1 INKLING_DATA_DIR="$temp/panel" timeout 60 "$binary"
+  # Draws everything in several themes, light and dark, and samples the ground of each part.
+  mkdir "$temp/theme"
+  INKLING_THEME_PROOF=1 INKLING_DATA_DIR="$temp/theme" timeout 60 "$binary" || { cat "$temp/theme/misses.txt"; exit 1; }
   # Fills Up Next from the menus and listens with the page closed.
   mkdir "$temp/listen"
   INKLING_LISTEN_PROOF=1 INKLING_DATA_DIR="$temp/listen" timeout 60 "$binary"

@@ -37,19 +37,60 @@ priv fn themes(books:Themes,dark:bool) -> Vec<Theme> {
     result
 }
 
-priv fn parse_themes(raw:str) -> Themes {
-    let book=std.json.decode<Themes>(raw) ?? return Themes {}
-    if book.light>=6+book.day.len() || book.dark>=6+book.night.len() { return Themes {} }
+/// The saved themes. A choice of one that isn't there falls back to the first, and a theme with a missing name
+/// or an impossible color is mended, so one bad value never costs him the others.
+priv fn parse_themes(raw:str) -> Option<Themes> {
+    let book=std.json.decode<Themes>(raw) ?? return .None
     for dark in [false,true] {
-        for t in themes(book,dark) {
-            if t.name.is_empty() || t.background>0xFFFFFF || t.text>0xFFFFFF || t.accent>0xFFFFFF { return Themes {} }
+        for i in 0u64..(if dark { book.night.len() } else { book.day.len() }) {
+            let t=if dark { book.night[i].clone() } else { book.day[i].clone() }
+            if core.words.trim(t.name).is_empty() { t.name="Untitled" }
+            t.background=t.background%0x1000000
+            t.text=t.text%0x1000000
+            t.accent=t.accent%0x1000000
+            if dark { book.night[i]=t } else { book.day[i]=t }
+        }
+        if theme_index(book,dark)>=themes(book,dark).len() { theme_choose(mut book,dark,0) }
+    }
+    .Some(book)
+}
+
+/// His choice, under a name of its own. Builds before it kept a paper for reading, another for writing and a pair
+/// of themes that could be off. What they saved stays as it was, for them.
+const THEME: str = "inkling.theme"
+
+priv fn theme_book(db:native.Obj) -> Themes needs { native.Apple } {
+    parse_themes(native.text(node(type_store(db),THEME))) ?? Themes {}
+}
+
+/// What the earlier settings come to. The themes he had chosen stay. Without them the paper he read on is his
+/// theme, on its own side. A paper with colors of its own, from the Swift app, joins the themes he made.
+priv fn themes_before(raw:str,paired:bool,s:core.store.Settings) -> Themes {
+    let book=parse_themes(raw) ?? Themes {}
+    if !paired { book.light=0; book.dark=0 }
+    for view in [core.appearance.View.Writing,.Reading] {
+        let look=s.look(view)
+        let chosen=!paired && view==.Reading
+        if look.mode==.Custom {
+            let p=look.custom
+            let dark=native.dark(native.Palette { ground:p.background.to_u64(),..native.LIGHT })
+            let own=Theme { name:"My paper",background:p.background,text:p.text,accent:p.accent }
+            let have=themes(book,dark)
+            let at=for i in 0u64..have.len() { if have[i].background==own.background && have[i].text==own.text && have[i].accent==own.accent { break i } } else { have.len() }
+            if at==have.len() { if dark { book.night.push(own) } else { book.day.push(own) } }
+            if chosen { theme_choose(mut book,dark,at) }
+        } else if chosen {
+            match look.mode {
+                .Paper => theme_choose(mut book,false,1),
+                .Sepia => theme_choose(mut book,false,2),
+                .Sage => theme_choose(mut book,false,3),
+                .Dusk => theme_choose(mut book,true,1),
+                .Night => theme_choose(mut book,true,2),
+                _ => {}
+            }
         }
     }
     book
-}
-
-priv fn theme_book() -> Themes needs { native.Apple } {
-    parse_themes(native.text(node(native.preferences(),"inkling.themes")))
 }
 
 priv fn theme_index(book:Themes,dark:bool) -> u64 { if dark { book.dark } else { book.light } }
@@ -75,6 +116,11 @@ priv fn theme_delete(mut book:Themes,dark:bool) {
 }
 
 priv fn theme_tokens(t:Theme) -> core.appearance.Tokens {
+    // Cloud and Ink are the app's own colors, each chosen by hand.
+    for mode in [core.appearance.Mode.Light,.Dark] {
+        let p=core.appearance.Appearance { mode }
+        if p.palette().background==t.background && p.palette().text==t.text && p.palette().accent==t.accent { return p.tokens() }
+    }
     let (_,_,l)=core.appearance.hsl(t.background)
     let surface=if l>0.5f32 { 0xffffffu32 } else { 0u32 }
     let p=core.appearance.Palette { background:t.background,text:t.text,accent:control_color(t.accent,t.background),
@@ -108,28 +154,36 @@ priv fn store_theme(db:native.Obj,key:str,t:Theme) needs { native.Apple } {
     native.put(db,key,colors)
 }
 
-pub fn load_themes(db:native.Obj) needs { native.Apple } {
-    if !native.phone() { return }
-    if value(native.preferences(),"inkling.themePair")==0.0 {
-        forget(db,"theme.light")
-        forget(db,"theme.dark")
-        return
+/// `known` says the settings were read. A file that couldn't be is no reason to settle on a theme for good.
+pub fn load_themes(db:native.Obj,s:core.store.Settings,known:bool) needs { native.Apple } {
+    let book=parse_themes(native.text(node(type_store(db),THEME)))
+    if book is .None {
+        let old=type_store(db)
+        let made=themes_before(native.text(node(old,"inkling.themes")),value(old,"inkling.themePair")!=0.0,s)
+        if known { native.put(old,THEME,native.string(std.json.encode(made))) }
+        book=.Some(made)
     }
-    let book=theme_book()
+    show_themes(db,book ?? Themes {})
+}
+priv fn show_themes(db:native.Obj,book:Themes) needs { native.Apple } {
     store_theme(db,"theme.light",themes(book,false)[book.light])
     store_theme(db,"theme.dark",themes(book,true)[book.dark])
 }
 
 priv fn apply_themes(db:native.Obj,book:Themes) needs { native.Apple } {
-    let prefs=native.preferences()
-    if node(db,"theme.light")==native.nil() {
-        native.put(prefs,"inkling.matchReadingPaper",native.number(1.0))
-        save(db,"reader.match",1.0)
-    }
-    native.put(prefs,"inkling.themes",native.string(std.json.encode(book)))
-    native.put(prefs,"inkling.themePair",native.number(1.0))
-    load_themes(db)
+    native.put(type_store(db),THEME,native.string(std.json.encode(book)))
+    show_themes(db,book)
 }
+
+/// The colors of everything: his theme for light or dark, whichever is showing. A page set by a worker and a note
+/// in a window of its own carry the theme with them.
+pub fn app_palette(db:native.Obj) -> native.Palette needs { native.Apple } {
+    let colors=active_theme(db)
+    if colors!=native.nil() { return theme_palette(colors) }
+    if theme_dark(db) { native.DARK } else { native.LIGHT }
+}
+/// The same for lists, bars and controls, whose words can be read even where the text he picked is faint.
+pub fn home_palette(db:native.Obj) -> native.Palette needs { native.Apple } { control_palette(db,app_palette(db)) }
 
 priv fn theme_palette(colors:native.Obj) -> native.Palette needs { native.Apple } {
     let p=native.LIGHT
@@ -150,7 +204,7 @@ priv fn theme_palette(colors:native.Obj) -> native.Palette needs { native.Apple 
 
 priv fn control_palette(db:native.Obj,p:native.Palette) -> native.Palette needs { native.Apple } {
     let colors=active_theme(db)
-    if colors==native.nil() || p.accent>0xFFFFFF { return p.clone() }
+    if colors==native.nil() { return p.clone() }
     let result=p.clone()
     result.ink=value(colors,"label").to_u64()
     result.muted=value(colors,"secondary").to_u64()
@@ -162,6 +216,7 @@ priv fn theme_dark(db:native.Obj) -> bool needs { native.Apple } {
 }
 
 priv fn active_theme(db:native.Obj) -> native.Obj needs { native.Apple } {
+    if node(db,"theme.page")!=native.nil() { return node(db,"theme.page") }
     node(db,if theme_dark(db) { "theme.dark" } else { "theme.light" })
 }
 
@@ -175,13 +230,105 @@ test "day and night selections survive editing copies, deleting one and restorin
     copy.name="L'été"
     copy.text=0xEFEDEF
     theme_save(mut book,true,copy,false)
-    assert parse_themes(std.json.encode(book))==book
+    assert parse_themes(std.json.encode(book))==.Some(book.clone())
     assert book.light==2 && book.dark==6 && themes(book,true)[6]==copy
     assert themes(book,true)[4]==original
     theme_delete(mut book,true)
     assert book.light==2 && book.dark==0 && book.night.is_empty()
     book.dark=100
-    assert parse_themes(std.json.encode(book))==Themes {}
+    let mended=parse_themes(std.json.encode(book)) ?? Themes {}
+    assert mended.light==2 && mended.dark==0
+}
+
+/// Settings as an earlier build saved them: the paper for reading, and another for writing.
+priv fn papers(reading:str,writing:str) -> core.store.Settings {
+    core.store.Settings.decode("{\"provider\":\"Claude\",\"appearance\":{\"mode\":\"$writing\"},\"reading\":{\"synced\":false,\"look\":{\"mode\":\"$reading\"}}}")
+}
+
+test "every earlier paper becomes the theme of its own side, and the writing paper no longer counts" {
+    for (paper,light,dark) in [("light",0u64,0u64),("dark",0,0),("paper",1,0),("sepia",2,0),("sage",3,0),("dusk",0,1),("night",0,2),("nonsense",0,0)] {
+        for writing in ["light","sepia","night"] {
+            let book=themes_before("",false,papers(paper,writing))
+            assert book.light==light && book.dark==dark && book.day.is_empty() && book.night.is_empty()
+            for chosen in [("Paper",false,1u64),("Sepia",false,2),("Sage",false,3),("Dusk",true,1),("Night",true,2)] {
+                let (name,side,at)=chosen
+                assert themes(book,side)[at].name==name
+            }
+        }
+    }
+    assert themes_before("",false,core.store.Settings.decode(""))==Themes {}
+    assert themes_before("",false,core.store.Settings.decode("{\"reading\":7"))==Themes {}
+}
+
+test "the themes he had chosen stay, and the ones he made stay whether they were on or off" {
+    let own=Theme { name:"L'été",background:0xFFF0D0,text:0x302010,accent:0x804020 }
+    let dusk=Theme { name:"Mine",background:0x101418,text:0xE0E0E0,accent:0x80A0FF }
+    let had=Themes { light:6,dark:4,day:[own.clone()],night:[dusk] }
+    let raw=std.json.encode(had)
+    for paper in ["light","sepia","night"] {
+        assert themes_before(raw,true,papers(paper,"sage"))==had
+        let off=themes_before(raw,false,papers(paper,"sage"))
+        assert off.day==had.day && off.night==had.night
+        assert off.light==(if paper=="sepia" { 2 } else { 0 }) && off.dark==(if paper=="night" { 2 } else { 0 })
+        // What it settles on is what the next launch reads.
+        assert parse_themes(std.json.encode(off))==.Some(off.clone())
+    }
+    for bad in ["","{","[]","7","{\"light\":\"two\"}"] {
+        assert themes_before(bad,true,papers("sepia","light"))==Themes {}
+        assert themes_before(bad,false,papers("sepia","light")).light==2
+    }
+    // One bad value costs only itself.
+    let worn=had.clone()
+    worn.dark=90
+    worn.day[0].name=" "
+    let kept=themes_before(std.json.encode(worn),true,papers("light","light"))
+    assert kept.light==6 && kept.dark==0 && kept.day[0].name=="Untitled" && kept.day[0].background==own.background && kept.night==had.night
+}
+
+priv fn looks(reading:str,writing:str) -> core.store.Settings {
+    core.store.Settings.decode("{\"provider\":\"Claude\",\"appearance\":$writing,\"reading\":{\"synced\":false,\"look\":$reading}}")
+}
+
+test "a paper with its own colors becomes a theme he made" {
+    let pale=r#"{"mode":"custom","custom":{"background":"F0E8FF","foreground":"FFFFFF","text":"201830","accent":"6040A0"}}"#
+    let deep=r#"{"mode":"custom","custom":{"background":"102030","foreground":"000000","text":"E0E8F0","accent":"80C0FF"}}"#
+    let plain=r#"{"mode":"light"}"#
+    let day=themes_before("",false,looks(pale,plain))
+    assert day.light==6 && day.dark==0 && themes(day,false)[6].background==0xF0E8FF && themes(day,false)[6].accent==0x6040A0
+    let night=themes_before("",false,looks(deep,deep))
+    assert night.light==0 && night.dark==6 && night.night.len()==1 && night.night[0].text==0xE0E8F0
+    // A paper he only wrote on, or had put aside for themes, is kept and not chosen.
+    let wrote=themes_before("",false,looks(plain,deep))
+    assert wrote.dark==0 && wrote.night.len()==1
+    let aside=themes_before(std.json.encode(Themes { light:3,dark:2 }),true,looks(pale,plain))
+    assert aside.light==3 && aside.dark==2 && aside.day.len()==1
+}
+
+test "the choice is settled once, only from settings that could be read, and what earlier builds saved stays" {
+    provide { native.Apple } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        // Headless on the Mac, the choice is kept in the window's own store.
+        let db=native.make(c"NSMutableDictionary")
+        load_themes(db,papers("sepia","night"),false)
+        assert node(db,THEME)==native.nil() && app_palette(db).ground==0xF4ECD8
+        load_themes(db,papers("sepia","night"),true)
+        let settled=native.text(node(db,THEME))
+        assert theme_book(db).light==2 && node(db,"inkling.themes")==native.nil() && node(db,"inkling.themePair")==native.nil()
+        load_themes(db,papers("dusk","light"),true)
+        assert native.text(node(db,THEME))==settled && theme_book(db).light==2
+        for tone in [0.0f64,1.0,2.0] {
+            save(db,"tone",tone)
+            assert app_palette(db).ground==(if tone==2.0 { native.DARK.ground } else { 0xF4ECD8 }) && home_palette(db).ground==app_palette(db).ground
+        }
+        let old=native.make(c"NSMutableDictionary")
+        let had=std.json.encode(Themes { light:4,dark:3 })
+        native.put(old,"inkling.themes",native.string(had))
+        save(old,"inkling.themePair",1.0)
+        load_themes(old,papers("night","sepia"),true)
+        assert theme_book(old).light==4 && theme_book(old).dark==3
+        assert native.text(node(old,"inkling.themes"))==had && value(old,"inkling.themePair")==1.0
+    }
 }
 
 test "an accent too faint for its page keeps its hue in a shade that can be read" {

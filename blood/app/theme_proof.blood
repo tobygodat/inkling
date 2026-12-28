@@ -1,0 +1,73 @@
+namespace app
+
+/// A place that shows nothing but the ground, in points from the top left of a picture.
+struct Bare { name:str, x:f64, y:f64 }
+
+/// Draws `v` once, keeps the picture, and says which of `places` aren't in the theme's ground.
+priv fn theme_misses(v:native.Obj,ground:u64,dark:bool,path:str,places:Vec<Bare>) -> str needs { native.Apple,native.Graphics } {
+    if !native.render(v,dark,path) { return "$path wasn't drawn\n" }
+    let r=bounds(v)
+    let shot=native.Apple.rect(v,native.Apple.sel(c"bitmapImageRepForCachingDisplayInRect:"),r)
+    native.Apple.cache(v,native.Apple.sel(c"cacheDisplayInRect:toBitmapImageRep:"),r,shot)
+    let scale=native.get(shot,c"pixelsWide").bits().to_f64()/r.w
+    // A picture is in the colors of the display it was drawn for.
+    let want=native.send(native.color(ground),c"colorUsingColorSpace:",native.get(shot,c"colorSpace"))
+    let out=""
+    for at in places {
+        // A place counted from the far edge is negative.
+        let x=if at.x<0.0 { r.w+at.x } else { at.x }
+        let y=if at.y<0.0 { r.h+at.y } else { at.y }
+        let c=native.msg_two(shot,native.Apple.sel(c"colorAtX:y:"),native.num((x*scale).to_u64()),native.num((y*scale).to_u64()))
+        let far=0.0f64
+        for part in [c"redComponent",c"greenComponent",c"blueComponent"] {
+            far=std.f64.max(far,std.f64.abs(native.Apple.d(c,native.Apple.sel(part))-native.Apple.d(want,native.Apple.sel(part))))
+        }
+        if far>0.01 { out="$out$path: ${at.name} is ${(far*255.0).round().to_u64()} of 255 from the theme's ground\n" }
+    }
+    out
+}
+
+/// One theme colors every part of the app. Each is drawn in several themes, light and dark, and looked at where only
+/// the ground shows. Then the system turns dark and light again with everything open.
+pub fn theme_proof(root:native.Obj,frame:native.Obj,dir:str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db=store(root)
+    let win=native.get(root,c"window")
+    let shell=native.get(node(db,"preferences"),c"superview")
+    let own=Themes { light:6,dark:6,day:[Theme { name:"Peach",background:0xFFE4D0,text:0x3A2418,accent:0xA04010 }],
+        night:[Theme { name:"Pine",background:0x10241C,text:0xDDEBE2,accent:0x7FD0A8 }] }
+    let misses=""
+    let note=quick_page(root)
+    let looks=[("cloud",Themes {}),("sepia",Themes { light:2,dark:1 }),("sage",Themes { light:3,dark:2 }),("own",own)]
+    for (name,book) in looks {
+        apply_themes(db,book)
+        for way in 0u64..4 {
+            // His own Light and Dark, then System as the Mac turns.
+            let dark=way%2==1
+            if way<2 { preferences_action(root,if dark { 682 } else { 681 }) }
+            else {
+                if way==2 { preferences_action(root,680) }
+                native.appearance(win,dark)
+            }
+            proof_wait(0.1)
+            let t=themes(book,dark)[theme_index(book,dark)].clone()
+            let ground=t.background.to_u64()
+            let base="$dir/$name-${if way<2 { "" } else { "system-" }}${if dark { "dark" } else { "light" }}"
+            if app_palette(db).ground!=ground { misses="$misses$base is drawn from another palette\n" }
+            dispatch(root,1)
+            misses="$misses${theme_misses(frame,ground,dark,"$base-reading.png",theme_pages())}"
+            dispatch(root,3)
+            misses="$misses${theme_misses(frame,ground,dark,"$base-writing.png",theme_pages())}"
+            misses="$misses${theme_misses(note,ground,dark,"$base-note.png",[Bare { name:"the note",x:-12.0,y:-60.0 },Bare { name:"its foot",x:240.0,y:-6.0 }])}"
+            settings_open(root,"theme")
+            misses="$misses${theme_misses(shell,ground,dark,"$base-settings.png",[Bare { name:"Settings",x:-12.0,y:-12.0 },Bare { name:"its bar",x:12.0,y:60.0 }])}"
+        }
+        native.appearance(win,false)
+    }
+    std.sys.write_text("$dir/misses.txt",misses) ?? return 220
+    if misses.is_empty() { 0 } else { 221 }
+}
+
+priv fn theme_pages() -> Vec<Bare> {
+    [Bare { name:"the list",x:6.0,y:300.0 },Bare { name:"below the list",x:100.0,y:-60.0 },
+        Bare { name:"the bar",x:-300.0,y:8.0 },Bare { name:"the page",x:-20.0,y:300.0 },Bare { name:"below the page",x:-20.0,y:-8.0 }]
+}
