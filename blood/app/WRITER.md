@@ -32,6 +32,13 @@ reached. `fold_typed` opens that once the edit is over, or `fold_undone` after a
 which AppKit doesn't call an edit. Folds are forgotten when
 the draft is closed. The arrows are only drawn: VoiceOver has Fold or Open This
 Section on the iPhone, and the Mac has it in the View menu.
+On the Mac one `mouseDown:`, `writer_mouse`, takes every press on the page: an arrow
+first, then a second click on a box, and only then the text view's own click.
+A draft read aloud says folded words too. They stay folded and have no mark until
+the section is opened or Follow is pressed.
+
+`writer_mac_tools` places everything over the Mac's draft that isn't the title.
+`listen_proof.blood` checks that nothing there overlaps, down to 420 points.
 
 `note_history.blood` is the versions of a note, on both platforms. A version is
 compared with the text now or with the one before it through `core.review`.

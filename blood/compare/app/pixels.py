@@ -73,7 +73,7 @@ for left, right in zip(args.files[::2], args.files[1::2], strict=True):
         raise ValueError(f"{left} {a.size} != {right} {b.size}")
     delta = ImageChops.difference(a, b)
     if left in list_frames:
-        # Both offscreen shells use a 218 pt sidebar and a 360 pt list.
+        # The Swift app's 218 pt sidebar and 360 pt list. Blood's are 276 together.
         columns = delta.crop((0, 0, 578, a.height))
         red, green, blue = columns.split()
         same = ImageChops.lighter(ImageChops.lighter(red, green), blue).histogram()[0]

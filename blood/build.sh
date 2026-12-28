@@ -19,7 +19,7 @@ res="$base"
 if [[ $1 = mac ]]; then base="$app/Contents"; bin="$base/MacOS"; res="$base/Resources"; fi
 mkdir -p "$bin" "$res/fonts" "$res/speech"
 cp ../apple/fonts/* "$res/fonts/"
-if [[ $1 != mac ]]; then cp fonts/*.{ttf,txt} "$res/fonts/"; fi
+cp fonts/*.{ttf,txt} "$res/fonts/"
 cp ../apple/Demo/demo.json ../apple/Demo/*.html "$res/"
 cp ../apple/Demo/pictures/* "$res/"
 cp speech/resources/* "$res/speech/"
@@ -124,6 +124,9 @@ else
   key CFBundleDisplayName string "$name"
   key CFBundleDevelopmentRegion string en
   localize "$extension"
+  # Several links at once, and the page itself from Safari, which page.js reads there.
+  plutil -replace NSExtension.NSExtensionAttributes -json '{"NSExtensionJavaScriptPreprocessingFile":"page","NSExtensionActivationRule":{"NSExtensionActivationSupportsWebPageWithMaxCount":1,"NSExtensionActivationSupportsWebURLWithMaxCount":50,"NSExtensionActivationSupportsText":true}}' "$plist"
+  cp share/page.js "$extension/page.js"
   key CFBundleExecutable string InklingShare
   key CFBundlePackageType string 'XPC!'
   key CFBundleVersion string "$build"

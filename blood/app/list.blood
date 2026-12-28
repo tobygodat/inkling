@@ -2,6 +2,7 @@ namespace app
 
 /// Filtering changes the index, never the identity of a selected catalog entry.
 pub fn index_rows(db: native.Obj, tab: u64) needs { native.Apple } {
+    if find_rows_ready(db,tab) { return }
     let visible = native.make(c"NSMutableArray")
     let count = native.get(node(db,"items$tab"),c"count").bits()
     let query = if native.phone() && value(db,"searching") == 0.0 { "" } else {
@@ -103,7 +104,10 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
         save(db,"start",start)
     }
     let scroll = node(db,"rows")
-    let height = std.f64.max(0.0,l.foot-l.top-start-(if native.phone() { 0.0 } else if l.compact { 81.0 } else if value(db,"account.stopped")!=0.0 { 68.0 } else { 10.0 })-voice_strip_room(db))
+    let height = std.f64.max(0.0,l.foot-l.top-start-(if native.phone() { 0.0 } else { 10.0+side_foot_room(db) })-voice_strip_room(db))
+    // How far down the list is. The Mac counts from the foot, so a window or a list of another height would move it.
+    let down = if native.phone() { 0.0 } else { let c = bounds(native.get(scroll,c"contentView")); bounds(node(db,"doc")).h-c.h-c.y }
+    let was = if native.phone() { 0.0 } else { bounds(node(db,"doc")).h-bounds(native.get(scroll,c"contentView")).h }
     place(scroll,0.0,start,l.list,height)
     if native.phone() {
         scroll_edges(panel,p,frame_of(scroll),true)
@@ -115,24 +119,27 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
             let _ = native.Apple.rect(scroll,native.Apple.sel(c"setContentInset:"),native.frame(0.0,0.0,covered,0.0))
         }
     }
-    let kept = !mount && value(db,"dirty") == 2.0
+    let kept = !mount && (value(db,"dirty") == 2.0 || find_stays(db,tab))
     let reset = mount || value(db,"dirty") != 0.0
     if reset { index_rows(db,tab) }
+    find_stood(db,tab)
+    find_want(root)
     if native.phone() { passage_prepare(root,l.list,start,p) }
     let n = native.get(node(db,"visible"),c"count").bits()
-    let pitch = if tab == 2 && !native.phone() { 84.0 } else { l.row }
+    let pitch = if native.phone() { l.row } else if node(db,"find.items") != native.nil() { 104.0 } else if tab == 2 { 66.0 } else { l.row }
     let h = std.f64.max(pitch*n.to_f64()+value(db,"passage.height"),height)
     // Read before the page below it changes height, as the Mac counts from the foot.
     let seen = if !kept { 0.0 } else if native.phone() { native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h }
-        else { bounds(node(db,"doc")).h-bounds(scroll).h-bounds(native.get(scroll,c"contentView")).y }
+        else { down }
     let _ = native.Apple.rect(node(db,"doc"),native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,l.list,h))
     if n==0 && !(share_banner>0.0 && tab==0 && value(db,"filter")==0.0) {
         h = list_empty(root,db,p,l.list,height-value(db,"motion.covering"))
-        if h>height { place(node(db,"doc"),0.0,0.0,l.list,h) }
+        // Its frame starts at the foot, as the longer lists' does, or the top of it couldn't be scrolled to.
+        if h>height { if native.phone() { place(node(db,"doc"),0.0,0.0,l.list,h) } else { let _ = native.Apple.rect(node(db,"doc"),native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,l.list,h)) } }
     } else { hidden(node(node(db,"emptyViews"),"card"),true) }
     save(db,"pitch",pitch)
     save(db,"fontSize",l.size)
-    let restore = value(db,"restoreOffset")
+    let restore = find_brought(db,value(db,"restoreOffset"))
     if kept {
         restore = if seen > 0.0 { seen+list_shift(db,seen,rows_width(db,l.list)) } else { seen }
         h = std.f64.max(h,rows_height(db,n,pitch))
@@ -146,6 +153,8 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
         if reset && (!kept || value(db,"motion.shift") != 0.0) { native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: restore }) }
     } else if reset {
         native.Apple.size(native.get(scroll,c"contentView"),native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: h-height-restore })
+    } else if std.f64.abs(h-height-was) > 0.5 {
+        native.Apple.size(native.get(scroll,c"contentView"),native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: h-height-std.f64.max(0.0,std.f64.min(h-height,down)) })
     }
     save(db,"night",if native.dark(if native.phone() { p.clone() } else { app_palette(db) }) { 1.0 } else { 0.0 })
     if native.phone() { swipe_leave(db) }
@@ -311,7 +320,7 @@ pub fn render_rows(root: native.Obj,force: bool) needs { native.Apple } {
         place(cell,0.0,y,r.w,pitch)
         let row = node(db,"row$slot")
         native.set(row,c"setTag:",native.num(1000+i))
-        native.identify(row,if tab == 2 { "doc-$name" } else { "item-$name" },name)
+        native.identify(row,if row_written(item,tab) { "doc-$name" } else { "item-$name" },name)
         place(row,0.0,0.0,r.w,pitch)
         writer_row(root,row,item,slot,r.w,pitch,p)
         if native.phone() {
@@ -328,8 +337,8 @@ pub fn render_rows(root: native.Obj,force: bool) needs { native.Apple } {
             if passage != native.nil() && native.get(passage,c"superview") == cell { hidden(passage,true); hidden(node(db,"passage.stand"),true) }
             hidden(node(db,"rule$slot"),true)
             if measure == native.nil() { measure = native.make(c"UILabel") }
-            let plan = if index*7 < native.get(node(db,"settings.rowPlans"),c"count").bits() && bottoms != native.nil() { row_kept(db,index) } else { row_plan(measure,item,wide,size,roomy,tab == 2) }
-            spoken_row(root,row,item,row_draw(db,"$slot",item,plan,size,p,roomy,tab == 2,restoring(db,item)),tab == 2)
+            let plan = if index*7 < native.get(node(db,"settings.rowPlans"),c"count").bits() && bottoms != native.nil() { row_kept(db,index) } else { row_plan(measure,item,wide,size,roomy,row_written(item,tab)) }
+            spoken_row(root,row,item,row_draw(db,"$slot",item,plan,size,p,roomy,row_written(item,tab),restoring(db,item)),row_written(item,tab))
             note_other(root,cell,slot,item,plan,p)
             collection_tick(db,cell,row,slot,item,native.frame(0.0,0.0,r.w,pitch),p)
             continue
@@ -345,14 +354,14 @@ pub fn render_rows(root: native.Obj,force: bool) needs { native.Apple } {
             native.set(row,c"setMenu:",menu)
         }
         native.set(native.get(row,c"layer"),c"setBackgroundColor:",native.get(native.get(native.Apple.cls(c"NSColor"),c"clearColor"),c"CGColor"))
-        let selected = value(db,"selection") == i.to_f64()
+        let selected = value(db,"selection") == i.to_f64() || (i >= FIND_ROW && find_is_open(db,item))
         native.fill(cell,p.ground,0.0)
         let choice = node(db,"settings.selection$slot")
         let open = selected && value(db,"page")==1.0
         mac_selection(row,open)
-        place(choice,MAC_SIDE-10.0,0.0,r.w-2.0*(MAC_SIDE-10.0),pitch-2.0)
-        native.fill(choice,if open && active { native.wash(p) } else { p.segment },10.0)
-        let about = mac_row(db,"$slot",item,wide,pitch,p,value(db,"settings.density") > 0.0,tab == 2)
+        place(choice,MAC_SIDE-8.0,0.0,r.w-2.0*(MAC_SIDE-8.0),pitch-2.0)
+        native.fill(choice,if open && active { native.wash(p) } else { p.segment },8.0)
+        let about = mac_row(db,"$slot",item,wide,pitch,p,value(db,"settings.density") > 0.0,row_written(item,tab))
         native.set(row,c"setAccessibilityLabel:",native.string(about))
         native.set(row,c"setAccessibilitySelected:",native.num(if open { 1 } else { 0 }))
         collection_tick(db,cell,row,slot,item,native.frame(0.0,0.0,r.w,pitch-2.0),p)

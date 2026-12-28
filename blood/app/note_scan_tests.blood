@@ -103,3 +103,69 @@ test "a note that changes during a scan leaves the folder ready, and a real fail
         }
     }
 }
+
+/// Takes every change it is sent, and keeps it to look at.
+priv struct ScanSent { posts: Vec<str> = [], version: u64 = 0, names: Map<str,str> = Map.new() }
+@derive(std.Json) priv struct ScanWords { body: str }
+@derive(std.Json) priv struct ScanChange { id: str, folder: bool, parent: Option<str>, name: Option<str>, text: Option<ScanWords> }
+@derive(std.Json) priv struct ScanPush { changes: Vec<ScanChange> }
+priv layer ScanServer(sent: std.sync.Shared<std.sync.Mutex<ScanSent>>): sync.Transport needs { native.Apple } {
+    fn send(method: sync.Method, url: str, headers: [host.Header], _type: Option<str>, body: [u8]) -> sync.Response fails { sync.Error } {
+        if method == sync.Method.Get { return sync.Response { status: 200u16,body: std.bytes.of_str(r#"{"notes":[],"next":"1.","more":false,"reset":false}"#) } }
+        let push = try { std.json.decode_bytes<ScanPush>(body)? } catch { e => fail sync.bad_answer(e) }
+        let version = std.sync.Shared.with_mutex(sent) { mut s =>
+            s.posts.push(std.text.from_utf8_lossy(body))
+            s.version += 1
+            for c in push.changes { if c.name.clone() is .Some(name) { let _ = s.names.insert(c.id.clone(),name) } }
+            s.version
+        }
+        let notes: Vec<RemoteNote> = []
+        for c in push.changes {
+            let name = std.sync.Shared.with_mutex(sent) { mut s => s.names.get_cloned(c.id) ?? "" }
+            notes.push(RemoteNote { id: c.id.clone(),parent: c.parent.clone() ?? "",name,folder: c.folder,version,hash: if c.text is .Some(t) { note_hash(t.body) } else { "" },
+                saved_at: 1,device: "Mac",reading: .None,editing: .None,trash: "",trashed_at: 0,draft: false })
+        }
+        sync.Response { status: 200u16,body: std.bytes.of_str(std.json.encode(RemotePush { notes,refused: [] })) }
+    }
+}
+
+test "a sync waits for a note that is still changing, and never sends it as it was" {
+    let sent = std.sync.Shared.new_mutex(ScanSent {})
+    defer std.sync.Shared.release_mutex(move sent)
+    provide { std.sys.Host,native.Apple,ScanServer(sent) } {
+        // How many listings the note goes on changing for. The eighth is the last that is made.
+        for held in [0u64,1,3,7,8,100] {
+            let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-scan")?
+            defer { let _ = try temp.close() }
+            let path = temp.join("Writing")?
+            std.sys.Fs.make_dir_all(path)?
+            std.sys.write_text("$path/a.md","Silverfox")?
+            std.sys.write_text("$path/b.md","Bluebell")?
+            let folder = NoteRoot { path: path.clone(),identity: note_root(path) ?? "" }
+            let index = temp.join("index.sqlite")?
+            let work = NoteSyncing { index: index.clone(),folder,api: sync.Api.new("https://notes.example","t"),device: "Mac",trash: "",open: "",dirty: false }
+            assert note_sync(work)?
+            let .Some(a) = note_at(index,"a.md") else { assert false; return }
+            let .Some(b) = note_at(index,"b.md") else { assert false; return }
+            std.sync.Shared.with_mutex(sent) { mut s => s.posts = [] }
+            std.sys.write_text("$path/a.md","Silverfox runs")?
+            // The first note is one that every listing finds changed, and so it counts them.
+            assert scan_sql(index,"CREATE TABLE listed(n INTEGER); INSERT INTO listed VALUES(0);
+                CREATE TRIGGER again AFTER UPDATE OF stamp ON notes WHEN NEW.id='${b.id}' BEGIN UPDATE listed SET n=n+1; UPDATE notes SET stamp='again' WHERE pk=NEW.pk; END;
+                CREATE TRIGGER hold BEFORE UPDATE OF preview ON notes WHEN NEW.id='${a.id}' AND (SELECT n FROM listed)<=$held BEGIN SELECT RAISE(IGNORE); END;
+                UPDATE notes SET stamp='before' WHERE id='${b.id}'; UPDATE listed SET n=0")?
+            let done = try { note_sync(work)? } catch { NoteError {} => false, _ => ? }
+            let posts = std.sync.Shared.with_mutex(sent) { mut s => s.posts.clone() }
+            assert done == (held < 8)
+            if done {
+                assert posts.len() == 1 && posts[0].contains("Silverfox runs") && !posts[0].contains("Bluebell")
+                assert !note_waiting(index)? && own_history(index,a.id) == ["Silverfox runs","Silverfox"]
+            } else {
+                assert posts.is_empty() && note_waiting(index)? && own_history(index,a.id) == ["Silverfox"]
+                // Once it settles, the next sync has it.
+                assert scan_sql(index,"DROP TRIGGER hold; DROP TRIGGER again")? && note_sync(work)?
+                assert std.sync.Shared.with_mutex(sent) { mut s => s.posts.len() == 1 && s.posts[0].contains("Silverfox runs") }
+            }
+        }
+    }
+}

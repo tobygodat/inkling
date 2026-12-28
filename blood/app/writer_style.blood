@@ -2,17 +2,7 @@ namespace app
 
 priv fn reading_font(db: native.Obj, size: f64, bold: bool, italic: bool) -> native.Obj needs { native.Apple } {
     let face = native.text(node(db,"writer.face"))
-    if native.phone() { return reader_face_font(face,bold || draft_detail(db).weight==1,italic,size) }
-    if !face.is_empty() && face != "Source Serif 4" {
-        let desc = native.send(native.Apple.auto(native.get(native.platform(c"NSFontDescriptor",c"UIFontDescriptor"),c"new")),c"fontDescriptorWithFamily:",native.string(face))
-        let traits = (if bold { 2u64 } else { 0 }) + (if italic { 1u64 } else { 0 })
-        let styled = native.send(desc,c"fontDescriptorWithSymbolicTraits:",native.num(traits))
-        if styled != native.nil() {
-            let font = native.Apple.font(native.platform(c"NSFont",c"UIFont"),native.Apple.sel(c"fontWithDescriptor:size:"),styled,size)
-            if font != native.nil() { return font }
-        }
-    }
-    measured_font(if bold { "SourceSerif4-Semibold" } else if italic { "SourceSerif4-It" } else { "SourceSerif4-Regular" },size)
+    reader_face_font(face,bold || draft_detail(db).weight==1,italic,size)
 }
 
 pub fn writer_palette(db: native.Obj) -> native.Palette needs { native.Apple } {
@@ -163,6 +153,7 @@ priv fn draw_lines(db: native.Obj, storage: native.Obj, body: str, index: markup
                 .LinkLabel { .. } => {
                     native.put(a,"NSColor",native.color(p.link))
                     native.put(a,"NSUnderline",native.number(1.0))
+                    if !native.phone() { native.put(a,"NSCursor",native.get(native.Apple.cls(c"NSCursor"),c"pointingHandCursor")) }
                 },
             }
             if !cache.is_empty() { native.put(db,cache,a) }
@@ -258,6 +249,7 @@ pub fn writer_edited(root: native.Obj, storage: native.Obj) needs { native.Apple
     if node(db,"writer.disk") != native.nil() { writer_dirty(root) }
     let r = native.Apple.selection(storage,native.Apple.sel(c"editedRange"))
     let n = native.get(storage,c"length").bits()
+    voice_draft_changed(root,std.num.min(r.location,n))
     if r.location > n || r.length > n-r.location { save(db,"writer.full",1.0); return }
     let previous = value(db,"writer.length").to_u64()
     save(db,"writer.length",n.to_f64())
@@ -308,6 +300,12 @@ priv fn typing(db: native.Obj, styler: markup.LiveStyler, body: str, caret: u64,
     }
 }
 
+/// Whether the caret's own marks show: while he writes, and with marks hidden on the Mac as soon as he
+/// has placed it. Only writing fades the page.
+pub fn revealing(db: native.Obj) -> bool needs { native.Apple } {
+    value(db,"writer.focus") == 1.0 || (value(db,"writer.placed") == 1.0 && value(db,"writer.hide") == 1.0)
+}
+
 pub fn restyle(db: native.Obj, body: str) needs { native.Apple } {
     let editor = node(db,"writer.editor")
     if value(db,"writer.styling") != 0.0 || composing(editor) { return }
@@ -330,7 +328,7 @@ pub fn restyle(db: native.Obj, body: str) needs { native.Apple } {
     native.put(db,"writer.delimiters",native.make(c"NSMutableIndexSet"))
     let selection = selected_bytes(editor,body)
     let styler = page_styler(db)
-    if value(db,"writer.focus") == 1.0 {
+    if revealing(db) {
         let _ = styler.reveal(body,selection)
         keep_span(db,"writer.revealed",native.Apple.selection(editor,native.Apple.sel(c"selectedRange")))
     }
@@ -348,7 +346,10 @@ priv fn style_span(db: native.Obj, storage: native.Obj, span: native.Range, sel:
     if native.Apple.substring(fences,native.Apple.sel(c"intersectsIndexesInRange:"),span).bits() != 0 {
         if native.Apple.substring(fences,native.Apple.sel(c"containsIndexesInRange:"),span).bits() == 0 { return false }
         let attrs = paragraph(db,.CodeBlock { top: false,bottom: false,is_fence: false },writer_palette(db))
+        let _ = native.get(storage,c"beginEditing")
         native.Apple.attributes(storage,native.Apple.sel(c"setAttributes:range:"),attrs,span)
+        space_line(storage,body,markup.Utf16Index.build(body),draft_detail(db),value(db,"writer.size"),span.location)
+        let _ = native.get(storage,c"endEditing")
         if sel.location >= span.location && sel.location < span.location+span.length {
             native.set(node(db,"writer.editor"),c"setTypingAttributes:",attrs)
         }
@@ -454,11 +455,21 @@ priv fn inherited(db: native.Obj, storage: native.Obj, line: native.Range, at: u
     let inserted = native.Apple.one(text,read,native.num(at)).bits() & 65535
     let right = if at+1 >= line.location+line.length { 0u64 } else { native.Apple.one(text,read,native.num(at+1)).bits() & 65535 }
     if !inside_prose(left,inserted,right) { return false }
+    // A space comes in as narrow as the letters beside it.
+    if inserted == 32 && draft_detail(db).words != 0 { return false }
     let body = node(db,"writer.proseAttrs")
     if body == native.nil() { return false }
     let look = native.Apple.sel(c"attributesAtIndex:effectiveRange:")
     // Text typed into a phrase just styled comes in as prose. The letter before it has the phrase's look.
-    if at > line.location && native.send(body,c"isEqualToDictionary:",native.msg_two(storage,look,native.num(at-1),native.nil())).bits() == 0 { return false }
+    if at > line.location {
+        let before = body
+        if left == 32 && draft_detail(db).words != 0 {
+            // A space in prose is wider, and like the letters in every other way.
+            before = native.Apple.auto(native.get(body,c"mutableCopy"))
+            native.put(before,"NSKern",native.number(word_space(draft_detail(db),value(db,"writer.size"))))
+        }
+        if native.send(before,c"isEqualToDictionary:",native.msg_two(storage,look,native.num(at-1),native.nil())).bits() == 0 { return false }
+    }
     let attrs = native.msg_two(storage,look,native.num(at),native.nil())
     native.send(body,c"isEqualToDictionary:",attrs).bits() != 0 &&
         native.send(body,c"isEqualToDictionary:",native.get(node(db,"writer.editor"),c"typingAttributes")).bits() != 0
@@ -469,7 +480,7 @@ pub fn style_changes(db: native.Obj) needs { native.Apple } {
     let storage = native.get(editor,c"textStorage")
     let string = native.get(storage,c"string")
     let sel = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
-    let reveal = value(db,"writer.focus") == 1.0
+    let reveal = revealing(db)
     let old = node(db,"writer.revealed")
     let edited = node(db,"writer.edited")
     // AppKit delivers both a selection and a text callback for one edit.

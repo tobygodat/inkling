@@ -70,7 +70,7 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
         }
         if cmd == native.Apple.sel(c"reviewTapped:") { review_tapped(root,sender); return }
         if cmd == native.Apple.sel(c"writerScrolled:") { writer_mac_scrolled(store(root)); return }
-        if cmd == native.Apple.sel(c"writerReveal:") { writer_reveal(store(root)); return }
+        if cmd == native.Apple.sel(c"writerReveal:") { writer_reveal(store(root)); voice_draft_tend(store(root)); return }
         if cmd == native.Apple.sel(c"writerTask:") { writer_task(root,sender); if native.phone() { outline_phone(root) }; return }
         if cmd == native.Apple.sel(c"writerKey:") {
             let id = native.get(sender,c"propertyList")
@@ -101,8 +101,8 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
                     writer_event(root,cmd)
                     // The tabs go as the keyboard comes, not once it is there.
                     if native.phone() && (cmd == native.Apple.sel(c"textViewDidBeginEditing:") || cmd == native.Apple.sel(c"textViewDidEndEditing:")) { refresh(root,false); outline_phone(root) }
-                    // Back in the draft, so the panel floating over it is done.
-                    if !native.phone() && value(db,"panel.overlay")==1.0 && value(db,"layout")==0.0 && value(db,"writer.styling")==0.0 &&
+                    // Back in the draft, so the panel floating over it is done. It is still first as it lets go, to the search in that panel.
+                    if !native.phone() && cmd != native.Apple.sel(c"textDidEndEditing:") && value(db,"panel.overlay")==1.0 && value(db,"layout")==0.0 && value(db,"writer.styling")==0.0 &&
                         native.get(native.get(view,c"window"),c"firstResponder")==view {
                         save(db,"panel.overlay",0.0)
                         refresh(root,false)
@@ -126,6 +126,7 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
                 provide { IndexLock } { keep_place(store(root)) }
                 voice_keep(store(root))
             } else { remember(store(root)) }
+        } else if cmd == native.Apple.sel(c"findLook:") { find_ask(root)
         } else if cmd == native.Apple.sel(c"searchChanged:") {
             save(store(root),"dirty",1.0)
             refresh(root,false)
@@ -164,7 +165,7 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
             if index != native.nil() { native.put(store(root),"review.index",index) }
             if tag == 463 { native.put(store(root),"writer.jump",native.Apple.associated(sender,native.Apple.sel(c"writerJump"))) }
             if tag == 404 { native.put(store(root),"writer.delete",native.Apple.associated(sender,native.Apple.sel(c"writerItem"))) }
-            if tag == 520 || tag == 521 { native.put(store(root),"ask.chosen",native.Apple.associated(sender,native.Apple.sel(c"askPayload"))) }
+            if tag == 520 || tag == 521 || tag == ASK_SENT || tag == ASK_WHOLE { native.put(store(root),"ask.chosen",native.Apple.associated(sender,native.Apple.sel(c"askPayload"))) }
             if tag >= 300 && tag < 400 { native.put(store(root),"voice.sender",sender) }
             let db=store(root)
             // An open feed row is put away by a tap. Only its button unfollows.
@@ -217,6 +218,9 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
             if tag == 400 && loose_quick(page) { quick_action(root,QUICK+1); return }
         }
     }
+    if tag >= 801 && tag <= 819 { link_action(root,tag); return }
+    if tag == 20 && native.phone() && value(db,"tab") == 2.0 && value(db,"page") == 1.0 && !link_way(db).is_empty() && link_turn(root,true) { return }
+    if tag == 436 && link_begin(root) { return }
     if tag >= 430 && tag <= 453 { writer_tool(db,tag-430); return }
     if native.phone() && tag >= 900 && tag <= 951 { reorder_tools(db,tag); return }
     if !native.phone() && (tag>=1000 || tag<=3 || tag==20 || tag==400 || (tag>=10 && tag<=12)) {
@@ -227,6 +231,15 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
     if voice_queue_tag(tag) { voice_outside(root,tag); return }
     // Up Next can be open over a draft, and its buttons are the voice panel's.
     if tag>=320 && tag<368 && value(db,"reader.panel")==300.0 && value(db,"voice.alone")==1.0 { reader_voice_action(root,tag); refresh(root,false); return }
+    if value(db,"tab")==2.0 && voice_draft_open(db) && (tag==203 || tag==207 || (tag>=300 && tag<=305)) && !reader_pinned(db) {
+        // A click on the button of an open popover has closed it already.
+        if tag==300 && !native.phone() && reader_mac_dispatch(root,tag) { return }
+        reader_voice_action(root,tag)
+        refresh(root,false)
+        return
+    }
+    // The voice and its speed, from the Mac's Settings.
+    if !native.phone() && (tag==326 || tag==327 || tag==331) && value(db,"reader.panel")!=300.0 { reader_voice_action(root,tag); refresh(root,false); return }
     if tag==COLLECT { collection_act(root,native.text(node(db,"profile.value"))); return }
     if tag==COLLECT_MENU { collection_popup(root); return }
     if tag==COLLECT_ITEMS { collection_act(root,"pick"); return }
@@ -234,7 +247,7 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
     if tag>=1000 && native.phone() && node(db,"profile.reveal")!=native.nil() { close_reveal(db,true); return }
     if tag>=1000 && collection_picking(db) { collection_toggle(root,tag); return }
     if native.phone() && tag>=141 && tag<=180 { note_phone_action(root,tag); return }
-    if native.phone() && (tag>=1000 || (tag>=10 && tag<=12)) && value(db,"tab")==2.0 && note_phone_tap(root,tag) { return }
+    if native.phone() && ((tag>=1000 && tag<1000+FIND_ROW) || (tag>=10 && tag<=12)) && value(db,"tab")==2.0 && note_phone_tap(root,tag) { return }
     if !native.phone() {
         if tag == 960 && note_enabled(db) {
             if value(db,"tab") != 2.0 { switch_tab(root,3); refresh(root,false) }
@@ -247,8 +260,15 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
             refresh(root,false)
             return
         }
+        if tag >= TREE_MENU && tag < TREE_MENU+TREE_ACTIONS.len() { if tree_can(db,TREE_ACTIONS[tag-TREE_MENU].0) { tree_begin(db,TREE_ACTIONS[tag-TREE_MENU].0,tree_selection(node(db,"tree.outline"))) }; return }
         if tag >= 961 && tag <= 969 && note_enabled(db) { note_tool(root,tag); return }
-        if note_browsing(db) && (tag>=1000 || (tag>=10 && tag<=12) || tag==404 || tag==405) { return }
+        // With the words cleared, the list under the search is the drafts.
+        if find_over(db) && note_browsing(db) && tag>=1000 && tag<1000+FIND_ROW {
+            if !writer_leave(db) { return }
+            forget(db,"notes.item")
+            save(db,"notes.show",0.0)
+        }
+        if note_browsing(db) && ((tag>=1000 && !(tag>=1000+FIND_ROW && find_over(db))) || (tag>=10 && tag<=12) || tag==404 || tag==405) { return }
         if tag==400 && value(db,"notes.show")==1.0 {
             if !writer_leave(db) { return }
             forget(db,"notes.item")
@@ -261,7 +281,7 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
     // The draft's Appearance is the reader's sheet, on the writing look.
     if native.phone() && (tag==21 || tag==209 || (tag>=220 && tag<=233)) { reader_action(root,tag); return }
     if tag>=1000 || (tag>=10 && tag<=12) || tag<=3 { remember(db) }
-    if tag >= 500 && tag < 600 {
+    if tag >= 500 && tag < 600 && tag != FIND_HERE {
         let chosen = if native.phone() { "" } else { mac_focus_name(native.get(root,c"window")) }
         ask_action(root,tag)
         refresh(root,false)
@@ -275,7 +295,9 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
     if (tag >= 464 && tag <= 468) || (native.phone() && tag >= 961 && tag <= 967) { note_tool(root,tag); return }
     if tag >= 459 && tag <= 463 { outline_action(root,tag); refresh(root,false); return }
     if tag >= 410 && tag < 500 { review_action(db,tag); refresh(root,false); return }
+    if tag==FIND_HERE { find_here(root); return }
     if tag==406 { search_clear(root); return }
+    if tag>=1000+FIND_ROW { find_open_row(root,tag-1000-FIND_ROW); return }
     if tag==181 { search_go(root); return }
     if tag==182 {
         let db=store(root)
@@ -307,13 +329,16 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
     if native.phone() && tag>=50 && tag<55 { filter_tap(root,tag); return }
     if native.phone() && (tag==44 || tag==46 || tag==49 || (tag>=89 && tag<98) || is_source(tag)) { chip_change(root,tag); return }
     if tag==41 && native.phone() { search_change(root); return }
+    if tag==SEARCH_OPEN && !native.phone() { search_reveal(root); return }
     if tag==42 && !native.phone() { mac_filter(root); return }
     if filter_action(db,tag) {
         refresh(root,false)
         if tag == 41 && value(db,"searching") == 1.0 {
-            if native.phone() { let _ = native.get(node(db,"search"),c"becomeFirstResponder") }
-            else { native.set(native.get(root,c"window"),c"makeFirstResponder:",node(db,"search")) }
-        } else if tag == 41 && !native.phone() { mac_focus_back(root) }
+            if native.phone() { let _ = native.get(node(db,"search"),c"becomeFirstResponder") } else { search_reveal(root) }
+        } else if tag == 41 && !native.phone() {
+            if note_browsing(db) { note_tree_reload(root) }
+            mac_focus_back(root)
+        }
         return
     }
     if tag == 70 {
@@ -354,7 +379,7 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
         if cls != native.nil() {
             if !native.method(cls,c"notesChanged:",Events.event(),c"v@:@") { return native.nil() }
             if !native.method(cls,c"notesSweep:",Events.event(),c"v@:@") { return native.nil() }
-            for selector in [c"pressDown:",c"pressUp:",c"warmRows:",c"readPicture:",c"showPicture:",c"writerEdit:",c"writerCount:",c"writerSave:",c"writerReveal:",c"writerScrolled:",c"providerChanged:",c"commitModel:",c"modelEnded:",c"profileSearch:",c"rowSwipe:",c"sheetDrag:",c"linkChanged:",c"sourceChanged:",c"itemSearch:",c"accountTick:",c"accountActive:",c"accountInactive:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"askChanged:",c"menuNeedsUpdate:",c"showIssue:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:", c"sightChanged:", c"keyboardFrame:"] {
+            for selector in [c"pressDown:",c"pressUp:",c"warmRows:",c"readPicture:",c"showPicture:",c"writerEdit:",c"writerCount:",c"writerSave:",c"writerReveal:",c"writerScrolled:",c"providerChanged:",c"commitModel:",c"modelEnded:",c"profileSearch:",c"rowSwipe:",c"sheetDrag:",c"linkChanged:",c"sourceChanged:",c"itemSearch:",c"accountTick:",c"accountActive:",c"accountInactive:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"askChanged:",c"menuNeedsUpdate:",c"showIssue:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"findLook:",c"scrolled:",c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:", c"sightChanged:", c"keyboardFrame:"] {
                 if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
             }
             if !native.phone() && !native.method(cls,c"textView:doCommandBySelector:",Events.review_command(),c"B@:@:") { return native.nil() }
@@ -376,7 +401,7 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
             if native.phone() && !native.method(cls,c"navigationController:didShowViewController:animated:",Events.did_show(),c"v@:@@B") { return native.nil() }
             if native.phone() && !native.method(cls,c"textFieldShouldReturn:",Events.field_return(),c"B@:@") { return native.nil() }
             if native.phone() && !native.method(cls,c"documentPicker:didPickDocumentsAtURLs:",Events.files_picked(),c"v@:@@") { return native.nil() }
-            if native.phone() && !register_list() { return native.nil() }
+            if native.phone() && !(register_list() && find_page_class()) { return native.nil() }
             if native.phone() && !native.method(cls,c"collectionView:numberOfItemsInSection:",Events.item_count(),c"q@:@q") { return native.nil() }
             if native.phone() && !native.method(cls,c"collectionView:cellForItemAtIndexPath:",Events.item_cell(),c"@@:@@") { return native.nil() }
             if native.phone() && !native.method(cls,c"picker:didFinishPicking:",Events.photo_picked(),c"v@:@@") { return native.nil() }
@@ -494,6 +519,14 @@ pub fn begin(move root: native.Obj, move cmd: native.Obj, move gesture: native.O
             let v = node(db,"review.choices")
             let at = native.Apple.point(gesture,native.Apple.sel(c"locationInView:"),v)
             if at.h-delta.h >= 0.0 && at.h-delta.h <= bounds(v).h { return false }
+        }
+        // Back from a note a link led to is the note with the link, by a swipe too.
+        if value(db,"tab") == 2.0 && value(db,"page") == 1.0 && value(db,"slide") == 0.0 && value(db,"asking") == 0.0 && speed.w > 0.0 &&
+            std.f64.abs(speed.w) > std.f64.abs(speed.h) && !link_way(db).is_empty() {
+            let press = native.view(.Box,native.frame(0.0,0.0,1.0,1.0))
+            native.set(press,c"setTag:",native.num(20))
+            native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"act:"),press,0.0)
+            return false
         }
         if note_swipes(db) || browse_swipes(db) { return speed.w > 0.0 && speed.w > std.f64.abs(speed.h) }
         let t = value(db,"page")

@@ -44,7 +44,11 @@ test "a reader excerpt counts UTF-16 units through CJK and emoji" {
 /// Include either neighbour only if the boundary bisects a surrogate pair,
 /// so the UTF-8 bridge never has to convert an unpaired surrogate.
 pub fn question_window(text: native.Obj, offset: u64) -> str needs { native.Apple } {
-    let n = native.get(text,c"length").bits()
+    question_within(text,offset,native.get(text,c"length").bits())
+}
+/// The same window, ending no later than `limit`: the next chapter is in the same string.
+pub fn question_within(text: native.Obj, offset: u64, limit: u64) -> str needs { native.Apple } {
+    let n = std.num.min(native.get(text,c"length").bits(),limit)
     if offset >= n { return "" }
     let end = std.num.min(n,offset+1200)
     let first = native.Apple.one(text,native.Apple.sel(c"characterAtIndex:"),native.num(offset)).bits() & 65535
@@ -53,4 +57,16 @@ pub fn question_window(text: native.Obj, offset: u64) -> str needs { native.Appl
     let right = if end < n && last >= 0xd800 && last <= 0xdbff { end+1 } else { end }
     let string = native.Apple.substring(text,native.Apple.sel(c"substringWithRange:"),native.Range { location: left,length: right-left })
     question_passage(native.text(string),offset-left)
+}
+
+test "the words on screen stop where their chapter does" {
+    provide { native.Apple } {
+        let page = "One 🌊 ends here.\nTwo begins."
+        let text = native.string(page)
+        let end = markup.utf16_len("One 🌊 ends here.\n")
+        assert question_within(text,0,end) == "One 🌊 ends here.\n"
+        assert question_within(text,4,end) == "🌊 ends here.\n"
+        assert question_within(text,end-1,end) == "\n" && question_within(text,end,end) == ""
+        assert question_within(text,end,1000) == "Two begins." && question_window(text,0) == page
+    }
 }

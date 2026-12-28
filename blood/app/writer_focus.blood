@@ -16,15 +16,23 @@ pub fn writer_look_load(db: native.Obj) needs { native.Apple } {
 }
 
 /// 455 to 457 fade nothing, all but the sentence, or all but the paragraph. 458 hides the marks or
-/// brings them back.
+/// brings them back. It is one choice for everything he writes on, in whichever window.
 pub fn writer_look_action(root: native.Obj, tag: u64) needs { native.Apple } {
     let db = store(root)
     let (key,pref,next) = if tag == 458 { ("writer.hide","inkling.writing.hideMarks",1.0-value(db,"writer.hide")) }
         else { ("writer.fade","inkling.writing.fade",(tag-455).to_f64()) }
     if value(db,key) == next { return }
-    save(db,key,next)
     if native.phone() || !native.snapshots() { native.put(native.preferences(),pref,native.number(next)) }
-    if tag != 458 { writer_spot(db,.Typed); return }
+    let front = loose_front()
+    writer_look_set(db,key,next,front == native.nil())
+    if native.phone() { return }
+    for page in loose_pages(db) { writer_look_set(store(page),key,next,page == front) }
+}
+
+priv fn writer_look_set(db: native.Obj, key: str, next: f64, front: bool) needs { native.Apple } {
+    save(db,key,next)
+    // The page he is on shows the choice at once.
+    if key == "writer.fade" { writer_spot(db,if front { .Typed } else { .Moved }); return }
     let line = writer_line(db)
     if writer_body(db) is .Some(body) { restyle(db,body) }
     if line is .Some(was) { writer_settle(db,was.y) }
@@ -85,7 +93,9 @@ priv fn fragment_at(editor: native.Obj, at: u64) -> native.Obj needs { native.Ap
     native.send(native.get(editor,c"textLayoutManager"),c"textLayoutFragmentForLocation:",place)
 }
 
-priv fn page_inset(editor: native.Obj) -> f64 needs { native.Apple } {
+/// Where the text starts on its page. The Mac page keeps room under its last line, so the inset alone
+/// says neither.
+pub fn page_inset(editor: native.Obj) -> f64 needs { native.Apple } {
     if native.phone() { native.Apple.bounds(editor,native.Apple.sel(c"textContainerInset")).x }
     else { native.Apple.dimensions(editor,native.Apple.sel(c"textContainerOrigin")).h }
 }
@@ -139,6 +149,7 @@ pub fn draw_lit(part: native.Obj, at: native.Size, ctx: native.Obj) needs { nati
     // Line by line, so only one the light ends in is drawn in pieces. A clip of several
     // shapes becomes a mask, and putting a paragraph's letters through one nearly doubled the drawing.
     let lines = native.get(part,c"textLineFragments")
+    let mixed: Option<bool> = .None
     for i in 0u64..native.get(lines,c"count").bits() {
         let line = native.send(lines,c"objectAtIndex:",native.num(i))
         let r = native.Apple.selection(line,native.Apple.sel(c"characterRange"))
@@ -149,12 +160,36 @@ pub fn draw_lit(part: native.Obj, at: native.Size, ctx: native.Obj) needs { nati
             draw_ink(line,spot,ctx,if a >= b { FAINT } else { 1.0 },.None)
             continue
         }
+        if mixed is .None {
+            let words = native.get(native.get(native.get(part,c"textElement"),c"attributedString"),c"string")
+            mixed = .Some(both_ways(native.text(words)))
+        }
+        // Then a sentence can be in several places on the line, so all of the line is lit.
+        if mixed == .Some(true) { draw_ink(line,spot,ctx,1.0,.None); continue }
         let sheet = native.Apple.svg_clip(ctx)
         let (low,high) = lit_edges(line,r,a-start,b-start,spot.w,sheet)
         draw_ink(line,spot,ctx,FAINT,.Some(native.frame(sheet.x,sheet.y,low-sheet.x,sheet.h)))
         draw_ink(line,spot,ctx,1.0,.Some(native.frame(low,sheet.y,high-low,sheet.h)))
         draw_ink(line,spot,ctx,FAINT,.Some(native.frame(high,sheet.y,sheet.x+sheet.w-high,sheet.h)))
     }
+}
+
+/// Whether some of the words run from the right and others, or a number, from the left.
+priv fn both_ways(words: str) -> bool {
+    let (left,right) = (false,false)
+    for c in words.chars() {
+        let hebrew = (c >= 0x590 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefe) || (c >= 0x10800 && c <= 0x10fff) || (c >= 0x1e800 && c <= 0x1efff)
+        // The digits of Arabic and Persian run from the left among letters that don't.
+        let digit = (c >= '0' && c <= '9') || (c >= 0x660 && c <= 0x669) || (c >= 0x6f0 && c <= 0x6f9)
+        if hebrew { right = true }
+        if digit || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= 0xc0 && !hebrew && !(c >= 0x2000 && c <= 0x206f)) { left = true }
+        if left && right { return true }
+    }
+    false
+}
+test "words that run both ways are told from words that run one way" {
+    for words in ["","Plain words, 1990. Café — “so”.","Русские слова.","**שלום** לכם, “זה” אור.","مرحبا. هذا نور؟"] { assert !both_ways(words) }
+    for words in ["Say שלום now.","שלום Anna.","בשנת 1990 היה.","عام ١٩٩٠ كان.","é ש"] { assert both_ways(words) }
 }
 
 /// Where the letters from `a` to `b` start and end across the sheet, on whole points so the clip stays a

@@ -1,0 +1,279 @@
+/// A draft read back to him, exactly as he typed it, with its words marked in the editor.
+///
+/// What plays is a copy of the draft, taken when he presses Listen. Typing pauses it. Play then takes
+/// a new copy and goes on from the sentence he changed. It has no place to keep and nothing after it,
+/// and it is over when he leaves the draft.
+///
+/// In the window's store:
+///   voice.draft  the draft being read
+///   draft.stale  1 once the draft is no longer what is being read
+///   draft.at     the letter he last changed
+///
+/// Once it has changed, nothing of the old copy is said, marked or moved through. What comes back late
+/// from it only pauses, and every control takes a new copy first.
+namespace app
+
+pub fn voice_drafting(db: native.Obj) -> bool needs { native.Apple } { node(db, "voice.draft") != native.nil() }
+
+/// A draft is on screen that could be read.
+pub fn voice_draft_open(db: native.Obj) -> bool needs { native.Apple } {
+    value(db, "tab") == 2.0 && node(db, "writer.disk") != native.nil() && value(db, "review.active") == 0.0 && node(db, "notes.preview") == native.nil() &&
+        (!native.phone() || value(db, "page") > 0.5 || value(db, "target") == 1.0)
+}
+/// The draft on screen is the one being read.
+pub fn voice_draft_here(db: native.Obj) -> bool needs { native.Apple } {
+    voice_drafting(db) && voice_draft_open(db) && native.text(node(db, "voice.draft")) == native.text(node(db, "writer.id"))
+}
+
+/// The draft has changed since the copy being read was taken.
+pub fn voice_draft_stale(db: native.Obj) -> bool needs { native.Apple } { voice_drafting(db) && value(db, "draft.stale") == 1.0 }
+
+// ---------------------------------------------------------------------------
+// The words
+// ---------------------------------------------------------------------------
+
+priv fn draft_skips(body: str, op: markup.LiveStyleOp, r: markup.ByteRange) -> bool {
+    match op {
+        // The number of a list is one of his words. A bullet isn't.
+        .ListMarker | .Mark { kind: .ListMarker, .. } => {
+            for i in r.start..r.end { if body.byte(i) >= '0' && body.byte(i) <= '9' { return false } }
+            true
+        }
+        .Mark { .. } => true
+        _ => false
+    }
+}
+
+/// The draft as the voice reads it: every word he typed, and none of the signs that only shape them.
+/// Each letter keeps its place, so what is heard can be marked in the editor.
+pub fn voice_draft_text(body: str) -> native.Obj needs { native.Apple } {
+    let text = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSMutableAttributedString"), c"alloc"), c"initWithString:", native.string(body)))
+    let index = markup.Utf16Index.build(body)
+    if index.utf16_length() != native.get(text, c"length").bits() { return text }
+    let one = native.number(1.0)
+    let styler = markup.LiveStyler.new(true)
+    for line in styler.restyle_all(body).lines {
+        let c = line.content_range
+        let skips: Vec<markup.ByteRange> = []
+        for run in line.runs { if draft_skips(body, run.op, run.range) { skips.push(run.range) } }
+        match line.block {
+            .Heading { .. } => reader_attribute(text, "InklingNarrationHeading", one, index.range_to_utf16(body, c))
+            .ThematicBreak => skips.push(c)
+            .TableRow => {
+                let rule = true
+                for i in c.start..c.end {
+                    let b = body.byte(i)
+                    if b == '|' { skips.push(markup.ByteRange.new(i, i + 1)) }
+                    else if b != '-' && b != ':' && b != ' ' { rule = false }
+                }
+                if rule { skips.push(c) }
+            }
+            _ => ()
+        }
+        for s in skips { if s.end > s.start { reader_attribute(text, "InklingNarrationSkip", one, index.range_to_utf16(body, s)) } }
+    }
+    text
+}
+
+/// The start of the sentence a letter is in or at the end of. Between two, the letter itself.
+priv fn draft_sentence(text: native.Obj, profile: native.Obj, at: u64) -> u64 needs { native.Apple } {
+    let plan = voice_plan_new(text, profile)
+    if voice_plan_previous(mut plan, at + 1) is .Some(s) && at <= s.range.location + s.range.length { s.range.location } else { at }
+}
+
+// ---------------------------------------------------------------------------
+// Starting, pausing and going on
+// ---------------------------------------------------------------------------
+
+/// Reads the draft from a letter, or from the start of its sentence. `held` stands there, paused.
+priv fn draft_read(root: native.Obj, at: u64, whole: bool, held: bool) needs { native.Apple, Library } {
+    let db = store(root)
+    let body = writer_body(db) ?? return
+    voice_keep(db)
+    voice_halt(db)
+    voice_audition_stop(root)
+    let text = voice_draft_text(body)
+    let item = voice_dict()
+    native.put(item, "title", native.string(draft_title(body)))
+    native.put(item, "source", native.string("Draft"))
+    // Now Playing and its picture show none of his words: see voice_now and voice_picture.
+    save(item, "private", 1.0)
+    let piece = voice_dict()
+    native.put(piece, "reader.text", text)
+    voice_take_piece(db, item, piece, books.listening.Entry { item: "" })
+    native.put(db, "voice.draft", native.string(native.text(node(db, "writer.id"))))
+    reader_drop(db, "draft.stale")
+    save(db, "reader.follow", 1.0)
+    let from = if whole { draft_sentence(text, voice_piece_profile(db), at) } else { at }
+    voice_open_at(root, from, false, held)
+    if value(db, "reader.speech") == 0.0 && node(db, "voice.notice") != native.nil() { voice_tell(db) }
+    voice_draft_lights(db)
+}
+
+/// All of the page comes back up when the voice starts or goes on, as when he scrolls: what is read is
+/// seldom the sentence he was writing. The next letter fades it again.
+pub fn voice_draft_lights(db: native.Obj) needs { native.Apple } {
+    if voice_draft_here(db) && value(db, "reader.speech") == 1.0 { writer_spot(db, .Scrolled) }
+}
+
+/// The editor's first line in sight.
+priv fn draft_top(db: native.Obj) -> u64 needs { native.Apple } {
+    let editor = node(db, "writer.editor")
+    let at = if native.phone() { native.Apple.dimensions(editor, native.Apple.sel(c"contentOffset")).h } else { bounds(native.get(node(db, "writer.scroll"), c"contentView")).y }
+    let y = at - page_inset(editor)
+    if y <= 0.0 { return 0 }
+    if reader_anchor(native.get(editor, c"textLayoutManager"), y) is .Some((at, _)) { at } else { 0 }
+}
+
+/// From what he selected. False when nothing is.
+priv fn draft_picked(root: native.Obj) -> bool needs { native.Apple, Library } {
+    let editor = node(store(root), "writer.editor")
+    let picked = native.text_range(editor, c"selectedRange")
+    if picked.length == 0 || composing(editor) { return false }
+    // Pressed again, Play goes on instead of starting over.
+    native.Apple.set_range(editor, native.Apple.sel(c"setSelectedRange:"), native.Range { location: picked.location, length: 0 })
+    draft_read(root, picked.location, false, false)
+    true
+}
+
+/// The draft as it is now has something to say.
+priv fn draft_speaks(db: native.Obj) -> bool needs { native.Apple } {
+    let .Some(body) = writer_body(db) else { return false }
+    let plan = voice_plan_new(voice_draft_text(body), voice_piece_profile(db))
+    voice_plan_next(mut plan, 0) is .Some(_)
+}
+/// Goes on in the draft as it is now, from the sentence he changed. With nothing left to read it stays
+/// paused, for the words he types next. False when the draft hasn't changed.
+pub fn voice_draft_again(root: native.Obj) -> bool needs { native.Apple, Library } {
+    let db = store(root)
+    if !voice_draft_stale(db) { return false }
+    if !voice_draft_here(db) { return true }
+    if draft_speaks(db) { draft_read(root, value(db, "draft.at").to_u64(), true, false) }
+    else if writer_body(db) is .Some(body) && !body.is_empty() { native.put(db, "voice.notice", native.string("There are no words here to read.")); voice_tell(db) }
+    true
+}
+/// Before a control moves through the draft: it stands, paused, on the sentence he changed, in the words
+/// as they are now. False when there is nothing to move through.
+pub fn voice_draft_fresh(root: native.Obj) -> bool needs { native.Apple, Library } {
+    let db = store(root)
+    if !voice_draft_stale(db) { return true }
+    voice_draft_settles(root)
+    if !voice_draft_here(db) || !draft_speaks(db) { return false }
+    draft_read(root, value(db, "draft.at").to_u64(), true, true)
+    value(db, "reader.speech") == 2.0 && node(db, "voice.curSeg") != native.nil()
+}
+
+/// The controls on the Writing page. False for one that means the same on any page.
+pub fn voice_draft_action(root: native.Obj, tag: u64) -> bool needs { native.Apple, Library } {
+    let db = store(root)
+    if !voice_draft_open(db) { return false }
+    let here = voice_draft_here(db)
+    let state = if here { value(db, "reader.speech") } else { 0.0 }
+    let typing = native.phone() && value(db, "writer.focus") == 1.0
+    if tag == 300 || (tag == 305 && state != 0.0 && !typing) {
+        if !native.phone() && value(db, "reader.panel") == 300.0 { voice_panel_close(root); return true }
+        save(db, "voice.alone", 1.0)
+        save(db, "voice.home", 0.0)
+        save(db, "voice.page", 0.0)
+        save(db, "reader.panel", 300.0)
+        return true
+    }
+    if tag != 203 && tag != 304 && tag != 305 { return false }
+    // The keyboard goes, so the page is there to follow.
+    if typing { let _ = native.get(node(db, "writer.editor"), c"resignFirstResponder") }
+    if tag == 304 || state == 0.0 { if !draft_picked(root) { draft_read(root, draft_top(db), true, false) } }
+    else if state == 1.0 { voice_pause(root) }
+    else if !draft_picked(root) { voice_carry_on(root) }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// While he writes
+// ---------------------------------------------------------------------------
+
+/// The draft isn't what is being read any more. The text is still being changed here, so the voice is
+/// told a moment later.
+pub fn voice_draft_changed(root: native.Obj, at: u64) needs { native.Apple } {
+    let db = store(root)
+    if !voice_draft_here(db) { return }
+    save(db, "draft.at", at.to_f64())
+    if value(db, "draft.stale") == 1.0 { return }
+    save(db, "draft.stale", 1.0)
+    native.Apple.later(root, native.Apple.sel(c"performSelector:withObject:afterDelay:"), native.Apple.sel(c"voiceDraft:"), native.nil(), 0.0)
+}
+pub fn voice_draft_settles(root: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    if !voice_draft_stale(db) { return }
+    voice_pause(root)
+    voice_unmark(db)
+    refresh(root, false)
+}
+/// On the iPhone the keyboard takes the controls' place, so the voice waits.
+pub fn voice_draft_waits(root: native.Obj) needs { native.Apple, Library } {
+    if native.phone() && voice_draft_here(store(root)) { voice_pause(root) }
+}
+
+/// There is something to read from the first letter he types.
+priv fn voice_draft_ready(db: native.Obj) needs { native.Apple } {
+    let words = native.get(native.get(node(db, "writer.editor"), c"textStorage"), c"length").bits() > 0
+    native.set(node(db, if native.phone() { "voice.top" } else { "listen" }), c"setEnabled:", native.num(if words { 1 } else { 0 }))
+}
+
+/// Ends with the draft's page, and keeps the marks on their words as the lines move.
+pub fn voice_draft_tend(db: native.Obj) needs { native.Apple } {
+    if voice_draft_open(db) { voice_draft_ready(db) }
+    if !voice_drafting(db) { return }
+    if !voice_draft_here(db) { voice_drop(db); return }
+    if value(db, "draft.stale") != 0.0 { return }
+    // Signs that have just come back move the lines, and until the page is laid out they stand where
+    // they were.
+    let _ = native.get(native.get(native.get(node(db, "writer.editor"), c"textLayoutManager"), c"textViewportLayoutController"), c"layoutViewport")
+    voice_mark(db, false)
+}
+
+// ---------------------------------------------------------------------------
+// The Mac's controls
+// ---------------------------------------------------------------------------
+
+/// The room they take from the title.
+pub fn voice_draft_room(db: native.Obj) -> f64 needs { native.Apple } {
+    if !voice_draft_open(db) { 0.0 } else if !voice_draft_here(db) { 38.0 } else if value(db, "reader.follow") == 0.0 { 230.0 } else { 192.0 }
+}
+
+/// They end 14 points before `w`, where Appearance or Outline starts.
+pub fn voice_draft_mac(db: native.Obj, w: f64, p: native.Palette) needs { native.Apple } {
+    let on = voice_draft_open(db)
+    let active = on && voice_draft_here(db)
+    let x = w - (if active { 206.0 } else { 90.0 })
+    voice_mac(db, x, x + 38.0, on, p)
+    hidden(node(db, "listen"), !on)
+    if !active { hidden(node(db, "voice.settings"), true); hidden(node(db, "reader.stop"), true) }
+    if on { voice_draft_ready(db) }
+}
+
+test "a draft is read word for word, without the signs that shape it" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let body = "# My frist title\n\nI saw **teh** the the boat, and *it* was [blue](https://a.b/c).\n\n- one thing\n2. a second\n\n> quoted “words”\n\n---\n\n| a | b |\n|---|---|\n| cat | dog |\n\n```\nlet x\n```\nEnd 🙂 here."
+        let text = voice_draft_text(body)
+        assert native.text(native.get(text, c"string")) == body
+        let plan = voice_plan_new(text, voice_profile_for(voice_empty(), "af_heart", ""))
+        let words = native.get(text, c"string")
+        let heard: Vec<str> = []
+        let marked: Vec<str> = []
+        let at = 0u64
+        for _ in 0u64..100 {
+            let .Some(s) = voice_plan_next(mut plan, at) else { break }
+            at = s.range.location + s.range.length
+            heard.push(s.spoken.replace("\u{2063}", ""))
+            marked.push(native.text(native.msg_two(words, native.Apple.sel(c"substringWithRange:"), native.num(s.range.location), native.num(s.range.length))))
+        }
+        let all = std.text.join(heard, "|")
+        for part in ["My frist title", "I saw teh the the boat, and it was blue.", "one thing", "a second", "quoted “words”", "cat", "dog", "let x", "here."] { assert all.contains(part) }
+        for sign in ["*", "#", "https", "[", ">", "```", "---", "- one"] { assert !all.contains(sign) }
+        // What is marked in the editor is what he typed there.
+        assert marked[0] == "My frist title" && marked[1].starts_with("I saw **teh** the the boat")
+        assert draft_sentence(text, voice_profile_for(voice_empty(), "af_heart", ""), body.find("boat") ?? 0) == (body.find("I saw") ?? 1)
+    }
+}

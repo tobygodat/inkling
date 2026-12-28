@@ -85,6 +85,7 @@ priv fn note_attach(root: native.Obj, folder: NoteRoot) needs { native.Apple,Eve
     native.put(db,"notes.db",native.string("$data/Folders/$slug.sqlite"))
     native.put(db,"notes.name",native.get(native.string(folder.path),c"lastPathComponent"))
     save(db,"notes.show",1.0)
+    search_settle(db)
     save(db,"notes.writable",0.0)
     save(db,"notes.sweeping",0.0)
     note_arm_sweep(root,0.1)
@@ -173,6 +174,7 @@ pub fn note_command(root: native.Obj, action: str, id: str, arg: str) needs { na
         if !writer_leave(db) { return }
         if action == "browse" && node(db,"notes.db") == native.nil() { note_pick(root); return }
         save(db,"notes.show",if action == "browse" { 1.0 } else { 0.0 })
+        search_settle(db)
         if action == "drafts" { forget(db,"notes.item") }
         save(db,"sidebarHidden",0.0)
         save(db,"panel.overlay",0.0)
@@ -199,6 +201,7 @@ pub fn note_show(root: native.Obj,id: str) needs { native.Apple,Library } {
 
 pub fn note_open_item(root: native.Obj,id: str,path: str) needs { native.Apple,Library } {
     let db = store(root)
+    link_left(db,id)
     let item = native.make(c"NSMutableDictionary")
     native.put(item,"id",native.string("note:$id"))
     native.put(item,"note",native.string(id))
@@ -252,26 +255,33 @@ pub fn note_panel(root: native.Obj,l: Layout,p: native.Palette) needs { native.A
     let db = store(root)
     if !note_enabled(db) { return }
     let writing = value(db,"tab") == 2.0
-    let browsing = note_browsing(db)
+    let browsing = note_browsing(db) && !find_over(db)
     let list = node(db,"list")
     let folder = node(db,"notes.button")
     if folder == native.nil() { folder = button(root,list,"notes.button","",960) }
-    hidden(folder,!writing || browsing || value(db,"searching") == 1.0)
-    place(folder,l.list-126.0,7.0,34.0,34.0)
-    panel_icon(folder,"folder","notes.button",if node(db,"notes.db") == native.nil() { "Choose Writing Folder…" } else { "Show Writing Folder" },15.0,p.muted,p.ground)
+    hidden(folder,!writing || browsing)
+    side_button(folder,l,2)
+    panel_icon(folder,"folder","notes.button",if node(db,"notes.db") == native.nil() { "Choose Writing Folder…" } else { "Show Writing Folder" },13.5,p.muted,p.ground)
     let parent = node(db,"notes.panel")
     hidden(parent,!browsing)
     hidden(node(db,"rows"),browsing)
-    hidden(node(db,"panel.search"),browsing)
     hidden(node(db,"add"),browsing)
-    if !browsing { return }
-    hidden(node(db,"search"),true)
-    hidden(node(db,"settings.searchPlate"),true)
-    hidden(node(db,"page-heading"),false)
-    if parent == native.nil() { parent = box(db,list,"notes.panel") }
-    place(parent,0.0,48.0,l.list,bounds(node(db,"rows")).h)
-    native.fill(parent,p.ground,0.0)
-    note_tree(root,parent,p)
+    if browsing {
+        if parent == native.nil() { parent = box(db,list,"notes.panel") }
+        place(parent,0.0,value(db,"start"),l.list,bounds(node(db,"rows")).h)
+        note_tree(root,parent,p)
+        hidden(node(db,"search"),true)
+        side_field(node(db,"tree.search"),l,SIDE_LIST,p)
+        let adds = tree_adds(db)
+        for (key,icon,name,at) in [("tree.new","square.and.pencil","New Note",0u64),("tree.folder","folder.badge.plus","New Folder",2)] {
+            let b = node(db,key)
+            panel_icon(b,icon,key,name,if at == 0 { 14.0 } else { 13.5 },p.muted,p.ground)
+            side_button(b,l,at)
+            tree_enable(db,key,adds)
+        }
+    }
+    hidden(node(db,"tree.search"),!browsing || value(db,"searching") == 0.0)
+    for key in ["tree.new","tree.folder"] { hidden(node(db,key),!browsing) }
 }
 
 /// Whether this folder syncs, once the server keeps folders: always on the iPhone, on the Mac when the writer

@@ -1,0 +1,1001 @@
+namespace app
+
+priv fn linked(r: PageRig,path: str) -> str needs { native.Apple } { note_read(r.folder,path) ?? "" }
+priv fn goal(r: PageRig,from: str,target: str,wiki: bool) -> str needs { native.Apple } {
+    if note_lookup(r.index,note_link_goal(r.index,from,target,wiki)) is .Some(row) { row.file.path.clone() } else { "" }
+}
+priv fn mended(r: PageRig) -> u64 needs { native.Apple } { note_mend_links(r.index,r.folder,"") }
+
+test "a link finds the note Obsidian would" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","top"),("Work","/"),("Work/Essay.md","work"),("Work/Plan.md","p"),("Work/Deep","/"),("Work/Deep/Only.md","o"),("Café.md","c"),("A b.md","s")])?
+        assert goal(r,"Work/Plan.md","Essay",true) == "Essay.md" && goal(r,"Work/Plan.md","Essay.md",false) == "Work/Essay.md"
+        assert goal(r,"Essay.md","work/essay",true) == "Work/Essay.md" && goal(r,"Essay.md","only",true) == "Work/Deep/Only.md"
+        assert goal(r,"Essay.md","Deep/Only",true) == "Work/Deep/Only.md" && goal(r,"Essay.md","eep/Only",true).is_empty()
+        assert goal(r,"Work/Deep/Only.md","../Plan.md",false) == "Work/Plan.md" && goal(r,"Essay.md","../Plan.md",false).is_empty()
+        assert goal(r,"Essay.md","cafe\u{301}",true) == "Café.md" && goal(r,"Essay.md","Nothing",true).is_empty() && goal(r,"Essay.md","",true).is_empty()
+    }
+}
+
+test "a rename keeps every link to the note, touches nothing else, and keeps the old text and the date" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let text = "See [[Essay]], ![[Essay#Part|that one]] and [here](Essay.md#x \"T\").\n\n| [[Essay\\|c]] |\n\n`[[Essay]]` [[Other]] <b>[[essay.md]]\n"
+        let r = page_rig(temp.path(),[("Essay.md","Words, and [[Essay]] itself"),("Other.md",text.clone()),("Work","/"),("Work/In.md","[up](../Essay.md) [w](https://a.b/Essay.md) [[No one]]"),("Not.md","Essay")])?
+        let id = page_id(r,"Essay.md")
+        let other = page_id(r,"Other.md")
+        let stamp = (note_lookup(r.index,other) ?? return).file
+        assert page_move(r,id,"My poem.md") && mended(r) == 3
+        assert linked(r,"Other.md") == "See [[My poem]], ![[My poem#Part|that one]] and [here](My%20poem.md#x \"T\").\n\n| [[My poem\\|c]] |\n\n`[[Essay]]` [[Other]] <b>[[My poem.md]]\n"
+        assert linked(r,"My poem.md") == "Words, and [[My poem]] itself" && linked(r,"Work/In.md") == "[up](../My%20poem.md) [w](https://a.b/Essay.md) [[No one]]"
+        let now = note_lookup(r.index,other) ?? return
+        assert note_changed_at(now.file) == note_changed_at(stamp) && now.file.stamp != stamp.stamp
+        let kept = for v in note_versions(r.index,other) { if note_version(r.index,other,v.seq) == .Some(text.clone()) { break true } } else { false }
+        assert kept && mended(r) == 0
+        for intent in note_intents(r.index) { assert intent.id.starts_with("retired:") }
+        // A name that a wiki link can't have.
+        assert page_move(r,id,"C# [1].md") && mended(r) == 3
+        assert linked(r,"My poem.md").is_empty() && linked(r,"C# [1].md") == "Words, and [C# \\[1\\]](C%23%20[1].md) itself"
+        assert page_move(r,id,"Ode.md") && mended(r) == 3 && linked(r,"C# [1].md").is_empty() && linked(r,"Ode.md") == "Words, and [C# \\[1\\]](Ode.md) itself"
+    }
+}
+
+test "moving a note, its first page and a folder's new name keep the links to it and out of it" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","![m](map.png) [[Other]] [o](Other.md) [t](img/t.png)"),("Other.md","[e](Essay.md) [[Essay]] [i](Work/In.md) [[Work/In]] ![](Work/p.png)"),("img","/"),("Work","/"),("Work/In.md","[o](../Other.md) [p](p.png) [n](Next.md)"),("Work/Next.md","[i](In.md)")])?
+        for name in ["map.png","img/t.png","Work/p.png"] { std.sys.write_text("${r.folder.path}/$name","picture")? }
+        assert note_new_inside(r.index,r.folder,page_id(r,"Essay.md"),"A").0.is_some() && mended(r) == 2
+        assert linked(r,"Essay/Essay.md") == "![m](../map.png) [[Other]] [o](../Other.md) [t](../img/t.png)"
+        assert linked(r,"Other.md") == "[e](Essay/Essay.md) [[Essay]] [i](Work/In.md) [[Work/In]] ![](Work/p.png)"
+        // In the folder nothing changes: all of it moved.
+        let work = note_at(r.index,"Work") ?? return
+        assert note_move_whole(r.index,r.folder,work.id,note_stat(r.folder,"Work") ?? return,"Old work") && mended(r) == 1
+        assert linked(r,"Other.md") == "[e](Essay/Essay.md) [[Essay]] [i](Old%20work/In.md) [[Old work/In]] ![](Old%20work/p.png)"
+        assert linked(r,"Old work/In.md") == "[o](../Other.md) [p](p.png) [n](Next.md)"
+        // Renamed in Finder.
+        std.sys.Fs.rename("${r.folder.path}/Old work/Next.md","${r.folder.path}/Last.md")?
+        assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0) && mended(r) == 2
+        assert linked(r,"Old work/In.md") == "[o](../Other.md) [p](p.png) [n](../Last.md)" && linked(r,"Last.md") == "[i](Old%20work/In.md)"
+    }
+}
+
+test "a link written in another app just before a note was renamed there is put right" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","e"),("Other.md","o"),("More.md","m")])?
+        std.sys.write_text("${r.folder.path}/More.md","more")?
+        std.sys.write_text("${r.folder.path}/Other.md","[[Essay]] [e](Essay.md) [[Nothing]]")?
+        std.sys.Fs.rename("${r.folder.path}/Essay.md","${r.folder.path}/Poem.md")?
+        assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0) && mended(r) == 1
+        assert linked(r,"Other.md") == "[[Poem]] [e](Poem.md) [[Nothing]]"
+        // Typed later, the old name is his to use.
+        std.sys.write_text("${r.folder.path}/More.md","[[Essay]]")?
+        assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0) && mended(r) == 0
+    }
+}
+
+test "a name taken by another note never sends a link there after a move, and a new note changes no link" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Work","/"),("Work/Essay.md","work"),("Poem.md","poem"),("Other.md","[[Essay]] [[Poem]]")])?
+        // A note renamed to the name the other link has.
+        assert page_move(r,page_id(r,"Poem.md"),"Essay.md") && mended(r) == 1
+        assert linked(r,"Other.md") == "[[Work/Essay]] [[Essay]]"
+        // Two trade names, by way of a third.
+        let a = page_id(r,"Essay.md")
+        let b = page_id(r,"Work/Essay.md")
+        assert page_move(r,a,"X.md") && page_move(r,b,"Essay.md") && page_move(r,a,"Work/Essay.md") && mended(r) == 1
+        assert linked(r,"Other.md") == "[[Essay]] [[Work/Essay]]"
+        assert note_create(r.folder,"Work/New.md",false,"") && note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0)
+        assert note_create(r.folder,"New.md",false,"") && note_list(r.index,r.folder).is_some() && mended(r) == 0
+    }
+}
+
+test "links another device put right already stay as they came, and one written under the old name is followed" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","[s](A.md)"),("A.md","a"),("Other.md","[[A]]")])?
+        let id = page_id(r,"Essay.md")
+        assert note_nest(r.index,r.folder,id) is .Ready { .. }
+        // The other device's text for its new place, with a link that would mean something else in the old one.
+        assert note_create(r.folder,"Essay/A.md",false,"new")
+        std.sys.write_text("${r.folder.path}/Essay/Essay.md","[s](../A.md) [new](A.md)")?
+        assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0)
+        let _ = mended(r)
+        assert linked(r,"Essay/Essay.md") == "[s](../A.md) [new](A.md)"
+        let poem = page_id(r,"Other.md")
+        assert page_move(r,poem,"Poem.md") && note_catch_up(r.index,r.folder,100) == .Some(0) && mended(r) == 0
+        std.sys.write_text("${r.folder.path}/A.md","[[Other]]")?
+        assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0) && mended(r) == 0
+        assert note_link_goal(r.index,"A.md","Other",true) == poem && linked(r,"A.md") == "[[Other]]"
+    }
+}
+
+test "text from another device under an old name is put right, unless a note has that name by then" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let text = "[[Essay]] [e](Essay.md) [[Gone]]"
+        let r = page_rig(temp.path(),[("Essay.md","e"),("Work","/"),("Work/Other.md",text.clone())])?
+        let other = page_id(r,"Work/Other.md")
+        assert page_move(r,page_id(r,"Essay.md"),"Mid.md") && mended(r) == 1
+        assert linked(r,"Work/Other.md") == "[[Mid]] [e](../Mid.md) [[Gone]]"
+        assert page_move(r,page_id(r,"Mid.md"),"Poem.md") && mended(r) == 1
+        std.sys.write_text("${r.folder.path}/Work/Other.md",text)?
+        assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0) && mended(r) == 0
+        link_came(r.index,other,"Work/Other.md",text)?
+        assert note_create(r.folder,"Essay.md",false,"new") && note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0)
+        assert mended(r) == 0 && linked(r,"Work/Other.md") == text
+        assert note_delete(r.index,r.folder,page_id(r,"Essay.md"),r.trash)
+        link_came(r.index,other,"Work/Other.md",text)?
+        assert mended(r) == 1 && linked(r,"Work/Other.md") == "[[Poem]] [e](../Poem.md) [[Gone]]"
+    }
+}
+
+test "a note put back where its folder is gone keeps its links" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Work","/"),("Work/Essay.md","[o](../Other.md)"),("Other.md","[[Work/Essay]] [e](Work/Essay.md)")])?
+        let id = page_id(r,"Work/Essay.md")
+        assert note_delete(r.index,r.folder,id,r.trash) && note_delete(r.index,r.folder,page_id(r,"Work"),r.trash) && mended(r) == 0
+        assert note_undelete(r.index,r.folder,id) == .Some("Essay.md") && mended(r) == 2
+        assert linked(r,"Other.md") == "[[Essay]] [e](Essay.md)" && linked(r,"Essay.md") == "[o](Other.md)"
+        // Renamed and then deleted before its links were put right, it still gets them when it comes back.
+        assert page_move(r,id,"Ode.md") && note_delete(r.index,r.folder,id,r.trash) && mended(r) == 0
+        assert note_undelete(r.index,r.folder,id) == .Some("Ode.md") && mended(r) == 1 && linked(r,"Other.md") == "[[Ode]] [e](Ode.md)"
+        assert page_move(r,id,"Essay.md") && mended(r) == 1
+        // Again, from places it had before.
+        for _ in 0..2 {
+            assert note_create_folder(r.folder,"Work") && note_list(r.index,r.folder).is_some() && page_move(r,id,"Work/Essay.md")
+            assert note_delete(r.index,r.folder,id,r.trash) && note_delete(r.index,r.folder,page_id(r,"Work"),r.trash)
+            assert note_undelete(r.index,r.folder,id) == .Some("Essay.md")
+        }
+    }
+}
+
+/// One line, put together in both orders. Says so where the order matters.
+priv fn joined(r: PageRig,base: str,ours: str,theirs: str) -> str needs { native.Apple } {
+    let (a,b,c) = ("$base\n\nEnd.\n","$ours\n\nEnd.\n","$theirs\n\nEnd.\n")
+    let one = note_merge(r.index,"Other.md",a,b,c) ?? "both kept"
+    if one != (note_merge(r.index,"Other.md",a,c,b) ?? "both kept") { return "not the same both ways" }
+    one.replace("\n\nEnd.\n","")
+}
+
+test "a link that followed a rename is no conflict with words he wrote in its line" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","e"),("Other.md","o"),("Ice.md","i"),("Work","/")])?
+        assert joined(r,"One [[Essay]] two.","One [[Poem]] two.","One [[Essay]] and two.") == "both kept"
+        assert page_move(r,page_id(r,"Essay.md"),"Poem.md")
+        assert joined(r,"One [[Essay]] two.","One [[Poem]] two.","One [[Essay]] and two.") == "One [[Poem]] and two."
+        assert joined(r,"One [[Essay#A|b]] [e](Essay.md).","One [[Poem#A|b]] [e](Poem.md).","One [[Essay#A|b]] [e](Essay.md)!") == "One [[Poem#A|b]] [e](Poem.md)!"
+        // The same note twice, and once more in what he wrote.
+        assert joined(r,"[[Essay]] [[Essay]] a","[[Poem]] [[Poem]] a","[[Essay]] [[Essay]] a [[Essay]]") == "[[Poem]] [[Poem]] a [[Poem]]"
+        // Two names it was given apart: the one it has now.
+        assert page_move(r,page_id(r,"Poem.md"),"Song.md")
+        assert joined(r,"One [[Essay]] two.","One [[Poem]] two.","One [[Song]] two.") == "One [[Song]] two."
+        assert joined(r,"One [[Essay]] two.","One [[Poem]] 2.","One [[Song]] too.") == "both kept"
+        // A new folder, for a Markdown link. Then the note with the link moves instead.
+        assert page_move(r,page_id(r,"Ice.md"),"Work/Ice.md")
+        assert joined(r,"An [i](Ice.md).","An [i](Work/Ice.md).","An [i](Ice.md)!") == "An [i](Work/Ice.md)!"
+        let other = page_id(r,"Other.md")
+        assert page_move(r,other,"Work/Other.md")
+        assert note_merge(r.index,"Work/Other.md","A [s](Song.md).\n","A [s](../Song.md).\n","A [s](Song.md)!\n") == .Some("A [s](../Song.md)!\n")
+        assert note_merge("","","[[Essay]] a\n","[[Poem]] a\n","[[Essay]] b\n").is_none()
+    }
+}
+
+test "a link he pointed elsewhere, or that may be for either of two notes, is never decided for him" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","e"),("Other.md","o"),("Home","/"),("Work","/"),("Home/Poem.md","h"),("Work/Poem.md","w"),("Song.md","s"),("Old","/"),("Old/Tide.md","t")])?
+        assert page_id(r,"Home/Poem.md") != page_id(r,"Work/Poem.md")
+        for renamed in [false,true] {
+            // With a rename of the note the link was for, neither of these is where it went.
+            if renamed { assert page_move(r,page_id(r,"Essay.md"),"Ode.md") }
+            assert joined(r,"One [[Essay]] two.","One [[Home/Poem]] two.","One [[Work/Poem]] two.") == "both kept"
+            assert joined(r,"One [e](Essay.md) two.","One [e](Home/Poem.md) two.","One [e](Work/Poem.md) two.") == "both kept"
+            // One hand on the link and the other on the words.
+            for to in ["Song","Home/Poem","Work/Poem","Poem","Nowhere"] { assert joined(r,"One [[Essay]] two.","One [[$to]] two.","One [[Essay]] and two.") == "both kept" }
+            // No such notes.
+            assert joined(r,"One [[Essay]] two.","One [[A/Gone]] two.","One [[B/Gone]] two.") == "both kept" && joined(r,"One [[Lost]] two.","One [[Gone]] two.","One [[Lost]] and two.") == "both kept"
+            // The web, and a file.
+            assert joined(r,"[read](https://example.org/docs) a","[read](https://a.example/docs) a","[read](https://b.example/docs) a") == "both kept"
+            assert joined(r,"[read](https://a.example/docs) a","[read](https://b.example/docs) a","[read](https://a.example/docs) b") == "both kept"
+            assert joined(r,"[p](A/p.png) a","[p](B/p.png) a","[p](C/p.png) a") == "both kept"
+        }
+        // It went to Ode here, and he pointed it at Song there.
+        assert joined(r,"One [[Essay]] two.","One [[Ode]] two.","One [[Song]] two.") == "both kept"
+        // Of two links to it, the one he pointed elsewhere stays there, and the one he left alone follows the note.
+        assert joined(r,"[[Essay]] [[Essay]] a","[[Ode]] [[Ode]] a","[[Essay]] [[Song]] a") == "[[Ode]] [[Song]] a"
+        // The name was another note's too, though that one is deleted or only on the server by now.
+        assert note_create(r.folder,"Work/Essay.md",false,"x") && note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0)
+        assert note_delete(r.index,r.folder,page_id(r,"Work/Essay.md"),r.trash)
+        assert joined(r,"One [[Essay]] two.","One [[Ode]] two.","One [[Essay]] and two.") == "both kept"
+        assert page_move(r,page_id(r,"Old/Tide.md"),"Ebb.md") && joined(r,"A [[Tide]] b","A [[Ebb]] b","A [[Tide]] c") == "A [[Ebb]] c"
+        let conn = note_open(r.index)?
+        note_exec(conn,"INSERT INTO remote VALUES('f','','Far',1,1,'',0,'','','','',0,0),('n','f','Tide.md',0,1,'',0,'','','','',0,0)")?
+        assert joined(r,"A [[Tide]] b","A [[Ebb]] b","A [[Tide]] c") == "both kept"
+        // One of another name that isn't here yet is no reason.
+        note_exec(conn,"UPDATE remote SET name='Wave.md' WHERE id='n'")?
+        let _ = native.Apple.sql_close(conn)
+        assert joined(r,"A [[Tide]] b","A [[Ebb]] b","A [[Tide]] c") == "A [[Ebb]] c"
+    }
+}
+
+test "lines alike but for their links each keep their own" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("A.md","a"),("B.md","b"),("Other.md","o")])?
+        assert page_move(r,page_id(r,"A.md"),"C.md") && page_move(r,page_id(r,"B.md"),"D.md")
+        assert joined(r,"- [[A]]\n- [[B]]","- [[C]]\n- [[D]]","- [[A]]\n- [[B]] b") == "- [[C]]\n- [[D]] b"
+        // Names that went round: nobody can say from the text which one a link is for.
+        assert page_move(r,page_id(r,"C.md"),"B.md")
+        assert joined(r,"- [[A]]\n- [[B]]","- [[B]]\n- [[D]]","- [[A]]\n- [[B]] b") == "both kept"
+    }
+}
+
+/// Long enough for another thread to have come to a lock. Were it ever too short, the test would only prove less.
+priv fn let_it_wait() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(400)) }
+
+test "a note saved while its links are first read keeps the links it was saved with" {
+    provide { native.Apple, std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Old.md","o"),("New.md","n"),("Other.md","[[Old]]")])?
+        let id = page_id(r,"Other.md")
+        let conn = note_open(r.index)?
+        defer { let _ = native.Apple.sql_close(conn) }
+        note_exec(conn,"UPDATE notes SET linked=0")?
+        // A save that has begun holds the index. What reads the links comes meanwhile and has to wait for it.
+        note_exec(conn,"BEGIN IMMEDIATE")?
+        let index = r.index.clone()
+        scope {
+            let reading = fork { link_catch_up(index) ?? () }
+            let_it_wait()
+            let saved = try {
+                agent_exec(conn,"UPDATE note_fts SET body='[[New]]' WHERE rowid=(SELECT pk FROM notes WHERE id=?)",[id.clone()])?
+                link_put(conn,id,"[[New]]")?
+                note_exec(conn,"COMMIT")?
+                true
+            } catch { NoteError {} => false }
+            std.tasks.Task.join_ok(move reading)
+            assert saved
+        }
+        assert agent_scalar(r.index,"SELECT group_concat(target) FROM links") == .Some("New") && agent_scalar(r.index,"SELECT count(*) FROM notes WHERE linked=0 AND folder=0") == .Some("0")
+    }
+}
+
+test "an index from before links reads them from the texts it has" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","e"),("Other.md","[[Essay]]")])?
+        let conn = note_open(r.index)?
+        note_exec(conn,r#"DROP TRIGGER link_moved; DROP TRIGGER link_lost; DROP TABLE links; DROP TABLE moves; DROP TABLE fixes; DROP TABLE earlier;
+            DROP INDEX note_named; DROP INDEX note_unlinked; ALTER TABLE notes DROP COLUMN linked; PRAGMA user_version=4;"#)?
+        let _ = native.Apple.sql_close(conn)
+        assert page_move(r,page_id(r,"Essay.md"),"Poem.md") && mended(r) == 1 && linked(r,"Other.md") == "[[Poem]]"
+        assert note_versions(r.index,page_id(r,"Other.md")).len() == 2
+    }
+}
+
+/// Opens an index without bringing it up, as the app would.
+priv fn raw_open(index: str) -> u64 needs { native.Apple } fails { NoteError } {
+    let conn = 0u64
+    provide { std.mem.Arena } {
+        if native.Apple.sql_open(std.ffi.CStr.from_str(index) ?? fail NoteError {},mut conn,0x01000006,0) != 0 { fail NoteError {} }
+    }
+    conn
+}
+/// Everything an index holds but what the links brought, one line for each row.
+priv fn held(index: str) -> Vec<str> needs { native.Apple } fails { NoteError } {
+    let conn = raw_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let out: Vec<str> = []
+    for table in ["notes","note_fts","history","intents","agreed","remote","bases","sync_state","agent_state","agent_rules","suggestions","agent_write"] {
+        let columns = ""
+        {
+            let get = note_prepare(conn,"SELECT group_concat('quote(\"'||name||'\")','||char(44)||') FROM pragma_table_info('$table') WHERE name<>'linked'")?
+            defer { let _ = native.Apple.sql_finalize(get) }
+            assert note_step(get)?
+            columns = note_column(get,0)?
+        }
+        let rows = note_prepare(conn,"SELECT rowid||','||$columns FROM $table ORDER BY rowid")?
+        defer { let _ = native.Apple.sql_finalize(rows) }
+        let count = out.len()
+        while note_step(rows)? { out.push("$table ${note_column(rows,0)?}") }
+        // Every kind of thing is there to lose.
+        assert out.len() > count
+    }
+    out
+}
+
+test "an index from before links keeps every version, id and mark of the sync when it is brought up and opened again" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","e"),("Other.md","[[Essay]] and ü's"),("Work","/"),("Work/Poem.md","p"),("Gone.md","g")])?
+        assert note_delete(r.index,r.folder,page_id(r,"Gone.md"),r.trash)
+        let (essay,other) = (page_id(r,"Essay.md"),page_id(r,"Other.md"))
+        let conn = note_open(r.index)?
+        for body in ["One","Two\n[[Essay]]","Three"] { agent_exec(conn,"INSERT INTO history(id,date,body,bytes,actor) VALUES(?,'2026-12-01 10:00:00',?,9,'Claude')",[other.clone(),body.clone()])? }
+        for id in [essay,other.clone()] {
+            agent_exec(conn,"INSERT INTO agreed VALUES(?,'','Essay.md',0,7,'h7','1','','','a')",[id.clone()])?
+            agent_exec(conn,"INSERT INTO remote VALUES(?,'','Essay.md',0,8,'h8',12,'iPhone','1','0','',0,1)",[id.clone()])?
+            agent_exec(conn,"INSERT INTO bases VALUES(?,'What both had')",[id.clone()])?
+            agent_exec(conn,"INSERT INTO intents VALUES(?,'Other.md','written','a','b')",[id.clone()])?
+            agent_exec(conn,"INSERT INTO agent_rules VALUES(?,'i',1,2)",[id.clone()])?
+            agent_exec(conn,"INSERT INTO suggestions VALUES(?,'{}')",[id.clone()])?
+            agent_exec(conn,"INSERT INTO agent_write VALUES(?1,?1,'b',3,'Claude')",[id.clone()])?
+        }
+        note_exec(conn,"UPDATE sync_state SET cursor='41.7'")?
+        note_exec(conn,r#"DROP TRIGGER link_moved; DROP TRIGGER link_lost; DROP TABLE links; DROP TABLE moves; DROP TABLE fixes; DROP TABLE earlier;
+            DROP INDEX note_named; DROP INDEX note_unlinked; ALTER TABLE notes DROP COLUMN linked; PRAGMA user_version=4;"#)?
+        let _ = native.Apple.sql_close(conn)
+        let before = held(r.index)?
+        assert agent_scalar(r.index,"PRAGMA user_version") == .Some("5") && held(r.index)? == before
+        link_catch_up(r.index)?
+        assert agent_scalar(r.index,"SELECT group_concat(target) FROM links") == .Some("Essay") && held(r.index)? == before
+        assert agent_scalar(r.index,"PRAGMA integrity_check") == .Some("ok") && held(r.index)? == before
+        assert note_versions(r.index,other).len() == 4 && page_id(r,"Other.md") == other && note_read(r.folder,"Other.md") == .Some("[[Essay]] and ü's")
+    }
+}
+
+test "a link that went two ways when both ends moved apart is the same link" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Pond.md","Words, [o](Reed.md)."),("Reed.md","r")])?
+        assert page_move(r,page_id(r,"Reed.md"),"Rush.md") && note_new_inside(r.index,r.folder,page_id(r,"Pond.md"),"First").0.is_some()
+        for ours in ["Rush.md","../Rush.md"] {
+            assert note_merge(r.index,"Pond/Pond.md","W, [o](Reed.md).\n","W, [o]($ours).\n","W, [o](../Reed.md).\n").is_some()
+            assert note_merge(r.index,"Pond/Pond.md","W, [o](Reed.md).\n","W, [o](../Reed.md).\n","W, [o]($ours).\n").is_some()
+        }
+    }
+}
+
+/// Where a note's links go, read from the files alone by an index that has seen nothing before.
+priv fn afresh(r: PageRig,from: str) -> Vec<str> needs { native.Apple, std.sys.Fs } {
+    let index = "${r.dir}/afresh.sqlite"
+    for end in ["","-wal","-shm"] { let _ = try std.sys.Fs.remove("$index$end") }
+    let fresh = PageRig { dir: r.dir.clone(),index,trash: r.trash.clone(),folder: r.folder.clone() }
+    assert note_list(fresh.index,fresh.folder).is_some() && note_catch_up(fresh.index,fresh.folder,100) == .Some(0)
+    let text = linked(fresh,from)
+    let out: Vec<str> = []
+    for link in markup.note_links(text) { out.push(goal(fresh,from,link_target(text,link),link.kind == .Wiki)) }
+    out
+}
+priv fn namesake(r: PageRig,path: str) -> bool needs { native.Apple } {
+    note_create(r.folder,path,false,"Different") && note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0)
+}
+
+test "a wiki link that says the way still says it after a rename, whatever the top folder has" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let first = "See [[./Nearby#Main|read this]], [[./Nearby.md]] and [also](./Nearby.md#Main)."
+        let from = "Work/Plan.md"
+        let r = page_rig(temp.path(),[("Work","/"),(from.clone(),first.clone()),("New.md","Different")])?
+        let plan = page_id(r,from)
+        let .Some(made) = note_link_make(r.index,r.folder,from,"./Nearby",true).0 else { assert false; return }
+        assert made.file.path == "Work/Nearby.md" && page_move(r,made.id,"Work/New.md") && mended(r) == 1
+        assert linked(r,from) == "See [[./New#Main|read this]], [[./New.md]] and [also](New.md#Main)."
+        assert afresh(r,from) == ["Work/New.md","Work/New.md","Work/New.md"] && mended(r) == 0
+        assert page_id(r,"Work/New.md") == made.id && page_id(r,from) == plan
+        let kept = for v in note_versions(r.index,plan) { if note_version(r.index,plan,v.seq) == .Some(first.clone()) { break true } } else { false }
+        assert kept
+        // A note of that name comes to the top only after the links were put right.
+        assert page_move(r,made.id,"Work/Last.md") && mended(r) == 1 && namesake(r,"Last.md") && mended(r) == 0
+        assert afresh(r,from) == ["Work/Last.md","Work/Last.md","Work/Last.md"] && goal(r,from,"./Last",true) == "Work/Last.md"
+        // Into a folder that the top has too, with a note of that name.
+        for dir in ["Deep","Work/Deep"] { assert note_create_folder(r.folder,dir) }
+        assert namesake(r,"Deep/Last.md") && page_move(r,made.id,"Work/Deep/Last.md") && mended(r) == 1
+        assert linked(r,from) == "See [[./Deep/Last#Main|read this]], [[./Deep/Last.md]] and [also](Deep/Last.md#Main)."
+        assert afresh(r,from) == ["Work/Deep/Last.md","Work/Deep/Last.md","Work/Deep/Last.md"] && mended(r) == 0
+    }
+}
+
+test "a wiki link that says the way up is kept when either end moves" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Home","/"),("Work","/"),("Work/Plan","/"),("Work/Plan/Notes.md","[[../Up]]"),("Up.md","Different"),("Work/Up.md","Intended")])?
+        let (up,notes) = (page_id(r,"Work/Up.md"),page_id(r,"Work/Plan/Notes.md"))
+        assert page_move(r,up,"Work/Plan/Up.md") && mended(r) == 1 && linked(r,"Work/Plan/Notes.md") == "[[./Up]]"
+        assert afresh(r,"Work/Plan/Notes.md") == ["Work/Plan/Up.md"] && mended(r) == 0
+        for (place,text) in [("Home/Notes.md","[[../Work/Plan/Up]]"),("Notes.md","[[./Work/Plan/Up]]"),("Work/Notes.md","[[./Plan/Up]]"),("Work/Plan/Notes.md","[[./Up]]")] {
+            assert page_move(r,notes,place) && mended(r) == 1 && linked(r,place) == text
+            assert afresh(r,place) == ["Work/Plan/Up.md"] && mended(r) == 0
+        }
+    }
+}
+
+test "a wiki link that says the way is put right though another now says that way" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let text = "[[../Up]] [[./Up]] [a](../Up.md) [b](Up.md)"
+        let r = page_rig(temp.path(),[("Up.md","top"),("Work","/"),("Work/Up.md","work"),("Work/Plan","/"),("Work/Plan/Up.md","plan"),("Work/Plan/Notes.md",text.clone())])?
+        let notes = page_id(r,"Work/Plan/Notes.md")
+        let right = "[[./Up]] [[./Plan/Up]] [a](Up.md) [b](Plan/Up.md)"
+        assert page_move(r,notes,"Work/Notes.md") && mended(r) == 1 && linked(r,"Work/Notes.md") == right
+        assert afresh(r,"Work/Notes.md") == ["Work/Up.md","Work/Plan/Up.md","Work/Up.md","Work/Plan/Up.md"] && mended(r) == 0
+        // The same move heard of together with the text the other device had put right.
+        assert page_move(r,notes,"Work/Plan/Notes.md") && mended(r) == 1 && linked(r,"Work/Plan/Notes.md") == text
+        assert page_move(r,notes,"Work/Notes.md")
+        std.sys.write_text("${r.folder.path}/Work/Notes.md",right)?
+        assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0) && mended(r) == 0
+        assert linked(r,"Work/Notes.md") == right
+    }
+}
+
+test "a wiki link that says the way to a picture still says it when the picture's folder or the note moves" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Home","/"),("pics","/"),("Work","/"),("Work/img","/"),("Work/Plan.md","![[./img/t.png|300]] ![[.own/p.png]] ![[Work/img/t.png]] ![t](img/t.png)")])?
+        for dir in [".own","Work/.own"] { std.sys.Fs.make_dir_all("${r.folder.path}/$dir")? }
+        for name in ["pics/t.png",".own/p.png","Work/.own/p.png","Work/img/t.png"] { std.sys.write_text("${r.folder.path}/$name","picture")? }
+        let img = note_at(r.index,"Work/img") ?? return
+        assert note_move_whole(r.index,r.folder,img.id,note_stat(r.folder,"Work/img") ?? return,"Work/pics") && mended(r) == 1
+        assert linked(r,"Work/Plan.md") == "![[./pics/t.png|300]] ![[.own/p.png]] ![[Work/pics/t.png]] ![t](pics/t.png)" && mended(r) == 0
+        assert page_move(r,page_id(r,"Work/Plan.md"),"Home/Plan.md") && mended(r) == 1
+        assert linked(r,"Home/Plan.md") == "![[../Work/pics/t.png|300]] ![[.own/p.png]] ![[Work/pics/t.png]] ![t](../Work/pics/t.png)" && mended(r) == 0
+        assert page_move(r,page_id(r,"Home/Plan.md"),"Plan.md") && mended(r) == 1
+        assert linked(r,"Plan.md") == "![[./Work/pics/t.png|300]] ![[.own/p.png]] ![[Work/pics/t.png]] ![t](Work/pics/t.png)" && mended(r) == 0
+    }
+}
+
+test "a wiki link that says the way is put together and put right as it was written" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let from = "Work/Plan.md"
+        let r = page_rig(temp.path(),[("New.md","Different"),("Work","/"),("Work/Nearby.md","n"),(from.clone(),"A [[./Nearby]] b\n")])?
+        assert page_move(r,page_id(r,"Work/Nearby.md"),"Work/New.md") && mended(r) == 1
+        let (base,ours,theirs) = ("A [[./Nearby]] b\n","A [[./New]] b\n","A [[./Nearby]] c\n")
+        assert linked(r,from) == ours
+        // Every changed note has been read since the move, so it is over.
+        assert note_catch_up(r.index,r.folder,100) == .Some(0) && mended(r) == 0
+        assert note_merge(r.index,from,base,ours,theirs) == .Some("A [[./New]] c\n") && note_merge(r.index,from,base,theirs,ours) == .Some("A [[./New]] c\n")
+        // A bare name could be for either note, so it is still not decided.
+        assert note_merge(r.index,from,base,"A [[New]] b\n",theirs).is_none() && note_merge(r.index,from,base,theirs,"A [[New]] b\n").is_none()
+        std.sys.write_text("${r.folder.path}/$from",theirs)?
+        assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0) && mended(r) == 0
+        link_came(r.index,page_id(r,from),from,theirs)?
+        assert mended(r) == 1 && linked(r,from) == "A [[./New]] c\n" && afresh(r,from) == ["Work/New.md"] && mended(r) == 0
+    }
+}
+
+priv fn picture(r: PageRig,path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("${r.folder.path}/$path",path)? }
+/// Text another app or device wrote, read in as such.
+priv fn reads_in(r: PageRig,path: str,text: str) -> bool needs { native.Apple,std.sys.Fs } {
+    (try std.sys.write_text("${r.folder.path}/$path",text)) is .Ok(_) && note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0)
+}
+
+test "a picture beside the note stays the one meant when the note moves to where another has its name" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let first = "![[./map.png|300]] ![m](map.png) ![[./log.pdf#page=3|the log]] [l](<log.pdf#page=3> \"T\")"
+        let r = page_rig(temp.path(),[("Work","/"),("Home","/"),("Work/Plan.md",first.clone())])?
+        for name in ["Work/map.png","Home/map.png","Work/log.pdf","Home/log.pdf","map.png","log.pdf"] { picture(r,name)? }
+        let id = page_id(r,"Work/Plan.md")
+        let away = "![[../Work/map.png|300]] ![m](../Work/map.png) ![[../Work/log.pdf#page=3|the log]] [l](<../Work/log.pdf#page=3> \"T\")"
+        assert page_move(r,id,"Home/Plan.md") && mended(r) == 1 && linked(r,"Home/Plan.md") == away
+        assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0) && mended(r) == 0
+        let kept = for v in note_versions(r.index,id) { if note_version(r.index,id,v.seq) == .Some(first.clone()) { break true } } else { false }
+        assert kept && page_id(r,"Home/Plan.md") == id
+        assert page_move(r,id,"Plan.md") && mended(r) == 1 && mended(r) == 0
+        assert linked(r,"Plan.md") == "![[./Work/map.png|300]] ![m](Work/map.png) ![[./Work/log.pdf#page=3|the log]] [l](<Work/log.pdf#page=3> \"T\")"
+        assert page_move(r,id,"Work/Plan.md") && mended(r) == 1 && linked(r,"Work/Plan.md") == first && mended(r) == 0
+        // Moved twice before anything is put right, and the picture's folder is renamed in between.
+        assert page_move(r,id,"Home/Plan.md")
+        { let conn = note_open(r.index)?; link_plan(conn)?; let _ = native.Apple.sql_close(conn) }
+        let work = note_at(r.index,"Work") ?? return
+        assert note_move_whole(r.index,r.folder,work.id,note_stat(r.folder,"Work") ?? return,"Office")
+        { let conn = note_open(r.index)?; link_plan(conn)?; let _ = native.Apple.sql_close(conn) }
+        assert page_move(r,id,"Plan.md") && mended(r) == 1 && mended(r) == 0
+        assert linked(r,"Plan.md") == "![[./Office/map.png|300]] ![m](Office/map.png) ![[./Office/log.pdf#page=3|the log]] [l](<Office/log.pdf#page=3> \"T\")"
+    }
+}
+
+test "a picture that isn't where the link said it was is not guessed at" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let text = "![[./map.png]] ![m](map.png)"
+        let r = page_rig(temp.path(),[("Work","/"),("Home","/"),("Work/Plan.md",text.clone())])?
+        // It came along, was renamed, or never was there: the same on the disk.
+        picture(r,"Home/map.png")?
+        picture(r,"Work/chart.png")?
+        assert page_move(r,page_id(r,"Work/Plan.md"),"Home/Plan.md") && mended(r) == 0 && linked(r,"Home/Plan.md") == text
+        // One that comes later is another picture.
+        picture(r,"Work/map.png")?
+        assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0) && mended(r) == 0 && linked(r,"Home/Plan.md") == text
+        // His own folder, with its pictures.
+        let home = note_at(r.index,"Home") ?? return
+        assert note_move_whole(r.index,r.folder,home.id,note_stat(r.folder,"Home") ?? return,"House") && mended(r) == 0 && linked(r,"House/Plan.md") == text
+    }
+}
+
+test "pictures put right elsewhere, and new ones of the old spelling, stay as they came" {
+    provide { native.Apple, std.sys.Host } {
+        let old = "![[./map.png]] ![m](map.png)\n\nWords.\n"
+        let right = "![[../Work/map.png]] ![m](../Work/map.png)\n\nWords.\n"
+        for (came,want) in [
+            (right.clone(),right.clone()),
+            // Put right, and then a new one that means the picture here.
+            ("$right\n![n](map.png) ![[./map.png]]\n","$right\n![n](map.png) ![[./map.png]]\n"),
+            // One more, and the old one still there as it was.
+            ("$old\n![n](map.png)\n","$right\n![n](map.png)\n"),
+            // Twice the same: one of them is new, and nothing says which.
+            ("$old\n![m](map.png)\n","![[../Work/map.png]] ![m](map.png)\n\nWords.\n\n![m](map.png)\n"),
+            ("Words.\n","Words.\n"),
+            // Words around them change nothing about the links.
+            ("More. $old","More. $right"),
+        ] {
+            let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+            defer { let _ = try temp.close() }
+            let r = page_rig(temp.path(),[("Work","/"),("Home","/"),("Work/Plan.md",old.clone())])?
+            for name in ["Work/map.png","Home/map.png"] { picture(r,name)? }
+            assert page_move(r,page_id(r,"Work/Plan.md"),"Home/Plan.md") && reads_in(r,"Home/Plan.md",came)
+            let _ = mended(r)
+            assert linked(r,"Home/Plan.md") == want && mended(r) == 0
+            // Taken out and written again later, it is new.
+            assert reads_in(r,"Home/Plan.md","![[./map.png]] ![m](map.png)") && mended(r) == 0
+        }
+    }
+}
+
+test "a link taken out and written again before anything is put right is a new one" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Work","/"),("Home","/"),("Work/Plan.md","![m](map.png)")])?
+        for name in ["Work/map.png","Home/map.png"] { picture(r,name)? }
+        assert page_move(r,page_id(r,"Work/Plan.md"),"Home/Plan.md") && reads_in(r,"Home/Plan.md","None.") && reads_in(r,"Home/Plan.md","![m](map.png)")
+        assert mended(r) == 0 && linked(r,"Home/Plan.md") == "![m](map.png)"
+    }
+}
+
+test "pictures of one name on the way up are each put right, and stay so where another device did it" {
+    provide { native.Apple, std.sys.Host } {
+        let old = "![a](../../map.png) ![b](../map.png) ![c](map.png)"
+        let right = "![a](../map.png) ![b](map.png) ![c](Plan/map.png)"
+        for (came,want) in [(old.clone(),right.clone()),(right.clone(),right.clone()),
+            // Put right there, and the third taken out: the one left may be the second.
+            ("![a](../map.png) ![b](map.png)","![a](../map.png) ![b](map.png)")] {
+            let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+            defer { let _ = try temp.close() }
+            let r = page_rig(temp.path(),[("Work","/"),("Work/Plan","/"),("Work/Plan/Notes.md",old.clone())])?
+            for name in ["map.png","Work/map.png","Work/Plan/map.png"] { picture(r,name)? }
+            assert page_move(r,page_id(r,"Work/Plan/Notes.md"),"Work/Notes.md")
+            if came != old { assert reads_in(r,"Work/Notes.md",came) }
+            let _ = mended(r)
+            assert linked(r,"Work/Notes.md") == want && mended(r) == 0
+        }
+    }
+}
+
+test "a long row of links that each say the next one's way is put right without going deep" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let deep = 24u64
+        let files: Vec<(str,str)> = []
+        let dir = ""
+        let (old,right) = ("","")
+        for i in 0u64..deep {
+            files.push(("${dir}Up.md","at $i"))
+            if i+1 < deep { dir = "${dir}d/"; files.push((dir[..dir.len()-1].clone(),"/")) }
+        }
+        for i in 0u64..deep {
+            let up = ""
+            for _ in 0u64..i { up.push("../") }
+            for _ in 0u64..40 { old.push(if i == 0 { "[[./Up]] " } else { "[[${up}Up]] " }) }
+            let near = if i == 0 { "./d/" } else if i == 1 { "./" } else { up[3..].clone() }
+            for _ in 0u64..40 { right.push("[[${near}Up]] ") }
+        }
+        files.push(("${dir}Notes.md",old.clone()))
+        let r = page_rig(temp.path(),files)?
+        let to = "${dir[..dir.len()-2].clone()}Notes.md"
+        assert page_move(r,page_id(r,"${dir}Notes.md"),to) && mended(r) == 1
+        assert linked(r,to) == right && mended(r) == 0
+    }
+}
+
+priv fn two_ways(notes: bool) needs { native.Apple,std.sys.Fs } fails { std.sys.IoError } {
+    for (first,fixed) in [("![s](map.png)","![s](../Work/map.png)"),("![[./map.png|300]]","![[../Work/map.png|300]]"),
+        ("[s](Map.md#Road)","[s](../Work/Map.md#Road)"),("[[./Map#Road|s]]","[[../Work/Map#Road|s]]")] {
+        let note = first.contains("Map")
+        if note != notes { continue }
+        for second in if note { ["","[l](../Work/Map.md)","[[../Work/Map|l]]","[o](../Work/Else.md)"] } else { ["","![l](../Work/map.png)","![[../Work/map.png|800]]","![o](../Work/else.png)"] } {
+            let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+            defer { let _ = try temp.close() }
+            let ways = ["moved","words","again","fresh","synced","unread","twice"]
+            let files: Vec<(str,str)> = [("Work","/"),("Home","/"),("Work/Map.md","## Road"),("Home/Map.md","Else"),("Work/Else.md","e")]
+            for way in ways { files.push(("Work/$way.md","$first $second\n")) }
+            let r = page_rig(temp.path(),files)?
+            for name in ["Work/map.png","Home/map.png","Work/else.png"] { picture(r,name)? }
+            for way in ways {
+                let id = page_id(r,"Work/$way.md")
+                let to = "Home/$way.md"
+                assert page_move(r,id,to)
+                let want = "$fixed $second\n"
+                if way == "words" {
+                    // Other words change nothing about the links.
+                    assert reads_in(r,to,"More. $first $second\n")
+                    want = "More. $want"
+                } else if way == "again" {
+                    // One more of the second kind, which isn't the first put right: it has other words.
+                    if second.is_empty() { continue }
+                    assert reads_in(r,to,"$first $second $second\n")
+                    want = "$fixed $second $second\n"
+                } else if way == "fresh" || way == "synced" || way == "unread" {
+                    // Put right by another device, with a new link to what is here.
+                    want = "$fixed $second $first\n"
+                    if way == "fresh" { assert reads_in(r,to,want) }
+                    else if way == "synced" { assert note_exchange(r.index,r.folder,id,note_stat(r.folder,to) ?? return,DraftChange { id: "note:$id",base: linked(r,to),body: want.clone() },.None) == .Saved }
+                    else { std.sys.write_text("${r.folder.path}/$to",want)? }
+                } else if way == "twice" {
+                    assert mended(r) == 1 && page_move(r,id,"Work/$way.md") && mended(r) == 0
+                    assert page_move(r,id,to)
+                }
+                let _ = mended(r)
+                if linked(r,to) != want { dbg("$way: $first $second -> ${linked(r,to)}") }
+                assert linked(r,to) == want && mended(r) == 0
+            }
+        }
+    }
+}
+test "two ways to one picture from the start both still lead there after a move" { provide { native.Apple, std.sys.Host } { two_ways(false)? } }
+test "two ways to one note from the start both still lead there after a move" { provide { native.Apple, std.sys.Host } { two_ways(true)? } }
+
+test "two ways to one picture or note stay so when a folder is renamed under them" {
+    provide { native.Apple, std.sys.Host } {
+        for (old,want) in [("![s](map.png) ![l](../Work/map.png)","![s](map.png) ![l](map.png)"),("[s](Map.md) [l](../Work/Map.md)","[s](Map.md) [l](Map.md)")] {
+            let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+            defer { let _ = try temp.close() }
+            let r = page_rig(temp.path(),[("Work","/"),("Work/Map.md","m"),("Work/Plan.md",old.clone())])?
+            picture(r,"Work/map.png")?
+            let work = note_at(r.index,"Work") ?? return
+            assert note_move_whole(r.index,r.folder,work.id,note_stat(r.folder,"Work") ?? return,"Office")
+            // Something else has the old names by then.
+            assert note_create(r.folder,"Work",true,"") && note_create(r.folder,"Work/Map.md",false,"new")
+            picture(r,"Work/map.png")?
+            assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0) && mended(r) == 1
+            assert linked(r,"Office/Plan.md") == want && mended(r) == 0
+        }
+    }
+}
+
+priv struct Waits { first: str, texts: Vec<str>, want: str }
+/// Moves notes from Work to Home, or gives Work/Map.md another name and its old one to a new note. Their texts come
+/// one after the other, by turns from another app and saved here, before any link is put right.
+priv fn waits_each(cases: [Waits],moved: bool) needs { native.Apple,std.sys.Fs } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+    defer { let _ = try temp.close() }
+    let files: Vec<(str,str)> = [("Work","/"),("Home","/"),("Work/Map.md","## Road"),("Home/Map.md","## Garden")]
+    for i in 0u64..cases.len() { files.push(("Work/Plan $i.md",cases[i].first.clone())) }
+    let r = page_rig(temp.path(),files)?
+    for file in ["Work/map.png","Home/map.png"] { picture(r,file)? }
+    if !moved { assert page_move(r,page_id(r,"Work/Map.md"),"Work/Roads.md") && note_create(r.folder,"Work/Map.md",false,"## Garden") }
+    for i in 0u64..cases.len() {
+        let id = page_id(r,"Work/Plan $i.md")
+        let at = if moved { "Home/Plan $i.md" } else { "Work/Plan $i.md" }
+        if moved { assert page_move(r,id,at) }
+        for n in 0u64..cases[i].texts.len() {
+            let text = cases[i].texts[n].clone()
+            if n%2 == 0 { assert reads_in(r,at,text) }
+            else { assert note_exchange(r.index,r.folder,id,note_stat(r.folder,at) ?? return,DraftChange { id: "note:$id",base: linked(r,at),body: text },.None) == .Saved }
+        }
+    }
+    let _ = mended(r)
+    for i in 0u64..cases.len() {
+        let out = linked(r,if moved { "Home/Plan $i.md" } else { "Work/Plan $i.md" })
+        if out != cases[i].want { dbg("${std.text.join(cases[i].texts," >> ")} -> $out") }
+        assert out == cases[i].want
+    }
+    assert mended(r) == 0
+}
+/// `first` is put right as `want`, and `fresh` has the same target.
+priv fn waits_all(first: str,want: str,fresh: str,moved: bool) needs { native.Apple,std.sys.Fs } fails { std.sys.IoError } {
+    let cases: Vec<Waits> = []
+    // Taken out, and written again: that is new, even word for word.
+    for again in [fresh.clone(),first.clone()] {
+        cases.push(Waits { first: first.clone(),texts: ["None.",again.clone()],want: again.clone() })
+        cases.push(Waits { first: first.clone(),texts: ["None.",again.clone(),"More $again"],want: "More $again" })
+    }
+    // One more. The new one stays new as he goes on.
+    cases.push(Waits { first: first.clone(),texts: ["$first $fresh"],want: "$want $fresh" })
+    cases.push(Waits { first: first.clone(),texts: ["$first $fresh","More. $first $fresh $fresh"],want: "More. $want $fresh $fresh" })
+    cases.push(Waits { first: first.clone(),texts: ["$first $fresh",fresh.clone()],want: fresh.clone() })
+    cases.push(Waits { first: first.clone(),texts: ["$first $fresh",first.clone(),"$first $fresh"],want: "$want $fresh" })
+    // Two alike: nothing says which is new.
+    cases.push(Waits { first: first.clone(),texts: ["$first $first"],want: "$first $first" })
+    // Other words around it, and one of two old ones taken out.
+    cases.push(Waits { first: first.clone(),texts: ["Words. $first","Words.\n\n$first\n"],want: "Words.\n\n$want\n" })
+    cases.push(Waits { first: "$first $first",texts: [first.clone()],want: want.clone() })
+    // Put right by another device, with a new link of the old spelling.
+    for text in ["$want $fresh","$want $first"] { cases.push(Waits { first: first.clone(),texts: [text.clone()],want: text.clone() }) }
+    waits_each(cases,moved)?
+}
+
+test "a new link written while a note's move waits is for the note there" {
+    provide { native.Apple, std.sys.Host } {
+        waits_all("[r](Map.md#Road)","[r](../Work/Map.md#Road)","[g](Map.md#Garden)",true)?
+        waits_all("[[./Map#Road|r]]","[[../Work/Map#Road|r]]","[[./Map#Garden|g]]",true)?
+        waits_all("![r](map.png)","![r](../Work/map.png)","![g](map.png)",true)?
+        waits_each([
+            // The old link with other words, by itself and beside a new one whose words change too.
+            Waits { first: "[road](Map.md#Road)",texts: ["[roads](Map.md#Road)","[the roads](Map.md#Road) [g](Map.md#Garden)","[the roads](Map.md#Road) [gate](Map.md#Garden)"],want: "[the roads](../Work/Map.md#Road) [gate](Map.md#Garden)" },
+            // One link in place of another at once can be either.
+            Waits { first: "[road](Map.md#Road)",texts: ["[garden](Map.md#Garden)"],want: "[garden](Map.md#Garden)" },
+        ],true)?
+    }
+}
+test "a new link written after its name went to another note is for that one" {
+    provide { native.Apple, std.sys.Host } {
+        waits_all("[r](Map.md#Road)","[r](Roads.md#Road)","[g](Map.md#Garden)",false)?
+        waits_all("[[Work/Map#Road]]","[[Work/Roads#Road]]","[[Work/Map#Garden]]",false)?
+        waits_all("[[./Map#Road]]","[[./Roads#Road]]","[[./Map#Garden]]",false)?
+    }
+}
+
+test "links still wait after another app writes to the note while they are put right" {
+    provide { native.Apple, std.sys.Host } {
+        let old = "[r](Map.md#Road)"
+        for (came,want) in [("$old\n\nMore.\n","[r](../Work/Map.md#Road)\n\nMore.\n"),("$old [g](Map.md#Garden)\n","[r](../Work/Map.md#Road) [g](Map.md#Garden)\n"),("[g](Map.md#Garden)\n","[g](Map.md#Garden)\n")] {
+            let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+            defer { let _ = try temp.close() }
+            let r = page_rig(temp.path(),[("Work","/"),("Home","/"),("Work/Map.md","## Road"),("Home/Map.md","## Garden"),("Work/Plan.md","$old\n")])?
+            let id = page_id(r,"Work/Plan.md")
+            assert page_move(r,id,"Home/Plan.md") && note_mend_links(r.index,r.folder,id) == 0 && reads_in(r,"Home/Plan.md","$old\n\n")
+            let conn = note_open(r.index)?
+            let rows = link_kept(conn,id)?
+            let _ = native.Apple.sql_close(conn)
+            assert rows.len() == 1
+            // The save got as far as the history, and then found the other app's text.
+            assert note_preserve(r.index,id,"[r](../Work/Map.md#Road)\n\n") && reads_in(r,"Home/Plan.md",came)
+            link_again(r.index,id,rows,"$old\n\n",came)?
+            let _ = mended(r)
+            assert linked(r,"Home/Plan.md") == want && mended(r) == 0
+        }
+    }
+}
+
+test "a link that waits for a deleted note is told from a new one, and the old name can come back" {
+    provide { native.Apple, std.sys.Host } {
+        for (text,want) in [("[[Essay|old]] and [[Essay|new]]","[[Poem|old]] and [[Essay|new]]"),("[[Essay|old]] more","[[Poem|old]] more")] {
+            let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+            defer { let _ = try temp.close() }
+            let r = page_rig(temp.path(),[("Essay.md","e"),("Other.md","[[Essay|old]]")])?
+            let (essay,other) = (page_id(r,"Essay.md"),page_id(r,"Other.md"))
+            assert page_move(r,essay,"Poem.md") && note_mend_links(r.index,r.folder,other) == 0
+            assert note_delete(r.index,r.folder,essay,r.trash) && mended(r) == 0
+            assert note_create(r.folder,"Essay.md",false,"new") && reads_in(r,"Other.md",text) && mended(r) == 0 && linked(r,"Other.md") == text
+            assert note_undelete(r.index,r.folder,essay).is_some()
+            assert mended(r) == 1 && linked(r,"Other.md") == want && mended(r) == 0
+        }
+        // With no note of the old name, one more by it is for the same note. Later one can take the name.
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Essay.md","e"),("Other.md","[[Essay|a]]")])?
+        let other = page_id(r,"Other.md")
+        assert page_move(r,page_id(r,"Essay.md"),"Poem.md") && note_mend_links(r.index,r.folder,other) == 0
+        assert reads_in(r,"Other.md","[[Essay|a]] [[Essay|b]]") && note_mend_links(r.index,r.folder,other) == 0
+        assert note_create(r.folder,"Essay.md",false,"new") && reads_in(r,"Other.md","[[Essay|a]] [[Essay|b]] [[Essay|c]]")
+        assert mended(r) == 1 && linked(r,"Other.md") == "[[Poem|a]] [[Poem|b]] [[Essay|c]]" && mended(r) == 0
+    }
+}
+
+/// What he, another app or another device does to a note's text, by turns from another app and saved here.
+priv fn writes(r: PageRig,at: str,texts: [str]) needs { native.Apple,std.sys.Fs } fails { std.sys.IoError } {
+    let id = page_id(r,at)
+    for n in 0u64..texts.len() {
+        if n%2 == 0 { assert reads_in(r,at,texts[n]) }
+        else { assert note_exchange(r.index,r.folder,id,note_stat(r.folder,at) ?? return,DraftChange { id: "note:$id",base: linked(r,at),body: texts[n].clone() },.None) == .Saved }
+        assert linked(r,at) == texts[n]
+    }
+}
+/// A link from Work, one written in Home while the first waits, and one written in Archive while both do. Each has
+/// its target written the same.
+priv struct Thrice { work: str, home: str, archive: str, work_right: str, home_right: str }
+priv fn thrice() -> Vec<Thrice> {
+    [
+        Thrice { work: "[w](Map.md#Road)",home: "[h](Map.md#Garden)",archive: "[a](Map.md#Coast)",work_right: "[w](../Work/Map.md#Road)",home_right: "[h](../Home/Map.md#Garden)" },
+        Thrice { work: "[[./Map#Road|w]]",home: "[[./Map#Garden|h]]",archive: "[[./Map#Coast|a]]",work_right: "[[../Work/Map#Road|w]]",home_right: "[[../Home/Map#Garden|h]]" },
+        Thrice { work: "![w](map.png)",home: "![h](map.png)",archive: "![a](map.png)",work_right: "![w](../Work/map.png)",home_right: "![h](../Home/map.png)" },
+        Thrice { work: "![[./map.png|100]]",home: "![[./map.png|200]]",archive: "![[./map.png|300]]",work_right: "![[../Work/map.png|100]]",home_right: "![[../Home/map.png|200]]" },
+        Thrice { work: "![w](img/map.png)",home: "![h](img/map.png)",archive: "![a](img/map.png)",work_right: "![w](../Work/img/map.png)",home_right: "![h](../Home/img/map.png)" },
+    ]
+}
+priv const PLACES: [str; 3] = ["Work","Home","Archive"]
+priv fn three_places(dir: str,plans: [str]) -> PageRig needs { native.Apple,std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<(str,str)> = []
+    for place in PLACES { files.push((place.clone(),"/")); files.push(("$place/img","/")); files.push(("$place/Map.md","in $place")) }
+    for i in 0u64..plans.len() { files.push(("Work/Plan $i.md",plans[i].clone())) }
+    let r = page_rig(dir,files)?
+    for place in PLACES { picture(r,"$place/map.png")?; picture(r,"$place/img/map.png")? }
+    r
+}
+/// The notes go from Work to Home, get their second link there and go on to Archive, with nothing put right yet.
+priv fn twice_moved(r: PageRig,plans: u64,texts: [str]) needs { native.Apple,std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0u64..plans {
+        assert page_move(r,page_id(r,"Work/Plan $i.md"),"Home/Plan $i.md")
+        writes(r,"Home/Plan $i.md",[texts[i].clone()])?
+        assert page_move(r,page_id(r,"Home/Plan $i.md"),"Archive/Plan $i.md")
+    }
+}
+
+/// The same link with a word or a figure more in its label.
+priv fn reworded(link: str) -> str { link.replace("[h]","[h too]").replace("|h]","|h too]").replace("|200]","|2001]") }
+
+/// What is written in Archive, and what comes of it.
+priv struct Later { texts: Vec<str>, want: str }
+priv fn second_move(from: u64,to: u64) needs { native.Apple,std.sys.Fs } fails { std.sys.IoError } {
+    for t in thrice()[from..to] {
+        let (w,h,a) = (t.work.clone(),t.home.clone(),t.archive.clone())
+        let (wr,hr) = (t.work_right.clone(),t.home_right.clone())
+        let cases = [
+            Later { texts: [],want: "$wr $hr" },
+            Later { texts: ["More. $w $h"],want: "More. $wr $hr" },
+            // A third, for what is in Archive, and the second alone.
+            Later { texts: ["$w $h $a","More. $w $h $a"],want: "More. $wr $hr $a" },
+            Later { texts: [h.clone()],want: hr.clone() },
+            Later { texts: [w.clone()],want: wr.clone() },
+            // With other words it is still the same one.
+            Later { texts: ["$w ${reworded(h)}"],want: "$wr ${reworded(hr)}" },
+            // Taken out and written again, it is for what is in Archive.
+            Later { texts: [w.clone(),"$w $h"],want: "$wr $h" },
+            // Two alike, or one beside what another device put right: nothing says which is which.
+            Later { texts: ["$w $h $h"],want: "$wr $h $h" },
+            Later { texts: ["$w $hr $h"],want: "$wr $hr $h" },
+            Later { texts: ["$wr $hr"],want: "$wr $hr" },
+        ]
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let plans: Vec<str> = []
+        let texts: Vec<str> = []
+        for _ in 0u64..cases.len() { plans.push(w.clone()); texts.push("$w $h") }
+        let r = three_places(temp.path(),plans)?
+        twice_moved(r,cases.len(),texts)?
+        for i in 0u64..cases.len() { writes(r,"Archive/Plan $i.md",cases[i].texts)? }
+        let _ = mended(r)
+        for i in 0u64..cases.len() {
+            let out = linked(r,"Archive/Plan $i.md")
+            if out != cases[i].want { dbg("${std.text.join(cases[i].texts," >> ")} -> $out, not ${cases[i].want}") }
+            assert out == cases[i].want
+        }
+        assert mended(r) == 0
+    }
+}
+test "a new link keeps its own note when the note it is in moves again before anything is put right" { provide { native.Apple, std.sys.Host } { second_move(0,2)? } }
+test "a new link keeps its own picture when the note it is in moves again before anything is put right" { provide { native.Apple, std.sys.Host } { second_move(2,5)? } }
+
+test "a new link keeps its own note or picture when folders are renamed and their names used again" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let all = thrice()
+        let plans: Vec<str> = []
+        let texts: Vec<str> = []
+        for t in all { plans.push(t.work.clone()); texts.push("${t.work} ${t.home}") }
+        // A path from the top.
+        plans.push("![[Work/img/map.png|w]]")
+        texts.push("![[Work/img/map.png|w]]")
+        let r = three_places(temp.path(),plans)?
+        twice_moved(r,plans.len(),texts)?
+        // Twice each, and something else has the old names every time.
+        for (from,to) in [("Work","Office"),("Home","House"),("Office","Office 2"),("House","House 2")] {
+            let id = page_id(r,from)
+            assert note_move_whole(r.index,r.folder,id,note_stat(r.folder,from) ?? return,to)
+            if from == "Office" || from == "Work" { assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0) }
+            if from == "Work" { continue }
+            assert note_create(r.folder,from,true,"") && note_create(r.folder,"$from/img",true,"") && note_create(r.folder,"$from/Map.md",false,"another")
+            picture(r,"$from/map.png")?
+            picture(r,"$from/img/map.png")?
+            assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0)
+        }
+        let _ = mended(r)
+        for i in 0u64..plans.len() {
+            let want = if i < all.len() { "${all[i].work_right.replace("Work/","Office 2/")} ${all[i].home_right.replace("Home/","House 2/")}" } else { "![[Office 2/img/map.png|w]]" }
+            // Markdown has its spaces another way.
+            if want.contains("](") { want = want.replace("Office 2","Office%202").replace("House 2","House%202") }
+            let out = linked(r,"Archive/Plan $i.md")
+            if out != want { dbg("$i: $out, not $want") }
+            assert out == want
+        }
+        assert mended(r) == 0
+    }
+}
+
+test "a new link keeps its own note or picture when that gets another name while the first waits" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let all = thrice()
+        let plans: Vec<str> = []
+        for t in all { plans.push(t.work.clone()) }
+        let r = three_places(temp.path(),plans)?
+        for i in 0u64..all.len() {
+            assert page_move(r,page_id(r,"Work/Plan $i.md"),"Home/Plan $i.md")
+            writes(r,"Home/Plan $i.md",["${all[i].work} ${all[i].home}"])?
+        }
+        assert page_move(r,page_id(r,"Home/Map.md"),"Home/Garden.md") && note_create(r.folder,"Home/Map.md",false,"another")
+        assert note_move_whole(r.index,r.folder,page_id(r,"Home/img"),note_stat(r.folder,"Home/img") ?? return,"Home/pics") && note_create(r.folder,"Home/img",true,"")
+        picture(r,"Home/img/map.png")?
+        assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0)
+        let _ = mended(r)
+        let want = ["[h](Garden.md#Garden)","[[./Garden#Garden|h]]","![h](map.png)","![[./map.png|200]]","![h](pics/map.png)"]
+        for i in 0u64..all.len() {
+            let out = linked(r,"Home/Plan $i.md")
+            if out != "${all[i].work_right} ${want[i]}" { dbg("$i: $out") }
+            assert out == "${all[i].work_right} ${want[i]}"
+        }
+        assert mended(r) == 0
+    }
+}
+
+test "a new link that waits for its own note outlasts that note's deletion and a save that failed" {
+    provide { native.Apple, std.sys.Host } {
+        for t in thrice()[..2] {
+            let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+            defer { let _ = try temp.close() }
+            let r = three_places(temp.path(),[t.work.clone(),t.work.clone()])?
+            let text = "${t.work} ${t.home}"
+            twice_moved(r,2,[text.clone(),text.clone()])?
+            let id = page_id(r,"Archive/Plan 0.md")
+            assert note_mend_links(r.index,r.folder,id) == 1 && linked(r,"Archive/Plan 1.md") == "${t.work_right} ${t.home_right}"
+            let conn = note_open(r.index)?
+            let rows = link_kept(conn,id)?
+            let _ = native.Apple.sql_close(conn)
+            // The old link, that the other is new, and what that one is for.
+            assert rows.len() == 3
+            assert note_preserve(r.index,id,"${t.work_right} ${t.home_right}") && reads_in(r,"Archive/Plan 0.md","$text\n")
+            link_again(r.index,id,rows,text,"$text\n")?
+            let home = page_id(r,"Home/Map.md")
+            assert note_delete(r.index,r.folder,home,r.trash) && mended(r) == 1 && linked(r,"Archive/Plan 0.md") == "${t.work_right} ${t.home}\n"
+            assert note_undelete(r.index,r.folder,home).is_some()
+            assert mended(r) == 1 && linked(r,"Archive/Plan 0.md") == "${t.work_right} ${t.home_right}\n" && mended(r) == 0
+        }
+    }
+}
+
+test "a new link first read after its note moved on, to where nothing has its name, is not taken for the old one" {
+    provide { native.Apple, std.sys.Host } {
+        for t in thrice()[..3] {
+            let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+            defer { let _ = try temp.close() }
+            let r = three_places(temp.path(),[t.work.clone()])?
+            assert note_create(r.folder,"Empty",true,"")
+            let id = page_id(r,"Work/Plan 0.md")
+            assert page_move(r,id,"Home/Plan 0.md")
+            // Another app writes the link and moves the note, and only then is either seen. It is written in place,
+            // as a note is known by its file.
+            let file = native.send(native.Apple.cls(c"NSFileHandle"),c"fileHandleForWritingAtPath:",native.string("${r.folder.path}/Home/Plan 0.md"))
+            let _ = native.get(file,c"seekToEndOfFile")
+            native.set(file,c"writeData:",native.data(" ${t.home}"))
+            let _ = native.get(file,c"closeFile")
+            std.sys.Fs.rename("${r.folder.path}/Home/Plan 0.md","${r.folder.path}/Empty/Plan 0.md")?
+            assert note_list(r.index,r.folder).is_some() && note_catch_up(r.index,r.folder,100) == .Some(0)
+            assert page_id(r,"Empty/Plan 0.md") == id
+            let _ = mended(r)
+            assert linked(r,"Empty/Plan 0.md") == "${t.work_right} ${t.home}" && mended(r) == 0
+        }
+    }
+}
