@@ -1,0 +1,154 @@
+namespace sync
+
+priv fn next(mut seed: u64, n: u64) -> u64 { seed = (seed*1103515245+12345) % 2147483648; (seed/65536) % n }
+priv fn read_all(n: u64) -> Vec<books.sorting.Reading> {
+    let out: Vec<books.sorting.Reading> = []
+    for i in 0u64..n { out.push(books.sorting.Reading { item: "p$i", found: [books.sorting.Finding { to: ["sort-food", "sort-des"][i%2].clone(), why: "salt" }] }) }
+    out
+}
+/// One sync of a device's collections, as the app does it.
+priv fn step(api: Api, dir: str) needs { Transport, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if collections_sync(api, dir)? is .Some(both) { collections_apply(dir, both)? }
+}
+/// Another device writes between this one's read and its write, twice.
+priv layer Crossed(f: Fake, left: std.sync.Shared<std.sync.Mutex<u64>>): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
+        let cross = std.sync.Shared.with_mutex(left) { mut n => if method == Method.Put && n > 0 { n -= 1; true } else { false } }
+        if cross {
+            f.with { mut s =>
+                let there = if s.shelf.is_empty() { books.collections.Shelf {} } else { books.collections.decode(std.bytes.of_str(s.shelf).view_of()) ?? books.collections.Shelf {} }
+                let _ = there.make("other${s.shelf_version}", "Other ${s.shelf_version}", 3)
+                s.shelf = books.collections.encode(there)
+                s.shelf_version += 1
+            }
+        }
+        fake_handle_request(f, method, url, headers, body)?
+    }
+}
+priv layer NoCollections(f: Fake): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
+        if url.ends_with("/v1/collections") { return Response { status: 404u16, body: b"{\"error\":\"Not found.\"}" } }
+        fake_handle_request(f, method, url, headers, body)?
+    }
+}
+
+test "a Mac and an iPhone that sort and change collections apart end up alike, and then stop writing" {
+    let seed = 5u64
+    for round in 0u64..25 {
+        let fake = Fake.memory()
+        defer fake.close()
+        let rng = std.sync.Shared.new_mutex(7u64+round)
+        defer std.sync.Shared.release_mutex(move rng)
+        provide { std.sys.Host, host.PureHash, TestRandom(rng), FakeTransport(fake) } {
+            let api = fake_signed_api()?
+            let temp = std.r#test.TempDir.with_prefix("sync-shelf")?
+            defer { let _ = try temp.close() }
+            let dirs = ["${temp.path()}/mac", "${temp.path()}/phone"]
+            for d in dirs { std.sys.Fs.make_dir_all(d)? }
+            for t in 1u64..16 {
+                let dir = dirs[next(mut seed, 2)].clone()
+                if next(mut seed, 3) == 0 { step(api, dir)?; continue }
+                let s = books.collections.load(dir)?
+                let ids: Vec<str> = []
+                for c in s.live() { ids.push(c.id.clone()) }
+                let what = next(mut seed, 6)
+                if what < 2 || ids.is_empty() { let _ = books.sorting.sort(mut s, read_all(8), t) }
+                else {
+                    let id = ids[next(mut seed, ids.len())].clone()
+                    match what {
+                        2 => { let _ = s.put(id, ["p${next(mut seed, 8)}"], false, t) },
+                        3 => { let _ = s.make("made$t", ["Design", "Odds"][next(mut seed, 2)], t) },
+                        4 => { let _ = s.rename(id, "Name $t", t) },
+                        _ => { let _ = s.remove(id, "", t) },
+                    }
+                }
+                books.collections.save(dir, s)?
+            }
+            for _ in 0u64..2 { for d in dirs { step(api, d)? } }
+            let (a, b) = (books.collections.load(dirs[0])?, books.collections.load(dirs[1])?)
+            assert a == b
+            // Each sorts again, and one more pass settles it for good.
+            for d in dirs { let s = books.collections.load(d)?; let _ = books.sorting.sort(mut s, read_all(8), 40); books.collections.save(d, s)? }
+            for _ in 0u64..2 { for d in dirs { step(api, d)? } }
+            let version = fake.with { s => s.shelf_version }
+            for d in dirs {
+                let s = books.collections.load(d)?
+                assert !books.sorting.sort(mut s, read_all(8), 50)
+                step(api, d)?
+            }
+            assert fake.with { s => s.shelf_version } == version
+            assert books.collections.load(dirs[0])? == books.collections.load(dirs[1])?
+        }
+    }
+}
+
+test "collections written at the same time join, and a change made during a sync stays" {
+    let fake = Fake.memory()
+    defer fake.close()
+    let rng = std.sync.Shared.new_mutex(3u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let left = std.sync.Shared.new_mutex(2u64)
+    defer std.sync.Shared.release_mutex(move left)
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), Crossed(fake, left) } {
+        let api = fake_signed_api()?
+        let temp = std.r#test.TempDir.with_prefix("sync-shelf-cross")?
+        defer { let _ = try temp.close() }
+        let mine = books.collections.Shelf {}
+        let _ = mine.make("a", "Design", 1)
+        books.collections.save(temp.path(), mine)?
+        let .Some(both) = collections_sync(api, temp.path())? else { assert false; return }
+        assert both.live().len() == 3 && fake.with { s => s.shelf_version } == 3
+        let _ = mine.rename("a", "Drawing", 9)
+        books.collections.save(temp.path(), mine)?
+        collections_apply(temp.path(), both)?
+        let now = books.collections.load(temp.path())?
+        assert now.live().len() == 3 && now.named("Drawing") == .Some("a")
+        // One that can't be read is left alone, and so is the server's.
+        std.sys.write_text(books.collections.path(temp.path()), "{")?
+        assert collections_sync(api, temp.path())? is .None
+        collections_apply(temp.path(), both)?
+        assert std.sys.Fs.read_text(books.collections.path(temp.path()))? == "{"
+        assert fake.with { s => s.shelf_version } == 3
+    }
+}
+
+test "a server that doesn't keep collections yet changes nothing here" {
+    let fake = Fake.memory()
+    defer fake.close()
+    let rng = std.sync.Shared.new_mutex(3u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), NoCollections(fake) } {
+        let api = fake_signed_api()?
+        assert collections_sync(api, "/nowhere")? is .None
+    }
+}
+
+test "a whole sync carries collections to the other device" {
+    let server = Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(31u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), TestRandom(rng), FakeTransport(server), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-sync-shelf")?
+        defer { let _ = try temp.close() }
+        let begun = begin_sign_in(FAKE_SERVER, "inkling://cb", "test")?
+        let .Some(cb) = fake_way_back(begun.url) else { assert false; return }
+        begun.finish(cb)?.save()?
+        for name in ["mac", "phone"] {
+            let dir = "${temp.path()}/$name"
+            let lib = books.library.Library.open("$dir/library")?
+            if name == "mac" {
+                std.sys.Fs.make_dir_all("$dir/library")?
+                let s = books.collections.Shelf {}
+                let _ = s.make("a", "Design", 1)
+                books.collections.save("$dir/library", s)?
+            }
+            let client = SyncClient.open_fake(dir, name)
+            let pending = client.fetch()?
+            let _ = client.apply(mut pending, mut lib, .None, [])?
+        }
+        assert books.collections.load("${temp.path()}/phone/library")?.named("Design") == .Some("a")
+    }
+}

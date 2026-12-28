@@ -104,6 +104,9 @@ pub struct FakeState {
     pub held: Vec<HeldLetter> = []
     pub highlights: Map<str, books.highlights.Marks> = Map.new()
     pub readwise: bool = false
+    /// The collections as they were last sent, and how many times they were.
+    pub shelf: str = ""
+    pub shelf_version: u64 = 0
 }
 
 /// Handle to a fake server (either purely in memory or persisted to a JSON file).
@@ -686,6 +689,20 @@ priv fn fake_sync_route(mut s: FakeState, method: Method, parts: [str], body: [u
         return fake_status(200u16, fake_senders_json(s))
     }
 
+    // GET/PUT /v1/collections
+    if parts.len == 1 && parts[0] == "collections" {
+        if method == Method.Put {
+            if json_u64_field(body, "base") == .Some(s.shelf_version) {
+                let sent = fake_shelf(body) ?? return fake_error(400u16, "Collections need the shelf and the version it was made on.")
+                s.shelf = books.collections.encode(sent)
+                s.shelf_version += 1
+                return fake_status(200u16, "{\"version\":${s.shelf_version}}")
+            }
+        }
+        let shelf = if s.shelf.is_empty() { "null" } else { s.shelf.clone() }
+        return fake_status(if method == Method.Put { 409u16 } else { 200u16 }, "{\"version\":${s.shelf_version},\"shelf\":$shelf}")
+    }
+
     // GET /v1/documents
     if method == Method.Get && parts.len == 1 && parts[0] == "documents" {
         let w = std.json.Writer.new()
@@ -1093,6 +1110,8 @@ pub fn FakeState.to_pretty_json(s: FakeState) -> str {
     w.begin_object()
     w.field_bool("down", s.down)
     w.field_u64("clients", s.clients)
+    w.field_str("shelf", s.shelf)
+    w.field_u64("shelf_version", s.shelf_version)
     w.key("documents")
     w.begin_object()
     for k in sorted_doc_keys(s.documents) {
@@ -1207,6 +1226,12 @@ pub fn FakeState.to_pretty_json(s: FakeState) -> str {
     std.json.format_pretty(compact) ?? compact
 }
 
+priv fn fake_shelf(body: [u8]) -> books.collections.Shelf fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(body)
+    while cur.next_field()? is .Some(f) { if f.key_eq("shelf") { return books.collections.decode(f.value.raw()?)? } }
+    fail json_bad(cur.offset(), "shelf")
+}
+
 /// Parses `fake-server.json` with `#[serde(default)]` semantics.
 pub fn FakeState.from_json_bytes(bytes: [u8]) -> FakeState fails { std.json.Bad } {
     let cur = std.json.Cursor.new(bytes)
@@ -1217,6 +1242,10 @@ pub fn FakeState.from_json_bytes(bytes: [u8]) -> FakeState fails { std.json.Bad 
             s.down = f.value.as_bool()?
         } else if f.key_eq("clients") {
             s.clients = f.value.as_u64()?
+        } else if f.key_eq("shelf") {
+            s.shelf = f.value.as_str()?
+        } else if f.key_eq("shelf_version") {
+            s.shelf_version = f.value.as_u64()?
         } else if f.key_eq("readwise") {
             s.readwise = f.value.as_bool()?
         } else if f.key_eq("documents") {
