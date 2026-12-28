@@ -38,7 +38,7 @@ pub fn arrived(dir:str,id:books.book.BookId) -> bool needs { std.sys.Fs } { std.
 /// The articles for which that is so.
 pub fn all_arrived(dir:str) -> Vec<books.book.BookId> needs { std.sys.Fs } {
     let out:Vec<books.book.BookId>=[]
-    for f in std.sys.Fs.list("$dir/arriving") ?? [] { if arrived(dir,books.book.BookId.new(f.name)) { out.push(books.book.BookId.new(f.name)) } }
+    for f in std.sys.Fs.list("$dir/arriving") ?? [] { if !f.name.ends_with(".returned") && arrived(dir,books.book.BookId.new(f.name)) { out.push(books.book.BookId.new(f.name)) } }
     out
 }
 priv fn keep_arrivals(dir:str,id:books.book.BookId,all:Arrivals) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -188,7 +188,13 @@ pub fn gather_again(dir:str,id:books.book.BookId,page:str,his:bool=true) -> Gath
         let then=standing(dir,id,book,was,names.view_of())?
         // Words are new only if neither the article nor the page that waits has them.
         let new=importing.adds_words(book,page,his) && (match then { .Some((t,_)) => importing.adds_words(t.book,page,his), .None => true })
-        let left=if new { Gathered.Apart } else { Gathered.Nothing }
+        // Pictures that came with this very page before it went back to the queue. They are why it waits, if words aren't.
+        let back=returned_pictures(dir,id,page)?
+        let lacks=brings(book,page,names.view_of(),back) && (match then {
+            .Some((t,_)) => { let all=names.clone(); for i in t.images { all.push(i.name.clone()) }; brings(t.book,page,all.view_of(),back) }
+            .None => true
+        })
+        let left=if new || lacks { Gathered.Apart } else { Gathered.Nothing }
         let done=match importing.rebuild_article(book,page,names.view_of()) { .Ok(r) => r, .Err(_) => return left }
         if !fits(dir,id,book,done)? { return left }
         // Addresses this page has for pictures that wait already.
@@ -206,7 +212,8 @@ pub fn gather_again(dir:str,id:books.book.BookId,page:str,his:bool=true) -> Gath
             if here { continue }
             let known=for (u,_) in asked { if u==url { break true } } else { false }
             if !known {
-                let got:Option<Vec<u8>>=if (std.sys.Clock.now()-began)/1000000>ARRIVAL_TIME { .None } else { books.import.ImageFetcher.fetch(url) }
+                let kept:Option<Vec<u8>>=for a in back { if a.url==url && !a.file.is_empty() { break waiting_bytes("${returned(dir,id)}/${a.file}")? } } else { .None }
+                let got:Option<Vec<u8>>=if kept is .Some(_) { move kept } else if (std.sys.Clock.now()-began)/1000000>ARRIVAL_TIME { .None } else { books.import.ImageFetcher.fetch(url) }
                 asked.push((url.clone(),move got))
             }
         }
@@ -246,12 +253,63 @@ priv fn read_waiting(dir:str,id:books.book.BookId,book:books.book.Book,was:Waite
     if std.sync.Shared.with_mutex(missed,{ n => n>0 }) { fail std.sys.IoError {kind:.WouldBlock,path:arriving(dir,id)} }
     read
 }
-/// Whether a page he shared says more than the article. One that does isn't given up when it can't be read into it any more.
-pub fn says_more(dir:str,id:books.book.BookId,page:str) -> bool needs { std.sys.Fs,std.sys.Random,host.Hash } {
-    importing.adds_words(books.library.load(dir,id) ?? return true,page,true)
+/// Whether a page he shared has words or a picture that the article lacks. One that does isn't given up when it can't be read
+/// into it any more.
+pub fn says_more(dir:str,id:books.book.BookId,page:str,all:Arrivals) -> bool needs { std.sys.Fs,std.sys.Random,host.Hash } {
+    let book=books.library.load(dir,id) ?? return true
+    importing.adds_words(book,page,true) || brings(book,page,(picture_names(dir,id) ?? return true).view_of(),all.all)
+}
+/// Whether one of these pictures, which came, is in `page` and not in the article.
+priv fn brings(book:books.book.Book,page:str,names:[str],all:Vec<Arrival>) -> bool needs { std.sys.Random,host.Hash } {
+    if !(for a in all { if !a.file.is_empty() { break true } } else { false }) { return false }
+    match importing.rebuild_article(book,page,names) {
+        .Ok(r) => for a in all { if !a.file.is_empty() && r.wanted.contains(a.url) { break true } } else { false }
+        .Err(_) => true
+    }
+}
+/// Where a page that went back to the share queue leaves its pictures. The article takes this along when he removes it.
+priv fn returned(dir:str,id:books.book.BookId) -> str { "${arriving(dir,id)}.returned" }
+/// Those pictures, for that very page and no other share of the link.
+priv fn returned_pictures(dir:str,id:books.book.BookId,page:str) -> Vec<Arrival> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path=returned(dir,id)
+    if waiting_text("$path/page.html")?!=.Some(page.clone()) { return [] }
+    let raw=waiting_text("$path/list")? ?? return []
+    (std.json.decode<Arrivals>(raw) ?? Arrivals {}).all
+}
+priv fn waiting_bytes(path:str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { kind,.. } if kind==std.sys.IoKind.NotFound => .None,
+        _ => ?,
+    }
+}
+/// Once a share was tried, pictures left for an older share of its link go, and its own go when it is `saved`. While the queue
+/// has changed meanwhile, they stay for the next pass to judge.
+pub fn settle_returned(dir:str,queue:sources.SharedArticleQueue,claim:sources.Claim,saved:bool) needs { IndexGuard,std.sys.Fs,host.Hash } {
+    let id=books.import.article_id(claim.article.url)
+    let path=returned(dir,id)
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    if (queue.version(claim.article) ?? return)!=claim.version { return }
+    if !saved && claim.page is .Some(p) { if (waiting_text("$path/page.html") ?? return)==.Some(p.clone()) { return } }
+    std.sys.Fs.remove_tree(path) ?? {}
+}
+/// Deletes the pictures of pages that are no longer in the queue, such as one he removed.
+pub fn sweep_returned(dir:str,queue:sources.SharedArticleQueue) needs { IndexGuard,std.sys.Fs,host.Hash } {
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    let left:Vec<str>=[]
+    let all=std.sys.Fs.list("$dir/arriving") ?? return
+    for f in all { if f.name.ends_with(".returned") { left.push(f.name.clone()) } }
+    if left.is_empty() { return }
+    let waiting:Vec<str>=[]
+    let pending=queue.pending() ?? return
+    for a in pending { waiting.push("${books.import.article_id(a.url).value}.returned") }
+    for name in left { if !waiting.contains(name) { std.sys.Fs.remove_tree("$dir/arriving/$name") ?? {} } }
 }
 /// Puts a page that waits back in the share queue when it can't be read into the article any more, as when he marked words
-/// it lacks. There he sees it, and can retry or remove it. It stays here while a newer share of the link is in the queue.
+/// it lacks. There he sees it, and can retry or remove it. The pictures that came with it are kept for that. It stays here
+/// while a newer share of the link is in the queue.
 pub fn share_again(dir:str,id:books.book.BookId,queue:sources.SharedArticleQueue) -> bool needs { IndexGuard,std.sys.Fs,std.sys.Random,host.Hash } fails { std.sys.IoError } {
     let was=waited(dir,id)?
     let .Some(page)=was.page.clone() else { return false }
@@ -267,7 +325,12 @@ pub fn share_again(dir:str,id:books.book.BookId,queue:sources.SharedArticleQueue
     // He removed it, or something newer waits by now.
     if !std.sys.Fs.exists(books.library.book_path(dir,id))? || waited(dir,id)?!=was { return false }
     if !queue.put_again(link,page)? { return false }
-    arrival_over(dir,id,false)
+    let some=for a in was.all.all { if !a.file.is_empty() { break true } } else { false }
+    if !some { arrival_over(dir,id,false); return true }
+    // In one step, so it always waits here or there with every picture.
+    let path=returned(dir,id)
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+    std.sys.Fs.rename(arriving(dir,id),path)?
     true
 }
 /// Puts a page he saved again where it waits, or is none if the article or what waits changed since `was`.

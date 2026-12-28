@@ -45,16 +45,19 @@ pub fn receive_pending(dir: str,queue: sources.SharedArticleQueue) -> SharedPass
         ArticleEvents.downloading(link.url)
         let reason = ""
         let .Some(saved) = save_claim("$dir/library",claim,mut reason) else {
+            settle_returned("$dir/library",queue,claim,false)
             pass.failures.push(SharedFailure { url: link.url.clone(),reason,version: claim.version.clone(),was: claim.was.clone() })
             continue
         }
         if saved.added { route_import(dir,.Share,saved.id)? }
         pass.received = true
         ArticleEvents.changed()
+        settle_returned("$dir/library",queue,claim,true)
         // Shared again meanwhile, it stays for the next pass.
         let _ = queue.retire(claim) ?? fail error
     }
     queue.tidy()
+    sweep_returned("$dir/library",queue)
     // A share can arrive while a URL is still in flight, even of that same URL. Only what
     // failed and hasn't changed since is not retried immediately.
     for link in queue.pending() ?? fail error {
@@ -67,6 +70,8 @@ pub fn receive_pending(dir: str,queue: sources.SharedArticleQueue) -> SharedPass
 priv const NO_ROOM: str = "This couldn’t be saved on this iPhone. Check your available storage and try again."
 /// Said of a link with or without its page. Deleting what he has would lose his highlights and place, so it is no advice.
 priv const APART: str = "This share couldn’t be combined with your saved copy, which is safe. Remove discards only this share."
+/// The same where only four lines of the largest text fit. Details says the rest.
+priv const APART_SHORT: str = "Couldn’t combine. Your saved copy is safe."
 /// The page as he saw it, when he was signed in or not. A download is only for one with no article in it: it can be
 /// shorter, so it never stands in for a page that this iPhone just couldn't save.
 priv fn save_claim(dir: str,claim: sources.Claim,mut reason: str) -> Option<SavedLink> needs { IndexGuard,Pages,std.sys.Clock,std.sys.Fs,std.sys.Random,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
@@ -112,12 +117,12 @@ priv fn ask_removal(db: native.Obj) -> str needs { native.Apple } {
     native.text(node(row,"url"))
 }
 /// Removes the link he was asked about. One shared again since then stays, and is saved next.
-priv fn discard_failed(job: native.Obj,queue: sources.SharedArticleQueue) needs { native.Apple,std.sys.Fs,host.Hash } fails { sources.SourceFailure } {
+priv fn discard_failed(job: native.Obj,queue: sources.SharedArticleQueue) needs { IndexGuard,native.Apple,std.sys.Fs,host.Hash } fails { sources.SourceFailure } {
     let row = node(job,"sources.removing")
     let .Some(link) = sources.SharedArticle.parse(native.text(node(row,"url"))) else { return }
     let version = sources.Version { link: native.text(node(row,"link")),page: native.text(node(row,"page")) }
     let gone = queue.discard(link,version) ?? fail sources.SourceFailure { message: "Couldn’t open your shared links. They’re still waiting. Open inkling again to retry." }
-    if !gone { save(job,"sources.rescan",1.0) }
+    if gone { sweep_returned("${directory(job)}/library",queue) } else { save(job,"sources.rescan",1.0) }
 }
 /// Trying a link again changes its version too. What he is asked to remove follows that, and never a newer share.
 priv fn follow_removal(asked: native.Obj,errors: native.Obj) needs { native.Apple } {
@@ -224,7 +229,9 @@ pub fn share_status(root: native.Obj,mount: bool,l: Layout,p: native.Palette) ->
     let _ = native.get(spin,if busy { c"startAnimating" } else { c"stopAnimating" })
     let title = node(db,"sources.queueTitle")
     let heading = if busy { "Downloading from $name…" } else if count == 1 { "One shared link isn’t saved yet" } else { "$count shared links aren’t saved yet" }
-    text(title,native.string(heading))
+    // Two lines of the largest text hold no more than this.
+    let brief = if count == 1 { "One link isn’t saved" } else { "$count links aren’t saved" }
+    text(title,native.string(if tall && !busy { brief } else { heading.clone() }))
     native.identify(title,if busy { "share-importing" } else { "share-queued" },heading)
     style(title,if busy { "Inter-Regular" } else { "SourceSerif4-Semibold" },native.scaled_size(if busy { 15.0 } else { 18.0 }),if busy { p.muted } else { p.ink })
     native.set(title,c"setNumberOfLines:",native.num(2))
@@ -232,7 +239,10 @@ pub fn share_status(root: native.Obj,mount: bool,l: Layout,p: native.Palette) ->
     place(title,if busy { 44.0 } else { 16.0 },if busy { 0.0 } else { 6.0 },width-60.0,th)
     let label = node(db,"sources.reasonLabel")
     hidden(label,busy)
-    text(label,native.string("$name. ${native.text(node(db,"sources.reason"))} The link is kept until it saves."))
+    let reason = native.text(node(db,"sources.reason"))
+    let whole = "$name. $reason The link is kept until it saves."
+    text(label,native.string(if tall && reason == APART { APART_SHORT.clone() } else { whole.clone() }))
+    native.set(label,c"setAccessibilityLabel:",native.string(whole))
     native.set(label,c"setNumberOfLines:",native.num(if tall { 4 } else { 0 }))
     style(label,"Inter-Regular",native.scaled_size(15.0),p.muted)
     let lh = std.f64.max(44.0,words_height(label,width-32.0))

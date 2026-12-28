@@ -691,7 +691,7 @@ test "words taken in can't be undone, even when their file can't be deleted" {
     }
 }
 test "Remove takes only the share he was asked about" {
-    provide { std.sys.Host,host.PureHash,native.Apple } {
+    provide { std.sys.Host,host.PureHash,native.Apple,SingleWriter } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         let a = sources.SharedArticle { url: "https://coast.example/a" }
@@ -1150,6 +1150,120 @@ test "a page taken in before he marked words it lacks goes back to what he share
         }
     }
 }
+/// How many pictures wait for a page of the article that went back to the queue.
+priv fn returned_files(lib: str,id: books.book.BookId) -> u64 needs { std.sys.Fs } {
+    let n = 0u64
+    for f in std.sys.Fs.list(returned(lib,id)) ?? [] { if (std.num.parse_u64(f.name) ?? 0) > 0 { n += 1 } }
+    n
+}
+test "the pictures of a page that went back to the queue wait with it, for that page only" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,native.Apple,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        // Whether the page has new words, or only pictures.
+        for words in [true,false] {
+            for mode in ["offline","expired","online","bare","misread","unmoved","restored","inflight","remove","newer","newerApart"] {
+                let temp = std.r#test.TempDir.with_prefix("inkling-share-returned")?
+                defer { let _ = try temp.close() }
+                let dir = std.path.join(temp.path(),"data")
+                let lib = "$dir/library"
+                let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+                let book = old_pier(lib)?
+                let id = book.id
+                let a = sources.SharedArticle { url: PIER.clone() }
+                let first = mark_of(book,"the birds came back")
+                open_library(lib)?.edit_highlights(id,[],[first.clone()])?
+                let marked = "<p>After the chart the birds came back to the flats.</p>"
+                let page = pier_page(if words { KEEPER } else { "" }).replace(marked,"<p>After the chart the flats.</p>")
+                let _ = q.take(a,page)?
+                assert (provide { Dots } { receive_pending(dir,q)? }).received && arrived(lib,id) && waited(lib,id)?.all.all.len() == 2
+                open_library(lib)?.edit_highlights(id,[first],[])?
+                let mark = open_library(lib)?.highlights(id)[0].clone()
+                let _ = reread_article(lib,id)
+                assert arrived_page(lib,id) == .Some(page.clone())
+                if mode == "unmoved" {
+                    // It waits in both places, with every picture still here.
+                    std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: "$lib/arriving",kind: .FailRename,target_op: 1 } }
+                    assert !(provide { FaultFs(ctrl) } { share_again(lib,id,q) ?? false })
+                    assert std.sync.Shared.with_mutex(ctrl) { st => st.tripped }
+                    assert arrived(lib,id) && waited(lib,id)?.all.all.len() == 2 && q.page(a) == .Some(page.clone())
+                }
+                if mode == "inflight" {
+                    // The queue has the same page, which inkling began to save before this one came back.
+                    assert q.put_again(a,page)?
+                    let .Some(claim) = q.claim(a)? else { assert false; return }
+                    assert share_again(lib,id,q)?
+                    settle_returned(lib,q,claim,true)
+                    assert !q.retire(claim)?
+                } else { assert share_again(lib,id,q)? }
+                assert !arrived(lib,id) && all_arrived(lib).is_empty() && returned_files(lib,id) == 2 && q.page(a) == .Some(page.clone())
+                // As long as his highlight is in the way it waits, however often it is tried.
+                for _ in 0u64..2 {
+                    let pass = receive_pending(dir,q)?
+                    assert !pass.received && !pass.rescan && pass.failures.len() == 1 && pass.failures[0].reason == APART
+                }
+                assert returned_files(lib,id) == 2 && open_library(lib)?.highlights(id) == [mark.clone()] && books.library.load(lib,id)? == book
+                let .Some(e) = open_library(lib)?.entry(id) else { assert false; return }
+                assert e.position.fraction == 0.75f32
+                if mode == "remove" {
+                    let last = receive_pending(dir,q)?
+                    let job = native.make(c"NSMutableDictionary")
+                    native.put(job,"directory",native.string(dir))
+                    native.put(job,"sources.removing",failure_row(last.failures[0]))
+                    discard_failed(job,q)?
+                    assert q.pending()?.is_empty() && !std.sys.Fs.exists(returned(lib,id))?
+                    // Shared once more, it has only what comes then.
+                    let _ = q.take(a,page)?
+                }
+                let other = pier_page("${if words { KEEPER } else { "" }}$HARBOR").replace(marked,"<p>After the chart the flats.</p>")
+                if mode == "newer" || mode == "newerApart" { let _ = q.take(a,other)? }
+                if mode == "newerApart" {
+                    // It can't be combined either, and has the same addresses.
+                    let pass = receive_pending(dir,q)?
+                    assert !pass.received && q.page(a) == .Some(other.clone()) && !std.sys.Fs.exists(returned(lib,id))?
+                }
+                if mode == "bare" {
+                    let _ = q.take(a,"")?
+                    assert !receive_pending(dir,q)?.received && returned_files(lib,id) == 2
+                }
+                if mode == "restored" {
+                    let library = open_library(lib)?
+                    let gone = library.remove(id)?
+                    assert returned_files(lib,id) == 0
+                    library.restore(move gone)?
+                    assert returned_files(lib,id) == 2
+                }
+                open_library(lib)?.edit_highlights(id,[],[mark])?
+                if mode == "misread" {
+                    // A page or picture that can't be read just now isn't gone.
+                    for fault in [FaultState { misread: ".returned/page.html" },FaultState { deny_path: "${returned(lib,id)}/1" }] {
+                        std.sync.Shared.with_mutex(ctrl) { mut st => st = fault.clone() }
+                        let pass = provide { FaultFs(ctrl) } { receive_pending(dir,q)? }
+                        assert !pass.received && pass.failures.len() == 1 && returned_files(lib,id) == 2 && q.page(a) == .Some(page.clone())
+                    }
+                }
+                let pass = match mode {
+                    "online" => provide { Dots } { receive_pending(dir,q)? }
+                    "expired" => provide { Answers(std.bytes.of_str("<html>Sign in</html>")) } { receive_pending(dir,q)? }
+                    _ => receive_pending(dir,q)?
+                }
+                assert pass.received && !pass.rescan && pass.failures.is_empty() && q.pending()?.is_empty() && !std.sys.Fs.exists(returned(lib,id))?
+                for _ in 0u64..2 { let _ = reread_article(lib,id) }
+                let own = mode != "remove" && mode != "newer" && mode != "newerApart"
+                assert pictures_in(books.library.load(lib,id)?) == (if own { 2 } else { 0 })
+                assert reads(lib,id,"brass measure")? == words && !arrived(lib,id)
+            }
+        }
+        assert std.sync.Shared.with_mutex(asked) { n => n } == 0
+    }
+}
 test "what he is told of a share that can't be combined asks him to delete nothing" {
+    assert APART_SHORT.contains("saved copy is safe") && !APART_SHORT.contains("delete")
     assert APART.contains("saved copy, which is safe") && APART.contains("discards only this share") && !APART.contains("delete")
 }
