@@ -199,6 +199,92 @@ final class FoundationJourney: XCTestCase {
     }
 
     /// Run by compare/notes/phone.mjs, which has the server and the Mac's side.
+    /// Driven by compare/fresh/fresh.mjs.
+    @MainActor func testNewPhone() async throws {
+        let env = ProcessInfo.processInfo.environment
+        let server = try XCTUnwrap(env["INKLING_PROOF_SERVER"])
+        func step(_ name: String) async throws {
+            var ask = URLRequest(url: URL(string: "\(server)/proof/\(name)")!)
+            ask.timeoutInterval = 900
+            let (data, answer) = try await URLSession.shared.data(for: ask)
+            XCTAssertEqual((answer as? HTTPURLResponse)?.statusCode, 200, "\(name): \(String(decoding: data, as: UTF8.self))")
+        }
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": "light", "INKLING_PROOF_SIGN_IN": "1",
+            "INKLING_DATA_DIR": try XCTUnwrap(env["INKLING_PROOF_DATA"]), "INKLING_PROOF_SERVER": server,
+        ]
+        app.launch()
+        capture("new-empty")
+        app.buttons["open-profile"].tap()
+        try await step("slow")
+        let sign = app.buttons["sign-in-google"]
+        XCTAssertTrue(sign.waitForExistence(timeout: 10))
+        sign.tap()
+        let ask = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Continue"]
+        let asked = ask.waitForExistence(timeout: 15)
+        capture("new-sign-in")
+        if !asked { print(app.debugDescription) }
+        XCTAssertTrue(asked)
+        ask.tap()
+        try await step("signed")
+        sleep(2)
+        capture("new-signed")
+        app.buttons["BackButton"].firstMatch.tap()
+        sleep(1)
+        capture("new-coming")
+        XCTAssertTrue(app.staticTexts["Getting your library"].exists)
+        try await step("first")
+        sleep(1)
+        capture("new-first")
+        app.buttons["open-profile"].tap()
+        sleep(1)
+        capture("new-left")
+        app.buttons["BackButton"].firstMatch.tap()
+        // He reads while the rest comes.
+        let first = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'item-Piece'")).firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        first.tap()
+        XCTAssertTrue(app.textViews["reader"].firstMatch.waitForExistence(timeout: 10))
+        sleep(1)
+        capture("new-reading")
+        try await step("lost")
+        try await step("back")
+        capture("new-reading-later")
+        XCTAssertTrue(app.textViews["reader"].firstMatch.isHittable)
+        if !app.buttons["BackButton"].isHittable { app.textViews["reader"].firstMatch.tap(); sleep(1) }
+        app.buttons["BackButton"].tap()
+        sleep(1)
+        capture("new-back")
+        try await step("all")
+        sleep(2)
+        capture("new-all")
+        try await step("same")
+        func open(_ title: String, in tab: String) {
+            app.buttons[tab].tap()
+            let row = app.buttons["item-\(title)"].firstMatch
+            for _ in 0..<40 where !(row.exists && row.isHittable) { app.swipeUp(velocity: .fast) }
+            XCTAssertTrue(row.isHittable, title)
+            row.tap()
+            XCTAssertTrue(app.textViews["reader"].firstMatch.waitForExistence(timeout: 10), title)
+            sleep(2)
+            capture("new-open-\(title)")
+            if !app.buttons["BackButton"].isHittable { app.textViews["reader"].firstMatch.tap(); sleep(1) }
+            app.buttons["BackButton"].tap()
+            sleep(1)
+        }
+        open("Piece 60", in: "tab-inbox")
+        open("Piece 0", in: "tab-inbox")
+        open("Walden", in: "tab-library")
+        app.buttons["tab-writing"].tap()
+        XCTAssertTrue(app.buttons["doc-Essays"].waitForExistence(timeout: 10))
+        capture("new-writing")
+        app.buttons["doc-Essays"].tap()
+        XCTAssertTrue(app.buttons["doc-Winter light"].waitForExistence(timeout: 5))
+        app.terminate()
+    }
+
     @MainActor func testWritingSync() async throws {
         let server = try XCTUnwrap(ProcessInfo.processInfo.environment["INKLING_PROOF_SERVER"])
         func step(_ name: String) async throws {
