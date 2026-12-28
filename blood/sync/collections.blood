@@ -1,0 +1,42 @@
+/// His collections on every device. Two copies join the same way in any order (books/collections.blood),
+/// so a device takes the server's, joins its own with it and sends the result if that says more. The
+/// server refuses one made on an older version than it has, and then this starts over.
+namespace sync
+
+priv struct SharedShelf { version: u64, shelf: books.collections.Shelf }
+
+priv fn read_shared(bytes: [u8]) -> SharedShelf fails { std.json.Bad } {
+    let out = SharedShelf { version: 0, shelf: books.collections.Shelf {} }
+    let cur = std.json.Cursor.new(bytes)
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("version") { out.version = f.value.as_u64()? }
+        else if f.key_eq("shelf") && !(f.value.kind()? is .Null) { out.shelf = books.collections.decode(f.value.raw()?)? }
+    }
+    out
+}
+
+/// What the collections in `dir` are together with the server's, or nothing when either can't be read or
+/// the server is one that doesn't keep them. Nothing on this device changes until `collections_apply`.
+pub fn collections_sync(api: Api, dir: str) -> Option<books.collections.Shelf> needs { Transport, std.sys.Fs } fails { Error } {
+    for _ in 0u64..4 {
+        let listed = api.answer(Method.Get, "/v1/collections", Body.None)?
+        if listed.status == 404u16 { return .None }
+        if listed.status != 200u16 { fail refused(listed) }
+        let there = read_shared(listed.body.view_of()) ?? return .None
+        let mine = books.collections.load(dir) ?? return .None
+        let both = mine.merge(there.shelf)
+        if both == there.shelf.merge(books.collections.Shelf {}) { return .Some(both) }
+        let sent = api.answer(Method.Put, "/v1/collections", Body.Json { text: "{\"base\":${there.version},\"shelf\":${books.collections.encode(both)}}" })?
+        if sent.status == 409u16 { continue }
+        if sent.status != 200u16 { fail refused(sent) }
+        return .Some(both)
+    }
+    .None
+}
+
+/// Joins what a sync brought with what is here now, which he may have changed since.
+pub fn collections_apply(dir: str, brought: books.collections.Shelf) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let here = books.collections.load(dir) ?? return
+    let both = here.merge(brought)
+    if both != here { books.collections.save(dir, both)? }
+}
