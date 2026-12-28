@@ -8,7 +8,10 @@ namespace app
 pub fn file_class() needs { native.Apple,Events } {
     if native.Apple.cls(c"InkFile") != native.nil() { return }
     let cls = native.subclass(c"NSDocument",c"InkFile")
-    if !native.method(cls,c"readFromData:ofType:error:",Events.file_read(),c"B@:@@^@") ||
+    let told = native.send(native.Apple.cls(c"NSDocument"),c"instanceMethodForSelector:",native.Apple.sel(c"presentedItemDidChange"))
+    let _ = native.Apple.method(cls,native.Apple.sel(c"inkChanged"),told.bits(),c"v@:")
+    if !native.method(cls,c"presentedItemDidChange",Events.file_told(),c"v@:") ||
+        !native.method(cls,c"readFromData:ofType:error:",Events.file_read(),c"B@:@@^@") ||
         !native.method(cls,c"dataOfType:error:",Events.file_data(),c"@@:@^@") ||
         !native.method(cls,c"makeWindowControllers",Events.file_window(),c"v@:") ||
         !native.method(native.Apple.object_class(cls),c"autosavesInPlace",Events.always(),c"B@:") {
@@ -99,6 +102,7 @@ pub fn file_window(move doc: native.Obj,move cmd: native.Obj) {
         let own = store(page)
         // Not kept: the document keeps the page.
         native.Apple.associate(page,native.Apple.sel(c"inkFile"),doc,0)
+        native.observe(page,c"windowDidBecomeKey:","NSWindowDidBecomeKeyNotification",win)
         let db = store(doc)
         native.put(db,"page",page)
         loose_look(page)
@@ -107,6 +111,35 @@ pub fn file_window(move doc: native.Obj,move cmd: native.Obj) {
         native.set(doc,c"addWindowController:",hold)
         native.set(win,c"makeFirstResponder:",node(own,"writer.editor"))
     }
+}
+
+/// Comes on a thread of the system's own.
+@c_fn("ink_file_told")
+pub fn file_told(move doc: native.Obj,move cmd: native.Obj) {
+    provide { native.Apple,Events } {
+        let _ = native.get(doc,c"inkChanged")
+        native.post(doc,Events.file_check())
+    }
+}
+@c_fn("ink_file_check")
+pub fn file_check(move doc: native.Obj) {
+    provide { native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(doc)
+        file_fresh(doc)
+    }
+}
+/// Shows what another app has saved. With words of his own still unsaved here nothing is replaced, and the
+/// document asks him which to keep.
+pub fn file_fresh(doc: native.Obj) needs { native.Apple } {
+    let page = node(store(doc),"page")
+    if page == native.nil() || native.yes(doc,c"isDocumentEdited") || native.yes(doc,c"hasUnautosavedChanges") || composing(node(store(page),"writer.editor")) { return }
+    let url = native.get(doc,c"fileURL")
+    let about = native.msg_two(native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager"),native.Apple.sel(c"attributesOfItemAtPath:error:"),native.get(url,c"path"),native.nil())
+    let now = node(about,"NSFileModificationDate")
+    if now == native.nil() || native.yes_to(now,c"isEqualToDate:",native.get(doc,c"fileModificationDate")) { return }
+    let _ = native.msg_three(doc,native.Apple.sel(c"revertToContentsOfURL:ofType:error:"),url,native.get(doc,c"fileType"),native.nil())
 }
 
 /// Tells the document its words changed. It saves them itself soon after.
