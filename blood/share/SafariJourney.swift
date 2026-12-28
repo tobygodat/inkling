@@ -198,6 +198,47 @@ extension FoundationJourney {
         }
     }
 
+    /// Remove takes the share he was asked about, and not one that came while he was asked.
+    @MainActor func testShareRemove() throws {
+        try sharing { dir, _, server, app, send in
+            let retry = app.buttons["share-retry"], remove = app.buttons["share-remove"]
+            let alert = app.alerts["Remove this link from the queue?"]
+            func ask() {
+                XCTAssertTrue(retry.waitForExistence(timeout: 30), app.debugDescription)
+                remove.tap()
+                XCTAssertTrue(alert.waitForExistence(timeout: 10), app.debugDescription)
+            }
+            // The site is down.
+            send("send-article", "Saved to Inbox", "share-remove-first", false)
+            ask()
+            usleep(500_000)
+            capture("share-remove")
+            alert.buttons["Cancel"].tap()
+            XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(retry.exists)
+            ask()
+            send("send-article", "Saved to Inbox", "share-remove-again", false)
+            XCTAssertTrue(alert.waitForExistence(timeout: 10), app.debugDescription)
+            sleep(3)
+            alert.buttons["Remove from queue"].tap()
+            sleep(3)
+            ask()
+            // Away and back, it is still the same share.
+            XCUIApplication(bundleIdentifier: "com.tobygodat.inkling.share-source").activate()
+            sleep(1)
+            app.activate()
+            sleep(3)
+            alert.buttons["Remove from queue"].tap()
+            XCTAssertTrue(retry.waitForNonExistence(timeout: 10), app.debugDescription)
+            server.restore()
+            app.terminate()
+            app.launch()
+            sleep(4)
+            XCTAssertFalse(retry.exists)
+            holds(dir, notes: [], titles: [])
+        }
+    }
+
     /// Several things at once, as other apps hand them over.
     @MainActor func testShareTogether() throws {
         try sharing { dir, link, server, app, send in

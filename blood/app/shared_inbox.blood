@@ -16,8 +16,11 @@ pub fn share_defaults(db: native.Obj) needs { native.Apple } {
     native.put(defaults,"sharedLinksGoToLibrary",native.number(if dest == .Library { 1.0 } else { 0.0 }))
 }
 
+/// A link that couldn't be saved, why, and which version of it, or none where that couldn't be read either. `was` is what that
+/// version was before this try, if he hadn't shared it anew.
+pub struct SharedFailure { url: str, reason: str, version: sources.Version, was: sources.Version }
 pub struct SharedPass {
-    failures: Vec<(str,str)> = []
+    failures: Vec<SharedFailure> = []
     rescan: bool = false
     received: bool = false
     stopped: bool = false
@@ -30,19 +33,19 @@ pub fn receive_pending(dir: str,queue: sources.SharedArticleQueue) -> SharedPass
     let links = queue.pending() ?? fail error
     let _ = sources.SourceCatalog.load(dir)?
     let pass = SharedPass {}
-    let failed: Vec<(str,sources.Version)> = []
     for waiting in links {
         if sources.Cancellation.is_cancelled() { pass.stopped = true; return pass }
-        let claim = (queue.claim(waiting) ?? fail error) ?? continue
+        let begun = queue.claim(waiting) ?? {
+            let version = queue.version(waiting) ?? sources.Version {}
+            pass.failures.push(SharedFailure { url: waiting.url.clone(),reason: NO_ROOM.clone(),version: version.clone(),was: version })
+            continue
+        }
+        let claim = begun ?? continue
         let link = claim.article.clone()
         ArticleEvents.downloading(link.url)
         let reason = ""
-        // The page as he saw it, when he was signed in or not. A download is only for one that can't be read.
-        let seen: Option<SavedLink> = if claim.page is .Some(html) { store_page("$dir/library",link,html) } else { .None }
-        if seen.is_none() { seen = save_link("$dir/library",link.url,mut reason) }
-        let .Some(saved) = seen else {
-            pass.failures.push((link.url.clone(),if reason.is_empty() { "Couldn’t save this page. Try again." } else { reason.clone() }))
-            failed.push((link.url.clone(),claim.version.clone()))
+        let .Some(saved) = save_claim("$dir/library",claim,mut reason) else {
+            pass.failures.push(SharedFailure { url: link.url.clone(),reason,version: claim.version.clone(),was: claim.was.clone() })
             continue
         }
         if saved.added { route_import(dir,.Share,saved.id)? }
@@ -55,34 +58,79 @@ pub fn receive_pending(dir: str,queue: sources.SharedArticleQueue) -> SharedPass
     // A share can arrive while a URL is still in flight, even of that same URL. Only what
     // failed and hasn't changed since is not retried immediately.
     for link in queue.pending() ?? fail error {
-        let now = (link.url.clone(),queue.version(link) ?? continue)
-        if !failed.contains(now) { pass.rescan = true }
+        let now = queue.version(link) ?? continue
+        let known = for f in pass.failures { if f.url == link.url && (f.version == now || f.version.link.is_empty()) { break true } } else { false }
+        if !known { pass.rescan = true }
     }
     pass
+}
+priv const NO_ROOM: str = "This couldn’t be saved on this iPhone. Check your available storage and try again."
+/// The page as he saw it, when he was signed in or not. A download is only for one with no article in it: it can be
+/// shorter, so it never stands in for a page that this iPhone just couldn't save.
+priv fn save_claim(dir: str,claim: sources.Claim,mut reason: str) -> Option<SavedLink> needs { IndexGuard,Pages,std.sys.Clock,std.sys.Fs,std.sys.Random,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
+    if claim.page is .Some(html) {
+        match (try store_all(dir,claim.article,html,true)) {
+            .Ok(saved) => return .Some(saved.clone())
+            .Err(.Disk) => { reason = NO_ROOM.clone(); return .None }
+            .Err(.Page) => {}
+        }
+    }
+    let page = try { Pages.load(claim.article,false)? } catch { e => { reason = page_problem(e); return .None } }
+    match (try store_all(dir,page.link,page.html,true)) {
+        .Ok(saved) => .Some(saved.clone())
+        .Err(e) => { reason = if e == .Disk { NO_ROOM.clone() } else { "Couldn’t save this page. Try again." }; .None }
+    }
 }
 
 pub fn receive(job: native.Obj) needs { IndexGuard,Pages,ArticleEvents,native.Apple,std.sys.Clock,std.sys.Random,sources.Cancellation,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } fails { sources.SourceFailure } {
     let path = native.text(native.get(native.group(),c"path"))
     if path.is_empty() { return }
     let queue = sources.SharedArticleQueue.new("$path/PendingArticles")
-    if native.text(node(job,"sources.op")) == "discard" {
-        let .Some(link) = sources.SharedArticle.parse(native.text(node(job,"sources.url"))) else { return }
-        queue.remove(link) ?? fail sources.SourceFailure { message: "Couldn’t open your shared links. They’re still waiting. Open inkling again to retry." }
-        return
-    }
+    if native.text(node(job,"sources.op")) == "discard" { discard_failed(job,queue)?; return }
     receive_words(job,queue)
     let pass = receive_pending(directory(job),queue)?
     if pass.received { save(job,"sources.received",1.0) }
     if pass.stopped { return }
     if pass.rescan { save(job,"sources.rescan",1.0) }
     let errors = native.make(c"NSMutableArray")
-    for (url,reason) in pass.failures {
-        let row = native.make(c"NSMutableDictionary")
-        native.put(row,"url",native.string(url))
-        native.put(row,"reason",native.string(reason))
-        native.set(errors,c"addObject:",row)
-    }
+    for f in pass.failures { native.set(errors,c"addObject:",failure_row(f)) }
     native.put(job,"sources.failures",errors)
+}
+priv fn failure_row(f: SharedFailure) -> native.Obj needs { native.Apple } {
+    let row = native.make(c"NSMutableDictionary")
+    for (key,said) in [("url",f.url.clone()),("reason",f.reason.clone()),("link",f.version.link.clone()),("page",f.version.page.clone()),("wasLink",f.was.link.clone()),("wasPage",f.was.page.clone())] { native.put(row,key,native.string(said)) }
+    row
+}
+/// Keeps the failure he is asked about, whatever comes first in the list by the time he answers. Returns its address.
+priv fn ask_removal(db: native.Obj) -> str needs { native.Apple } {
+    let row = native.get(node(db,"sources.failures"),c"firstObject")
+    if row == native.nil() { return "" }
+    native.put(db,"sources.removing",row)
+    native.text(node(row,"url"))
+}
+/// Removes the link he was asked about. One shared again since then stays, and is saved next.
+priv fn discard_failed(job: native.Obj,queue: sources.SharedArticleQueue) needs { native.Apple,std.sys.Fs,host.Hash } fails { sources.SourceFailure } {
+    let row = node(job,"sources.removing")
+    let .Some(link) = sources.SharedArticle.parse(native.text(node(row,"url"))) else { return }
+    let version = sources.Version { link: native.text(node(row,"link")),page: native.text(node(row,"page")) }
+    let gone = queue.discard(link,version) ?? fail sources.SourceFailure { message: "Couldn’t open your shared links. They’re still waiting. Open inkling again to retry." }
+    if !gone { save(job,"sources.rescan",1.0) }
+}
+/// Trying a link again changes its version too. What he is asked to remove follows that, and never a newer share.
+priv fn follow_removal(asked: native.Obj,errors: native.Obj) needs { native.Apple } {
+    if asked == native.nil() { return }
+    for i in 0u64..native.get(errors,c"count").bits() {
+        let one = native.send(errors,c"objectAtIndex:",native.num(i))
+        let same = for (key,was) in [("url","url"),("link","wasLink"),("page","wasPage")] { if native.text(node(asked,key)) != native.text(node(one,was)) { break false } } else { true }
+        if same { for key in ["link","page"] { native.put(asked,key,node(one,key)) }; return }
+    }
+}
+priv fn forget_failure(errors: native.Obj,row: native.Obj) needs { native.Apple } {
+    for i in 0u64..native.get(errors,c"count").bits() {
+        let one = native.send(errors,c"objectAtIndex:",native.num(i))
+        let same = for key in ["url","link","page"] { if native.text(node(one,key)) != native.text(node(row,key)) { break false } } else { true }
+        if same { native.set(errors,c"removeObjectAtIndex:",native.num(i)); return }
+    }
 }
 
 /// Text he shared becomes a note where new notes go. One that can't be saved now waits for the next time.
@@ -128,11 +176,12 @@ pub fn finished_receiving(db: native.Obj,job: native.Obj) needs { native.Apple,s
     native.set(db,c"removeObjectForKey:",native.string("sources.importing"))
     native.set(db,c"removeObjectForKey:",native.string("sources.shareTask"))
     if node(job,"sources.error") != native.nil() { issue(db,native.text(node(job,"sources.error"))); return }
-    if node(job,"sources.failures") != native.nil() { native.put(db,"sources.failures",node(job,"sources.failures")) }
-    let errors = node(db,"sources.failures")
-    if native.text(node(job,"sources.op")) == "discard" && native.get(errors,c"count").bits() > 0 {
-        native.set(errors,c"removeObjectAtIndex:",native.nil())
+    if node(job,"sources.failures") != native.nil() {
+        native.put(db,"sources.failures",node(job,"sources.failures"))
+        follow_removal(node(db,"sources.removing"),node(job,"sources.failures"))
     }
+    let errors = node(db,"sources.failures")
+    if native.text(node(job,"sources.op")) == "discard" { forget_failure(errors,node(job,"sources.removing")) }
     let first = native.get(errors,c"firstObject")
     native.put(db,"sources.url",native.string(native.text(node(first,"url"))))
     native.put(db,"sources.reason",native.string(native.text(node(first,"reason"))))
@@ -217,7 +266,10 @@ pub fn share_action(root: native.Obj,tag: u64) needs { native.Apple,Events } {
         choices(root,"Shared link","$url\n\n${native.text(node(db,"sources.reason"))}",["Copy link"],785)
     }
     if tag == 782 { request_import(root,"receive") }
-    if tag == 783 { choices(root,"Remove this link from the queue?",url,["Remove from queue"],784) }
+    if tag == 783 {
+        let asked = ask_removal(db)
+        if !asked.is_empty() { choices(root,"Remove this link from the queue?",asked,["Remove from queue"],784) }
+    }
     if tag == 784 { request_import(root,"discard") }
     if tag == 785 {
         let address = native.url(native.text(node(db,"sources.detailURL")))

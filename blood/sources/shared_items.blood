@@ -71,24 +71,34 @@ fn SharedArticleQueue.restore(q: SharedArticleQueue, before: Receipt) needs { st
 }
 /// A waiting link as inkling began to save it.
 @derive(Eq, Show)
-pub struct Claim { article: SharedArticle, page: Option<str>, version: Version }
+/// `was` is the version before the link was written again.
+pub struct Claim { article: SharedArticle, page: Option<str>, version: Version, was: Version }
 
 /// What inkling is about to save, or none if it was taken back. The link is written again, so an Undo from now on
-/// finds it changed. The folder is free again while the page is downloaded and read.
+/// finds it changed. The folder is free again while the page is downloaded and read. It fails, and nothing may be
+/// saved, if the page can't be read just now or the link can't be written.
 pub fn SharedArticleQueue.claim(q: SharedArticleQueue, article: SharedArticle) -> Option<Claim> needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
     let folder = q.hold()?
     defer { let _ = try std.sys.Fs.close(move folder) }
     if !std.sys.Fs.exists(q.file_path(article))? { return .None }
-    // With no room even for this it still waits, and saving it says why it can't be.
-    std.sys.Fs.write_atomic(q.file_path(article), article.url) ?? {}
-    .Some(Claim { article: article.clone(), page: q.page(article), version: q.version(article)? })
+    let page: Option<str> = try { .Some(std.sys.Fs.read_text(q.page_path(article))?) } catch {
+        std.sys.IoError { kind, .. } if kind == std.sys.IoKind.NotFound => .None,
+        // Not text, so no reading of it will ever give a page.
+        std.Malformed { .. } => .None,
+        _ => ?,
+    }
+    let was = q.version(article)?
+    std.sys.Fs.write_atomic(q.file_path(article), article.url)?
+    .Some(Claim { article: article.clone(), page, version: q.version(article)?, was })
 }
 /// Removes a link that is saved now. False, with nothing changed, if it was shared again meanwhile: that one waits.
-pub fn SharedArticleQueue.retire(q: SharedArticleQueue, claim: Claim) -> bool needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+pub fn SharedArticleQueue.retire(q: SharedArticleQueue, claim: Claim) -> bool needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } { q.discard(claim.article, claim.version)? }
+/// Removes this version of a link, or changes nothing and is false.
+pub fn SharedArticleQueue.discard(q: SharedArticleQueue, article: SharedArticle, version: Version) -> bool needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
     let folder = q.hold()?
     defer { let _ = try std.sys.Fs.close(move folder) }
-    if q.version(claim.article)? != claim.version { return false }
-    q.drop(claim.article)?
+    if q.version(article)? != version { return false }
+    q.drop(article)?
     true
 }
 /// `Part` is when it failed and what had been saved couldn't all be taken back.
@@ -210,13 +220,26 @@ pub fn SharedArticleQueue.words(q: SharedArticleQueue) -> Vec<SharedWords> needs
     out
 }
 /// Gives words that wait to `save`, and removes them if it kept them. A share that may still take them back holds
-/// the folder, so `save` never sees those.
+/// the folder, so `save` never sees those. They get another name first, so an Undo from then on finds them gone even if
+/// they can't be deleted. If they can't get one, they wait.
 pub fn SharedArticleQueue.hand_over(q: SharedArticleQueue, name: str, save: str -> bool) -> bool needs { std.sys.Fs } {
     let folder = q.hold() ?? return false
     defer { let _ = try std.sys.Fs.close(move folder) }
-    let body = std.sys.Fs.read_text(std.path.join(q.folder, name)) ?? return false
-    if !save(body) { return false }
-    q.remove_words(name) ?? {}
+    let path = std.path.join(q.folder, name)
+    let body = std.sys.Fs.read_text(path) ?? return false
+    let at = name.find("-") ?? 0
+    let ms = std.num.parse_u64(name[..at]) ?? 0
+    let (next, taken) = ("", "")
+    loop {
+        ms += 1
+        next = "$ms${name[at..]}"
+        taken = std.path.join(q.folder, next)
+        if !(std.sys.Fs.exists(taken) ?? return false) { break }
+    }
+    std.sys.Fs.rename(path, taken) ?? return false
+    if !save(body) { std.sys.Fs.rename(taken, path) ?? {}; return false }
+    // What can't be deleted yet is hidden, so it isn't saved twice, and `tidy` deletes it.
+    q.remove_words(next) ?? { std.sys.Fs.rename(taken, std.path.join(q.folder, ".$next.blood-tmp-0-0")) ?? {} }
     true
 }
 pub fn SharedArticleQueue.remove_words(q: SharedArticleQueue, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {

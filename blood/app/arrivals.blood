@@ -80,21 +80,22 @@ pub fn gather_missing(dir:str,id:books.book.BookId) -> bool needs { PictureSite,
     if arrived(dir,id) { return true }
     if (std.sys.Fs.read_text(books.library.gathered_path(dir,id)) ?? "")=="${books.library.IMPORTER}" { return false }
     let page=match arrived_page(dir,id) { .Some(p) => p, .None => std.sys.Fs.read_text(books.library.original_path(dir,id,.Article)) ?? return false }
-    gather_from(dir,id,page,false) { url => PictureSite.ask(url) }
+    gather_from(dir,id,page,false) { url => PictureSite.ask(url) } ?? false
 }
 
-/// Makes ready the page of an article he saves again, with the pictures only it has.
-pub fn gather_again(dir:str,id:books.book.BookId,page:str) -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random,host.Hash,books.import.ImageFetcher } {
+/// Makes ready the page of an article he saves again, with the pictures only it has. False when it has nothing new. It
+/// fails when the page couldn't be kept.
+pub fn gather_again(dir:str,id:books.book.BookId,page:str) -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random,host.Hash,books.import.ImageFetcher } fails { std.sys.IoError } {
     arrival_over(dir,id,false)
     let path=arriving(dir,id)
-    if std.sys.Fs.exists(path) ?? true { return false }
-    std.sys.Fs.make_dir_all(path) ?? return false
-    books.library.write_atomic("$path/page.html",std.bytes.of_str(page).view_of()) ?? return false
-    gather_from(dir,id,page,true) { url => match books.import.ImageFetcher.fetch(url) { .Some(b) => .Got(b), .None => .Busy } }
+    if std.sys.Fs.exists(path)? { fail std.sys.IoError { kind:.Denied,path } }
+    std.sys.Fs.make_dir_all(path)?
+    books.library.write_atomic("$path/page.html",std.bytes.of_str(page).view_of())?
+    gather_from(dir,id,page,true) { url => match books.import.ImageFetcher.fetch(url) { .Some(b) => .Got(b), .None => .Busy } }?
 }
 
-priv fn gather_from(dir:str,id:books.book.BookId,page:str,again:bool,ask:str -> Asked) -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random,host.Hash } {
-    let book=books.library.load(dir,id) ?? return false
+priv fn gather_from(dir:str,id:books.book.BookId,page:str,again:bool,ask:str -> Asked) -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random,host.Hash } fails { std.sys.IoError } {
+    let book=books.library.load(dir,id)?
     let names:Vec<str>=[]
     for f in std.sys.Fs.list("$dir/${books.import.image_dir(id)}") ?? [] { names.push(f.name.clone()) }
     let done=match importing.rebuild_article(book,page,names.view_of()) { .Ok(r) => r, .Err(_) => { arrival_over(dir,id,!again); return false } }
@@ -111,15 +112,15 @@ priv fn gather_from(dir:str,id:books.book.BookId,page:str,again:bool,ask:str -> 
             .Got(bytes) => {
                 answered=true
                 file="${have.all.len()+1}"
-                std.sys.Fs.make_dir_all(arriving(dir,id)) ?? return false
-                books.library.write_atomic("${arriving(dir,id)}/$file",bytes.view_of()) ?? return false
+                std.sys.Fs.make_dir_all(arriving(dir,id))?
+                books.library.write_atomic("${arriving(dir,id)}/$file",bytes.view_of())?
             }
             .Gone => answered=true
             .Busy => { answered=true; late+=1; continue }
             .Failed => { silent+=1; late+=1; continue }
         }
         have.all.push(Arrival {url:url.clone(),file})
-        keep_arrivals(dir,id,have) ?? return false
+        keep_arrivals(dir,id,have)?
     }
     // Removed while its sites were answering.
     if !(std.sys.Fs.exists(books.library.book_path(dir,id)) ?? true) { arrival_over(dir,id,false); return false }
@@ -129,9 +130,9 @@ priv fn gather_from(dir:str,id:books.book.BookId,page:str,again:bool,ask:str -> 
     }
     have.whole=late==0 || have.tries>=ARRIVAL_TRIES
     let some=for a in have.all { if !a.file.is_empty() { break true } } else { false }
-    if !some && !(arrived_page(dir,id) is .Some(_) && done.text is .Some(_)) { arrival_over(dir,id,have.whole); return false }
-    keep_arrivals(dir,id,have) ?? return false
-    books.library.write_atomic("${arriving(dir,id)}/ready",[]) ?? return false
+    if !some && !((again || arrived_page(dir,id) is .Some(_)) && done.text is .Some(_)) { arrival_over(dir,id,have.whole); return false }
+    keep_arrivals(dir,id,have)?
+    books.library.write_atomic("${arriving(dir,id)}/ready",[])?
     true
 }
 
@@ -248,7 +249,7 @@ test "cut short at any write, pictures still arrive, and his place and highlight
                     let new=pier_page(if again { "<p>A line the keeper added when the pier was mended.</p>" } else { "" })
                     std.sync.Shared.with_mutex(ctrl) { mut st => st=FaultState {watch_prefix:dir.clone(),kind,target_op:n} }
                     provide { FaultFs(ctrl),Pier(asked,0,0),Dots } {
-                        let _=if again { gather_again(dir,id,new) } else { gather_missing(dir,id) }
+                        let _=if again { gather_again(dir,id,new) ?? false } else { gather_missing(dir,id) }
                         let _=reread_article(dir,id)
                     }
                     let cut=std.sync.Shared.with_mutex(ctrl) { st => st.tripped }
@@ -257,7 +258,7 @@ test "cut short at any write, pictures still arrive, and his place and highlight
                     // Every picture the text shows is there, wherever it was cut.
                     for part in mid.chapters[0].text.split("](") { if part.starts_with("images/") { assert std.sys.Fs.exists("$dir/${part.split(")")[0]}")? } }
                     provide { Pier(asked,0,0),Dots } {
-                        let _=if again { gather_again(dir,id,new) } else { gather_missing(dir,id) }
+                        let _=if again { gather_again(dir,id,new) ?? false } else { gather_missing(dir,id) }
                         let _=reread_article(dir,id)
                     }
                     let book=books.library.load(dir,id)?
