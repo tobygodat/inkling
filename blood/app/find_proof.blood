@@ -129,7 +129,7 @@ priv fn find_note(root: native.Obj,frame: native.Obj,dir: str) -> u8 needs { nat
 }
 
 /// Times the index and search on a made-up library, for `INKLING_FIND_BENCH=<a folder of notes>`.
-pub fn find_bench(root: native.Obj,dir: str,folder: str) -> u8 needs { native.Apple,std.sys.Fs } {
+pub fn find_bench(root: native.Obj,dir: str,folder: str) -> u8 needs { native.Apple,std.sys.Fs,Events } {
     let notes = "$dir/find-notes.sqlite"
     let place = NoteRoot { path: folder.clone(),identity: note_root(folder) ?? return 40 }
     if !(std.sys.Fs.exists(notes) ?? false) {
@@ -146,6 +146,31 @@ pub fn find_bench(root: native.Obj,dir: str,folder: str) -> u8 needs { native.Ap
     clock = native.Apple.media_time()
     if find_pass(file,dir,notes) ?? return 43 { return 45 }
     out.push_str("nothing new: ${((native.Apple.media_time()-clock)*1000.0).to_u64()} ms\n")
+    // How long the main thread is ever kept from the next event, with nothing going on and then while the index fills.
+    let db = store(root)
+    native.put(db,"notes.db",native.string(notes))
+    save(db,"notes.enabled",1.0)
+    for filling in [false,true] {
+        if filling {
+            for end in ["","-wal","-shm"] { std.sys.Fs.remove("$file$end") ?? {} }
+            save(db,"find.due",1.0)
+            find_tick(root)
+            if value(db,"find.filling") == 0.0 { return 48 }
+        }
+        let (longest,over,turns) = (0.0f64,0u64,0u64)
+        let begun = native.Apple.media_time()
+        while if filling { value(db,"find.filling") != 0.0 } else { native.Apple.media_time()-begun < 5.0 } {
+            let at = native.Apple.media_time()
+            proof_wait(0.002)
+            let late = (native.Apple.media_time()-at)*1000.0-2.0
+            longest = std.f64.max(longest,late)
+            if late > 8.0 { over += 1 }
+            turns += 1
+        }
+        out.push_str("${if filling { "filling" } else { "at rest" }}: main thread late by ${(longest*10.0).to_u64().to_f64()/10.0} ms at most, over 8 ms $over of $turns times\n")
+    }
+    save(db,"notes.enabled",0.0)
+    forget(db,"notes.db")
     clock = native.Apple.media_time()
     for query in ["kingfisher","kingfihser","the","t","th","tha","thank","because of the","well good world","\"of the\"","people time year","zuqe","ann writer","page 777","world make very year still see own work"] {
         let (best,worst,hits) = (std.f64.MAX,0.0f64,0u64)
