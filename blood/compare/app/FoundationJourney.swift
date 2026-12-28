@@ -472,7 +472,7 @@ final class FoundationJourney: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         let fixtures = ProcessInfo.processInfo.environment["INKLING_FIXTURES"] ?? ""
-        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": "light", "INKLING_DEMO": "bundled",
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled",
                                  "INKLING_FIXTURES": fixtures, "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
         app.launch()
         defer { app.terminate() }
@@ -518,6 +518,7 @@ final class FoundationJourney: XCTestCase {
         austen.tap()
         XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
         sleep(2)
+        XCTAssertTrue(app.descendants(matching: .any)["place"].firstMatch.label.contains("XLIII"), "the bar says where the words are")
         capture("search-opened")
         app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 38, dy: 84)).tap()
         XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5), "the words are still there after a book")
