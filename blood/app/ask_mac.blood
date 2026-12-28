@@ -1,0 +1,250 @@
+namespace app
+
+/// Ask on the Mac: one line to write on, at the foot of the page and in its column. What it can do for you is a
+/// quiet row above the line, and the answer comes in above that.
+pub fn ask_mac(root: native.Obj, l: Layout, p: native.Palette) needs { Library,native.Apple } {
+    let db = store(root)
+    let picker = value(db,"ask.add") != 0.0
+    let busy = node(db,"ask.token") != native.nil()
+    let (x,width) = ask_panel_across(db,l)
+    let w = width-40.0
+    let bottom = l.height-14.0
+    let scroll = node(db,"ask.transcript")
+    save(db,"motion.askAnswering",0.0)
+    for key in ["ask.b2","ask.b0","ask.b3","ask.b6","ask.model","ask.field","ask.chip","ask.error","ask.provider","ask.s0","ask.s1","ask.s2","ask.s3","ask.s4","ask.s5"] { hidden(node(db,key),true) }
+    for key in ["ask.b4","ask.search","ask.searchPlate"] { hidden(node(db,key),!picker) }
+    let most = std.f64.min(440.0,l.height*0.56)
+    if picker {
+        let limit = std.f64.max(44.0,std.f64.min(most,bottom-64.0-60.0))
+        // The library is made again on every change. It opens at its top and then stays where it was scrolled to.
+        let clip = native.get(scroll,c"contentView")
+        let passed = if value(db,"motion.adding") == 2.0 { bounds(native.get(scroll,c"documentView")).h-bounds(clip).h-bounds(clip).y } else { 0.0 }
+        let rows = transcript(root,p,w+16.0,limit,true)
+        ask_box(db,l,p,native.frame(x,bottom-rows-60.0,width,rows+60.0))
+        ask_rows(db,p,native.frame(12.0,0.0,w+16.0,rows))
+        let below = bounds(native.get(scroll,c"documentView")).h-bounds(clip).h-passed
+        native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.max(0.0,below) })
+        native.set(scroll,c"reflectScrolledClipView:",clip)
+        let done = node(db,"ask.b4")
+        let query = node(db,"ask.search")
+        let plate = node(db,"ask.searchPlate")
+        place(plate,20.0,rows+12.0,width-100.0,36.0)
+        native.fill(plate,p.segment,10.0)
+        // AppKit draws a field's words at the top of its frame.
+        place(query,30.0,rows+20.0,width-120.0,20.0)
+        style(query,"Inter-Regular",15.0,p.ink)
+        native.prompt(query,"Search books and articles",p)
+        mac_caption(done,"Done","Inter-Medium",14.0,native.navigation(p))
+        native.fill(done,p.ground,16.0)
+        place(done,width-72.0,rows+14.0,60.0,32.0)
+        return
+    }
+
+    let page = ask_page(db)
+    let writing = page && value(db,"tab") == 2.0
+    let blank = core.words.trim(ask_input(db)).is_empty()
+    let selection = node(db,"ask.selection") != native.nil()
+    let toggle = !busy && (selection || node(db,"ask.omitted") != native.nil())
+    let attached = node(db,"ask.attached") != native.nil()
+    let suggestions = page && !busy && !attached && value(db,"review.active") == 0.0
+    let line = if suggestions || toggle || attached { 38.0 } else { 0.0 }
+
+    let who = node(db,"ask.model")
+    hidden(who,false)
+    mac_caption(who,"${ask_who(db)}  ⌄","Inter-Medium",13.0,p.muted)
+    native.identify(who,"ask-provider",ask_who(db))
+    let named = words_width(who)+20.0
+    let field = node(db,"ask.field")
+    if !composing(field) { style(field,"Inter-Regular",16.0,p.ink) }
+    let room = width-52.0-96.0-named
+    let depth = ask_height(field,room,blank)
+
+    let error = node(db,"ask.error")
+    let key = node(db,"ask.provider")
+    let problem = node(db,"ask.problem")
+    let missing = value(db,"ask.missing") == 1.0
+    let told = 0.0f64
+    if problem != native.nil() {
+        text(error,problem)
+        style(error,"Inter-Medium",14.0,p.ink)
+        told = std.f64.max(20.0,words_height(error,w-(if missing { 96.0 } else { 0.0 })))+14.0
+    }
+
+    let foot = 8.0+told+line+depth+8.0
+    let rows = transcript(root,p,w,std.f64.max(72.0,std.f64.min(most,bottom-64.0-foot)),false)
+    ask_box(db,l,p,native.frame(x,bottom-rows-foot,width,rows+foot))
+    ask_rows(db,p,native.frame(20.0,0.0,w,rows))
+    let y = rows+8.0
+    if problem != native.nil() {
+        hidden(error,false)
+        hidden(key,!missing)
+        place(error,20.0,y+6.0,w-(if missing { 96.0 } else { 0.0 }),told-14.0)
+        mac_caption(key,"Add key…","Inter-Medium",14.0,native.navigation(p))
+        native.fill(key,p.ground,15.0)
+        place(key,width-100.0,y+1.0,88.0,30.0)
+        y += told
+    }
+    if line > 0.0 { ask_offers(db,p,y,width,suggestions,writing,selection,toggle,attached); y += line }
+
+    // The buttons stay on the last line while the question grows upward.
+    let base = y+depth-38.0
+    let (add,close,send) = (node(db,"ask.b3"),node(db,"ask.b0"),node(db,"ask.b2"))
+    for v in [add,close,send,field] { hidden(v,false) }
+    ask_send(db,p,Composer { busy,blank,toggle,depth })
+    ask_icon(add,"plus","Add to question",p.ink,p.ground,16.0)
+    ask_icon(close,"chevron.down","Close Ask",p.muted,p.ground,16.0)
+    place(add,12.0,base,32.0,32.0)
+    place(field,52.0,y+12.0,room,depth-12.0)
+    native.fill(who,p.ground,16.0)
+    place(who,width-92.0-named,base,named,32.0)
+    place(close,width-88.0,base,32.0,32.0)
+    place(send,width-52.0,base,32.0,32.0)
+    let says = ask_prompt(db,page)
+    let hint = native.make(c"NSMutableAttributedString")
+    let attrs = native.make(c"NSMutableDictionary")
+    let cut = native.make(c"NSMutableParagraphStyle")
+    native.set(cut,c"setLineBreakMode:",native.num(4))
+    native.put(attrs,"NSFont",measured_font("Inter-Regular",16.0))
+    native.put(attrs,"NSColor",native.color(p.muted))
+    native.put(attrs,"NSParagraphStyle",cut)
+    append_span(hint,says,attrs)
+    native.set(field,c"setPlaceholderAttributedString:",hint)
+    native.set(field,c"setEnabled:",native.num(if busy { 0 } else { 1 }))
+    native.identify(field,"ask-field",says)
+}
+
+/// The panel is the page's own paper, inside one fine line.
+priv fn ask_box(db: native.Obj, l: Layout, p: native.Palette, r: native.Rect) needs { native.Apple } {
+    let panel = node(db,"ask-panel")
+    ask_fade(db,l,p,r.y)
+    place(panel,r.x,r.y,r.w,r.h)
+    writer_border(panel,p.hairline,1.0)
+    native.fill(panel,p.ground,18.0)
+}
+
+/// What scrolls goes under the panel's own top edge, and fades out above the line below it.
+priv fn ask_rows(db: native.Obj, p: native.Palette, r: native.Rect) needs { native.Apple } {
+    let scroll = node(db,"ask.transcript")
+    hidden(scroll,r.h == 0.0)
+    place(scroll,r.x,r.y,r.w,r.h)
+    let foot = node(db,"ask.foot")
+    if foot == native.nil() {
+        foot = native.make(c"InklingFade")
+        native.set(foot,c"setWantsLayer:",native.num(1))
+        native.add(node(db,"ask-panel"),foot)
+        native.put(db,"ask.foot",foot)
+    }
+    hidden(foot,r.h == 0.0 || bounds(native.get(scroll,c"documentView")).h <= r.h+1.0)
+    fade_paper(foot,native.color(p.ground),native.frame(r.x,r.h-20.0,r.w-12.0,20.0))
+}
+
+/// The row above the line: what Ask can do with this page or what has been added, and whether it is about the selection.
+priv fn ask_offers(db: native.Obj, p: native.Palette, y: f64, width: f64, suggestions: bool, writing: bool, selection: bool, toggle: bool, attached: bool) needs { Library,native.Apple } {
+    let end = width-20.0
+    if toggle {
+        let b = node(db,"ask.b6")
+        hidden(b,false)
+        mac_caption(b,if selection { "✓ Selection" } else { "Selection" },"Inter-Medium",13.0,if selection { native.navigation(p) } else { p.muted })
+        native.set(b,c"setAccessibilityLabel:",native.string("Selection"))
+        native.set(b,c"setAccessibilityValue:",native.string(if selection { "On" } else { "Off" }))
+        native.fill(b,if selection { native.wash(p) } else { p.segment },15.0)
+        let span = words_width(b)+24.0
+        end -= span
+        place(b,end,y,span,30.0)
+        end -= 6.0
+    }
+    if attached {
+        let chip = node(db,"ask.chip")
+        hidden(chip,false)
+        let names = ask_sources(db)
+        mac_caption(chip,names,"Inter-Medium",13.0,p.ink)
+        native.set(chip,c"setLineBreakMode:",native.num(4))
+        native.identify(chip,"ask-attached",names)
+        native.fill(chip,p.segment,15.0)
+        place(chip,20.0,y,std.f64.min(words_width(chip)+24.0,end-20.0),30.0)
+    }
+    if !suggestions { return }
+    let keys: Vec<u64> = if writing { [0,1,2] } else if selection { [3,4] } else { [4,3] }
+    let names = ["Fix grammar","Find a word","Next line",if selection { "Explain" } else { "Explain passage" },
+        if selection { "Summarize" } else if value(db,"tab") == 0.0 { "Summarize article" } else { "Summarize chapter" },"Recap so far"]
+    let total = 0.0f64
+    for i in keys { total += ask_pill(db,i,names[i].clone(),true,p)+6.0 }
+    // In a narrow window the words are enough.
+    let icons = 20.0+total <= end+6.0
+    let at = 20.0f64
+    for i in keys {
+        let span = ask_pill(db,i,names[i].clone(),icons,p)
+        place(node(db,"ask.s$i"),at,y,span,30.0)
+        at += span+6.0
+    }
+}
+
+/// AppKit pins a borderless button's own picture to its top edge, so the picture and the words are views of their own.
+priv fn ask_pill(db: native.Obj, i: u64, title: str, icon: bool, p: native.Palette) -> f64 needs { native.Apple } {
+    let b = node(db,"ask.s$i")
+    if node(db,"ask.s$i.words") == native.nil() {
+        let mark = image(db,b,"ask.s$i.icon","lightbulb",true)
+        mac_symbol(mark,["checkmark.seal","character.textbox","text.append","lightbulb","text.alignleft","clock.arrow.circlepath"][i],13.0,0.0)
+        quiet(label(db,b,"ask.s$i.words",""))
+    }
+    let (mark,words) = (node(db,"ask.s$i.icon"),node(db,"ask.s$i.words"))
+    hidden(b,false)
+    caption(b,"",p.ink)
+    native.set(b,c"setAccessibilityLabel:",native.string(title))
+    native.set(b,c"setEnabled:",native.num(1))
+    native.fill(b,p.segment,15.0)
+    text(words,native.string(title))
+    lines(words,1)
+    style(words,"Inter-Medium",13.0,p.ink)
+    hidden(mark,!icon)
+    native.set(mark,c"setContentTintColor:",native.color(p.ink))
+    let left = if icon { 32.0 } else { 12.0 }
+    let wide = std.f64.ceil(native.Apple.fit(words,native.Apple.sel(c"sizeThatFits:"),native.Size { w: 1e4,h: 1e4 }).w)+2.0
+    // A button counts down from its top.
+    let _ = native.Apple.rect(mark,native.Apple.sel(c"setFrame:"),native.frame(10.0,6.0,18.0,18.0))
+    let _ = native.Apple.rect(words,native.Apple.sel(c"setFrame:"),native.frame(left,7.0,wide,17.0))
+    left+wide+12.0
+}
+
+/// One book or article to add: its name, who wrote it, and a check once it is in the question.
+pub fn ask_source(root: native.Obj, parent: native.Obj, y: f64, w: f64, name: str, author: str, id: str, chosen: bool, p: native.Palette) needs { native.Apple } {
+    let v = native.button(parent,native.frame(0.0,0.0,w,44.0),"",p.ground,p.ink,"Inter-Medium",14.0)
+    native.action(v,root,c"act:")
+    native.set(v,c"setTag:",native.num(521))
+    native.Apple.associate(v,native.Apple.sel(c"askPayload"),native.string(id),1)
+    native.fill(v,if chosen { native.wash(p) } else { p.ground },10.0)
+    place(v,0.0,y,w,44.0)
+    let title = native.label(v,native.frame(8.0,5.0,w-48.0,18.0),name,"Inter-Medium",14.0,p.ink)
+    let by = native.label(v,native.frame(8.0,23.0,w-48.0,16.0),author,"Inter-Regular",12.0,p.muted)
+    for words in [title,by] { lines(words,1); quiet(words) }
+    if author.is_empty() { let _ = native.Apple.rect(title,native.Apple.sel(c"setFrame:"),native.frame(8.0,13.0,w-48.0,18.0)) }
+    if chosen { quiet(native.label(v,native.frame(w-32.0,13.0,20.0,18.0),"✓","Inter-Medium",14.0,native.navigation(p))) }
+}
+
+/// The words Ask is about keep their mark and stay above the panel, as on the iPhone. AppKit would show them in the
+/// gray of a selection left behind, so the selection itself waits until Ask closes.
+pub fn ask_hold(db: native.Obj) needs { native.Apple } {
+    let view = node(db,"reader")
+    let kept = node(db,"ask.held")
+    let same = kept != native.nil() && node(db,"ask.heldFor") == node(db,"reader.ticket")
+    if value(db,"asking") == 0.0 || value(db,"page") != 1.0 || value(db,"tab") == 2.0 {
+        if kept == native.nil() { return }
+        let r = native.text_range(kept,c"rangeValue")
+        forget(db,"ask.held")
+        if same && value(db,"page") == 1.0 && value(db,"tab") != 2.0 && native.text_range(view,c"selectedRange").length == 0 { ask_select(db,r) }
+        return
+    }
+    // Another page opened under Ask. The words were on the last one.
+    if kept != native.nil() && !same { forget(db,"ask.held"); ask_selection(db) }
+    let r = native.text_range(view,c"selectedRange")
+    if r.length == 0 || native.get(native.get(view,c"window"),c"firstResponder") == view { return }
+    native.put(db,"ask.held",native.msg_two(native.Apple.cls(c"NSValue"),native.Apple.sel(c"valueWithRange:"),native.num(r.location),native.num(r.length)))
+    native.put(db,"ask.heldFor",node(db,"reader.ticket"))
+    ask_select(db,native.Range { location: r.location,length: 0 })
+}
+/// The question goes on being about the same words.
+priv fn ask_select(db: native.Obj, r: native.Range) needs { native.Apple } {
+    save(db,"ask.holding",1.0)
+    native.Apple.set_range(node(db,"reader"),native.Apple.sel(c"setSelectedRange:"),r)
+    save(db,"ask.holding",0.0)
+}
