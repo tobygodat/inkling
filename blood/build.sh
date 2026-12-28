@@ -76,6 +76,9 @@ X
 }
 if [[ $1 = mac ]]; then
   key LSMinimumSystemVersion string 26.0
+  # Markdown files open in place from Finder. Alternate leaves the app he already opens them with alone.
+  key CFBundleDocumentTypes json '[{"CFBundleTypeName":"Markdown","CFBundleTypeRole":"Editor","LSHandlerRank":"Alternate","LSItemContentTypes":["net.daringfireball.markdown"],"NSDocumentClass":"InkFile"}]'
+  key UTImportedTypeDeclarations json '[{"UTTypeIdentifier":"net.daringfireball.markdown","UTTypeDescription":"Markdown","UTTypeConformsTo":["public.plain-text"],"UTTypeTagSpecification":{"public.filename-extension":["md","markdown","mdown","mkd"]}}]'
   icon mac
   blood build app -o "$bin/Inkling"
 else
@@ -102,7 +105,7 @@ else
   blood build scene --emit staticlib --target "$target" -o "$out/phone.a"
   bash app/math.sh "$sdk" "$triple" "$out" "$app"
   cp native/phone/plates.js "$res/"
-  xcrun --sdk "$sdk" clang -target "$triple" ${sim_entitlements[@]+"${sim_entitlements[@]}"} -fblocks -fobjc-arc native/phone/main.c native/phone/live_chart.m native/blocks.c app/note_stream.c app/note_disk.c app/plate_address.c app/place_map.c speech/ort.c "$out/phone.a" "speech/.ort/$1/libonnxruntime.a" \
+  xcrun --sdk "$sdk" clang -target "$triple" ${sim_entitlements[@]+"${sim_entitlements[@]}"} -fblocks -fobjc-arc native/phone/main.c native/phone/live_chart.m native/blocks.c app/note_stream.c app/note_disk.c app/quick_key.c app/plate_address.c app/place_map.c speech/ort.c "$out/phone.a" "speech/.ort/$1/libonnxruntime.a" \
     -Xlinker -force_load -Xlinker "$out/math.a" \
     -framework PhotosUI -framework UniformTypeIdentifiers -framework AuthenticationServices -framework Foundation -framework UIKit -framework QuartzCore -framework CoreText -framework CoreGraphics \
     -framework ImageIO -framework Security -framework CoreML -framework WebKit -framework PDFKit "app/out/resvg/$1/libresvg.a" -Wl,-dead_strip -lobjc -lsqlite3 -lc++ -o "$bin/Inkling"

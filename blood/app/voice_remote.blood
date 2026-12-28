@@ -1,0 +1,290 @@
+/// Listening from outside the app: how far the headphones, the car, the lock screen and Control
+/// Center skip, what they show of the piece, and how long the voice is silent between sentences.
+///
+/// Actions: 372 opens the voice's settings from the iPhone's Settings, 373 and 374 choose how far a
+/// skip goes back and ahead, 375 how long the silences are, 376 opens the page with all three.
+namespace app
+
+// ---------------------------------------------------------------------------
+// What he chose
+// ---------------------------------------------------------------------------
+
+const SKIP_KEYS: [str; 2] = ["inkling.narration.back", "inkling.narration.ahead"]
+const SKIPS: [f64; 5] = [10.0, 15.0, 30.0, 45.0, 60.0]
+
+/// Seconds to skip, or 0 for a sentence at a time.
+pub fn voice_skip_length(ahead: bool) -> f64 needs { native.Apple } {
+    let kept = value(native.preferences(), SKIP_KEYS[if ahead { 1 } else { 0 }])
+    if kept < 0.0 { return 0.0 }
+    for s in SKIPS { if s == kept { return s } }
+    if ahead { 30.0 } else { 15.0 }
+}
+/// 0 as the voice was directed, 1 shorter, 2 shortest.
+pub fn voice_pauses() -> u64 needs { native.Apple } {
+    let kept = value(native.preferences(), "inkling.narration.pauses")
+    if kept == 1.0 { 1 } else if kept == 2.0 { 2 } else { 0 }
+}
+/// How much of each silence is left. A new paragraph still sounds longer than a new sentence.
+pub fn voice_pause_share() -> f64 needs { native.Apple } { [1.0f64, 0.6, 0.35][voice_pauses()] }
+
+priv fn voice_pauses_set(root: native.Obj, choice: u64) needs { native.Apple } {
+    let db = store(root)
+    if choice > 2 || choice == voice_pauses() { return }
+    save(native.preferences(), "inkling.narration.pauses", choice.to_f64())
+    // The takes made ahead still have the old silences. The one being heard goes on.
+    if value(db, "voice.preparing") == 1.0 || node(db, "voice.player") == native.nil() { return }
+    reader_drop(db, "voice.rendering")
+    voice_forget_takes("synthesize")
+    reader_drop(db, "voice.ahead")
+    voice_fill_buffer(root)
+}
+
+// ---------------------------------------------------------------------------
+// Time
+// ---------------------------------------------------------------------------
+
+/// Letters a second, from what was heard so far. At first it leans on what is usual.
+priv fn pace_of(letters: f64, seconds: f64) -> f64 {
+    std.f64.min(40.0, std.f64.max(2.0, (letters + LETTERS * 200.0) / (seconds + 200.0)))
+}
+test "the pace starts as usual and becomes the voice's own" {
+    assert pace_of(0.0, 0.0) == LETTERS
+    assert pace_of(20000.0, 2000.0) < 10.6 && pace_of(20000.0, 2000.0) > 10.0
+    assert pace_of(0.0, 1e9) == 2.0
+}
+priv fn pace_key(db: native.Obj) -> str needs { native.Apple } { "inkling.narration.heard.${speech.voice_id(voice_current(db))}.${voice_pauses()}" }
+
+/// Letters a second at normal speed. It moves only when it was clearly wrong, so the length of a
+/// piece doesn't change with every sentence.
+pub fn voice_pace(db: native.Obj) -> f64 needs { native.Apple } {
+    let key = pace_key(db)
+    let now = pace_of(value(native.preferences(), "$key.letters"), value(native.preferences(), "$key.seconds"))
+    let kept = value(db, "voice.pace")
+    if kept > 0.0 && std.f64.abs(now / kept - 1.0) < 0.04 { return kept }
+    save(db, "voice.pace", now)
+    now
+}
+/// A sentence took this long, its silence included.
+pub fn voice_learn_pace(db: native.Obj, letters: f64, seconds: f64) needs { native.Apple } {
+    if voice_silent() || letters < 1.0 || !(seconds > 0.2 && seconds < 600.0) { return }
+    let key = pace_key(db)
+    let (all, took) = (value(native.preferences(), "$key.letters") + letters, value(native.preferences(), "$key.seconds") + seconds)
+    let part = if all > 60000.0 { 0.5 } else { 1.0 }
+    save(native.preferences(), "$key.letters", all * part)
+    save(native.preferences(), "$key.seconds", took * part)
+}
+
+pub struct VoiceNow { title: str, under: str, author: str, chapter: u64, at: f64, total: f64 }
+
+/// The chapter being heard, or the whole article, from its first letter to past its last.
+priv fn voice_stretch(db: native.Obj) -> (u64, u64) needs { native.Apple } {
+    let piece = node(db, "voice.piece")
+    let chapter = piece_chapter(piece, value(db, "reader.segment").to_u64())
+    (value(piece, "reader.start$chapter").to_u64(), piece_chapter_end(piece, chapter))
+}
+/// What to show for the piece. The times are at normal speed, and 0 until its text is there.
+pub fn voice_now(db: native.Obj) -> VoiceNow needs { native.Apple } {
+    let item = node(db, "voice.item")
+    let title = native.text(node(item, "title"))
+    let now = VoiceNow { title: if title.is_empty() { "inkling" } else { title }, under: voice_under(db), author: native.text(node(item, "author")), chapter: 0, at: 0.0, total: 0.0 }
+    if node(node(db, "voice.piece"), "reader.text") == native.nil() { return now }
+    let .Some(at) = voice_reached(db) else { return now }
+    let (start, end) = voice_stretch(db)
+    if end <= start { return now }
+    let pace = voice_pace(db)
+    now.chapter = piece_chapter(node(db, "voice.piece"), value(db, "reader.segment").to_u64())
+    now.total = (end - start).to_f64() / pace
+    now.at = std.f64.min(now.total, std.f64.max(0.0, at.to_f64() - start.to_f64()) / pace)
+    now
+}
+
+// ---------------------------------------------------------------------------
+// Moving
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum VoiceWay { Back, Ahead, To }
+
+pub fn voice_skip(root: native.Obj, seconds: f64, way: VoiceWay) needs { native.Apple, Library } {
+    let db = store(root)
+    let .Some(at) = voice_reached(db) else { return }
+    let far = seconds * voice_pace(db)
+    voice_seek(root, at.to_f64() + (if way == .Back { -far } else { far }), way)
+}
+/// A time in the chapter, as the lock screen counts it.
+pub fn voice_scrub(root: native.Obj, seconds: f64) needs { native.Apple, Library } {
+    let db = store(root)
+    if voice_reached(db) is .None || node(node(db, "voice.piece"), "reader.text") == native.nil() { return }
+    let (start, end) = voice_stretch(db)
+    if end <= start { return }
+    voice_seek(root, std.f64.min((end - 1).to_f64(), start.to_f64() + std.f64.max(0.0, seconds) * voice_pace(db)), .To)
+}
+
+/// Goes to a letter: at once inside the sentence being heard, and elsewhere to the start of the
+/// sentence nearest to it. Back always goes back, and ahead always goes on.
+priv fn voice_seek(root: native.Obj, to: f64, way: VoiceWay) needs { native.Apple, Library } {
+    let db = store(root)
+    let .Some(cur) = voice_unpack_segment(node(db, "voice.curSeg")) else { return }
+    let at = (voice_reached(db) ?? cur.range.location).to_f64()
+    let (here, after) = (cur.range.location, cur.range.location + cur.range.length)
+    save(db, "reader.follow", 1.0)
+    let player = node(db, "voice.player")
+    if player != native.nil() && to >= here.to_f64() && to < after.to_f64() && node(db, "voice.gapTimer") == native.nil() {
+        let whole = native.Apple.d(player, native.Apple.sel(c"duration"))
+        let _ = native.Apple.scalar(player, native.Apple.sel(c"setCurrentTime:"), whole * (to - here.to_f64()) / cur.range.length.to_f64())
+        reader_drop(db, "voice.slept")
+        voice_keep(db)
+        voice_session_update(root)
+        return
+    }
+    let entry_start = if voice_entry(db).chapter is .Some(c) { value(node(db, "voice.piece"), "reader.start$c").to_u64() } else { 0u64 }
+    let (floor, roof) = if way == .To { voice_stretch(db) } else { (entry_start, std.u64.MAX) }
+    let wanted = std.f64.max(floor.to_f64(), to).to_u64()
+    let before = voice_plan_lookup_prev(db, wanted + 1)
+    if before is .Some(b) && b.range.location < floor { before = .None }
+    let next = voice_plan_lookup_next(db, if before is .Some(b) { b.range.location + b.range.length } else { wanted })
+    if next is .Some(n) && n.range.location >= roof { next = .None }
+    // Past the last words. A skip ends the piece, as hearing them would.
+    if way == .Ahead && next is .None && before is .Some(b) && wanted >= b.range.location + b.range.length { voice_over(root); return }
+    let goes = if before is .Some(b) {
+        if next is .Some(n) && n.range.location.to_f64() - to < to - b.range.location.to_f64() { next.clone() } else { before.clone() }
+    } else { next.clone() }
+    if way == .Ahead && goes is .Some(g) && g.range.location <= here {
+        goes = voice_plan_lookup_next(db, after)
+        if goes is .None { voice_over(root); return }
+    }
+    // Close to the start of a sentence, the same one again would be no step back.
+    if way == .Back && goes is .Some(g) && g.range.location.to_f64() > at - 2.0 * voice_pace(db) {
+        let earlier = voice_plan_lookup_prev(db, g.range.location)
+        if earlier is .Some(e) && e.range.location >= entry_start { goes = earlier }
+    }
+    let .Some(target) = goes else { return }
+    if way == .Ahead && voice_crosses(root, here, target) { return }
+    save(db, "voice.stripStale", 1.0)
+    if !voice_jump_ahead(root, target.range.location) { voice_select_segment(root, target) }
+    voice_keep(db)
+    voice_session_update(root)
+}
+
+/// A sentence already made for later plays at once.
+priv fn voice_jump_ahead(root: native.Obj, at: u64) -> bool needs { native.Apple, Library } {
+    let db = store(root)
+    let ahead = node(db, "voice.ahead")
+    if value(db, "reader.speech") != 1.0 || ahead == native.nil() { return false }
+    for i in 0u64..voice_count(ahead) {
+        let one = voice_at(ahead, i)
+        if value(node(one, "seg"), "loc").to_u64() != at { continue }
+        if node(one, "player") == native.nil() { return false }
+        for _ in 0u64..i { native.set(ahead, c"removeObjectAtIndex:", native.nil()) }
+        voice_advance(root)
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// The picture
+// ---------------------------------------------------------------------------
+
+/// The piece's own picture. One without is its title on cloth, as on the shelf.
+pub fn voice_picture(item: native.Obj) -> native.Obj needs { native.Apple } {
+    let path = native.text(row_art(item))
+    let own = if path.is_empty() { native.nil() } else { native.artwork(path, 900) }
+    if own != native.nil() { own } else { voice_board(native.text(node(item, "title"))) }
+}
+priv fn voice_board(title: str) -> native.Obj needs { native.Apple } {
+    let side = 600.0
+    let space = native.Apple.device_rgb()
+    defer native.Apple.dispose(space)
+    let ctx = native.Apple.mask(native.nil(), 600, 600, 8, 0, space, 8198)
+    if ctx == native.nil() { return native.nil() }
+    defer native.Apple.dispose(ctx)
+    native.Apple.fill_color(ctx, native.get(native.color(cloth(title)), c"CGColor"))
+    native.Apple.fill_rect(ctx, native.frame(0.0, 0.0, side, side))
+    // Words are set from the top down.
+    native.Apple.translate(ctx, 0.0, side)
+    native.Apple.scale(ctx, 1.0, -1.0)
+    let longest = 1u64
+    for word in title.split(" ") { let n = 0u64; for _ in word.chars() { n += 1 }; longest = std.num.max(longest, n) }
+    let size = std.f64.max(24.0, std.f64.min(84.0, 480.0 / (longest.to_f64() * 0.56)))
+    let words = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSMutableAttributedString"), c"alloc"), c"initWithString:", native.string(title)))
+    let all = markup.Utf16Range { location: 0, length: native.get(words, c"length").bits() }
+    reader_attribute(words, "NSFont", measured_font("SourceSerif4-Semibold", size), all)
+    reader_attribute(words, "NSColor", native.color(0xF3EFE6), all)
+    let phone = native.phone()
+    let cls = native.Apple.cls(c"NSGraphicsContext")
+    if phone { native.Apple.begin_math(ctx) } else {
+        let _ = native.get(cls, c"saveGraphicsState")
+        native.set(cls, c"setCurrentContext:", native.msg_two(cls, native.Apple.sel(c"graphicsContextWithCGContext:flipped:"), ctx, native.num(1)))
+    }
+    let _ = native.Apple.rect(words, native.Apple.sel(c"drawInRect:"), native.frame(60.0, 56.0, side - 120.0, side - 112.0))
+    if phone { native.Apple.end_math() } else { let _ = native.get(cls, c"restoreGraphicsState") }
+    let cg = native.Apple.painted(ctx)
+    if cg == native.nil() { return native.nil() }
+    defer native.Apple.dispose(cg)
+    native.platform_image(cg)
+}
+
+// ---------------------------------------------------------------------------
+// The page
+// ---------------------------------------------------------------------------
+
+/// A name with a menu of choices beside it. Returns the height it takes.
+pub fn voice_choice_row(root: native.Obj, page: native.Obj, p: native.Palette, w: f64, y: f64, name: str, now: str, names: [str], vals: [str], tag: u64, id: str) -> f64 needs { native.Apple, Library } {
+    let phone = native.phone()
+    let pad = if phone { ROW_SIDE } else { 18.0 }
+    let row_h = if phone { std.f64.max(48.0, vs_line(22.0)) } else { 36.0 }
+    let pw = if phone { 150.0 } else { 138.0 }
+    let ph = if phone { 48.0 } else { 26.0 }
+    let _ = vs_label(page, native.frame(pad, y + (row_h - 22.0) / 2.0, w - pad * 2.0 - pw - 8.0, 22.0), name, "Inter-Regular", if phone { 15.0 } else { 14.0 }, p.ink, 1, 0)
+    let _ = vs_menu_button(root, page, native.frame(w - pad - pw, y + (row_h - ph) / 2.0, pw, ph), name, now, names, vals, tag, "", id, p)
+    row_h
+}
+priv fn skip_name(seconds: f64) -> str { if seconds == 0.0 { "One sentence" } else { "${seconds.to_u64()} seconds" } }
+priv const PAUSE_NAMES: [str; 3] = ["Natural", "Shorter", "Shortest"]
+/// What the row that leads here says.
+pub fn voice_skips_text() -> str needs { native.Apple } {
+    let (back, ahead) = (voice_skip_length(false), voice_skip_length(true))
+    if back == 0.0 && ahead == 0.0 { return "One sentence" }
+    "${if back == 0.0 { "1" } else { "${back.to_u64()} s" }} · ${if ahead == 0.0 { "1" } else { "${ahead.to_u64()} s" }}"
+}
+
+pub fn voice_fill_skips(root: native.Obj, page: native.Obj, p: native.Palette, w: f64, y0: f64) -> f64 needs { native.Apple, Library } {
+    let phone = native.phone()
+    let pad = if phone { ROW_SIDE } else { 18.0 }
+    let small = if phone { 13.0 } else { 12.5 }
+    let y = y0
+    let names: Vec<str> = [skip_name(0.0)]
+    let vals: Vec<str> = ["-1"]
+    for s in SKIPS { names.push(skip_name(s)); vals.push("${s.to_u64()}") }
+    for i in 0u64..2 {
+        y += voice_choice_row(root, page, p, w, y, ["Skip back", "Skip ahead"][i], skip_name(voice_skip_length(i == 1)), names.view_of(), vals.view_of(), 373 + i, ["skip-back", "skip-ahead"][i])
+    }
+    let said = if phone { "From your headphones, your car, the Lock Screen and Control Center." } else { "From your headphones, the media keys and Control Center." }
+    for i in 0u64..2 {
+        let words = if i == 0 { said } else { "Between sentences and paragraphs. The voice itself doesn’t speed up." }
+        if i == 1 {
+            y += voice_choice_row(root, page, p, w, y, "Pauses", PAUSE_NAMES[voice_pauses()], PAUSE_NAMES[..], ["0", "1", "2"][..], 375, "voice-pauses")
+        }
+        let h = vs_measure(words, "Inter-Regular", small, w - pad * 2.0)
+        let _ = vs_label(page, native.frame(pad, y + 2.0, w - pad * 2.0, h), words, "Inter-Regular", small, p.muted, 0, 0)
+        y += h + (if i == 0 { 18.0 } else { 6.0 })
+    }
+    y
+}
+
+pub fn voice_remote_action(root: native.Obj, tag: u64) needs { native.Apple, Library } {
+    let db = store(root)
+    if tag == 372 || tag == 376 {
+        voice_audition_stop(root)
+        if tag == 372 { save(db, "voice.alone", 1.0); save(db, "voice.home", 0.0) }
+        save(db, "voice.page", if tag == 372 { 0.0 } else { 7.0 })
+        save(db, "reader.panel", 300.0)
+        return
+    }
+    let chosen = voice_chosen(db)
+    if chosen.is_empty() { return }
+    if tag == 375 { voice_pauses_set(root, std.num.parse_u64(chosen) ?? return); return }
+    save(native.preferences(), SKIP_KEYS[tag - 373], if chosen == "-1" { -1.0 } else { (std.num.parse_u64(chosen) ?? return).to_f64() })
+    voice_session_skips(root)
+}
