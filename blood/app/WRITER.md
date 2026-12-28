@@ -33,6 +33,9 @@ provider configuration.
 Run `compare/app/writer.sh` from blood for the portable Swift replay. On the
 hosted writer lane run `timeout 820 blood/compare/app/writer-run.sh quick`
 from the root for Mac snapshots, native replay, exits, a hard kill and sync during typing.
+`compare/app/mac-build.sh` builds the app these launch, under a proof's own bundle ID, and
+`compare/app/mac_proof.py` refuses to launch any other. `python3 compare/app/mac_proof_test.py` checks that
+with dummy apps.
 `timeout 3400 blood/compare/app/writer-bench.sh verify` runs the paired
 benchmark with five Mac rounds and three iPhone rounds. Both platforms
 alternate the order and use fresh demo data.
