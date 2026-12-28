@@ -53,6 +53,9 @@ the index is told, `note_settle` reads it and gives the note its new file.
 A row can be old by the time it is used: a save may have finished since. Only
 `note_renew` gives a note another file, and it checks in the same transaction
 that the index still has the one that is gone. `note_update` never does.
+A scan that meets a row changed since it was read takes in the others and reads
+that one again. If it is still changing, another scan follows. Only a folder or
+index that can't be read makes the folder unavailable.
 
 Actions 400–406 are documents, 410–499 review (430–453 are the format tools,
 455–458 the page's own choices, 459–463 the outline and 464–468 versions) and 500–523 Ask. Only matching

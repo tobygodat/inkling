@@ -1,0 +1,105 @@
+namespace app
+
+priv fn scan_sql(index: str,sql: str) -> bool needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    note_exec(conn,sql)?
+    true
+}
+/// One whole scan of the folder, for `note_scanned` to take in.
+priv fn scan_job(root: native.Obj) -> native.Obj needs { native.Apple,Events } {
+    let db = store(root)
+    for key in ["notes.queued","notes.full","notes.deferred"] { save(db,key,0.0) }
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"root",root)
+    for key in ["notes.db","notes.path","notes.identity"] { native.put(job,key,node(db,key)) }
+    save(job,"ok",if note_rebuild(job,note_local(job),note_database(job)) { 1.0 } else { 0.0 })
+    native.Apple.retain(job)
+}
+priv fn scan_due(db: native.Obj) -> bool needs { native.Apple } { value(db,"notes.queued") == 1.0 && value(db,"notes.full") == 1.0 }
+priv fn scan_answers(root: native.Obj) -> bool needs { native.Apple,Library } {
+    let reply = agent_handle(root,mcp.NoteRequest { tool: "list_notes" },false)
+    assert !reply.error || reply.text.contains("isn’t ready")
+    !reply.error
+}
+
+test "a note saved or moved while a batch is read holds back no other, and is read as it is now" {
+    provide { std.sys.Host,native.Apple } {
+        for what in ["same","moved","saved"] {
+            let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-scan")?
+            defer { let _ = try temp.close() }
+            let path = temp.join("Writing")?
+            std.sys.Fs.make_dir_all(path)?
+            std.sys.write_text("$path/a.md","Silverfox")?
+            std.sys.write_text("$path/b.md","Bluebell")?
+            let folder = NoteRoot { path: path.clone(),identity: note_root(path) ?? "" }
+            let index = temp.join("index.sqlite")?
+            assert note_list(index,folder).is_some() && note_waiting(index)?
+            let .Some(a) = note_at(index,"a.md") else { assert false; return }
+            let .Some(b) = note_at(index,"b.md") else { assert false; return }
+            let rows: Vec<NoteRow> = [a.clone(),b.clone()]
+            let bodies: Vec<str> = []
+            for row in rows { let .Some((_,body)) = note_own(index,folder,row) else { assert false; return }; bodies.push(body) }
+            if what == "moved" {
+                std.sys.Fs.rename("$path/b.md","$path/c.md")?
+                let .Some(file) = note_stat(folder,"c.md") else { assert false; return }
+                assert note_relocate(index,NoteRow { id: b.id.clone(),file })
+            }
+            if what == "saved" { assert note_put(index,folder,b.id,"b.md","Bluebell","Greenfinch") == .Saved }
+            if what != "same" {
+                // The batch itself stays all or nothing.
+                assert !note_batch(index,rows,bodies) && note_rows(index,"","Silverfox").is_empty() && own_history(index,a.id).is_empty()
+            }
+            assert note_take(index,rows,bodies) == .Some(if what == "same" { 0 } else { 1 })
+            assert note_rows(index,"","Silverfox").len() == 1 && own_history(index,a.id) == ["Silverfox"]
+            // What was read of the other is no longer taken for what it says.
+            if what == "moved" { assert note_waiting(index)? && own_history(index,b.id).is_empty() }
+            for _ in 0..2 { assert note_catch_up(index,folder,10) == .Some(0) && !note_waiting(index)? }
+            assert own_history(index,a.id) == ["Silverfox"]
+            let past = own_history(index,b.id)
+            if what == "saved" {
+                assert past == ["Greenfinch","Bluebell"] && note_rows(index,"","Greenfinch").len() == 1 && note_rows(index,"","Bluebell").is_empty()
+            } else { assert past == ["Bluebell"] && note_rows(index,"","Bluebell").len() == 1 }
+            assert note_lookup(index,b.id) is .Some(now) && now.file.path == (if what == "moved" { "c.md" } else { "b.md" })
+        }
+    }
+}
+
+test "a note that changes during a scan leaves the folder ready, and a real failure doesn't" {
+    provide { Services,native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        for what in ["same","changed","changing","failing","unreadable","replaced"] {
+            let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-scan")?
+            defer { let _ = try temp.close() }
+            let root = agent_fixture(temp.join("App")?)?
+            let db = store(root)
+            let index = note_database(db)
+            let path = note_local(db).path
+            let rows = note_pending(index,10)
+            assert rows.len() == 2
+            let first = rows[0].clone()
+            let last = rows[1].clone()
+            // The index does at the right moment what another save would: the second note is another once the first is in.
+            if what == "changed" { assert scan_sql(index,"CREATE TRIGGER proof AFTER UPDATE OF preview ON notes WHEN NEW.id='${first.id}' BEGIN UPDATE notes SET stamp='later' WHERE id='${last.id}'; END")? }
+            if what == "changing" { assert scan_sql(index,"CREATE TRIGGER proof BEFORE UPDATE OF preview ON notes WHEN NEW.id='${last.id}' BEGIN SELECT RAISE(IGNORE); END")? }
+            if what == "failing" { assert scan_sql(index,"CREATE TRIGGER proof BEFORE UPDATE OF preview ON notes WHEN NEW.id='${last.id}' BEGIN SELECT RAISE(ABORT,'proof'); END")? }
+            if what == "unreadable" { std.sys.Fs.write("$path/${last.file.path}",[255u8,254u8,0u8,216u8])? }
+            if what == "replaced" { std.sys.Fs.rename(path,"$path away")?; std.sys.Fs.make_dir_all(path)? }
+            note_scanned(scan_job(root))
+            let again = scan_due(db)
+            let good = what != "failing" && what != "replaced"
+            assert (value(db,"notes.ready") == 1.0) == good && scan_answers(root) == good
+            assert again == (what == "changing") && value(db,"notes.skipped") == (if what == "unreadable" { 1.0 } else { 0.0 })
+            if what == "same" || what == "changed" { assert !note_waiting(index)? && own_history(index,last.id).len() == 1 }
+            if good { assert own_history(index,first.id).len() == 1 }
+            if what == "changing" || what == "failing" {
+                assert note_waiting(index)? && own_history(index,last.id).is_empty()
+                assert scan_sql(index,"DROP TRIGGER proof")?
+                note_scanned(scan_job(root))
+                assert !scan_due(db) && value(db,"notes.ready") == 1.0 && scan_answers(root) && !note_waiting(index)?
+                assert own_history(index,first.id).len() == 1 && own_history(index,last.id).len() == 1
+            }
+        }
+    }
+}

@@ -249,40 +249,70 @@ pub fn note_list(db: str, folder: NoteRoot) -> Option<NoteWalk> needs { native.A
     .None
 }
 
-/// Reads up to `limit` notes that changed. Returns how many can't be read, or `.None` if the folder is gone.
+/// How many rows one round reads again because they changed after they were read.
+priv const NOTE_AGAIN: u64 = 16
+
+/// Reads up to `limit` notes that changed. Returns how many can't be read, or `.None` if the folder is gone or the
+/// index fails. A note saved or moved meanwhile is neither: it is read again, and may still wait. See `note_waiting`.
 pub fn note_catch_up(db: str, folder: NoteRoot, limit: u64) -> Option<u64> needs { native.Apple } {
     let left = limit
+    let spare = NOTE_AGAIN
     let skipped = 0u64
     while left > 0 {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         let rows = note_pending(db,128)
-        if rows.is_empty() { break }
+        if rows.is_empty() {
+            // Nothing is left, or the index can't be read, or a note was saved only just now.
+            if !(note_waiting(db) ?? return .None) { break }
+            left -= 1
+            continue
+        }
         let batch: Vec<NoteRow> = []
         let bodies: Vec<str> = []
         let bytes = 0u64
+        let changed = 0u64
         for row in rows {
             if left == 0 { break }
             left -= 1
             let .Some((file,body)) = note_own(db,folder,row) else {
-                if note_root(folder.path) != .Some(folder.identity.clone()) || !note_skip(db,row) { return .None }
-                skipped += 1
+                if note_root(folder.path) != .Some(folder.identity.clone()) { return .None }
+                // Refused as the note changed, or as the index fails.
+                if note_skip(db,row) || (note_mark_invalid(db,row) ?? return .None) { skipped += 1 } else { changed += 1 }
                 continue
             }
             bytes += body.len()
             if file.path != row.file.path || file.identity != row.file.identity {
                 // Renamed or saved anew since it was listed.
-                if !note_update(db,NoteRow { id: row.id.clone(),file: file.clone() },body) &&
-                    note_lookup(db,row.id) is .Some(now) && now.file.identity == file.identity && now.file.path == file.path { return .None }
+                if !(note_ingest(db,[NoteRow { id: row.id.clone(),file }],[body],true) ?? return .None) { changed += 1 }
                 continue
             }
             bodies.push(body)
             batch.push(row.clone())
             if bytes >= NOTE_LIMIT { break }
         }
-        if !batch.is_empty() && !note_batch(db,batch,bodies) { return .None }
+        changed += note_take(db,batch,bodies)?
+        let again = std.num.min(changed,spare)
+        spare -= again
+        left += again
     }
     .Some(skipped)
+}
+
+/// Takes in what was read. Returns how many rows changed since and were left out, or `.None` if the index fails.
+/// A batch goes in whole or not at all, so if one changed the others go in by themselves.
+priv fn note_take(db: str, rows: Vec<NoteRow>, bodies: Vec<str>) -> Option<u64> needs { native.Apple } {
+    if rows.is_empty() || note_batch(db,rows,bodies) { return .Some(0) }
+    let changed = 0u64
+    for i in 0u64..rows.len() {
+        if !(note_ingest(db,[rows[i].clone()],[bodies[i].clone()],false) ?? return .None) { changed += 1 }
+    }
+    .Some(changed)
+}
+
+/// Whether a note still has to be read.
+priv fn note_waiting(db: str) -> bool needs { native.Apple } fails { NoteError } {
+    !note_select(db,"pending=1 LIMIT 1",[])?.is_empty()
 }
 
 priv fn note_select(db: str, clause: str, args: [str]) -> Vec<NoteRow> needs { native.Apple } fails { NoteError } {
