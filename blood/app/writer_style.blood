@@ -233,6 +233,20 @@ pub fn span_of(value: native.Obj) -> native.Range needs { native.Apple } {
     native.Apple.selection(value,native.Apple.sel(c"rangeValue"))
 }
 
+/// The lines `r` is on, with the one it ends at the start of: a phrase there shows its marks too.
+priv fn lines_at(string: native.Obj, r: native.Range) -> native.Range needs { native.Apple } {
+    line_span(string,native.Range { location: r.location,length: r.length+1 })
+}
+
+/// Where the ends of `was` are once the text from `at` to `old_end` has become `length` long. An end
+/// inside that text, or at the very place of an insertion, takes in all of the new text.
+priv fn moved(was: native.Range, at: u64, old_end: u64, length: u64) -> native.Range {
+    let end = was.location+was.length
+    let first = if was.location <= at { was.location } else if was.location >= old_end { was.location-old_end+at+length } else { at }
+    let last = if end < at { end } else if end >= old_end { end-old_end+at+length } else { at+length }
+    native.Range { location: first,length: last-first }
+}
+
 /// Capture the actual changed range before NSTextStorage clears it, including
 /// non-caret replacements, undo and IME runs. Never bridge the entire draft
 /// here. Consume the span once TextKit has finished changing the selection.
@@ -247,11 +261,14 @@ pub fn writer_edited(root: native.Obj, storage: native.Obj) needs { native.Apple
     if r.location > n || r.length > n-r.location { save(db,"writer.full",1.0); return }
     let previous = value(db,"writer.length").to_u64()
     save(db,"writer.length",n.to_f64())
-    fold_moved(db,r,previous-std.num.min(previous,n-r.location-r.length),n.to_i64()-previous.to_i64())
+    let old_end = previous-std.num.min(previous,n-r.location-r.length)
+    fold_moved(db,r,old_end,n.to_i64()-previous.to_i64())
+    // The phrase that shows its marks is found by its place, and more can be typed before it is looked for.
+    let shown = node(db,"writer.revealed")
+    if shown != native.nil() { keep_span(db,"writer.revealed",moved(span_of(shown),r.location,old_end,r.length)) }
     let fences = node(db,"writer.fences")
     if native.get(fences,c"count").bits() > 0 {
         let first = if r.location == 0 { 0u64 } else { r.location-1 }
-        let old_end = previous-std.num.min(previous,n-r.location-r.length)
         let delimiters = node(db,"writer.delimiters")
         let touch = native.Range { location: first,length: std.num.max(first,old_end)-first+1 }
         let code = native.Apple.substring(fences,native.Apple.sel(c"intersectsIndexesInRange:"),touch).bits() != 0
@@ -460,21 +477,21 @@ pub fn style_changes(db: native.Obj) needs { native.Apple } {
         if !reveal && old == native.nil() { return }
         if reveal && old != native.nil() && span_of(old) == sel { return }
     }
-    let current = line_span(string,sel)
+    let current = lines_at(string,sel)
     let spans: Vec<native.Range> = []
     // The dictionary owns this NSValue. Copy the range before clearing
     // writer.edited, which can release its last reference on a keystroke.
     let change: Option<native.Range> = if edited == native.nil() { .None } else { .Some(span_of(edited)) }
-    if change is .Some(r) { spans.push(line_span(string,r)) }
+    if change is .Some(r) { spans.push(lines_at(string,r)) }
     if old != native.nil() {
-        let last = line_span(string,span_of(old))
+        let last = lines_at(string,span_of(old))
         if !reveal || last != current { spans.push(last) }
         // Marks hidden by phrase can change without leaving the line.
         if reveal && (last != current || value(db,"writer.hide") == 1.0) && !spans.contains(current) { spans.push(current) }
     } else if reveal { spans.push(current) }
     // A click's marks come back late, so a letter can arrive with another phrase still showing.
     let followed = value(db,"writer.hide") == 0.0 || old == native.nil() ||
-        (change is .Some(r) && span_of(old) == native.Range { location: r.location,length: 0 })
+        (change is .Some(r) && span_of(old) == r)
     if reveal { keep_span(db,"writer.revealed",sel) } else { forget(db,"writer.revealed") }
     forget(db,"writer.edited")
     let full = value(db,"writer.full") == 1.0

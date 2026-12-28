@@ -10,11 +10,7 @@ priv fn styled_again(root: native.Obj, at: native.Range, text: str) -> bool need
     let mark = voice_dict()
     native.put(mark,"test.mark",native.number(1.0))
     native.Apple.attributes(storage,native.Apple.sel(c"addAttributes:range:"),mark,far)
-    let typed = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSAttributedString"),c"alloc"),native.Apple.sel(c"initWithString:attributes:"),native.string(text),native.get(editor,c"typingAttributes")))
-    let _ = native.get(storage,c"beginEditing")
-    let _ = native.Apple.replace(storage,native.Apple.sel(c"replaceCharactersInRange:withAttributedString:"),at,typed)
-    writer_edited(root,storage)
-    let _ = native.get(storage,c"endEditing")
+    put_words(root,at,text)
     native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: at.location+text.len(),length: 0 })
     style_changes(db)
     let now = native.Apple.range_of(native.get(storage,c"string"),native.Apple.sel(c"rangeOfString:"),native.string("far"))
@@ -86,6 +82,68 @@ test "with marks hidden, a plain letter leaves its line alone and nothing else d
     }
 }
 
+/// Puts `text` over `at` with the look of the keyboard's next letter, and tells the page of the edit.
+priv fn put_words(root: native.Obj, at: native.Range, text: str) needs { native.Apple } {
+    let editor = node(store(root),"writer.editor")
+    let storage = native.get(editor,c"textStorage")
+    let typed = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSAttributedString"),c"alloc"),native.Apple.sel(c"initWithString:attributes:"),native.string(text),native.get(editor,c"typingAttributes")))
+    let _ = native.get(storage,c"beginEditing")
+    let _ = native.Apple.replace(storage,native.Apple.sel(c"replaceCharactersInRange:withAttributedString:"),at,typed)
+    writer_edited(root,storage)
+    let _ = native.get(storage,c"endEditing")
+}
+
+/// The words of a page that differs from one just opened on them with the same selection, or nothing.
+priv fn stale(db: native.Obj, hide: bool) -> str needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let storage = native.get(editor,c"textStorage")
+    let words = native.text(native.get(storage,c"string"))
+    let sel = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+    let fresh = store(page_of(words,sel.location,hide))
+    let other = node(fresh,"writer.editor")
+    if sel.length > 0 {
+        native.Apple.set_range(other,native.Apple.sel(c"setSelectedRange:"),sel)
+        restyle(fresh,words)
+    }
+    if native.send(storage,c"isEqualToAttributedString:",native.get(other,c"textStorage")).bits() & 255 != 0 { return "" }
+    "${sel.location}+${sel.length} in\n$words"
+}
+
+test "a phrase left behind hides its marks, though edits have moved it" {
+    provide { native.Apple } {
+        // Where the caret was, then what is typed over where before the page is told of anything.
+        let cases: Vec<(u64,Vec<(u64,u64,str)>)> = [
+            (19,[(4,1,"")]),
+            (15,[(5,0,"words ")]),
+            (15,[(0,5,"")]),
+            (15,[(5,0,"😀é\n")]),
+            // At the phrase's own edge, which pushes it down a line.
+            (11,[(11,0,"more\n")]),
+            // Over part of the phrase, and then before it.
+            (15,[(8,6,"x\n**"),(0,5,"")]),
+            (15,[(20,4,"a"),(0,0,"new\n"),(2,3,"")]),
+        ]
+        for case in cases {
+            let pool = native.pool()
+            defer native.Apple.pop(pool)
+            let root = page_of("first line\n**bold**\nlast line",case.0,true)
+            let db = store(root)
+            assert !gone(db,"**")
+            for edit in case.1 { put_words(root,native.Range { location: edit.0,length: edit.1 },edit.2) }
+            caret_to(db,0)
+            style_changes(db)
+            assert stale(db,true) == ""
+            assert gone(db,"**")
+        }
+    }
+}
+
+/// That place, or the one before it when it is in the middle of an emoji.
+priv fn whole(string: native.Obj, at: u64) -> u64 needs { native.Apple } {
+    if at >= native.get(string,c"length").bits() { return at }
+    if native.Apple.one(string,native.Apple.sel(c"characterAtIndex:"),native.num(at)).bits() & 64512 == 56320 { at-1 } else { at }
+}
+
 test "whatever is typed, the page looks as if it had just been opened" {
     provide { native.Apple } {
         let seed = 7u64
@@ -103,27 +161,29 @@ test "whatever is typed, the page looks as if it had just been opened" {
                 seed = (seed*1103515245+12345)%2147483648
                 let dice = seed/65536
                 let n = native.get(storage,c"length").bits()
-                let at = native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).location
+                let at = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+                let string = native.get(storage,c"string")
                 if dice%8 == 0 {
                     // With no callback in between, as when a letter follows a click at once.
-                    caret_to(db,(dice/8)%(n+1))
-                    if dice%16 == 0 { style_changes(db) }
+                    let to = whole(string,(dice/8)%(n+1))
+                    let far = if dice%3 == 0 { whole(string,std.num.min(n,to+dice%40)) } else { to }
+                    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: to,length: far-to })
+                    if dice%16 == 0 { style_changes(db); assert "$step $hide ${stale(db,hide)}" == "$step $hide " }
                     continue
                 }
-                let gone = if dice%8 == 1 && at > 0 { 1u64 } else { 0 }
-                let text = if gone == 1 { "" } else { ["a","b"," ","e"," ","t","*","*","_","=","~","#","[","]","\n","-"][(dice/8)%16].clone() }
-                let typed = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSAttributedString"),c"alloc"),native.Apple.sel(c"initWithString:attributes:"),native.string(text),native.get(editor,c"typingAttributes")))
-                let _ = native.get(storage,c"beginEditing")
-                let _ = native.Apple.replace(storage,native.Apple.sel(c"replaceCharactersInRange:withAttributedString:"),native.Range { location: at-gone,length: gone },typed)
-                writer_edited(root,storage)
-                let _ = native.get(storage,c"endEditing")
-                let caret = at-gone+text.len()
+                let from = if at.length == 0 && dice%8 == 1 && at.location > 0 { whole(string,at.location-1) } else { at.location }
+                let text = if dice%8 == 1 { "" } else { ["a","b"," ","e"," ","t","*","*","_","=","~","#","[","]","\n","-","😀","two *new*\nlines"][(dice/8)%18].clone() }
+                put_words(root,native.Range { location: from,length: at.location+at.length-from },text)
+                let caret = from+native.get(native.string(text),c"length").bits()
+                if dice%7 == 0 {
+                    // Another edit elsewhere, as undo or a sync can make, before the page is styled.
+                    let there = whole(string,dice%(caret+1))
+                    put_words(root,native.Range { location: there,length: 0 },"*b\n")
+                    caret += 3
+                }
                 caret_to(db,caret)
                 style_changes(db)
-                let words = native.text(native.get(storage,c"string"))
-                let fresh = native.get(node(store(page_of(words,caret,hide)),"writer.editor"),c"textStorage")
-                let wrong = if native.send(storage,c"isEqualToAttributedString:",fresh).bits() & 255 != 0 { "" } else { "step $step, hide $hide, \"$text\" at $caret in\n$words" }
-                assert wrong == ""
+                assert "$step $hide ${stale(db,hide)}" == "$step $hide "
             }
         }
     }
