@@ -207,11 +207,19 @@ pub fn voice_session_activate(root: native.Obj) -> bool needs { native.Apple, Li
 }
 
 /// Says what is playing and where it is. The system counts on by itself, so it is only told what it
-/// couldn't know: another piece or chapter, a pause, a skip, or that its time has drifted.
+/// couldn't know: another piece, chapter or length, a pause, a skip, or that its time has drifted.
+/// Paused, the time stands still, so any other is a move.
 pub fn voice_session_update(root: native.Obj) needs { native.Apple } {
-    if voice_silent() { return }
     let db = store(root)
     if node(db, "voice.session") == native.nil() { return }
+    if voice_silent() {
+        // A proof keeps what would have been told. The system hears nothing.
+        let kept = node(db, "voice.toldTo")
+        if kept == native.nil() { return }
+        let info = voice_session_says(db)
+        if info != native.nil() { native.set(kept, c"addObject:", info) }
+        return
+    }
     let center = native.get(native.Apple.cls(c"MPNowPlayingInfoCenter"), c"defaultCenter")
     if center == native.nil() { return }
     let info = voice_session_says(db)
@@ -225,10 +233,10 @@ pub fn voice_session_says(db: native.Obj) -> native.Obj needs { native.Apple } {
     let now = voice_now(db)
     let rate = voice_speed(db)
     let playing = value(db, "reader.speech") == 1.0
-    let key = "${voice_item_id(db)}|${now.title}|${now.under}|${now.chapter}|${now.total > 0.0}|$rate|$playing"
+    let key = "${voice_item_id(db)}|${now.title}|${now.under}|${now.chapter}|${(now.total + 0.5).to_u64()}|$rate|$playing"
     let clock = reader_clock()
     let expected = value(db, "voice.shownTime") + (if playing { (clock - value(db, "voice.shownAt")) * rate } else { 0.0 })
-    if native.text(node(db, "voice.shownKey")) == key && std.f64.abs(now.at - expected) < 2.0 { return native.nil() }
+    if native.text(node(db, "voice.shownKey")) == key && std.f64.abs(now.at - expected) < (if playing { 2.0 } else { 0.01 }) { return native.nil() }
     native.put(db, "voice.shownKey", native.string(key))
     save(db, "voice.shownTime", now.at)
     save(db, "voice.shownAt", clock)
@@ -272,10 +280,11 @@ priv fn voice_session_deactivate(db: native.Obj) needs { native.Apple } {
 }
 
 pub fn voice_session_pause(root: native.Obj) needs { native.Apple } {
-    if voice_silent() { return }
-    let db = store(root)
-    save(db, "voice.interrupted", 0.0)
-    voice_session_deactivate(db)
+    if !voice_silent() {
+        let db = store(root)
+        save(db, "voice.interrupted", 0.0)
+        voice_session_deactivate(db)
+    }
     voice_session_update(root)
 }
 
