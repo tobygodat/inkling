@@ -392,27 +392,34 @@ pub fn find_hits(text: str,terms: [FindTerm]) -> Vec<(FindSpan,u64)> {
     }
     out
 }
-/// The match with the most of the words close after it.
-pub fn find_best(hits: [(FindSpan,u64)],reach: u64) -> u64 {
-    let best = 0u64
-    let most = 0u64
+/// The match with the most of the words close after it. A long word says more than "the" does, and
+/// words side by side more than words apart.
+fn find_best(hits: [(FindSpan,u64)],terms: [FindTerm],reach: u64) -> u64 {
+    let (best,most,wide) = (0u64,0u64,0u64)
     for i in 0u64..hits.len() {
         let seen: Vec<u64> = []
+        let (said,end) = (0u64,hits[i].0.start)
         for k in i..hits.len() {
             if hits[k].0.end > hits[i].0.start+reach { break }
-            if !seen.contains(hits[k].1) { seen.push(hits[k].1) }
+            if seen.contains(hits[k].1) { continue }
+            seen.push(hits[k].1)
+            said += terms[hits[k].1].typed.len()
+            end = hits[k].0.end
         }
-        if seen.len() > most { most = seen.len(); best = i }
+        let across = end-hits[i].0.start
+        if said > most || (said == most && across < wide) { most = said; wide = across; best = i }
     }
     best
 }
 const NEAR_BEFORE: u64 = 36
 const NEAR_ALL: u64 = 240
+/// What a row has room for after its first word.
+const NEAR_REACH: u64 = 60
 
 /// A few words around the best match in a text.
 pub fn find_near(text: str,terms: [FindTerm]) -> str {
     let hits = find_hits(text,terms)
-    let first = if hits.is_empty() { 0u64 } else { hits[find_best(hits.view_of(),NEAR_ALL-NEAR_BEFORE)].0.start }
+    let first = if hits.is_empty() { 0u64 } else { hits[find_best(hits.view_of(),terms,NEAR_REACH)].0.start }
     let start = 0u64
     if first > NEAR_BEFORE+12 {
         // From the start of a sentence if one starts near, and of a word if not.
@@ -456,6 +463,8 @@ test "a row shows the words around the match, and marks each of them" {
     assert near.contains("white whale sank.") && marks.len() == 3
     let idx = markup.Utf16Index.build(near)
     for m in marks { assert find_words(near[idx.to_utf8(near,m.location)..idx.to_utf8(near,m.location+m.length)]).starts_with("wh") }
+    let woods = "The cat and the dog ran over the hill to the barn by the mill, and then the two of them lay down there in the sun. I lived alone in the woods, a mile from the road."
+    assert find_near(woods,find_read("the woods").view_of()).contains("the woods, a mile")
     let start = find_near(text,find_read("Ishmael").view_of())
     assert start.starts_with("Call me Ishmael. Some") && start.ends_with("…") && start.len() <= NEAR_ALL+6
     assert find_near("Nothing here",find_read("zebra").view_of()) == "Nothing here"
