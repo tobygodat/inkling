@@ -915,18 +915,17 @@ final class FoundationJourney: XCTestCase {
             tap(walden)
             XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 10))
             sleep(1)
-            app.buttons["place"].press(forDuration: 0.1)
-            if app.buttons["contents"].waitForExistence(timeout: 2) { tap(app.buttons["contents"]) }
+            tap(app.buttons["contents"])
             let chapter = app.buttons["Economy"]
-            if chapter.waitForExistence(timeout: 3) {
-                chapter.press(forDuration: 0.9)
-                shoot("chapter")
-                tap(app.buttons["Add to Up Next"])
-                sleep(1)
-            }
-            shoot("contents")
-            app.swipeDown(velocity: .fast)
-            if back.wait(for: \.isHittable, toEqual: true, timeout: 5) { back.tap() }
+            XCTAssertTrue(chapter.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            sleep(1)
+            chapter.press(forDuration: 0.9)
+            shoot("chapter")
+            tap(app.buttons["Add to Up Next"])
+            sleep(1)
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap()
+            sleep(1)
+            tap(back)
             tap(app.buttons["tab-inbox"])
             tap(app.buttons["filter"])
             tap(app.buttons["Up Next"])
