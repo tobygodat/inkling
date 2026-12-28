@@ -27,6 +27,8 @@ fi
 # The speech tests link ONNX Runtime, which a fresh checkout doesn't have.
 [[ $(uname) != Darwin ]] || ./speech/ort.sh mac || exit 1
 [[ $(uname) != Darwin ]] || bash app/resvg.sh mac || exit 1
+# Without this a test of what the app remembers would keep it in this Mac's own preferences, and find it there next time.
+export INKLING_FAKE_AI=1
 # A test that listens to a book must not be heard.
 export INKLING_SILENT_SPEECH=1
 # The note-link tests flush to the real disk, as they fail on the RAM one. Alone they take 6 to 12 s, but beside the
