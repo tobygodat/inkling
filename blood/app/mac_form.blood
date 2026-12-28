@@ -1,0 +1,224 @@
+namespace app
+
+// The rows of the Mac's Settings. A page is a function that takes the height it starts at and
+// returns the height it ends at, and each of these does the same for one row:
+//
+//     y = f.mac_switch("Progress line","reader-progress",718,on,y)
+//
+// Words start on the left margin and controls end on the right one. What the pointer lights up
+// reaches 8 points past the margin, so that the glyph inside it is what lines up.
+pub const MAC_EDGE: f64 = 36.0
+/// AppKit sets a label's letters 2 points inside it.
+pub const MAC_TEXT: f64 = 34.0
+pub const MAC_ROW: f64 = 40.0
+/// Where a page begins, under its title.
+pub const MAC_TOP: f64 = 68.0
+
+/// The middle of a word's capitals on a line. Fonts differ in ascent and in cap height.
+pub fn mac_center(v: native.Obj,x: f64,middle: f64,w: f64) needs { native.Apple } {
+    let cap = native.Apple.d(native.get(v,c"font"),native.Apple.sel(c"capHeight"))
+    baseline(v,x,middle+cap/2.0,w,24.0)
+}
+
+/// The name of a row, on its left.
+pub fn Form.mac_name(f: Form,title: str,y: f64) -> native.Obj needs { native.Apple } {
+    let v = label(f.db,f.doc,"settings.rowName",title)
+    style(v,"Inter-Regular",14.0,f.p.ink)
+    lines(v,1)
+    mac_center(v,MAC_TEXT,y+MAC_ROW/2.0,f.w/2.0)
+    v
+}
+/// What a row says of itself, on its right.
+pub fn Form.mac_fact(f: Form,words: str,end: f64,y: f64) -> native.Obj needs { native.Apple } {
+    let v = label(f.db,f.doc,"settings.rowFact",words)
+    style(v,"Inter-Regular",13.0,f.p.muted)
+    native.set(v,c"setAlignment:",native.num(2))
+    lines(v,1)
+    mac_center(v,end+2.0-f.w/2.0,y+MAC_ROW/2.0,f.w/2.0)
+    v
+}
+/// Starts a group, and returns where its first row goes.
+pub fn Form.mac_group(f: Form,title: str,y: f64) -> f64 needs { native.Apple } {
+    let v = label(f.db,f.doc,"settings.group",title)
+    style(v,"Inter-SemiBold",12.5,f.p.muted)
+    heading_trait(v)
+    baseline(v,MAC_TEXT,y+34.0,f.w-2.0*MAC_TEXT,24.0)
+    y+42.0
+}
+/// Small words under a row, as tall as they need.
+pub fn Form.mac_note(f: Form,words: str,id: str,y: f64) -> f64 needs { native.Apple } {
+    if words.is_empty() { return y }
+    let v = label(f.db,f.doc,"settings.note",words)
+    style(v,"Inter-Regular",12.0,f.p.muted)
+    lines(v,0)
+    let w = f.w-2.0*MAC_TEXT
+    let h = words_height(v,w)
+    place(v,MAC_TEXT,y+2.0,w,h)
+    if !id.is_empty() { native.identify(v,id,words) }
+    y+h+10.0
+}
+
+/// A pill for something to do. `main` is the one its page is for.
+pub fn Form.mac_pill(f: Form,title: str,id: str,tag: u64,end: f64,y: f64,main: bool) -> native.Obj needs { native.Apple } {
+    let b = f.action(title,id,tag,y)
+    mac_pill_look(b,title,main,f.p)
+    let w = std.f64.max(64.0,std.f64.ceil(words_width(b))+26.0)
+    place(b,end-w,y+(MAC_ROW-28.0)/2.0,w,28.0)
+    b
+}
+pub fn mac_pill_look(b: native.Obj,title: str,main: bool,p: native.Palette) needs { native.Apple } {
+    native.fill(b,if main { native.act(p) } else { p.segment },14.0)
+    mac_caption(b,title,if main { "Inter-SemiBold" } else { "Inter-Medium" },13.0,if main { p.ground } else { p.ink })
+}
+/// A name and one thing to do about it.
+pub fn Form.mac_deed(f: Form,name: str,title: str,id: str,tag: u64,y: f64) -> native.Obj needs { native.Apple } {
+    let _ = f.mac_name(name,y)
+    f.mac_pill(title,id,tag,f.w-MAC_EDGE,y,false)
+}
+
+priv fn clear_button(b: native.Obj) needs { native.Apple } {
+    native.fill(b,0,6.0)
+    native.set(native.get(b,c"layer"),c"setBackgroundColor:",native.nil())
+    mac_caption(b,"","Inter-Regular",13.0,0)
+}
+
+/// Something chosen from a menu. The command in `tag` opens it over the button.
+pub fn Form.mac_choice(f: Form,name: str,now: str,id: str,tag: u64,y: f64) -> native.Obj needs { native.Apple } {
+    let title = f.mac_name(name,y)
+    let words = f.mac_fact(now,f.w-MAC_EDGE-18.0,y)
+    let w = std.f64.min(f.w/2.0,std.f64.ceil(words_width(words)))+18.0+16.0
+    let plate = box(f.db,f.doc,"settings.choicePlate")
+    place(plate,f.w-MAC_EDGE-w+8.0,y+6.0,w,28.0)
+    let icon = image(f.db,f.doc,"settings.choiceIcon","chevron.up.chevron.down",true)
+    native.set(icon,c"setContentTintColor:",native.color(f.p.muted))
+    place(icon,f.w-MAC_EDGE-12.0,y+14.0,12.0,12.0)
+    for v in [title,words] { quiet(v) }
+    let b = f.action("",id,tag,y)
+    native.identify(b,id,name)
+    native.set(b,c"setAccessibilityValue:",native.string(now))
+    clear_button(b)
+    place(b,f.w-MAC_EDGE-w+8.0,y+6.0,w,28.0)
+    native.put(f.db,"settings.rowName",title)
+    native.put(f.db,"settings.rowFact",words)
+    b
+}
+
+/// A number with a step down and a step up, as commands `tag` and `tag`+1. `can` says which of them is left to take.
+pub fn Form.mac_steps(f: Form,name: str,now: str,id: str,tag: u64,can: (bool,bool),y: f64) -> f64 needs { native.Apple } {
+    let _ = f.mac_name(name,y)
+    let right = f.w-MAC_EDGE+8.0
+    quiet(f.mac_fact(now,right-68.0,y))
+    for i in 0u64..2 {
+        let on = if i == 0 { can.0 } else { can.1 }
+        let b = f.action("","$id-$i",tag+i,y)
+        native.identify(b,"$id-$i",if i == 0 { "Decrease $name" } else { "Increase $name" })
+        native.set(b,c"setAccessibilityValue:",native.string(now))
+        clear_button(b)
+        native.set(b,c"setImage:",reader_mac_symbol(if i == 0 { "minus" } else { "plus" },12.5,0.23))
+        native.set(b,c"setImagePosition:",native.num(1))
+        native.set(b,c"setContentTintColor:",native.color(f.p.ink))
+        native.set(b,c"setEnabled:",native.num(if on { 1 } else { 0 }))
+        alpha(b,if on { 1.0 } else { 0.4 })
+        place(b,right-60.0+30.0*i.to_f64(),y+6.0,30.0,28.0)
+    }
+    y+MAC_ROW
+}
+
+/// Two or three things side by side, as commands from `tag` on.
+pub fn Form.mac_segments(f: Form,name: str,names: [str],tag: u64,chosen: u64,y: f64) -> f64 needs { native.Apple } {
+    let _ = f.mac_name(name,y)
+    let w = 84.0f64
+    for n in names { w = std.f64.max(w,std.f64.ceil(native.Apple.dimensions(quiet_measure(n),native.Apple.sel(c"size")).w)+24.0) }
+    let whole = w*names.len().to_f64()+6.0
+    let plate = box(f.db,f.doc,"settings.segment")
+    native.fill(plate,f.p.segment,15.0)
+    place(plate,f.w-MAC_EDGE-whole,y+5.0,whole,30.0)
+    thumb(f.db,plate,"mac$tag",chosen,w,30.0,if native.dark(f.p) { 0x48484a } else { 0xffffff })
+    for i in 0u64..names.len() {
+        let b = f.action(names[i],"settings.option-${tag+i}",tag+i,y)
+        place(b,f.w-MAC_EDGE-whole+3.0+w*i.to_f64(),y+8.0,w,24.0)
+        native.set(native.get(b,c"layer"),c"setBackgroundColor:",native.nil())
+        native.set(b,c"setAccessibilitySelected:",native.num(if chosen == i { 1 } else { 0 }))
+        mac_word(b,names[i],if chosen == i { "Inter-Medium" } else { "Inter-Regular" },13.0,if chosen == i { f.p.ink } else { f.p.muted },f.p)
+    }
+    y+MAC_ROW
+}
+priv fn quiet_measure(words: str) -> native.Obj needs { native.Apple } {
+    let attributes = native.make(c"NSMutableDictionary")
+    native.put(attributes,"NSFont",measured_font("Inter-Medium",13.0))
+    native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSAttributedString"),c"alloc"),native.Apple.sel(c"initWithString:attributes:"),native.string(words),attributes))
+}
+
+/// On or off. AppKit's own switch takes the system's accent, not this app's.
+pub fn Form.mac_switch(f: Form,name: str,id: str,tag: u64,on: bool,y: f64) -> f64 needs { native.Apple } {
+    quiet(f.mac_name(name,y))
+    let x = f.w-MAC_EDGE-40.0
+    let track = box(f.db,f.doc,"settings.switch")
+    native.fill(track,if on { native.act(f.p) } else if native.dark(f.p) { 0x4a4a50 } else { 0xd4d4d2 },12.0)
+    place(track,x,y+8.0,40.0,24.0)
+    thumb(f.db,track,"mac.$id",if on { 1 } else { 0 },17.0,24.0,0xffffff)
+    let b = f.action("",id,tag,y)
+    native.identify(b,id,name)
+    native.set(b,c"setAccessibilityRole:",native.string("AXCheckBox"))
+    native.set(b,c"setAccessibilitySubrole:",native.string("AXSwitch"))
+    native.set(b,c"setAccessibilityValue:",native.number(if on { 1.0 } else { 0.0 }))
+    clear_button(b)
+    native.fill(b,if on { native.act(f.p) } else { f.p.ground },12.0)
+    native.set(native.get(b,c"layer"),c"setBackgroundColor:",native.nil())
+    place(b,x,y+8.0,40.0,24.0)
+    y+MAC_ROW
+}
+
+/// A row that opens something else.
+pub fn Form.mac_door(f: Form,name: str,fact: str,id: str,tag: u64,y: f64) -> f64 needs { native.Apple } {
+    quiet(f.mac_name(name,y))
+    quiet(f.mac_fact(fact,f.w-MAC_EDGE-18.0,y))
+    let icon = image(f.db,f.doc,"settings.doorIcon","chevron.right",true)
+    native.set(icon,c"setContentTintColor:",native.color(f.p.muted))
+    place(icon,f.w-MAC_EDGE-11.0,y+14.0,12.0,12.0)
+    let b = f.action("",id,tag,y)
+    native.identify(b,id,if fact.is_empty() { name.clone() } else { "$name, $fact" })
+    clear_button(b)
+    native.fill(b,f.p.ground,8.0)
+    native.set(native.get(b,c"layer"),c"setBackgroundColor:",native.nil())
+    place(b,MAC_EDGE-12.0,y+2.0,f.w-2.0*MAC_EDGE+24.0,MAC_ROW-4.0)
+    y+MAC_ROW
+}
+
+/// Somewhere to type, from `x` to `end`.
+pub fn Form.mac_field(f: Form,prompt: str,id: str,secret: bool,x: f64,end: f64,y: f64) -> native.Obj needs { native.Apple } {
+    let plate = box(f.db,f.doc,"settings.$id-plate")
+    native.fill(plate,f.p.segment,8.0)
+    let v = f.field(prompt,id,secret,y)
+    native.set(v,c"setBezeled:",native.nil())
+    native.set(v,c"setBordered:",native.nil())
+    native.set(v,c"setDrawsBackground:",native.nil())
+    native.set(v,c"setFocusRingType:",native.num(1))
+    style(v,"Inter-Regular",13.0,f.p.ink)
+    native.prompt(v,prompt,f.p)
+    native.set(native.get(v,c"cell"),c"setScrollable:",native.num(1))
+    native.observe(f.root,c"providerChanged:","NSControlTextDidChangeNotification",v)
+    mac_field_place(f.db,id,x,end,y)
+    v
+}
+pub fn mac_field_place(db: native.Obj,id: str,x: f64,end: f64,y: f64) needs { native.Apple } {
+    place(node(db,"settings.$id-plate"),x,y+5.0,end-x,30.0)
+    place(node(db,"settings.$id"),x+8.0,y+12.0,end-x-16.0,17.0)
+}
+
+/// What a page needs an account for, and the way to one.
+pub fn Form.mac_sign_in(f: Form,words: str,y: f64) -> f64 needs { native.Apple } {
+    let v = label(f.db,f.doc,"settings.why",words)
+    style(v,"Inter-Regular",14.0,f.p.muted)
+    lines(v,0)
+    let w = 400.0f64
+    let h = words_height(v,w)
+    place(v,MAC_TEXT,y+4.0,w,h)
+    let busy = account_doing(f.db,["in"])
+    let b = f.mac_pill(if busy { "Signing in…" } else { "Sign in with Google" },"sign-in-google",610,f.w,y+h+16.0,true)
+    native.set(b,c"setEnabled:",native.num(if busy { 0 } else { 1 }))
+    alpha(b,if busy { 0.6 } else { 1.0 })
+    place(b,MAC_EDGE,y+h+22.0,bounds(b).w+8.0,32.0)
+    native.fill(b,native.act(f.p),16.0)
+    f.mac_note(native.text(node(f.db,"account.problem")),"account-problem",y+h+64.0)
+}
