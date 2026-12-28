@@ -120,7 +120,7 @@ priv fn ask_pick(conn: u64,reach: AskReach,asked: str,most: u64) -> Vec<core.con
         if out.len() >= most || f.met < least { break }
         let had = from.get_cloned(f.hit.key) ?? 0u64
         if had >= ASK_EACH { continue }
-        let made = live.source(f.hit,terms) ?? continue
+        let made = live.source(f.hit,terms,weights) ?? continue
         let _ = from.insert(f.hit.key.clone(),had+1)
         made.n = out.len().to_u32()+1
         out.push(made)
@@ -152,7 +152,7 @@ priv struct AskLive {
     read: Map<str,books.book.Book> = Map.new()
 }
 priv fn ask_there(text: str,h: FindHit) -> bool { h.start < h.end && core.review.valid(text,h.start,h.end) && text[h.start..h.end] == h.raw }
-priv fn AskLive.source(mut live: AskLive,h: FindHit,terms: Vec<FindTerm>) -> Option<core.conversation.Citation> needs { native.Apple,std.sys.Fs } {
+priv fn AskLive.source(mut live: AskLive,h: FindHit,terms: Vec<FindTerm>,weights: Vec<f64>) -> Option<core.conversation.Citation> needs { native.Apple,std.sys.Fs } {
     let id = h.key[(h.key.find(":") ?? return .None)+1..].clone()
     let made = core.conversation.Citation { n: 0,item: h.key.clone(),title: h.title.clone(),chapter: 0,start: h.start,end: h.end,words: h.raw.clone() }
     if h.key.starts_with("read:") {
@@ -175,9 +175,15 @@ priv fn AskLive.source(mut live: AskLive,h: FindHit,terms: Vec<FindTerm>) -> Opt
         if !ask_there(text,h) { return .None }
         // His own comments are his writing, and stay behind.
         let marks: Vec<str> = []
-        for s in spans {
-            let (a,b) = (std.num.max(s.start,h.start),std.num.min(s.end,h.end))
-            if a < b { marks.push(text[a..b].trim().clone()) }
+        let most = 0.0f64
+        for i in 0u64..spans.len() {
+            let (a,b) = (std.num.max(spans[i].start,h.start),std.num.min(spans[i].end,h.end))
+            if a >= b { continue }
+            marks.push(text[a..b].trim().clone())
+            // It opens at the one that has most of what he asked about.
+            let (met,said) = (0.0f64,Set.new<u64>())
+            for (_,t) in find_hits(find_plain(text[a..b]),terms.view_of()) { if said.insert(t) { met += weights[t] } }
+            if met > most { most = met; made.mark = book.marks[i].id.clone() }
         }
         made.title = book.title.clone()
         made.place = "Highlights"
@@ -205,16 +211,12 @@ priv fn AskLive.source(mut live: AskLive,h: FindHit,terms: Vec<FindTerm>) -> Opt
     .Some(made)
 }
 
-/// What went along with a question and isn't cited in its answer, short enough to keep.
+/// What went along with a question and isn't cited in its answer.
 pub fn ask_uncited(all: Vec<core.conversation.Citation>,cited: Vec<core.conversation.Citation>) -> Vec<core.conversation.Citation> {
     let out: Vec<core.conversation.Citation> = []
     for c in all {
         let had = for k in cited { if k.n == c.n { break true } } else { false }
-        if had { continue }
-        let short = c.clone()
-        let to = c.words.floor_char_boundary(std.num.min(240u64,c.words.len()))
-        if to < c.words.len() { short.words = c.words[..to].clone(); short.end = c.start+to }
-        out.push(short)
+        if !had { out.push(c.clone()) }
     }
     out
 }
@@ -275,6 +277,41 @@ test "a question picks passages by what it is about, and leaves his writing out 
         let long = ask_library(reach,"estuary",ASK_MOST)
         assert long.len() == ASK_EACH
         for c in long { assert !c.words.contains("too long") && !c.words.contains("secret") && !c.words.contains("Ardia") }
+    }
+}
+test "every passage is kept as it was sent, and a highlight knows which one it is" {
+    provide { native.Apple,std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("ask-whole")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path().clone()
+        let same = "A gardener of the walled court writes down what came up, what failed 🌊 and what the snails had. ".repeat(9)
+        let lib = books.library.Library.open("$dir/library")?
+        let text = "$same\n\n$same\n\n${same}Then the amaranth."
+        let _ = lib.insert(ask_text("beds","Beds in Order",[text.clone()]))?
+        let catalog = sources.SourceCatalog.new()
+        let marks: Vec<sources.SourceMark> = []
+        for i in 0u64..40 {
+            let moon = i == 2 || i == 37
+            marks.push(sources.SourceMark { id: "m$i",text: if moon { "The moon pulls the estuary." } else { "Highlight $i is about sandbanks, channels and the buoys that mark them, and goes on." },
+                note: if moon { .Some("comment $i on the estuary") } else { .None } })
+        }
+        let _ = catalog.notebooks.insert("k",sources.SourceNotebook { id: "k",title: "On Tides",marks })
+        catalog.save(dir)?
+        ask_fill(dir)?
+        let reach = AskReach { dir: dir.clone() }
+        let found = ask_library(reach,"Where is the amaranth?",ASK_MOST)
+        assert found.len() == 1 && found[0].words.len() > 240 && found[0].words.ends_with("Then the amaranth.")
+        assert text[found[0].start..found[0].end] == found[0].words && found[0].start > 2*same.len()
+        // Three alike are three places.
+        let alike = ask_library(reach,"What did the snails have?",ASK_MOST)
+        assert alike.len() == ASK_EACH && alike[0].start != alike[1].start && alike[1].start != alike[2].start
+        // None are cut or moved for the list of what was sent, whichever were cited.
+        assert ask_uncited(alike,[]) == alike && ask_uncited(alike,[alike[1].clone()]) == [alike[0].clone(),alike[2].clone()]
+        let moons = ask_library(reach,"What pulls the estuary?",ASK_MOST)
+        let ids: Vec<str> = []
+        for c in moons { ids.push(c.mark.clone()); assert !c.words.contains("comment") }
+        ids.sort()
+        assert ids == ["m2","m37"]
     }
 }
 test "Ask never sends words that were changed, deleted or moved since the index was made" {

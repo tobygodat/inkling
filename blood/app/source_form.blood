@@ -444,6 +444,25 @@ priv fn notebook_row(f: Form,name: str,detail: str) -> (native.Obj,f64) needs { 
     (row,h)
 }
 
+/// The highlight to open at: the very one that was cited while it is still there, or the first that these words hold.
+fn notebook_mark(book: sources.SourceNotebook,words: str,id: str) -> Option<u64> {
+    if !id.is_empty() { for i in 0u64..book.marks.len() { if book.marks[i].id == id { return .Some(i) } } }
+    if words.is_empty() { return .None }
+    for i in 0u64..book.marks.len() {
+        let text = book.marks[i].text.trim()
+        if !text.is_empty() && (words.contains(text) || text.contains(words)) { return .Some(i) }
+    }
+    .None
+}
+test "a cited highlight is found by itself, not by what it says" {
+    let book = sources.SourceNotebook { id: "k",title: "On Tides",marks: [
+        sources.SourceMark { id: "a",text: "The moon pulls." },sources.SourceMark { id: "b",text: "Salt keeps." },sources.SourceMark { id: "c",text: "The moon pulls." }] }
+    assert notebook_mark(book,"Salt keeps.\n\nThe moon pulls.","c") == .Some(2)
+    // Imported again under other names, or cited before they were kept.
+    for id in ["","z"] { assert notebook_mark(book,"Salt keeps.",id) == .Some(1) }
+    assert notebook_mark(book,"","") == .None && notebook_mark(book,"Nothing like it","") == .None
+}
+
 pub fn notebooks(f: Form,single: bool) -> f64 needs { native.Apple } {
     let cat = source_catalog(f.db)
     let y = 12.0f64
@@ -488,13 +507,10 @@ pub fn notebooks(f: Form,single: bool) -> f64 needs { native.Apple } {
             else { style(f.words(book.title,y,66.0,false),"SourceSerif4-Semibold",25.0,f.p.ink); y += 76.0 }
             let resolved = node(f.db,"sources.passages")
             let count = native.get(resolved,c"count").bits()
-            let sought = native.text(node(f.db,"sources.quote"))
+            let sought = notebook_mark(book,native.text(node(f.db,"sources.quote")),native.text(node(f.db,"sources.mark")))
             for mi in 0u64..book.marks.len() {
                 let mark = book.marks[mi]
-                if !sought.is_empty() && !mark.text.trim().is_empty() && (sought.contains(mark.text.trim()) || mark.text.contains(sought)) {
-                    save(f.db,"sources.quoteAt",y)
-                    sought = ""
-                }
+                if sought == .Some(mi) { save(f.db,"sources.quoteAt",y) }
                 let payload = if mi < count { native.text(native.send(resolved,c"objectAtIndex:",native.num(mi))) } else { "" }
                 if native.phone() {
                     let size = reader_scaled_pt(18.0,0.0)
