@@ -7,7 +7,7 @@ uses throwaway defaults and folders, never the real Keychain, App Group or Inkli
 
 | Name | Same? | How |
 | --- | --- | --- |
-| `appearance`, `inkling.readerControls`, `inkling.readerMargin`, `inkling.matchReadingPaper` | Yes | Run |
+| `appearance`, `inkling.readerControls`, `inkling.readerMargin` | Yes | Run |
 | `inkling.readerProgress`, `inkling.tabLabels`, `inkling.tabHaptics`, `inkling.dailyReadingMinutes` | Yes | Run |
 | `inkling.narration.rate`, `inkling.narration.voice` | Yes | Run |
 | `inkling.tabShortcuts`, and the older `inkling.pinnedTabs` | Yes | Run |

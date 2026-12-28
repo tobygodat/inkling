@@ -121,7 +121,7 @@ extension PhoneSnapshots {
         row(app, "Walden").tap()
         if app.buttons["appearance"].waitForExistence(timeout: 8) {
             sheet("contents", app.descendants(matching: .any)["PopoverDismissRegion"].firstMatch)
-            sheet("appearance", app.buttons["tone-sepia"])
+            sheet("appearance", app.buttons["appearance-mode"])
             app.buttons["listen"].tap()
             if app.buttons["listening-speed"].waitForExistence(timeout: 5) { sheet("listening-speed", app.buttons["voice-design"]) }
         }

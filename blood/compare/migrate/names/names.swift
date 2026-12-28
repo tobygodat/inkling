@@ -16,7 +16,7 @@ func answer(_ call: (UnsafeMutablePointer<UInt8>, Int) -> Int) -> String {
 let defaults = UserDefaults.standard
 let domain = ProcessInfo.processInfo.processName
 precondition(domain.hasPrefix("inkling-names-"), "only a throwaway domain")
-let keys = ["appearance", "inkling.readerControls", "inkling.readerMargin", "inkling.matchReadingPaper", "inkling.readerProgress",
+let keys = ["appearance", "inkling.readerControls", "inkling.readerMargin", "inkling.readerProgress",
             "inkling.tabLabels", "inkling.tabHaptics", "inkling.dailyReadingMinutes", "inkling.narration.rate", "inkling.narration.voice",
             "inkling.tabShortcuts", "inkling.pinnedTabs"]
 
@@ -29,11 +29,10 @@ func swiftRead() -> String {
     @AppStorage("inkling.tabLabels") var labels = true
     @AppStorage("inkling.tabHaptics") var haptics = true
     @AppStorage("inkling.dailyReadingMinutes") var goal = 0
-    let paper = defaults.bool(forKey: "inkling.matchReadingPaper")
     let speed = defaults.double(forKey: "inkling.narration.rate")
     let rate = (0.75...2).contains(speed) ? speed : 1
     let voice = defaults.string(forKey: "inkling.narration.voice").flatMap(NarrationVoice.init(rawValue:)) ?? .heart
-    return "appearance=\(appearance) controls=\(controls) margin=\(margin.rawValue) paper=\(paper) progress=\(progress) labels=\(labels)"
+    return "appearance=\(appearance) controls=\(controls) margin=\(margin.rawValue) progress=\(progress) labels=\(labels)"
         + " haptics=\(haptics) goal=\(goal) rate=\(Int(rate * 100 + 0.5)) voice=\(voice.rawValue)"
         + " pins=\(Pins.loadPinnedShortcuts().map(\.rawValue).joined(separator: ","))"
 }
@@ -52,34 +51,34 @@ clear()
 agree("nothing saved")
 // Written by Swift, with the types it stores.
 for on in [true, false] {
-    for key in keys[3...6] { defaults.set(on, forKey: key) }
+    for key in keys[3...5] { defaults.set(on, forKey: key) }
     agree("Swift switches \(on)")
 }
 for x in Appearance.allCases { defaults.set(x.rawValue, forKey: keys[0]); agree("Swift \(x)") }
 for x in ReaderControls.allCases { defaults.set(x.rawValue, forKey: keys[1]); agree("Swift \(x)") }
 for x in ReaderMargin.allCases { defaults.set(x.rawValue, forKey: keys[2]); agree("Swift \(x)") }
-for x in [0, 5, 10, 15, 20, 30, 45, 60, 90, 120] { defaults.set(x, forKey: keys[7]); agree("Swift goal \(x)") }
-for x in [0.75, 0.8, 1, 1.25, 1.95, 2, 0, 5] { defaults.set(x, forKey: keys[8]); agree("Swift rate \(x)") }
-for x in NarrationVoice.allCases.map(\.rawValue) + ["gone"] { defaults.set(x, forKey: keys[9]); agree("Swift voice \(x)") }
+for x in [0, 5, 10, 15, 20, 30, 45, 60, 90, 120] { defaults.set(x, forKey: keys[6]); agree("Swift goal \(x)") }
+for x in [0.75, 0.8, 1, 1.25, 1.95, 2, 0, 5] { defaults.set(x, forKey: keys[7]); agree("Swift rate \(x)") }
+for x in NarrationVoice.allCases.map(\.rawValue) + ["gone"] { defaults.set(x, forKey: keys[8]); agree("Swift voice \(x)") }
 for old in [[], ["archive"], ["archive", "appearance", "sources"], ["gone", "highlights", "highlights", "account", "provider"]] {
-    defaults.removeObject(forKey: keys[10])
-    defaults.set(old, forKey: keys[11])
-    agree("old pins \(old)")
+    defaults.removeObject(forKey: keys[9])
     defaults.set(old, forKey: keys[10])
+    agree("old pins \(old)")
+    defaults.set(old, forKey: keys[9])
     agree("pins \(old)")
 }
 // Written by Blood, which stores every number as a double.
 clear()
 for on in [1.0, 0] {
-    for key in keys[3...6] { number(key, on) }
+    for key in keys[3...5] { number(key, on) }
     agree("Blood switches \(on)")
-    expect("Blood switches \(on) land", swiftRead().components(separatedBy: "=\(on == 1)").count.description, "5")
+    expect("Blood switches \(on) land", swiftRead().components(separatedBy: "=\(on == 1)").count.description, "4")
 }
 for x in ["system", "light", "dark"] { string(keys[0], x); agree("Blood \(x)"); expect("lands", swiftRead().contains("appearance=\(x)").description, "true") }
 for x in ["automatic", "tap", "visible"] { string(keys[1], x); agree("Blood \(x)"); expect("lands", swiftRead().contains("controls=\(x)").description, "true") }
 for x in [16.0, 24, 36] { number(keys[2], x); agree("Blood margin \(x)"); expect("lands", swiftRead().contains("margin=\(Int(x))").description, "true") }
-for x in [0.0, 5, 10, 15, 20, 30, 45, 60, 90, 120] { number(keys[7], x); agree("Blood goal \(x)"); expect("lands", swiftRead().contains("goal=\(Int(x)) ").description, "true") }
-for i in 15...40 { number(keys[8], Double(i) / 20); agree("Blood rate \(i)") }
+for x in [0.0, 5, 10, 15, 20, 30, 45, 60, 90, 120] { number(keys[6], x); agree("Blood goal \(x)"); expect("lands", swiftRead().contains("goal=\(Int(x)) ").description, "true") }
+for i in 15...40 { number(keys[7], Double(i) / 20); agree("Blood rate \(i)") }
 
 // One queue, each app adding a link the other must still find and name the same way.
 let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)

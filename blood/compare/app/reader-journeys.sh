@@ -24,7 +24,7 @@ phone = Path(sys.argv[1]).parent / "Phone"
 source = (phone / "PhoneSnapshots.swift").read_text()
 start = source.index("import XCTest")
 end = source.index("    @MainActor func testEveryScreenInLightAndDark")
-methods = ["testAutoPaperFollowsTheAppearanceChosenWhileReading", "testChaptersAndFootnotes",
+methods = ["testChaptersAndFootnotes",
            "testReadingControlsAtLargeType", "testReadingShortcuts", "showChrome", "choose",
            "ground", "place", "launch", "openProfile", "tapTab", "row", "shoot"]
 suite = source[start:end]
@@ -40,7 +40,7 @@ PY
 sed -e 's@cp compare/app/{project.yml,FoundationJourney.swift} "$temp/"@cp compare/app/project.yml "$temp/"; cp "$READER_SUITE" "$temp/FoundationJourney.swift"@' \
     -e 's/timeout 720 xcodebuild/timeout 1050 xcodebuild/' -e 's@Journeys/\$test@Journeys/${test/ReaderJourneys/PhoneSnapshots}@' blood/app/snap.sh > "$script"
 if [[ $# == 0 ]]; then
-    set -- ReaderJourneys/testAutoPaperFollowsTheAppearanceChosenWhileReading ReaderJourneys/testChaptersAndFootnotes \
+    set -- ReaderJourneys/testChaptersAndFootnotes \
         ReaderJourneys/testReadingControlsAtLargeType ReaderJourneys/testReadingShortcuts
 fi
 timeout 1500 bash "$script" iphone "$@"

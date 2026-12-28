@@ -94,7 +94,7 @@ extension PhoneSnapshots {
             shown(app.otherElements["tab-bar"])
         }
 
-        guard wants("chapter-step", "tone-first", "tone-twice", "type-fast", "face-change", "note-reference", "selection-highlight", "bars-fast", "mark-spots", "mark-change", "mark-long-book", "details-passage") else { return }
+        guard wants("chapter-step", "tone-twice", "type-fast", "face-change", "note-reference", "selection-highlight", "bars-fast", "mark-spots", "mark-change", "mark-long-book", "details-passage") else { return }
         app.otherElements["tab-bar"].buttons["Library"].tap()
         func open(_ title: String) {
             let book = row(app, title)
@@ -183,18 +183,6 @@ extension PhoneSnapshots {
             open("Walden")
         }
 
-        // Night asked for as Appearance opens for the first time. After 0.7 s of stillness the
-        // simulator stalls for 0.1 s whatever the app does, so this waits longer.
-        if wants("tone-first") {
-            let look = at(appearance), night = on(0.86, 0.675)
-            try film("tone-first") {
-                Finger.taps([look, night], apart: 1.1, in: self)
-                usleep(1_200_000)
-            }
-            above.tap()
-            shown(appearance)
-        }
-
         // The bars asked for and sent away again before they arrive.
         try film("bars-fast") {
             // Beside the words, and far enough apart not to be a double tap.
@@ -222,10 +210,12 @@ extension PhoneSnapshots {
 
         if wants("tone-twice") {
             appearance.tap()
-            let sepia = app.buttons["tone-sepia"]
+            shown(app.buttons["light-theme"])
+            app.buttons["light-theme"].tap()
+            let sepia = app.buttons["theme-2"]
             shown(sepia)
             usleep(500_000)
-            let first = at(sepia), second = at(app.buttons["tone-night"]), last = at(app.buttons["tone-auto"])
+            let first = at(sepia), second = at(app.buttons["theme-3"]), last = at(app.buttons["theme-0"])
             try film("tone-twice") {
                 Finger.taps([first, second], apart: 0.12, in: self)
                 usleep(900_000)
