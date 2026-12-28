@@ -179,12 +179,12 @@ export async function serveSave(request: Request, env: Env): Promise<Response> {
 
       if (!parsed.success) throw new Refused(400, "Send a full web address to save.");
       const result = await saveUrl(env, parsed.data);
-      const heading = result.status === "already_saved" ? "Already in Inkling" : "Saved to Inkling";
+      const heading = result.status === "already_saved" ? "Already in inkling" : "Saved to inkling";
 
       const note =
         result.status === "already_saved"
           ? "This page is already in your library."
-          : "It will appear in your library the next time Inkling syncs.";
+          : "It will appear in your library the next time inkling syncs.";
 
       const headers = new Headers({ "cache-control": "no-store" });
 

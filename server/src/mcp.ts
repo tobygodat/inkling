@@ -13,7 +13,7 @@ import { CLOSED, READABLE } from "./notes/documents";
 export const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS =
-  "Inkling is the writer's app for writing and reading. These tools read their library of books " +
+  "inkling is the writer's app for writing and reading. These tools read their library of books " +
   "(EPUBs and PDFs) and their draft. They never change anything. Chapters and positions count from 0.";
 
 /** The tools this server answers: highlights come with their sync. */
@@ -90,7 +90,7 @@ export async function serveMcp(request: Request, env: Env, ctx: OAuthResourceCon
         success(id, {
           protocolVersion: VERSIONS.includes(asked) ? asked : VERSIONS[0],
           capabilities: { tools: {} },
-          serverInfo: { name: "inkling", title: "Inkling", version: "0.1.0" },
+          serverInfo: { name: "inkling", title: "inkling", version: "0.1.0" },
           instructions: INSTRUCTIONS,
         }),
       );

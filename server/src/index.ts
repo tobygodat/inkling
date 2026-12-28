@@ -71,13 +71,13 @@ function servers(env: Env): Servers {
     url,
     auth,
     mcp: new OAuthResourceServer<Env, Owner>({
-      resourceMetadata: { resource: resources.mcp, authorization_servers: [url], resource_name: "Inkling" },
+      resourceMetadata: { resource: resources.mcp, authorization_servers: [url], resource_name: "inkling" },
       requiredScopes: ["library:read"],
       validateToken: validate,
       handler: errors(serveMcp),
     }),
     sync: new OAuthResourceServer<Env, Owner>({
-      resourceMetadata: { resource: resources.sync, authorization_servers: [url], resource_name: "Inkling sync" },
+      resourceMetadata: { resource: resources.sync, authorization_servers: [url], resource_name: "inkling sync" },
       requiredScopes: ["sync"],
       validateToken: validate,
       handler: errors(serveSync),
@@ -111,7 +111,7 @@ export default {
 
       if (pathname === "/google/callback") return await googleCallback(request, env, s.auth.getOAuthApi(env));
 
-      if (pathname === "/") return new Response("Inkling's server. Connect to it from the app or an agent at /mcp.\n");
+      if (pathname === "/") return new Response("inkling's server. Connect to it from the app or an agent at /mcp.\n");
 
       return await s.auth.fetch(request, env, ctx);
     } catch (e) {

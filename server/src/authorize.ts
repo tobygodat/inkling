@@ -47,7 +47,7 @@ async function showConsent(request: Request, oauth: OAuthHelpers): Promise<Respo
   const details = await oauth.describeConsent(authRequest);
   const consent = await oauth.beginConsent(authRequest);
 
-  return page(`Allow ${details.clientName} to use Inkling?`, consentForm(details, consent.handle), 200, consent.headers);
+  return page(`Allow ${details.clientName} to use inkling?`, consentForm(details, consent.handle), 200, consent.headers);
 }
 
 function consentForm(details: ConsentDescription, handle: string): string {

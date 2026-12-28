@@ -56,7 +56,7 @@ describe("over-the-air builds", () => {
     expect(page.status).toBe(200);
     expect(page.headers.get("cache-control")).toBe("no-store");
     const pageHtml = await page.clone().text();
-    expect(pageHtml).toContain("Install Inkling Dev");
+    expect(pageHtml).toContain("Install inkling dev");
     expect(pageHtml).toContain("Version 0.1.0 (20261121.0900)");
 
     const { manifest, ipa } = await chain(url);
@@ -64,7 +64,7 @@ describe("over-the-air builds", () => {
     expect(plist.headers.get("cache-control")).toBe("no-store");
     const plistXml = await plist.text();
     expect(plistXml).toContain("<string>com.tobygodat.inkling.dev</string>");
-    expect(plistXml).toContain("<string>Inkling Dev</string>");
+    expect(plistXml).toContain("<string>inkling dev</string>");
 
     const file = await call(local(ipa));
     expect(file.status).toBe(200);
