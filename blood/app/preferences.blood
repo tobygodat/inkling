@@ -12,7 +12,7 @@ pub fn line_label(spacing: f64,phone: bool) -> str {
 
 pub fn appearance_form(f: Form) -> f64 needs { native.Apple } {
     let section = if route(f.root) == "writing" { "writing" } else { "reading" }
-    if !native.phone() { return mac_appearance(f,section,MAC_TOP) }
+    if !native.phone() { return mac_appearance(f,section) }
     reader_fill_appearance(f,native.scaled_size(17.0),false,value(f.db,"appearance.page").to_u64())
 }
 pub fn provider_form(f: Form) -> f64 needs { native.Apple } {
@@ -47,7 +47,34 @@ pub fn provider_form(f: Form) -> f64 needs { native.Apple } {
     }
     native.observe(f.root,c"modelEnded:","UITextFieldTextDidEndEditingNotification",model)
     let _ = f.words(native.text(node(db,"settings.status")),y+88.0,60.0,true)
-    y+150.0
+    y += 150.0
+    f.heading("Ask",y,30.0)
+    f.toggle("Look in my notes and drafts","ask-writing",ASK_WRITING,value(db,"settings.askWriting") > 0.0,y+30.0)
+    let note = f.words(ask_writing_words(labels[selected]),y+80.0,60.0,true)
+    let h = std.f64.max(60.0,words_height(note,f.w-40.0))
+    place(note,20.0,y+80.0,f.w-40.0,h)
+    y+100.0+h
+}
+
+pub const ASK_SENT: u64 = 561
+pub const ASK_WRITING: u64 = 562
+pub const ASK_WHOLE: u64 = 563
+/// Whose hands the words go into is said where he allows it.
+fn ask_writing_words(provider: str) -> str { "Off, Ask looks for answers in your articles, books and highlights. On, it looks in your writing too, and sends $provider the passages that fit your question." }
+pub fn ask_writing(root: native.Obj) needs { native.Apple,std.sys.Fs } {
+    let db = store(root)
+    let on = value(db,"settings.askWriting") == 0.0
+    let dir = directory(db)
+    let path = "$dir/settings.json"
+    // A file that can't be read is no settings at all to the patch, and stays as it is.
+    let before = if std.sys.Fs.exists(path) ?? true { core.files.read(path) ?? "" } else { r#"{"provider":"Claude"}"# }
+    let after = patch_preference(before,"ask_writing",if on { "true" } else { "false" })
+    if after is .Some(json) {
+        core.files.atomic(core.files.Destination { dir: dir.clone(),leaf: "settings.json",temp: "settings.tmp" },json) ?? { unsaved(db,"Couldn’t save this setting. The others haven’t changed.") }
+    } else { issue(db,"Couldn’t read your settings. The file is untouched, and this choice wasn’t saved. Try again.") }
+    load_settings(db,dir)
+    // The iPhone's switch is already on its way. A new one in its place would jump.
+    if !native.phone() || (value(db,"settings.askWriting") == 1.0) != on { redraw(root) }
 }
 
 /// Where the fields of the AI page start, clear of their names.
@@ -72,6 +99,9 @@ priv fn mac_provider(f: Form,labels: [str],selected: u64) -> f64 needs { native.
     native.observe(f.root,c"modelEnded:","NSControlTextDidEndEditingNotification",model)
     y = f.mac_note("Ask and writing help use your own key, kept in this Mac’s Keychain. Leave the model empty for the one inkling suggests.","",y+MAC_ROW)
     y = f.mac_note(native.text(node(db,"settings.status")),"provider-status",y)
+    y = f.mac_group("Ask",y)
+    y = f.mac_switch("Look in my notes and drafts","ask-writing",ASK_WRITING,value(db,"settings.askWriting") > 0.0,y)
+    y = f.mac_note(ask_writing_words(labels[selected]),"",y)
     if !signed_in(db) { return y }
     y = f.mac_group("Your library in other apps",y)
     let _ = f.mac_deed("Agents",if value(db,"account.agents") > 0.0 { "Copied" } else { "Copy address" },"copy-agents-address",619,y)
@@ -138,7 +168,6 @@ pub fn preferences_action(root: native.Obj,tag: u64) needs { native.Apple,std.sy
     if tag == 683 || tag == 684 { key = "density"; raw = std.json.encode(if tag == 683 { "compact" } else { "comfortable" }) }
     if tag >= 685 && tag <= 690 { key = "mode"; raw = std.json.encode(["light","paper","sepia","sage","dusk","night"][tag-685]) }
     if tag == 691 { mac_face_menu(root); return }
-    if tag >= 720 && tag <= 725 { key = "face"; raw = std.json.encode(core.appearance.faces()[tag-720]) }
     if tag == 692 || tag == 693 { key = "text_size"; raw = "${std.num.clamp(value(db,"settings.$section.size").to_i64()+(if tag == 692 { -1 } else { 1 }),15,32)}" }
     if tag == 694 || tag == 695 { key = "line_spacing"; raw = "${std.num.clamp(value(db,"settings.$section.spacing").to_i64()+(if tag == 694 { -5 } else { 5 }),120,220)}" }
     if tag >= 710 && tag <= 712 { native.put(native.preferences(),"inkling.readerMargin",native.number([16.0f64,24.0,36.0][tag-710])) }
@@ -162,7 +191,7 @@ pub fn preferences_action(root: native.Obj,tag: u64) needs { native.Apple,std.sy
         let .Some(after) = patched else { issue(db,"Couldn’t read your settings. The file is untouched, and this choice wasn’t saved. Try again."); return }
         core.files.atomic(core.files.Destination { dir: dir.clone(),leaf: "settings.json",temp: "settings.tmp" },after) ?? { unsaved(db,"Couldn’t save this setting. The others haven’t changed."); return }
         load_settings(db,dir)
-        if after != before && ((tag >= 685 && tag <= 695) || (tag >= 720 && tag <= 725)) { feel(.Step) }
+        if after != before && tag >= 685 && tag <= 695 { feel(.Step) }
     }
     if tag >= 699 && tag <= 705 {
         if isolated() { provide { DemoKeys(node(db,"settings.keys")) } { provider_key(db,tag) } }

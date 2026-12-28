@@ -1,0 +1,125 @@
+namespace app
+
+/// The open note stays itself when its file is renamed and another takes the name, and Restore puts back the words
+/// on the page and nothing else. Real pages, real files and the folder's own events. Part of compare/app/notes.py.
+pub fn own_proof(root: native.Obj,vault: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    let index = note_database(db)
+    let dir = "$vault/Names"
+    let first = "First note.\n\nIts own words."
+    let other = "Different note."
+    std.sys.Fs.make_dir_all(dir) ?? return 201
+    for kind in ["fresh","known","traded","over"] {
+        for typed in [false,true] {
+            if !own_write("$dir/a.md",first) || (kind != "fresh" && !own_write("$dir/c.md",other)) { return 202 }
+            let row = own_listed(db,"Names/a.md") ?? return 203
+            let second = if kind == "fresh" { "" } else { (own_listed(db,"Names/c.md") ?? return 203).id.clone() }
+            if !note_await(db) { return 203 }
+            note_show(root,row.id)
+            if !note_selected(db) || writer_body(db) != .Some(first.clone()) { return 204 }
+            let words = first.clone()
+            if typed { words = "$first Typed 🌙."; proof_type(node(db,"writer.editor")," Typed 🌙.",false); if value(db,"writer.dirty") != 1.0 { return 205 } }
+            // All of it before the app hears of any.
+            let place = if kind == "traded" { "Names/c.md" } else { "Names/b.md" }
+            if kind == "over" { std.sys.Fs.remove("$dir/a.md") ?? return 206 } else { std.sys.Fs.rename("$dir/a.md","$dir/b.md") ?? return 206 }
+            if kind == "fresh" { if !own_write("$dir/a.md",other) { return 206 } } else { std.sys.Fs.rename("$dir/c.md","$dir/a.md") ?? return 206 }
+            if kind == "traded" { std.sys.Fs.rename("$dir/b.md","$dir/c.md") ?? return 206 }
+            if typed { if !writer_leave(db) { return 207 } } else { note_refresh(root) }
+            if writer_body(db) != .Some(words.clone()) { return 208 }
+            for _ in 0u64..60 {
+                proof_wait(0.01)
+                if note_selected(db) && writer_body(db) != .Some(words.clone()) { return 209 }
+            }
+            if !note_await(db) || (std.sys.Fs.read_text("$dir/a.md") ?? "") != other { return 210 }
+            // The note that had the name keeps its id, its words and its versions, and so does the one that has it now.
+            if kind == "over" && !typed {
+                if note_lookup(index,row.id).is_some() || note_selected(db) { return 211 }
+            } else {
+                let now = note_lookup(index,row.id) ?? return 212
+                if kind != "over" && now.file.path != place { return 213 }
+                if now.file.path == "Names/a.md" || (std.sys.Fs.read_text("$vault/${now.file.path}") ?? "") != words { return 214 }
+                if native.text(node(node(db,"writer.item"),"note")) != row.id || native.text(node(node(db,"writer.item"),"path")) != now.file.path { return 215 }
+            }
+            for version in note_versions(index,row.id) {
+                if !(note_version(index,row.id,version.seq) ?? "").starts_with(first) { return 216 }
+            }
+            let taken = note_at(index,"Names/a.md") ?? return 217
+            if taken.id == row.id || (!second.is_empty() && taken.id != second) { return 217 }
+            if note_versions(index,taken.id).len() != 1 || note_version(index,taken.id,note_versions(index,taken.id)[0].seq) != .Some(other.clone()) { return 218 }
+            if !own_clear(dir) { return 219 }
+            // Really deleted, the page closes by itself, and no file made after it is any of these notes.
+            for _ in 0u64..1000 { if !note_selected(db) && (note_select(index,"parent='Names'",[]) ?? []).is_empty() { break }; proof_wait(0.01) }
+            if note_selected(db) || !note_await(db) || !(note_select(index,"parent='Names'",[]) ?? []).is_empty() { return 220 }
+        }
+    }
+    own_restore(root,dir)
+}
+
+/// The version on the page is the one restored, even once it is no longer kept. What was there goes into the
+/// versions first, and what another app wrote meanwhile stays, in the note or beside it.
+priv fn own_restore(root: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    let index = note_database(db)
+    if !own_write("$dir/r.md","Oldest words.") || !own_write("$dir/s.md","Another note.") { return 221 }
+    let row = own_listed(db,"Names/r.md") ?? return 221
+    let second = own_listed(db,"Names/s.md") ?? return 221
+    if !note_await(db) { return 221 }
+    note_show(root,row.id)
+    proof_type(node(db,"writer.editor")," Newer words.",false)
+    if !writer_leave(db) { return 222 }
+    dispatch(root,961)
+    let seq = native.text(node(db,"notes.seq"))
+    if native.text(node(db,"notes.preview")) != "Oldest words." { return 223 }
+    for i in 0u64..51 { if !note_preserve(index,row.id,"Filler $i") { return 224 } }
+    if note_version(index,row.id,seq).is_some() { return 224 }
+    // Another app writes too, and the app hasn't heard of it when Restore is pressed.
+    let late = "Oldest words. Newer words. Written elsewhere."
+    if !own_write("$dir/r.md",late) { return 225 }
+    dispatch(root,966)
+    if writer_body(db) != .Some("Oldest words.") || !writer_leave(db) || !note_await(db) { return 226 }
+    if native.text(node(node(db,"writer.item"),"note")) != row.id || (std.sys.Fs.read_text("$dir/r.md") ?? "") != "Oldest words." { return 227 }
+    let kept = own_has(index,row.id,late) || own_kept(dir,late)
+    if !kept || !own_has(index,row.id,"Oldest words. Newer words.") { return 228 }
+    // With another note open, nothing of this one can be put into it.
+    dispatch(root,961)
+    let preview = node(db,"notes.preview")
+    if preview == native.nil() { return 229 }
+    native.Apple.retain(preview)
+    note_show(root,second.id)
+    native.put(db,"notes.preview",preview)
+    native.put(db,"notes.of",native.string(row.id))
+    dispatch(root,966)
+    native.Apple.release(preview)
+    if node(db,"notes.preview") != native.nil() || writer_body(db) != .Some("Another note.") || !writer_leave(db) { return 230 }
+    if (std.sys.Fs.read_text("$dir/s.md") ?? "") != "Another note." || note_versions(index,second.id).len() != 1 { return 231 }
+    forget(db,"issue")
+    if !own_clear(dir) || !note_await(db) { return 232 }
+    if native.msg_two(native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager"),native.Apple.sel(c"removeItemAtPath:error:"),native.string(dir),native.nil()).bits() == 0 { return 232 }
+    for _ in 0u64..1000 { if note_at(index,"Names").is_none() { break }; proof_wait(0.01) }
+    if note_at(index,"Names").is_some() || !note_await(db) { return 232 }
+    0
+}
+
+priv fn own_has(index: str,id: str,words: str) -> bool needs { native.Apple } {
+    for version in note_versions(index,id) { if note_version(index,id,version.seq) == .Some(words.clone()) { return true } }
+    false
+}
+priv fn own_kept(dir: str,words: str) -> bool needs { std.sys.Fs } {
+    for name in std.sys.Fs.list(dir) ?? return false { if (std.sys.Fs.read_text("$dir/${name.name}") ?? "") == words { return true } }
+    false
+}
+priv fn own_clear(dir: str) -> bool needs { std.sys.Fs } {
+    for file in std.sys.Fs.list(dir) ?? return false { std.sys.Fs.remove("$dir/${file.name}") ?? return false }
+    true
+}
+/// As other apps save: a new file put in place of the old one.
+priv fn own_write(path: str,words: str) -> bool needs { native.Apple } {
+    native.msg_two(native.data(words),native.Apple.sel(c"writeToFile:atomically:"),native.string(path),native.num(1)).bits() != 0
+}
+priv fn own_listed(db: native.Obj,path: str) -> Option<NoteRow> needs { native.Apple } {
+    for _ in 0u64..1000 {
+        if note_at(note_database(db),path) is .Some(row) && note_versions(note_database(db),row.id).len() > 0 { return .Some(row) }
+        proof_wait(0.01)
+    }
+    .None
+}

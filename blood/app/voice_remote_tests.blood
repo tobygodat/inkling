@@ -67,6 +67,44 @@ test "a sentence made ahead plays at once when a skip lands on it" {
     }
 }
 
+test "paused, the lock screen is told of every sentence he moves to" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        // A speed of this test's own. Tests in the process beside this one change the saved one, and the
+        // lock screen is rightly told of that too.
+        let before = native.send(native.preferences(), c"volatileDomainForName:", native.string("NSArgumentDomain"))
+        let pinned = native.make(c"NSMutableDictionary")
+        if before != native.nil() { native.set(pinned, c"addEntriesFromDictionary:", before) }
+        save(pinned, "inkling.narration.rate", 1.0)
+        let _ = native.msg_two(native.preferences(), native.Apple.sel(c"setVolatileDomain:forName:"), pinned, native.string("NSArgumentDomain"))
+        defer { let _ = native.msg_two(native.preferences(), native.Apple.sel(c"setVolatileDomain:forName:"), if before != native.nil() { before } else { voice_dict() }, native.string("NSArgumentDomain")) }
+        let root = listening_root(long_words())
+        let db = store(root)
+        voice_start_at(root, 0, false)
+        // Takes are made ahead, as they are for a downloaded voice.
+        for _ in 0u64..5 { made(root) }
+        assert voice_count(node(db, "voice.ahead")) == 4
+        let told = native.make(c"NSMutableArray")
+        native.put(db, "voice.toldTo", told)
+        native.put(db, "voice.session", native.make(c"NSObject"))
+        voice_pause(root)
+        assert voice_count(told) == 1
+        for (tag, to) in [(302u64, 1.0f64), (302, 2.0), (302, 3.0), (302, 4.0), (302, 5.0), (302, 6.0), (301, 5.0), (301, 4.0)] {
+            let before = voice_count(told)
+            reader_voice_action(root, tag)
+            assert voice_count(told) == before + 1 && value(db, "reader.speech") == 2.0
+            let last = voice_at(told, before)
+            assert std.f64.abs(value(last, "MPNowPlayingInfoPropertyElapsedPlaybackTime") - to * 29.0 / voice_pace(db)) < 0.01
+            assert value(last, "MPNowPlayingInfoPropertyPlaybackRate") == 0.0
+            // It is told once.
+            voice_session_update(root)
+            assert voice_count(told) == before + 1
+        }
+        reader_drop(db, "voice.session")
+    }
+}
+
 test "the lock screen counts the chapter, and scrubbing stays in it" {
     provide { Services, native.Apple } {
         let pool = native.pool()

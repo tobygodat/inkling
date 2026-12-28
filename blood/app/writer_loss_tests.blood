@@ -64,6 +64,43 @@ test "deleting a draft and undoing it keeps what its review accepted" {
     }
 }
 
+test "replacing the whole text right after a background save stays in the same draft" {
+    provide { Services, native.Apple, Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-loss")?
+        defer { let _ = try temp.close() }
+        let root = open_review(temp.path())?
+        let db = store(root)
+        let docs = core.documents.Documents.new(temp.path())
+        save(db,"review.active",0.0)
+        // What he typed reaches the disk, and the window hasn't heard of it yet.
+        save(db,"writer.rev",1.0)
+        save(db,"writer.dirty",1.0)
+        save(db,"writer.saving",1.0)
+        let job = voice_dict()
+        for key in ["directory","writer.id","writer.gate"] { native.put(job,key,node(db,key)) }
+        native.put(job,"root",root)
+        native.put(job,"writer.kind",native.string("save"))
+        native.put(job,"writer.base",node(db,"writer.disk"))
+        native.put(job,"writer.body",native.string("typed"))
+        save(job,"writer.rev",1.0)
+        save(job,"writer.epoch",value(db,"writer.epoch"))
+        writer_bg_save(job)
+        assert value(job,"writer.ok") == 1.0 && docs.read("a")? == "typed"
+        writer_replace(db,"all new",true)
+        assert native.text(node(db,"writer.id")) == "a" && node(db,"writer.notice") == native.nil()
+        assert docs.read("a")? == "all new" && docs.list().len() == 2 && value(db,"writer.dirty") == 0.0
+        // Its answer comes late and changes nothing.
+        writer_done(native.Apple.retain(job))
+        assert native.text(node(db,"writer.disk")) == "all new" && docs.read("a")? == "all new"
+        // Changed by someone else, both texts are still kept.
+        docs.write("a","from the phone")?
+        writer_replace(db,"mine",true)
+        assert docs.read("a")? == "from the phone" && docs.list().len() == 3 && docs.read(native.text(node(db,"writer.id")))? == "mine"
+    }
+}
+
 test "leaving, quitting and a full disk keep a review's decisions as they stand" {
     provide { Services, native.Apple, Events } {
         let pool = native.pool()
@@ -141,7 +178,7 @@ priv fn undo_window(db: native.Obj, name: std.ffi.CStr) -> native.Obj needs { na
     native.set(window,c"setDelegate:",root)
     let editor = node(db,"writer.editor")
     native.add(native.get(window,c"contentView"),editor)
-    native.observe(root,c"writerEdit:","NSTextStorageDidProcessEditingNotification",native.get(editor,c"textStorage"))
+    native.observe(root,c"writerEdit:","NSTextStorageWillProcessEditingNotification",native.get(editor,c"textStorage"))
     save(db,"review.active",0.0)
     window
 }

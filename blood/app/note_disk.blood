@@ -98,7 +98,10 @@ priv fn note_subdir(dir: NoteDir, name: str, info: native.NoteInfo) -> Option<No
     if info.folder != 1 || info.device != dir.device || !note_folder_name(name) { return .None }
     let fd = native.Apple.note_folder(dir.fd, std.ffi.CStr.from_str(name) ?? return .None)
     if fd < 0 { return .None }
-    if note_info(fd, "") != .Some(info) {
+    // Its dates may have changed since: a file made, saved or renamed in it does that. It is still that folder.
+    let same = note_info(fd, "") is .Some(now) && now.folder == 1 && now.device == info.device &&
+        note_identity(dir.volume, now) == note_identity(dir.volume, info)
+    if !same {
         let _ = native.Apple.note_close(fd)
         return .None
     }
@@ -181,7 +184,8 @@ pub fn note_walk(root: NoteRoot) -> Option<NoteWalk> needs { native.Apple } {
     }
 }
 
-priv fn note_contents(slot: NoteSlot) -> Option<str> needs { native.Apple, std.mem.Arena } {
+/// What a file says, and which file that was at the time.
+priv fn note_held(slot: NoteSlot) -> Option<(native.NoteInfo,str)> needs { native.Apple, std.mem.Arena } {
     let info = note_info(slot.dir.fd, slot.name)?
     if info.device != slot.dir.device || info.folder != 0 || info.size > NOTE_LIMIT { return .None }
     let fd = native.Apple.note_file(slot.dir.fd, std.ffi.CStr.from_str(slot.name) ?? return .None, false, false)
@@ -196,16 +200,54 @@ priv fn note_contents(slot: NoteSlot) -> Option<str> needs { native.Apple, std.m
         at += n.to_u64()
     }
     if note_info(fd, "") != .Some(info) || note_info(slot.dir.fd, slot.name) != .Some(info) { return .None }
-    .Some(std.bytes.Bytes.into_str(move data) ?? return .None)
+    .Some((info,std.bytes.Bytes.into_str(move data) ?? return .None))
 }
-pub fn note_read(root: NoteRoot, path: str) -> Option<str> needs { native.Apple } {
+priv fn note_contents(slot: NoteSlot) -> Option<str> needs { native.Apple, std.mem.Arena } {
+    let (_,text) = note_held(slot)?
+    .Some(text)
+}
+/// The words at a path and the file they came from, as one: looked at apart, they could be of two files.
+pub fn note_text(root: NoteRoot, path: str) -> Option<(NoteFile,str)> needs { native.Apple } {
     provide { std.mem.Arena } {
         let slot = note_slot(root, path)?
         defer { let _ = native.Apple.note_close(slot.dir.fd) }
         if !note_markdown(slot.name) { return .None }
-        let text = note_contents(slot)?
+        let (info,text) = note_held(slot)?
         if !note_still_here(root, path, slot) { return .None }
-        .Some(text)
+        .Some((note_disk_entry(slot.dir, path, info),text))
+    }
+}
+pub fn note_read(root: NoteRoot, path: str) -> Option<str> needs { native.Apple } {
+    let (_,text) = note_text(root, path)?
+    .Some(text)
+}
+
+/// Where a file known by its identity is now: at a path a listing of the folder would find, not in the folder
+/// as a note, or not to be told.
+pub enum NotePlace { Here(NoteFile), Gone, Unsure }
+
+/// Asks the system for the one file, however large the folder is.
+pub fn note_where(root: NoteRoot, identity: str) -> NotePlace needs { native.Apple } {
+    if identity.is_empty() { return .Gone }
+    let parts = std.text.split_views(identity, ":")
+    if parts.len() < 2 { return .Unsure }
+    let inode = std.num.parse_u64(parts[1].to_owned()) ?? return .Unsure
+    provide { std.mem.Arena } {
+        let dir = note_directory(root.path, root.identity, false) ?? return .Unsure
+        defer { let _ = native.Apple.note_close(dir.fd) }
+        let buf = Vec.zeroed_u8(1024)
+        let last = ""
+        for _ in 0..4 {
+            let n = native.Apple.note_find(dir.fd, inode, mut buf)
+            if n < 0 { return .Unsure }
+            if n == 0 { return .Gone }
+            let path = std.bytes.to_str(buf[0..n.to_u64()]) ?? return .Gone
+            if note_stat(root, path) is .Some(file) && file.identity == identity { return .Here(file) }
+            // Twice at one path that is no note of this folder. A path that changed was only on its way.
+            if path == last { return .Gone }
+            last = path.clone()
+        }
+        .Unsure
     }
 }
 pub fn note_displaced(stage: str) -> Option<str> needs { native.Apple } {
@@ -223,7 +265,16 @@ pub fn note_discard_stage(stage: str, expected: str) -> bool needs { native.Appl
         if !slot.name.starts_with("Inkling-swap-") { return false }
         let info = note_info(slot.dir.fd,slot.name) ?? return false
         if note_contents(slot) != .Some(expected.clone()) || !note_still_staged(stage,slot,info) { return false }
+        note_forget_trade(stage)
         native.Apple.note_unlink(slot.dir.fd,std.ffi.CStr.from_str(slot.name) ?? return false,0) == 0
+    }
+}
+/// Once the index has the new file, which one it was needn't be kept.
+priv fn note_forget_trade(stage: str) needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let slot = note_stage("$stage.id") ?? return
+        defer { let _ = native.Apple.note_close(slot.dir.fd) }
+        if slot.name.starts_with("Inkling-swap-") { let _ = native.Apple.note_unlink(slot.dir.fd,std.ffi.CStr.from_str(slot.name) ?? return,0) }
     }
 }
 
@@ -337,6 +388,30 @@ pub fn note_move(root: NoteRoot, file: NoteFile, dest: str) -> bool needs { nati
             native.Apple.note_flush(target.dir.fd) == 0 && native.Apple.note_flush(source.dir.fd) == 0
     }
 }
+/// Trades a note's file for the staged one. Another file can take the name in the last moment. It is put back.
+priv fn note_trade(source: NoteSlot, target: NoteSlot, old: str, new: str) -> bool needs { native.Apple, std.mem.Arena } {
+    let from = std.ffi.CStr.from_str(source.name) ?? return false
+    let to = std.ffi.CStr.from_str(target.name) ?? return false
+    if !native.Apple.note_rename(source.dir.fd, from, target.dir.fd, to, true) { return false }
+    if note_info(target.dir.fd, target.name) is .Some(info) && note_identity(target.dir.volume, info) == old { return true }
+    if note_info(source.dir.fd, source.name) is .Some(info) && note_identity(source.dir.volume, info) == new {
+        let _ = native.Apple.note_rename(source.dir.fd, from, target.dir.fd, to, true)
+    }
+    false
+}
+/// Which file is at a stage now and which was made for it. They differ once the two have traded places.
+priv fn note_traded(stage: str) -> Option<(str,str)> needs { native.Apple } {
+    provide { std.mem.Arena } {
+        let slot = note_stage(stage)?
+        defer { let _ = native.Apple.note_close(slot.dir.fd) }
+        let info = note_info(slot.dir.fd, slot.name)?
+        let old = note_identity(slot.dir.volume, info)
+        let new = note_contents(NoteSlot { dir: slot.dir.clone(),name: "${slot.name}.id" })?
+        if new.is_empty() || new == old { return .None }
+        .Some((old,new))
+    }
+}
+
 /// `saved_at` is as in `note_write_new`, for a text another device wrote.
 pub fn note_swap(root: NoteRoot, file: NoteFile, body: str, stage: str, saved_at: Option<u64> = .None) -> bool needs { native.Apple } {
     provide { std.mem.Arena } {
@@ -361,12 +436,18 @@ pub fn note_swap(root: NoteRoot, file: NoteFile, body: str, stage: str, saved_at
         if next < 0 { return false }
         defer { let _ = native.Apple.note_close(next) }
         if !note_write_all(next, body) || !native.Apple.note_permissions(fd, next) ||
-            (saved_at is .Some(ms) && !native.Apple.note_date(next, ms)) ||
-            !native.Apple.note_sync(next) || native.Apple.note_flush(target.dir.fd) != 0 { return false }
+            (saved_at is .Some(ms) && !native.Apple.note_date(next, ms)) { return false }
+        // Which file the new text is in has to be known after the two trade places, even if inkling stops right then.
+        let ours = note_identity(target.dir.volume, note_info(next, "") ?? return false)
+        let slip = native.Apple.note_file(target.dir.fd, std.ffi.CStr.from_str("${target.name}.id") ?? return false, true, true)
+        if slip < 0 { return false }
+        let written = note_write_all(slip, ours) && native.Apple.note_flush(slip) == 0
+        let _ = native.Apple.note_close(slip)
+        if !written || !native.Apple.note_sync(next) || native.Apple.note_flush(target.dir.fd) != 0 { return false }
         let staged = note_info(next, "") ?? return false
         if !note_still_staged(stage, target, staged) || !note_still_here(root, file.path, source) ||
             note_info(source.dir.fd, source.name) != .Some(info) { return false }
-        if !native.Apple.note_rename(source.dir.fd, from, target.dir.fd, to, true) { return false }
+        if !note_trade(source, target, file.identity, ours) { return false }
         let saved = native.Apple.note_flush(source.dir.fd)
         let displaced = native.Apple.note_flush(target.dir.fd)
         saved == 0 && displaced == 0 && native.Apple.note_sync(next)

@@ -1,0 +1,1150 @@
+/// Links between notes, and keeping them right when notes move.
+///
+/// A link finds its note as in Obsidian: "[[Essay]]" by name wherever it is, "[[Work/Essay]]" by the end of its
+/// path, and a Markdown link from the folder its own note is in. `links` has every link as it was last read.
+///
+/// When a note or a folder moves, `moves` keeps where it was. Before any newer text is read, those links that
+/// meant something that moved are put in `fixes`, with what they meant: only then is it known, as another
+/// device may have put the links in its text right already. Later each such note is saved with its links written
+/// anew, the way his own typing is. Only a move does this. A new note that takes a name never does, because in
+/// a first sync a link can point at the wrong note until the right one is there.
+namespace app
+
+priv fn note_link_schema(conn: u64) needs { native.Apple } fails { NoteError } {
+    note_exec(conn,r#"
+        ALTER TABLE notes ADD COLUMN linked INTEGER NOT NULL DEFAULT 0;
+        CREATE INDEX note_named ON notes(name) WHERE gone=0;
+        CREATE INDEX note_unlinked ON notes(pk) WHERE linked=0 AND folder=0;
+        CREATE TABLE links(
+            pk INTEGER NOT NULL, target TEXT NOT NULL, wiki INTEGER NOT NULL, key TEXT NOT NULL, file INTEGER NOT NULL,
+            PRIMARY KEY(pk,target,wiki)
+        ) WITHOUT ROWID;
+        CREATE INDEX link_key ON links(key);
+        CREATE TABLE moves(pk INTEGER PRIMARY KEY, path TEXT NOT NULL, name TEXT NOT NULL, folder INTEGER NOT NULL, planned INTEGER NOT NULL DEFAULT 0, back INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX move_name ON moves(name);
+        CREATE TABLE fixes(
+            pk INTEGER NOT NULL, target TEXT NOT NULL, wiki INTEGER NOT NULL, way TEXT NOT NULL, note INTEGER NOT NULL, path TEXT NOT NULL,
+            PRIMARY KEY(pk,target,wiki)
+        ) WITHOUT ROWID;
+        CREATE TABLE earlier(name TEXT NOT NULL, path TEXT NOT NULL, pk INTEGER NOT NULL, PRIMARY KEY(name,path,pk)) WITHOUT ROWID;
+        CREATE TRIGGER link_moved AFTER UPDATE OF path ON notes WHEN NEW.path<>OLD.path AND NEW.gone=0 BEGIN
+            -- One that comes back from having been deleted, somewhere else, has moved too.
+            -- Said without "OR IGNORE": inside a trigger, the statement that set it off decides about conflicts.
+            UPDATE moves SET path=OLD.path,name=OLD.name,back=OLD.gone,planned=0 WHERE pk=OLD.pk AND planned=1;
+            INSERT INTO moves(pk,path,name,folder,back) SELECT OLD.pk,OLD.path,OLD.name,OLD.folder,OLD.gone
+                WHERE NOT EXISTS(SELECT 1 FROM moves WHERE pk=OLD.pk);
+            INSERT INTO earlier SELECT OLD.name,OLD.path,OLD.pk
+                WHERE OLD.folder=0 AND NOT EXISTS(SELECT 1 FROM earlier WHERE name=OLD.name AND path=OLD.path AND pk=OLD.pk);
+        END;
+        CREATE TRIGGER link_lost AFTER DELETE ON notes BEGIN
+            DELETE FROM links WHERE pk=OLD.pk;
+            DELETE FROM moves WHERE pk=OLD.pk;
+            DELETE FROM fixes WHERE pk=OLD.pk OR note=OLD.pk;
+            DELETE FROM earlier WHERE pk=OLD.pk;
+        END;"#)?
+    // Names compare as the disk compares them, however their accents are written.
+    let names: Vec<(str,str)> = []
+    {
+        let get = note_prepare(conn,"SELECT pk,name FROM notes")?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        while note_step(get)? {
+            let name = note_column(get,1)?
+            let key = note_key(name)
+            if key != name { names.push((note_column(get,0)?,key)) }
+        }
+    }
+    for (pk,key) in names { agent_exec(conn,"UPDATE notes SET name=?2 WHERE pk=?1",[pk.clone(),key.clone()])? }
+    note_exec(conn,"PRAGMA user_version=5;")?
+}
+
+/// A name or path as the disk compares it, without its case and however its accents are written.
+pub fn note_key(name: str) -> str needs { native.Apple } {
+    let plain = for b in std.bytes.of_str(name) { if b >= 128 { break false } } else { true }
+    if plain { return std.text.lower(name) }
+    let pool = native.pool()
+    defer native.Apple.pop(pool)
+    books.narration.unicode.to_lowercase(native.text(native.get(native.string(name),c"precomposedStringWithCanonicalMapping")))
+}
+
+/// How a link was written, so that it is written the same way again.
+@derive(Copy,Eq,Show)
+pub enum LinkWay { Name, Path, Relative }
+priv fn way_word(way: LinkWay) -> str { match way { .Name => "name",.Path => "path",.Relative => "relative" } }
+priv fn way_of(word: str) -> LinkWay { if word == "name" { .Name } else if word == "path" { .Path } else { .Relative } }
+
+pub struct LinkFound { pk: str, path: str, way: LinkWay }
+
+priv fn link_hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c-'0') } else if c >= 'a' && c <= 'f' { .Some(c-'a'+10) } else if c >= 'A' && c <= 'F' { .Some(c-'A'+10) } else { .None }
+}
+
+/// What a link says it points at, without what Markdown needs around it. "" for one that isn't for a note or
+/// a file here, such as a web address or a heading in the same note.
+pub fn link_target(text: str,link: markup.NoteLink) -> str {
+    link_decode(text[link.target.start..link.target.end].clone(),link.kind == .Wiki)
+}
+priv fn link_decode(written: str,wiki: bool) -> str {
+    let raw = written.clone()
+    if wiki { return raw }
+    if raw.starts_with("<") && raw.ends_with(">") { raw = raw[1..raw.len()-1].clone() }
+    if link_web(raw) { return "" }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '%' && i+2 < raw.len() && link_hex(raw.byte(i+1)) is .Some(hi) && link_hex(raw.byte(i+2)) is .Some(lo) {
+            out.push_byte(hi*16+lo)
+            i += 3
+            continue
+        }
+        if c == '\\' && i+1 < raw.len() && raw.byte(i+1) < 128 && !link_word(raw.byte(i+1)) { i += 1; continue }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn link_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == ' ' }
+
+/// Whether it starts with a scheme, as "https:" and "mailto:" do, or is an address without one.
+pub fn link_web(target: str) -> bool {
+    if target.starts_with("//") { return true }
+    let i = 0u64
+    while i < target.len() {
+        let c = target.byte(i)
+        if c == ':' { return i > 1 }
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '+' || c == '-' || c == '.') { return false }
+        i += 1
+    }
+    false
+}
+
+priv const LINK_FILES: [str; 24] = ["png","jpg","jpeg","gif","webp","heic","heif","svg","avif","bmp","tiff","pdf","mp3","m4a","wav","flac","ogg","mp4","mov","webm","mkv","canvas","base","epub"]
+
+/// Whether it is for something else than a note. A Markdown link has the whole name of its file.
+priv fn link_file(target: str,wiki: bool) -> bool {
+    let name = std.path.file_name(target) ?? target.clone()
+    let dot = name.rfind(".") ?? return false
+    let ext = std.text.lower(name[dot+1..name.len()].clone())
+    if ext == "md" { return false }
+    if !wiki { return true }
+    for known in LINK_FILES { if ext == known { return true } }
+    false
+}
+/// The name a note must have for the link to be for it, as `notes.name` has it.
+priv fn link_key(target: str,file: bool) -> str needs { native.Apple } {
+    let name = note_key(if (try target.rfind("/")) is .Ok(at) { target[at+1..target.len()].clone() } else { target.clone() })
+    if file || name.ends_with(".md") { name } else { "$name.md" }
+}
+
+/// `target` from the folder `dir`, or `.None` where it leaves the writing folder.
+priv fn link_join(dir: str,target: str) -> Option<str> {
+    let parts: Vec<str> = []
+    if !target.starts_with("/") { for part in std.text.split_views(dir,"/") { if !part.is_empty() { parts.push(part.to_owned()) } } }
+    for part in std.text.split_views(target,"/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { let _ = parts.pop() ?? return .None; continue }
+        parts.push(part.to_owned())
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts,"/")) }
+}
+/// The way from the folder `dir` to `path`.
+priv fn link_relative(dir: str,path: str) -> str {
+    let from: Vec<str> = []
+    for part in std.text.split_views(dir,"/") { if !part.is_empty() { from.push(part.to_owned()) } }
+    let to: Vec<str> = []
+    for part in std.text.split_views(path,"/") { to.push(part.to_owned()) }
+    let same = 0u64
+    while same < from.len() && same+1 < to.len() && from[same] == to[same] { same += 1 }
+    let out: Vec<str> = []
+    for _ in same..from.len() { out.push("..") }
+    for i in same..to.len() { out.push(to[i].clone()) }
+    std.text.join(out,"/")
+}
+
+/// Whether a wiki link says the way from its own note's folder, and not a name or a path from the top.
+priv fn link_dotted(target: str) -> bool { target.starts_with("./") || target.starts_with("../") }
+/// The way from the folder `dir` to `path` as a link has it. Without its "./" a wiki link would be for a name anywhere.
+priv fn link_toward(dir: str,path: str,wiki: bool) -> str {
+    let way = link_relative(dir,path)
+    if wiki && !way.starts_with("../") { "./$way" } else { way }
+}
+
+/// `Now`, before the moves that aren't planned yet, or before all of `moves`.
+@derive(Copy,Eq,Show)
+priv enum LinkTime { Now, Before, Earliest }
+/// Every note of a name, at one of these times.
+priv struct LinkNames { conn: u64, at: LinkTime, known: Map<str,Vec<(str,str)>> }
+priv fn link_names(conn: u64,at: LinkTime) -> LinkNames { LinkNames { conn,at,known: Map.new() } }
+priv fn link_named(mut names: LinkNames,key: str) -> Vec<(str,str)> needs { native.Apple } fails { NoteError } {
+    if names.known.get_cloned(key) is .Some(rows) { return rows }
+    let get = agent_query(names.conn,if names.at != .Now { r#"
+        SELECT m.pk AS pk,m.path AS path,m.back*2+n.gone*4 AS late FROM moves m JOIN notes n ON n.pk=m.pk WHERE m.name=?1 AND m.planned<=?2 AND n.folder=0
+        UNION ALL SELECT pk,path,1 FROM notes WHERE name=?1 AND gone=0 AND folder=0 AND pk NOT IN (SELECT pk FROM moves WHERE planned<=?2) ORDER BY late,pk"# }
+        else { "SELECT pk,path FROM notes WHERE name=?1 AND gone=0 AND folder=0 AND ?2=?2 ORDER BY pk" },[key.clone(),if names.at == .Before { "0" } else { "1" }])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    let rows: Vec<(str,str)> = []
+    while note_step(get)? { rows.push((note_column(get,0)?,note_column(get,1)?)) }
+    let _ = names.known.insert(key.clone(),rows.clone())
+    rows
+}
+
+/// The note a link in the note at `from` is for. Of several, the one at that very path, then the nearest the
+/// top in the folder the link is in, then anywhere.
+priv fn link_find(mut names: LinkNames,target: str,wiki: bool,from: str) -> Option<LinkFound> needs { native.Apple } fails { NoteError } {
+    if target.is_empty() { return .None }
+    let rows = link_named(mut names,link_key(target,false))?
+    if rows.is_empty() { return .None }
+    let dir = note_above(from)
+    if !wiki || link_dotted(target) {
+        if link_join(dir,target) is .Some(path) {
+            let want = note_key(path)
+            if !want.ends_with(".md") { want.push(".md") }
+            for (pk,at) in rows { if note_key(at) == want { return .Some(LinkFound { pk: pk.clone(),path: at.clone(),way: .Relative }) } }
+        }
+        if target.starts_with(".") { return .None }
+    }
+    let want = note_key(link_join("",target) ?? return .None)
+    if !want.ends_with(".md") { want.push(".md") }
+    let way: LinkWay = if want.contains("/") { .Path } else { .Name }
+    let home = if dir.is_empty() { "" } else { "${note_key(dir)}/" }
+    let best: Option<(str,str)> = .None
+    let near = false
+    for (pk,at) in rows {
+        let key = note_key(at)
+        if key == want { return .Some(LinkFound { pk: pk.clone(),path: at.clone(),way }) }
+        if !key.ends_with("/$want") { continue }
+        let here = key.starts_with(home)
+        let better = if best is .Some(old) { if here != near { here } else { at.len() < old.1.len() || (at.len() == old.1.len() && at < old.1) } } else { true }
+        if better { best = .Some((pk.clone(),at.clone())); near = here }
+    }
+    let (pk,path) = best?
+    .Some(LinkFound { pk,path,way })
+}
+
+/// Records the links of one note, in place of those it had.
+priv fn link_put(conn: u64,id: str,body: str) needs { native.Apple } fails { NoteError } {
+    agent_exec(conn,"DELETE FROM links WHERE pk=(SELECT pk FROM notes WHERE id=?)",[id.clone()])?
+    agent_exec(conn,"UPDATE notes SET linked=1 WHERE id=? AND linked=0",[id.clone()])?
+    if !body.contains("[") { return }
+    let found = markup.note_links(body)
+    if found.is_empty() { return }
+    let late = link_moving(conn,id)?
+    let put = note_prepare(conn,"INSERT OR IGNORE INTO links SELECT pk,?2,?3,?4,?5 FROM notes WHERE id=?1")?
+    defer { let _ = native.Apple.sql_finalize(put) }
+    for link in found {
+        let target = link_target(body,link)
+        if target.is_empty() || target.len() > 1024 || target.contains("\0") { continue }
+        let wiki = link.kind == .Wiki
+        let file = link_file(target,wiki)
+        note_bind(put,1,id)?
+        note_bind(put,2,target)?
+        note_bind(put,3,if wiki { "1" } else { "0" })?
+        note_bind(put,4,link_key(target,file))?
+        note_bind(put,5,if file { "1" } else { "0" })?
+        note_apply(put)?
+        if late is .Some(place) && !file { link_late(conn,id,target,wiki,place)? }
+    }
+}
+
+/// Where the note was and is, while there are moves not every changed note has been read since.
+priv fn link_moving(conn: u64,id: str) -> Option<(str,str)> needs { native.Apple } fails { NoteError } {
+    let get = agent_query(conn,"SELECT coalesce(m.path,n.path),n.path FROM notes n LEFT JOIN moves m ON m.pk=n.pk WHERE n.id=? AND EXISTS(SELECT 1 FROM moves)",[id.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    if note_step(get)? { .Some((note_column(get,0)?,note_column(get,1)?)) } else { .None }
+}
+/// A link written in another app just before a note was renamed there is first read after the move. If it finds
+/// nothing now and found a note then, it is for that note.
+priv fn link_late(conn: u64,id: str,target: str,wiki: bool,place: (str,str)) needs { native.Apple } fails { NoteError } {
+    let after = link_names(conn,.Now)
+    if link_find(mut after,target,wiki,place.1)?.is_some() { return }
+    let before = link_names(conn,.Earliest)
+    let meant = link_find(mut before,target,wiki,place.0)? ?? link_find(mut before,target,wiki,place.1)? ?? return
+    agent_exec(conn,"INSERT OR IGNORE INTO fixes SELECT pk,?2,?3,?4,?5,'' FROM notes WHERE id=?1",[id.clone(),target.clone(),if wiki { "1" } else { "0" },way_word(meant.way),meant.pk.clone()])?
+}
+
+/// Reads the links of notes that were in the index before it had links.
+priv fn link_catch_up(db: str) needs { native.Apple } fails { NoteError } {
+    while true {
+        let conn = note_open(db)?
+        defer { let _ = native.Apple.sql_close(conn) }
+        // Asked first without holding up anyone who is saving. Nearly always there is nothing to do.
+        if link_unread(conn,1)?.is_empty() { return }
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        // The texts are read inside, as one saved meanwhile has had its links read from what it says now.
+        note_exec(conn,"BEGIN IMMEDIATE")?
+        for (id,body) in link_unread(conn,256)? { link_put(conn,id,body)? }
+        note_exec(conn,"COMMIT")?
+    }
+}
+priv fn link_unread(conn: u64,limit: u64) -> Vec<(str,str)> needs { native.Apple } fails { NoteError } {
+    let get = note_prepare(conn,"SELECT n.id,f.body FROM notes n JOIN note_fts f ON f.rowid=n.pk WHERE n.linked=0 AND n.folder=0 AND n.gone=0 AND n.pending=0 LIMIT $limit")?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    let rows: Vec<(str,str)> = []
+    while note_step(get)? { rows.push((note_column(get,0)?,note_column(get,1)?)) }
+    rows
+}
+
+/// Where a file is once the folders have moved, the deepest first.
+priv fn link_carried(folders: [(str,str)],path: str) -> str {
+    for (from,dest) in folders { if path.starts_with("$from/") { return "$dest${path[from.len()..]}" } }
+    path.clone()
+}
+/// Files whose links still wait to be put right, when a folder they are in moves.
+priv fn link_carry(conn: u64,folders: [(str,str)]) needs { native.Apple } fails { NoteError } {
+    let paths: Vec<str> = []
+    {
+        let get = note_prepare(conn,"SELECT DISTINCT path FROM fixes WHERE note=0 AND way<>'new'")?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        while note_step(get)? { paths.push(note_column(get,0)?) }
+    }
+    // Two folders can trade places, so no path is taken twice.
+    let moved: Vec<(str,str)> = []
+    for path in paths { let to = link_carried(folders,path); if to != path { moved.push((path.clone(),to)) } }
+    for i in 0u64..moved.len() { agent_exec(conn,"UPDATE fixes SET path=?2 WHERE note=0 AND way<>'new' AND path=?1",[moved[i].0.clone(),"//$i"])? }
+    for i in 0u64..moved.len() { agent_exec(conn,"UPDATE fixes SET path=?2 WHERE note=0 AND way<>'new' AND path=?1",["//$i",moved[i].1.clone()])? }
+}
+
+/// A link as `fixes` tells them apart.
+priv fn link_mark(target: str,wiki: bool) -> str { if wiki { "w$target" } else { "m$target" } }
+/// A link as it is written, and how often a text has it.
+priv struct LinkSaid { target: str, wiki: bool, label: str, part: str, n: u64 }
+priv fn link_said(text: str) -> Map<str,LinkSaid> {
+    let out: Map<str,LinkSaid> = Map.new()
+    for link in markup.note_links(text) {
+        let wiki = link.kind == .Wiki
+        let raw = link_mark(text[link.whole.start..link.whole.end],wiki)
+        let n = if out.get_cloned(raw) is .Some(said) { said.n+1 } else { 1 }
+        let label = if link.label.start == link.target.start { "" } else { text[link.label.start..link.label.end].clone() }
+        let _ = out.insert(raw,LinkSaid { target: link_target(text,link),wiki,label,part: text[link.part.start..link.part.end].clone(),n })
+    }
+    out
+}
+/// Whether one can be the other, edited or put right: much the same words, or the same heading.
+priv fn link_alike(a: LinkSaid,b: LinkSaid) -> bool {
+    if a.label.is_empty() || b.label.is_empty() { return a.part == b.part || a.part.is_empty() || b.part.is_empty() }
+    a.label.contains(b.label) || b.label.contains(a.label) || (!a.part.is_empty() && a.part == b.part)
+}
+priv fn link_waiting(conn: u64) -> bool needs { native.Apple } fails { NoteError } {
+    let get = note_prepare(conn,"SELECT EXISTS(SELECT 1 FROM fixes)")?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    note_step(get)? && note_column(get,0)? == "1"
+}
+/// Folders a note was in before, other than the one it is in.
+priv fn link_dirs(conn: u64,from: str) -> Vec<str> needs { native.Apple } fails { NoteError } {
+    let get = agent_query(conn,"SELECT path FROM earlier WHERE pk=(SELECT pk FROM notes WHERE path=? AND gone=0)",[from.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    let out: Vec<str> = []
+    while note_step(get)? {
+        let dir = note_above(note_column(get,0)?)
+        if dir != note_above(from) && !out.contains(dir) { out.push(dir) }
+    }
+    out
+}
+/// Where a link that says the way leads from `dir`, as `LinkStood` compares it.
+priv fn link_led(dir: str,target: str,file: bool) -> Option<str> needs { native.Apple } {
+    let path = link_join(dir,target)?
+    if file { return .Some(path) }
+    let key = note_key(path)
+    .Some(if key.ends_with(".md") { key } else { "$key.md" })
+}
+/// What each link to be put right led to from the folders its note was in. Another link that led to the same from
+/// there was a second way to the same thing. That it still leads there doesn't show that anyone put the first
+/// one right.
+priv struct LinkStood { dirs: Vec<str>, led: Set<str> }
+priv fn link_goal_mark(fix: LinkFix) -> str { if fix.note == "0" { "f${fix.path}" } else { "n${fix.note}" } }
+priv fn link_stood(conn: u64,from: str,fixes: [LinkFix]) -> LinkStood needs { native.Apple } fails { NoteError } {
+    let out = LinkStood { dirs: link_dirs(conn,from)?,led: Set.new() }
+    for fix in fixes {
+        if fix.way != .Relative || fix.late { continue }
+        for dir in out.dirs { if link_led(dir,fix.target,fix.note == "0") is .Some(path) { let _ = out.led.insert("${link_goal_mark(fix)}\0$path") } }
+    }
+    out
+}
+/// Whether a link with this target was a second way to `goal`.
+priv fn link_second(stood: LinkStood,goal: str,target: str) -> bool needs { native.Apple } {
+    for dir in stood.dirs { if link_led(dir,target,goal.starts_with("f")) is .Some(path) && stood.led.contains("$goal\0$path") { return true } }
+    false
+}
+/// Newer text for a note whose links still wait to be put right, before it takes the old text's place.
+priv fn link_newer(conn: u64,id: str,body: str) needs { native.Apple } fails { NoteError } {
+    let was = ""
+    {
+        // Every text that was read is in the history. The one to search in is gone once a change was noticed.
+        let get = agent_query(conn,"SELECT body FROM history WHERE id=?1 AND EXISTS(SELECT 1 FROM fixes WHERE pk=(SELECT pk FROM notes WHERE id=?1)) ORDER BY seq DESC LIMIT 1",[id.clone()])?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        if !note_step(get)? { return }
+        was = note_column(get,0)?
+    }
+    if was != body { link_compared(conn,id,was,body)? }
+}
+/// Nothing on the disk tells an old link from a new one for another note or file of that name, but the two texts
+/// do. One that is still there as it was written is the old one, and one that wasn't there is new. New ones are
+/// kept in `fixes` too, as they are written, with "new" for their way, and are left as they are. Where it can't be
+/// told which is which, all of them are: two written alike, or one more that says what the old one would say once
+/// it is put right, as another device may have done that. So is every link once the old ones are gone.
+///
+/// A new one that has to be put right itself, as its own note or file moved after it was written, is a fix of its
+/// own, for the link as it is written. See `link_plan`.
+priv fn link_compared(conn: u64,id: str,was: str,body: str) needs { native.Apple } fails { NoteError } {
+    let fixes: Vec<LinkFix> = []
+    let traced: Vec<LinkFix> = []
+    // What the new ones to be put right have for a target. There, a link of that spelling can be one of several.
+    let several: Set<str> = Set.new()
+    for fix in link_fixes(conn,id,true)? {
+        if fix.raw.is_empty() { fixes.push(fix.clone()); continue }
+        let _ = several.insert(link_mark(fix.target,fix.wiki))
+        traced.push(fix.clone())
+    }
+    if fixes.is_empty() && traced.is_empty() { return }
+    let fresh = link_fresh(conn,id)?
+    let place = ""
+    {
+        let get = agent_query(conn,"SELECT path FROM notes WHERE id=?",[id.clone()])?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        if !note_step(get)? { return }
+        place = note_column(get,0)?
+    }
+    let had = link_said(was)
+    let has = link_said(body)
+    let names = link_names(conn,.Now)
+    // How each link to be put right is written in either text, and what newly came by what it leads to.
+    let written: Map<str,Vec<str>> = Map.new()
+    let came: Map<str,Vec<str>> = Map.new()
+    for raw in had.keys_view() { if had.get_cloned(raw) is .Some(said) { link_among(mut written,link_mark(said.target,said.wiki),raw) } }
+    for raw in has.keys_view() {
+        let said = has.get_cloned(raw) ?? continue
+        let before = if had.get_cloned(raw) is .Some(old) { old.n } else { 0 }
+        if before == 0 { link_among(mut written,link_mark(said.target,said.wiki),raw) }
+        if said.n <= before || said.target.is_empty() || said.target.starts_with("/") { continue }
+        if link_find(mut names,said.target,said.wiki,place)? is .Some(found) { link_among(mut came,"n${found.pk}",raw) }
+        if !said.wiki || link_dotted(said.target) { if link_join(note_above(place),said.target) is .Some(path) { link_among(mut came,"f$path",raw) } }
+    }
+    let dirs: Option<Vec<str>> = .None
+    let left: Vec<bool> = []
+    let fewer: Vec<u64> = []
+    // Those that now say the way to each file.
+    let says: Map<str,Vec<u64>> = Map.new()
+    for i in 0u64..fixes.len() {
+        let fix = fixes[i]
+        let file = fix.note == "0"
+        // Where a link finds no other note, one more is for the same note as those that were there. But it can have
+        // been written where its own note was before, read only now, and then it can be for what was beside it there.
+        let elsewhere = file || (link_find(mut names,fix.target,fix.wiki,place)? is .Some(found) && found.pk != fix.note)
+        let other = elsewhere || several.contains(link_mark(fix.target,fix.wiki))
+        let mine = written.get_cloned(link_mark(fix.target,fix.wiki)) ?? []
+        let (olds,stay) = (0u64,0u64)
+        let unsure = false
+        let kept: Vec<LinkSaid> = []
+        let gone: Vec<LinkSaid> = []
+        let gone_fresh: Vec<LinkSaid> = []
+        let more: Vec<str> = []
+        for raw in mine {
+            let old = had.get_cloned(raw)
+            let now = has.get_cloned(raw)
+            let (a,b) = (if old is .Some(o) { o.n } else { 0 },if now is .Some(o) { o.n } else { 0 })
+            if fresh.contains(raw) {
+                if a > b && old is .Some(o) { gone_fresh.push(o.clone()) }
+                if b == 0 { link_note_new(conn,id,raw,"")? }
+                continue
+            }
+            olds += a
+            stay += std.num.min(a,b)
+            if old is .Some(o) { kept.push(o.clone()); if a > b { for _ in b..a { gone.push(o.clone()) } } }
+            if b > a && a == 0 && !other {
+                if dirs.is_none() { dirs = .Some(link_dirs(conn,place)?) }
+                for dir in dirs ?? [] { if link_find(mut names,fix.target,fix.wiki,if dir.is_empty() { "-" } else { "$dir/-" })? is .Some(found) && found.pk != fix.note { other = true } }
+            }
+            if b > a { if !other || (!elsewhere && a > 0) { stay += b-a } else if a > 0 || raw.contains("\0") { unsure = true } else { more.push(raw.clone()) } }
+        }
+        let edited = 0u64
+        for raw in more {
+            let now = has.get_cloned(raw) ?? continue
+            let was_old = for o in gone { if link_alike(o,now) { break true } } else { false }
+            let was_new = for o in gone_fresh { if link_alike(o,now) { break true } } else { false }
+            if !was_old { link_note_new(conn,id,raw,fix.note)?; continue }
+            if was_new { unsure = true }
+            edited += now.n
+        }
+        if edited > gone.len() { unsure = true }
+        stay += edited
+        if other && !unsure {
+            for raw in came.get_cloned(if file { "f${fix.path}" } else { "n${fix.note}" }) ?? [] {
+                let now = has.get_cloned(raw) ?? continue
+                // A wiki link whose note or file has a name it can't say is put right as a Markdown link.
+                if (now.wiki && !fix.wiki) || (now.target == fix.target && now.wiki == fix.wiki) { continue }
+                if for o in kept { if link_alike(o,now) { break true } } else { false } { unsure = true; break }
+            }
+        }
+        left.push(unsure || stay == 0)
+        if !file || fix.way != .Relative { continue }
+        if stay < olds { fewer.push(i) }
+        if link_join(note_above(place),fix.target) is .Some(path) {
+            let key = link_mark(path,fix.wiki)
+            let all = says.get_cloned(key) ?? []
+            all.push(i)
+            let _ = says.insert(key,all)
+        }
+    }
+    // One that now says the way to where another went that is there less often may have been written for that one.
+    let at = 0u64
+    while at < fewer.len() {
+        let fix = fixes[fewer[at]]
+        at += 1
+        for i in says.get_cloned(link_mark(fix.path,fix.wiki)) ?? [] {
+            if left[i] { continue }
+            left[i] = true
+            fewer.push(i)
+        }
+    }
+    for i in 0u64..fixes.len() {
+        if !left[i] { continue }
+        agent_exec(conn,"DELETE FROM fixes WHERE pk=(SELECT pk FROM notes WHERE id=?) AND target=? AND wiki=? AND way<>'new'",[id.clone(),fixes[i].target.clone(),if fixes[i].wiki { "1" } else { "0" }])?
+        for raw in written.get_cloned(link_mark(fixes[i].target,fixes[i].wiki)) ?? [] { link_note_new(conn,id,raw,"")? }
+    }
+    for fix in traced {
+        let raw = fix.raw.clone()
+        let mine = written.get_cloned(link_mark(fix.target,fix.wiki)) ?? []
+        let old = had.get_cloned(raw)
+        let now = has.get_cloned(raw)
+        let (a,b) = (if old is .Some(o) { o.n } else { 0 },if now is .Some(o) { o.n } else { 0 })
+        let elsewhere = fix.note == "0" || (link_find(mut names,fix.target,fix.wiki,place)? is .Some(found) && found.pk != fix.note)
+        let keep = b > 0 && (b <= a || !elsewhere)
+        if old is .Some(said) {
+            // Put right by another device, and then this is one more.
+            let right = for one in came.get_cloned(link_goal_mark(fix)) ?? [] {
+                let o = has.get_cloned(one) ?? continue
+                if (o.wiki && !fix.wiki) || (o.target == fix.target && o.wiki == fix.wiki) { continue }
+                if link_alike(said,o) { break true }
+            } else { false }
+            if right { keep = false }
+            else if a > b {
+                // With other words now, if it can only be this one.
+                let n = 0u64
+                let sure = true
+                let edited: Vec<str> = []
+                for one in mine {
+                    if one == raw { continue }
+                    let (was_n,now_n) = (if had.get_cloned(one) is .Some(o) { o.n } else { 0 },if has.get_cloned(one) is .Some(o) { o.n } else { 0 })
+                    let o = has.get_cloned(one) ?? had.get_cloned(one) ?? continue
+                    if was_n == now_n || !link_alike(said,o) { continue }
+                    if was_n > 0 || one.contains("\0") { sure = false; break }
+                    n += now_n
+                    edited.push(one.clone())
+                }
+                if sure && n <= a-b { for one in edited { link_trace(conn,id,one,fix)? } }
+            }
+        }
+        if !keep { agent_exec(conn,"DELETE FROM fixes WHERE pk=(SELECT pk FROM notes WHERE id=?) AND target=? AND wiki=?",[id.clone(),raw[1..].clone(),link_kind(raw)])? }
+    }
+}
+/// `fixes.wiki` for a new link that has to be put right itself, where `target` is all of it as it is written.
+/// That keeps it apart from the fix for a target, and from the row that says that it is new.
+priv fn link_kind(raw: str) -> str { if raw.starts_with("w") { "3" } else { "2" } }
+/// Has a new link put right the way `fix` is.
+priv fn link_trace(conn: u64,id: str,raw: str,fix: LinkFix) needs { native.Apple } fails { NoteError } {
+    agent_exec(conn,"INSERT OR IGNORE INTO fixes SELECT pk,?2,?3,?4,?5,?6 FROM notes WHERE id=?1",[id.clone(),raw[1..].clone(),link_kind(raw),way_word(fix.way),fix.note.clone(),if fix.note == "0" { fix.path.clone() } else { "" }])?
+}
+/// The target of a link that is all there is in `raw`, after its mark.
+priv fn link_raw_target(raw: str) -> str {
+    let text = raw[1..].clone()
+    for link in markup.note_links(text) { if link.whole.start == 0 && link.whole.end == text.len() { return link_target(text,link) } }
+    ""
+}
+priv fn link_among(mut all: Map<str,Vec<str>>,key: str,one: str) {
+    let rows = all.get_cloned(key) ?? []
+    rows.push(one.clone())
+    let _ = all.insert(key.clone(),rows)
+}
+/// Keeps a link as a new one, beside the fix for `note` that isn't for it. With "" it is forgotten.
+priv fn link_note_new(conn: u64,id: str,raw: str,note: str) needs { native.Apple } fails { NoteError } {
+    let row: Vec<str> = [id.clone(),raw[1..].clone(),if raw.starts_with("w") { "1" } else { "0" }]
+    if note.is_empty() { agent_exec(conn,"DELETE FROM fixes WHERE pk=(SELECT pk FROM notes WHERE id=?) AND target=? AND wiki=? AND way='new'",row)?; return }
+    row.push(note.clone())
+    agent_exec(conn,"INSERT OR IGNORE INTO fixes SELECT pk,?2,?3,'new',?4,'' FROM notes WHERE id=?1",row)?
+}
+/// The links kept as new ones, as they are written, those to be put right themselves too.
+priv fn link_fresh(conn: u64,id: str) -> Set<str> needs { native.Apple } fails { NoteError } {
+    let get = agent_query(conn,"SELECT target,wiki IN (1,3) FROM fixes WHERE pk=(SELECT pk FROM notes WHERE id=?) AND (way='new' OR wiki>1)",[id.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    let out: Set<str> = Set.new()
+    while note_step(get)? { let _ = out.insert(link_mark(note_column(get,0)?,note_column(get,1)? == "1")) }
+    out
+}
+
+priv struct LinkRow { pk: str, target: str, wiki: bool, file: bool, was: str, now: str }
+
+/// Puts the links that meant something that has moved in `fixes`. In a transaction.
+///
+/// Where a target waits already, that fix is for the links from before. The new ones beside it meant what the
+/// target led to until now, so each gets a fix of its own, once.
+priv fn link_plan(conn: u64) needs { native.Apple } fails { NoteError } {
+    let folders: Vec<(str,str)> = []
+    let any = false
+    {
+        let get = note_prepare(conn,"SELECT m.path,n.path,m.folder FROM moves m JOIN notes n ON n.pk=m.pk WHERE m.planned=0 ORDER BY length(m.path) DESC")?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        while note_step(get)? {
+            any = true
+            if note_column(get,2)? == "1" { folders.push((note_column(get,0)?,note_column(get,1)?)) }
+        }
+    }
+    if !any { return }
+    if !folders.is_empty() { link_carry(conn,folders)? }
+    let rows: Vec<LinkRow> = []
+    {
+        let get = note_prepare(conn,r#"
+            SELECT l.pk,l.target,l.wiki,l.file,coalesce(m.path,n.path),n.path
+            FROM links l JOIN notes n ON n.pk=l.pk AND n.gone=0 LEFT JOIN moves m ON m.pk=l.pk AND m.planned=0
+            WHERE m.pk IS NOT NULL OR l.key IN (SELECT name FROM moves WHERE planned=0 UNION SELECT n.name FROM moves m JOIN notes n ON n.pk=m.pk WHERE m.planned=0)
+                OR (l.file=1 AND EXISTS(SELECT 1 FROM moves WHERE folder=1 AND planned=0))"#)?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        while note_step(get)? {
+            rows.push(LinkRow { pk: note_column(get,0)?,target: note_column(get,1)?,wiki: note_column(get,2)? == "1",
+                file: note_column(get,3)? == "1",was: note_column(get,4)?,now: note_column(get,5)? })
+        }
+    }
+    if rows.is_empty() { note_exec(conn,"UPDATE moves SET planned=1 WHERE planned=0")?; return }
+    let fresh: Map<str,Vec<str>> = Map.new()
+    {
+        let get = note_prepare(conn,"SELECT pk,target,wiki FROM fixes WHERE way='new'")?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        while note_step(get)? {
+            let raw = link_mark(note_column(get,1)?,note_column(get,2)? == "1")
+            let target = link_raw_target(raw)
+            if !target.is_empty() { link_among(mut fresh,"${note_column(get,0)?}\0${link_mark(target,raw.starts_with("w"))}",raw) }
+        }
+    }
+    let before = link_names(conn,.Before)
+    let after = link_names(conn,.Now)
+    for row in rows {
+        let way: LinkWay = .Relative
+        let to = ""
+        let path = ""
+        if row.file {
+            // Files that aren't notes are in no index. Whether there is one is asked when the link is written.
+            let near = !row.wiki || link_dotted(row.target)
+            if !near && !row.target.contains("/") { continue }
+            if !near { way = .Path }
+            let old = link_join(if near { note_above(row.was) } else { "" },row.target) ?? continue
+            path = link_carried(folders,old)
+            if link_join(if near { note_above(row.now) } else { "" },row.target) == .Some(path.clone()) { continue }
+        } else {
+            let meant = link_find(mut before,row.target,row.wiki,row.was)? ?? continue
+            if link_find(mut after,row.target,row.wiki,row.now)? is .Some(found) && link_holds(found,meant.pk,meant.way) { continue }
+            way = meant.way
+            to = meant.pk.clone()
+        }
+        if to.is_empty() { to = "0" }
+        agent_exec(conn,"INSERT OR IGNORE INTO fixes VALUES(?,?,?,?,?,?)",[row.pk.clone(),row.target.clone(),if row.wiki { "1" } else { "0" },way_word(way),to.clone(),path.clone()])?
+        for raw in fresh.get_cloned("${row.pk}\0${link_mark(row.target,row.wiki)}") ?? [] {
+            agent_exec(conn,"INSERT OR IGNORE INTO fixes VALUES(?,?,?,?,?,?)",[row.pk.clone(),raw[1..].clone(),link_kind(raw),way_word(way),to.clone(),path.clone()])?
+        }
+    }
+    note_exec(conn,"UPDATE moves SET planned=1 WHERE planned=0")?
+}
+
+/// A path in a Markdown link. Between "<" and ">" spaces stay as they are.
+priv fn link_encode(path: str,bracketed: bool) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    for c in path.chars() {
+        let part = ""
+        std.text.push_char(mut part,c)
+        let b = part.byte(0)
+        let bare = b < 32 || b == 127 || b == '%' || b == '#' || b == '<' || b == '>' || b == '\\' || b == '?' || b == ':' ||
+            (!bracketed && (b == ' ' || b == '(' || b == ')' || b == '"' || b == '|'))
+        if bare {
+            out.push("%")
+            out.push(hex[(b/16).to_u64()..(b/16).to_u64()+1])
+            out.push(hex[(b%16).to_u64()..(b%16).to_u64()+1])
+        } else { out.push(part) }
+    }
+    out
+}
+
+/// The path of a note as a wiki link has it, or "" where the name has what a wiki link can't.
+priv fn link_plain(path: str) -> str {
+    for bad in ["[","]","#","|","^"] { if path.contains(bad) { return "" } }
+    if path.starts_with(" ") || path.ends_with(" ") { "" } else { path.clone() }
+}
+
+/// How a link in the note at `from` is written so that it finds the note `to` at `path`. A Markdown link always
+/// says the way there: only some apps would look for its name.
+priv fn link_spell(mut names: LinkNames,way: LinkWay,wiki: bool,from: str,to: str,path: str) -> str needs { native.Apple } fails { NoteError } {
+    if way == .Relative || !wiki { return link_toward(note_above(from),path,wiki) }
+    let name = std.path.file_name(path) ?? path.clone()
+    if way == .Name && link_find(mut names,name,true,from)? is .Some(found) && found.pk == to { name } else { path.clone() }
+}
+
+/// One that is `late` is only for a link that finds nothing. One with a `raw` is only for the new link written so.
+priv struct LinkFix { target: str, wiki: bool, way: LinkWay, note: str, path: str, late: bool, raw: str }
+/// A link of a text, what it points at, and which fix is for it. A new one with none is left as it is.
+priv struct LinkSeen { target: str, wiki: bool, link: markup.NoteLink, fix: Option<u64>, fresh: bool }
+priv struct LinkEdit { at: markup.ByteRange, text: str }
+
+priv fn link_edited(text: str,edits: [LinkEdit]) -> str {
+    let out = ""
+    let at = 0u64
+    for e in edits {
+        if e.at.start < at { continue }
+        out.push(text[at..e.at.start])
+        out.push(e.text)
+        at = e.at.end
+    }
+    out.push(text[at..text.len()])
+    out
+}
+priv fn link_sorted(edits: Vec<LinkEdit>) -> Vec<LinkEdit> {
+    let out = edits.clone()
+    out.sort_by(|a: LinkEdit,b: LinkEdit| -> Ordering { if a.at.start < b.at.start { .Less } else if a.at.start > b.at.start { .Greater } else { .Equal } })
+    out
+}
+
+/// A wiki or Markdown link's own words for its new target, in the form it had.
+priv fn link_rewrite(text: str,link: markup.NoteLink,target: str,now: str,from: str,to: str) -> LinkEdit {
+    let raw = text[link.target.start..link.target.end]
+    let kept = if link.kind == .Inline || std.text.lower(target).ends_with(".md") { now.clone() } else { note_path_stem(now) }
+    if link.kind == .Wiki {
+        let plain = link_plain(kept)
+        if !plain.is_empty() { return LinkEdit { at: link.target,text: plain } }
+        let label = if link.label.start == link.target.start { note_stem(to) } else { text[link.label.start..link.label.end].clone() }
+        let part = text[link.part.start..link.part.end].trim().replace(" ","%20")
+        return LinkEdit { at: link.whole,text: "[${label.replace("[","\\[").replace("]","\\]")}](${link_encode(link_relative(note_above(from),to),false)}$part)" }
+    }
+    if !std.text.lower(target).ends_with(".md") && std.text.lower(kept).ends_with(".md") && !link_file(target,false) { kept = note_path_stem(kept) }
+    let whole = raw.starts_with("<")
+    let inside = link.target.start > 0 && text.byte(link.target.start-1) == '<'
+    let path = link_encode(kept,whole || inside)
+    LinkEdit { at: link.target,text: if whole { "<$path>" } else { path } }
+}
+priv fn note_path_stem(path: str) -> str { if std.text.lower(path).ends_with(".md") { path[..path.len()-3].clone() } else { path.clone() } }
+
+priv fn link_there(folder: NoteRoot,path: str) -> bool needs { native.Apple } {
+    let pool = native.pool()
+    defer native.Apple.pop(pool)
+    native.yes_to(native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager"),c"fileExistsAtPath:",native.string("${folder.path}/$path"))
+}
+
+/// With `all`, those for a note that was deleted too.
+priv fn link_fixes(conn: u64,id: str,all: bool = false) -> Vec<LinkFix> needs { native.Apple } fails { NoteError } {
+    let get = agent_query(conn,r#"SELECT f.target,f.wiki,f.way,f.note,CASE WHEN f.note=0 THEN f.path ELSE t.path END,f.note<>0 AND f.path='late'
+        FROM fixes f JOIN notes s ON s.pk=f.pk LEFT JOIN notes t ON t.pk=f.note WHERE s.id=?1 AND f.way<>'new' AND (?2='1' OR f.note=0 OR t.gone=0)"#,[id.clone(),if all { "1" } else { "0" }])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    let out: Vec<LinkFix> = []
+    while note_step(get)? {
+        let kind = note_column(get,1)?
+        let wiki = kind == "1" || kind == "3"
+        let raw = if kind == "2" || kind == "3" { link_mark(note_column(get,0)?,wiki) } else { "" }
+        out.push(LinkFix { target: if raw.is_empty() { note_column(get,0)? } else { link_raw_target(raw) },raw,wiki,way: way_of(note_column(get,2)?),note: note_column(get,3)?,path: note_column(get,4)?,late: note_column(get,5)? == "1" })
+    }
+    out
+}
+
+/// Whether a link still means `note`. One that said the way there has to say it, though Obsidian would find the
+/// note by its name: other apps wouldn't.
+priv fn link_holds(found: LinkFound,note: str,way: LinkWay) -> bool { found.pk == note && (way != .Relative || found.way == .Relative) }
+/// The notes a text says the way to already. Then another device put its links right, and one written as before
+/// is a new one, for the note that is there now. A link that is itself to be put right only seems to say the
+/// way, unless the way to its own note is there too. Where that goes round in a ring nobody can tell, and the
+/// text is left as it is.
+///
+/// A second way to that note from before the move shows nothing.
+///
+/// Each note counts the links that say the way to it. Those that only seem to are taken off, beginning with the
+/// notes no link says the way to. What is left over has one that does, or is in or before a ring.
+priv fn link_told(mut names: LinkNames,links: [LinkSeen],from: str,fixes: [LinkFix],stood: LinkStood) -> Set<str> needs { native.Apple } fails { NoteError } {
+    let left: Map<str,u64> = Map.new()
+    let seems: Map<str,Vec<str>> = Map.new()
+    let once: Set<str> = Set.new()
+    for link in links {
+        // One from the top is never what another device wrote, and one known to be new says nothing about the others.
+        if link.target.starts_with("/") || (link.fresh && link.fix.is_none()) { continue }
+        if !once.insert("${if link.fix is .Some(i) { "$i" } else { "" }}\0${link_mark(link.target,link.wiki)}") { continue }
+        let .Some(found) = link_find(mut names,link.target,link.wiki,from)? else { continue }
+        if found.way != .Relative || link_second(stood,"n${found.pk}",link.target) { continue }
+        let _ = left.insert(found.pk.clone(),(left.get_cloned(found.pk) ?? 0)+1)
+        let .Some(i) = link.fix else { continue }
+        if fixes[i].note == found.pk { continue }
+        let all = seems.get_cloned(fixes[i].note) ?? []
+        all.push(found.pk.clone())
+        let _ = seems.insert(fixes[i].note.clone(),all)
+    }
+    let none: Vec<str> = []
+    for note in seems.keys_view() { if !left.contains(note) { none.push(note.clone()) } }
+    while !none.is_empty() {
+        let note = none.pop() ?? break
+        for other in seems.get_cloned(note) ?? [] {
+            let n = left.get_cloned(other) ?? continue
+            if n > 1 { let _ = left.insert(other.clone(),n-1); continue }
+            let _ = left.remove(other)
+            none.push(other.clone())
+        }
+    }
+    let out: Set<str> = Set.new()
+    for note in left.keys_view() { let _ = out.insert(note.clone()) }
+    out
+}
+/// The files a text says the way to with links that aren't to be put right themselves, but for second ways from
+/// before the move.
+priv fn link_shown(links: [LinkSeen],from: str,stood: LinkStood) -> Set<str> needs { native.Apple } {
+    let out: Set<str> = Set.new()
+    for link in links {
+        if link.target.is_empty() || link.target.starts_with("/") || (link.wiki && !link_dotted(link.target)) || link.fix.is_some() || link.fresh { continue }
+        if link_join(note_above(from),link.target) is .Some(path) && !link_second(stood,"f$path",link.target) { let _ = out.insert(link_mark(path,link.wiki)) }
+    }
+    out
+}
+
+/// The text of the note at `from` with its links put right.
+priv fn link_mended(conn: u64,folder: NoteRoot,from: str,text: str,fixes: [LinkFix],fresh: Set<str>) -> str needs { native.Apple } fails { NoteError } {
+    if fixes.is_empty() { return text.clone() }
+    let own: Map<str,u64> = Map.new()
+    let traced: Map<str,u64> = Map.new()
+    for i in 0u64..fixes.len() {
+        let _ = if fixes[i].raw.is_empty() { own.insert(link_mark(fixes[i].target,fixes[i].wiki),i) } else { traced.insert(fixes[i].raw.clone(),i) }
+    }
+    let links: Vec<LinkSeen> = []
+    for link in markup.note_links(text) {
+        let wiki = link.kind == .Wiki
+        let target = link_target(text,link)
+        let raw = link_mark(text[link.whole.start..link.whole.end],wiki)
+        let new = fresh.contains(raw)
+        links.push(LinkSeen { fix: if new { traced.get_cloned(raw) } else { own.get_cloned(link_mark(target,wiki)) },target,wiki,link,fresh: new })
+    }
+    let names = link_names(conn,.Now)
+    let told: Option<Set<str>> = .None
+    let shown: Option<Set<str>> = .None
+    let edits: Vec<LinkEdit> = []
+    for seen in links {
+        let .Some(i) = seen.fix else { continue }
+        let wiki = seen.wiki
+        let fix = fixes[i]
+        if fix.note == "0" {
+            let near = fix.way == .Relative
+            let now = link_join(if near { note_above(from) } else { "" },seen.target) ?? ""
+            if now == fix.path || !link_there(folder,fix.path) { continue }
+            if !now.is_empty() && link_there(folder,now) {
+                if !near { continue }
+                // Another file is there. This link isn't for that one, unless the way to its own is in the text too.
+                if shown.is_none() { shown = .Some(link_shown(links,from,link_stood(conn,from,fixes)?)) }
+                if shown is .Some(all) && (all.contains(link_mark(fix.path,wiki)) || (wiki && all.contains(link_mark(fix.path,false)))) { continue }
+            }
+            edits.push(link_rewrite(text,seen.link,seen.target,if near { link_toward(note_above(from),fix.path,wiki) } else { fix.path.clone() },from,fix.path))
+            continue
+        }
+        if link_find(mut names,seen.target,wiki,from)? is .Some(found) {
+            if fix.late || link_holds(found,fix.note,fix.way) { continue }
+            if fix.way == .Relative && found.way == .Relative {
+                if told.is_none() { told = .Some(link_told(mut names,links,from,fixes,link_stood(conn,from,fixes)?)?) }
+                if told is .Some(all) && all.contains(fix.note) { continue }
+            }
+        }
+        edits.push(link_rewrite(text,seen.link,seen.target,link_spell(mut names,fix.way,wiki,from,fix.note,fix.path)?,from,fix.path))
+    }
+    if edits.is_empty() { text.clone() } else { link_edited(text,link_sorted(edits)) }
+}
+
+/// What waits for one note, to be put back.
+priv fn link_kept(conn: u64,id: str) -> Vec<Vec<str>> needs { native.Apple } fails { NoteError } {
+    let get = agent_query(conn,"SELECT target,wiki,way,note,path FROM fixes WHERE pk=(SELECT pk FROM notes WHERE id=?)",[id.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    let out: Vec<Vec<str>> = []
+    while note_step(get)? { out.push([id.clone(),note_column(get,0)?,note_column(get,1)?,note_column(get,2)?,note_column(get,3)?,note_column(get,4)?]) }
+    out
+}
+priv fn link_again(index: str,id: str,rows: [Vec<str>],was: str,body: str) needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    for row in rows { agent_exec(conn,"INSERT OR IGNORE INTO fixes SELECT pk,?2,?3,?4,?5,?6 FROM notes WHERE id=?1",row)? }
+    if was != body { link_compared(conn,id,was,body)? }
+    note_exec(conn,"COMMIT")?
+}
+
+/// Puts the links of one note right. Returns whether its text changed. What it was stays in the history, and
+/// the note keeps its date: he didn't write in it.
+priv fn link_mend(index: str,folder: NoteRoot,id: str) -> bool needs { native.Apple } fails { NoteError } {
+    lock_index()
+    defer unlock_index()
+    for _ in 0..4 {
+        for state in [id.clone(),"kept:$id","move:$id","page:$id"] { if note_intent(index,state).is_some() { return false } }
+        let row = note_lookup(index,id) ?? return false
+        let file = note_stat(folder,row.file.path) ?? return false
+        if file.identity != row.file.identity { return false }
+        let text = note_read(folder,file.path) ?? return false
+        let next = ""
+        let rows: Vec<Vec<str>> = []
+        {
+            let conn = note_open(index)?
+            defer { let _ = native.Apple.sql_close(conn) }
+            // It may be newer than what was last read.
+            note_exec(conn,"BEGIN IMMEDIATE")?
+            link_newer(conn,id,text)?
+            note_exec(conn,"COMMIT")?
+            rows = link_kept(conn,id)?
+            next = link_mended(conn,folder,file.path,text,link_fixes(conn,id)?,link_fresh(conn,id)?)?
+        }
+        let changed = next != text && next.len() <= NOTE_LIMIT
+        if changed {
+            let saved = note_exchange(index,folder,id,file,DraftChange { id: "note:$id",base: text.clone(),body: next },.Some(note_changed_at(file)))
+            if saved == .Conflict {
+                // Another app wrote to it in between. Its words go in first.
+                let went = if note_intent(index,id) is .Some(stopped) { note_reopen(index,folder,stopped) } else { true }
+                // The text put right is in the history now, so what still waited was taken for done.
+                link_again(index,id,rows,text,note_read(folder,file.path) ?? text.clone())?
+                if !went { return false }
+                continue
+            }
+            if saved != .Saved { return false }
+        }
+        let conn = note_open(index)?
+        defer { let _ = native.Apple.sql_close(conn) }
+        // One for a note that was deleted waits, in case that note comes back.
+        agent_exec(conn,"DELETE FROM fixes WHERE pk=(SELECT pk FROM notes WHERE id=?) AND NOT EXISTS(SELECT 1 FROM notes t WHERE t.pk=fixes.note AND t.gone=1)",[id.clone()])?
+        return changed
+    }
+    false
+}
+/// When a file was last written, in milliseconds.
+priv fn note_changed_at(file: NoteFile) -> u64 {
+    let parts = std.text.split_views(file.stamp,":")
+    if parts.len() < 3 { return 0 }
+    note_number(parts[1].to_owned())*1000+note_number(parts[2].to_owned())/1000000
+}
+
+/// Puts right every link that a move broke, but not in the note `busy`, which he is writing in. Returns how
+/// many notes changed.
+pub fn note_mend_links(index: str,folder: NoteRoot,busy: str) -> u64 needs { native.Apple } {
+    note_mend_all(index,folder,busy) ?? 0
+}
+priv fn note_mend_all(index: str,folder: NoteRoot,busy: str) -> u64 needs { native.Apple } fails { NoteError } {
+    let ids: Vec<str> = []
+    {
+        let conn = note_open(index)?
+        defer { let _ = native.Apple.sql_close(conn) }
+        note_exec(conn,"BEGIN IMMEDIATE")?
+        link_plan(conn)?
+        note_exec(conn,"DELETE FROM fixes WHERE pk IN (SELECT pk FROM notes WHERE gone=1);
+            DELETE FROM moves WHERE NOT EXISTS(SELECT 1 FROM notes WHERE gone=0 AND pending=1); COMMIT")?
+        let get = note_prepare(conn,"SELECT DISTINCT n.id FROM fixes f JOIN notes n ON n.pk=f.pk WHERE NOT EXISTS(SELECT 1 FROM notes t WHERE t.pk=f.note AND t.gone=1)")?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        while note_step(get)? { ids.push(note_column(get,0)?) }
+    }
+    let changed = 0u64
+    for id in ids {
+        if id == busy { continue }
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        if link_mend(index,folder,id) ?? false { changed += 1 }
+    }
+    changed
+}
+
+/// Two texts of the note at `from` put together. Where that fails only because a link was put right in a line
+/// the other side wrote in, the link is put right on both sides and it is tried again. Only a link that the index
+/// shows to have followed a move counts. One he pointed elsewhere, or that may be for either of two notes, is
+/// left as each side has it, and then both texts are kept.
+pub fn note_merge(index: str,from: str,base: str,ours: str,theirs: str) -> Option<str> needs { native.Apple } {
+    if sync.merge(base,ours,theirs) is .Some(text) { return .Some(text) }
+    let swaps = link_agreed(index,from,link_swaps(base,ours),link_swaps(base,theirs)) ?? return .None
+    if swaps.is_empty() { return .None }
+    sync.merge(link_swapped(base,swaps),link_swapped(ours,swaps),link_swapped(theirs,swaps))
+}
+/// The changes of both sides that only follow a move, with one way to write each link. Fails where one link was
+/// changed on both sides and they aren't surely the same note.
+priv fn link_agreed(index: str,from: str,ours: Vec<LinkSwap>,theirs: Vec<LinkSwap>) -> Vec<LinkSwap> needs { native.Apple } fails { NoteError } {
+    let out: Vec<LinkSwap> = []
+    if ours.is_empty() && theirs.is_empty() { return out }
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let past = link_past(conn,from)?
+    let now = link_names(conn,.Now)
+    for a in ours {
+        let note = link_followed(mut past,a)?
+        let two = for i in 0u64..theirs.len() { if theirs[i].old == a.old && theirs[i].wiki == a.wiki { break i } } else { theirs.len() }
+        if two == theirs.len() { if note.is_some() { out.push(a.clone()) }; continue }
+        let b = theirs[two].clone()
+        if a.new == b.new { if note.is_some() { out.push(a.clone()) }; continue }
+        // Two names it was given apart. The one it has now stays, and it is the same on every device.
+        if note.is_none() || note != link_followed(mut past,b)? { fail NoteError {} }
+        let (one,other) = if a.new < b.new { (a.new.clone(),b.new.clone()) } else { (b.new.clone(),a.new.clone()) }
+        let holds = link_find(mut now,link_decode(one,a.wiki),a.wiki,from)? is .Some(found) && note == .Some(found.pk)
+        if !holds && link_find(mut now,link_decode(other,a.wiki),a.wiki,from)? is .Some(found) && note == .Some(found.pk) { std.mem.swap(mut one,mut other) }
+        out.push(LinkSwap { old: a.old.clone(),new: one.clone(),wiki: a.wiki })
+        out.push(LinkSwap { old: other,new: one,wiki: a.wiki })
+    }
+    for b in theirs {
+        let had = for a in ours { if a.old == b.old && a.wiki == b.wiki { break true } } else { false }
+        if !had && link_followed(mut past,b)?.is_some() { out.push(b.clone()) }
+    }
+    out
+}
+
+/// Every place the index knows a note to have been, here or on the server, deleted ones too.
+priv struct LinkPast { conn: u64, from: Vec<str>, there: Map<str,Vec<(str,str)>> }
+priv fn link_past(conn: u64,from: str) -> LinkPast needs { native.Apple } fails { NoteError } {
+    let there: Map<str,Vec<(str,str)>> = Map.new()
+    let places: Vec<str> = [from.clone()]
+    {
+        let get = agent_query(conn,r#"
+            WITH RECURSIVE up(id,path,above,depth) AS (
+                SELECT id,name,parent,0 FROM remote WHERE folder=0 AND trash=''
+                UNION ALL SELECT up.id,r.name||'/'||up.path,r.parent,depth+1 FROM up JOIN remote r ON r.id=up.above WHERE up.above<>'' AND depth<48
+            ) SELECT coalesce(n.pk,'there:'||up.id),up.path,coalesce(n.gone=0 AND n.path=?1,0) FROM up LEFT JOIN notes n ON n.id=up.id WHERE up.above=''"#,[from.clone()])?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        while note_step(get)? {
+            let path = note_column(get,1)?
+            if note_column(get,2)? == "1" && !places.contains(path) { places.push(path.clone()) }
+            let key = link_key(path,false)
+            let rows = there.get_cloned(key) ?? []
+            rows.push((note_column(get,0)?,path))
+            let _ = there.insert(key,rows)
+        }
+    }
+    let get = agent_query(conn,"SELECT path FROM earlier WHERE pk=(SELECT pk FROM notes WHERE path=? AND gone=0)",[from.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    while note_step(get)? { let path = note_column(get,0)?; if !places.contains(path) { places.push(path) } }
+    LinkPast { conn,from: places,there }
+}
+/// Every note a link in this note can have been for, the ways each was found, and where those notes were.
+priv struct LinkMeant { notes: Vec<str>, ways: Vec<str>, spots: Vec<str> }
+priv fn link_add(mut all: Vec<str>,one: str) { if !all.contains(one) { all.push(one.clone()) } }
+priv fn link_meant(mut past: LinkPast,target: str,wiki: bool) -> LinkMeant needs { native.Apple } fails { NoteError } {
+    let out = LinkMeant { notes: [],ways: [],spots: [] }
+    if target.is_empty() || link_file(target,wiki) { return out }
+    let key = link_key(target,false)
+    let rows = past.there.get_cloned(key) ?? []
+    {
+        let get = agent_query(past.conn,"SELECT pk,path FROM notes WHERE name=?1 AND folder=0 UNION SELECT pk,path FROM earlier WHERE name=?1",[key])?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        while note_step(get)? { rows.push((note_column(get,0)?,note_column(get,1)?)) }
+    }
+    if !wiki || link_dotted(target) {
+        for from in past.from {
+            let want = note_key(link_join(note_above(from),target) ?? continue)
+            if !want.ends_with(".md") { want.push(".md") }
+            for (pk,at) in rows { if note_key(at) == want { link_add(mut out.notes,pk); link_add(mut out.ways,"$from\0$at"); link_add(mut out.spots,at) } }
+        }
+        if !out.notes.is_empty() || target.starts_with(".") { return out }
+    }
+    let want = note_key(link_join("",target) ?? return out)
+    if !want.ends_with(".md") { want.push(".md") }
+    for (pk,at) in rows {
+        let whole = note_key(at)
+        if whole == want || whole.ends_with("/$want") { link_add(mut out.notes,pk); link_add(mut out.ways,at); link_add(mut out.spots,at) }
+    }
+    out
+}
+/// The note a changed link was for before and after, if it can only be that one, it is still here, and it or the
+/// note with the link moved in between.
+priv fn link_followed(mut past: LinkPast,swap: LinkSwap) -> Option<str> needs { native.Apple } fails { NoteError } {
+    let was = link_meant(mut past,link_decode(swap.old,swap.wiki),swap.wiki)?
+    let now = link_meant(mut past,link_decode(swap.new,swap.wiki),swap.wiki)?
+    if was.notes.len() != 1 || was.notes != now.notes { return .None }
+    let other = for way in now.ways { if !was.ways.contains(way) { break true } } else { now.ways.len() != was.ways.len() }
+    let spots = was.spots.clone()
+    for at in now.spots { link_add(mut spots,at) }
+    if !other || (spots.len() < 2 && past.from.len() < 2) { return .None }
+    let note = was.notes[0].clone()
+    let get = agent_query(past.conn,"SELECT 1 FROM notes WHERE pk=? AND gone=0",[note.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    if note_step(get)? { .Some(note) } else { .None }
+}
+priv struct LinkSwap { old: str, new: str, wiki: bool }
+priv fn link_swapped(text: str,swaps: [LinkSwap]) -> str {
+    let edits: Vec<LinkEdit> = []
+    for link in markup.note_links(text) {
+        for s in swaps { if s.wiki == (link.kind == .Wiki) && text[link.target.start..link.target.end] == s.old { edits.push(LinkEdit { at: link.target,text: s.new.clone() }); break } }
+    }
+    link_edited(text,link_sorted(edits))
+}
+/// A line without its links' targets, and those targets, each after "w" or "m" for its kind.
+priv fn link_mask(line: str) -> (str,Vec<str>) {
+    let edits: Vec<LinkEdit> = []
+    for link in markup.note_links(line) { edits.push(LinkEdit { at: link.target,text: if link.kind == .Wiki { "\0w" } else { "\0m" } }) }
+    edits = link_sorted(edits)
+    let targets: Vec<str> = []
+    for e in edits { targets.push("${e.text[1..2]}${line[e.at.start..e.at.end]}") }
+    (link_edited(line,edits),targets)
+}
+/// The link targets that `side` changed all through the text, where the line is otherwise as in `base`.
+priv fn link_swaps(base: str,side: str) -> Vec<LinkSwap> {
+    let had: Set<str> = Set.new()
+    for line in std.text.split_views(base,"\n") { let _ = had.insert(line.to_owned()) }
+    let has: Set<str> = Set.new()
+    let fresh: Map<str,Vec<str>> = Map.new()
+    // Lines alike but for their links are taken in order.
+    let many: Map<str,u64> = Map.new()
+    for line in std.text.split_views(side,"\n") {
+        let _ = has.insert(line.to_owned())
+        if had.contains(line) || !line.contains("[") { continue }
+        let (mask,targets) = link_mask(line.to_owned())
+        if targets.is_empty() { continue }
+        let n = many.get_cloned(mask) ?? 0
+        let _ = fresh.insert("$n $mask",targets)
+        let _ = many.insert(mask,n+1)
+    }
+    if fresh.is_empty() { return [] }
+    let left: Set<str> = Set.new()
+    for link in markup.note_links(side) { let _ = left.insert("${if link.kind == .Wiki { "w" } else { "m" }}${side[link.target.start..link.target.end]}") }
+    let out: Vec<LinkSwap> = []
+    let used: Map<str,u64> = Map.new()
+    let seen: Set<str> = Set.new()
+    for line in std.text.split_views(base,"\n") {
+        if has.contains(line) || !line.contains("[") { continue }
+        let (mask,targets) = link_mask(line.to_owned())
+        let turn = used.get_cloned(mask) ?? 0
+        let .Some(now) = fresh.get_cloned("$turn $mask") else { continue }
+        let _ = used.insert(mask,turn+1)
+        for i in 0u64..targets.len() {
+            if targets[i] == now[i] || left.contains(targets[i]) || !seen.insert(targets[i].clone()) { continue }
+            out.push(LinkSwap { old: targets[i][1..].clone(),new: now[i][1..].clone(),wiki: targets[i].starts_with("w") })
+        }
+    }
+    out
+}
+
+/// The note a link would have found by the names and places notes had before.
+priv fn link_once(conn: u64,from: str,target: str,wiki: bool) -> Option<LinkFound> needs { native.Apple } fails { NoteError } {
+    let names = link_names(conn,.Now)
+    let get = agent_query(conn,"SELECT e.pk,e.path FROM earlier e JOIN notes n ON n.pk=e.pk WHERE e.name=? AND n.gone=0 ORDER BY n.place_at DESC",[link_key(target,false)])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    let rows: Vec<(str,str)> = []
+    while note_step(get)? { rows.push((note_column(get,0)?,note_column(get,1)?)) }
+    let _ = names.known.insert(link_key(target,false),rows)
+    link_find(mut names,target,wiki,from)?
+}
+/// Text that came from another device can have a link by a name the note no longer has: it was sent before that
+/// device put it right, or was the other side of two edits of one line. If it still finds nothing when all is
+/// here, it is written anew. What he types here himself stays as he typed it.
+priv fn link_came(index: str,id: str,path: str,text: str) needs { native.Apple } fails { NoteError } {
+    if !text.contains("[") { return }
+    let found = markup.note_links(text)
+    if found.is_empty() { return }
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let names = link_names(conn,.Now)
+    for link in found {
+        let target = link_target(text,link)
+        let wiki = link.kind == .Wiki
+        if target.is_empty() || target.len() > 1024 || target.contains("\0") || link_file(target,wiki) || link_find(mut names,target,wiki,path)?.is_some() { continue }
+        let meant = link_once(conn,path,target,wiki)? ?? continue
+        agent_exec(conn,"INSERT OR IGNORE INTO fixes SELECT pk,?2,?3,?4,?5,'late' FROM notes WHERE id=?1",[id.clone(),target.clone(),if wiki { "1" } else { "0" },way_word(meant.way),meant.pk.clone()])?
+    }
+}
+
+/// The note a link in the note at `from` opens. One that finds nothing is tried by the names notes had before:
+/// a link written on a device that didn't know yet. "" if there is no such note.
+pub fn note_link_goal(index: str,from: str,target: str,wiki: bool) -> str needs { native.Apple } {
+    link_goal(index,from,target,wiki) ?? ""
+}
+priv fn link_goal(index: str,from: str,target: str,wiki: bool) -> str needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let names = link_names(conn,.Now)
+    let pk = if link_find(mut names,target,wiki,from)? is .Some(found) { found.pk.clone() } else { (link_once(conn,from,target,wiki)? ?? return "").pk.clone() }
+    let get = agent_query(conn,"SELECT id FROM notes WHERE pk=?",[pk])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    if note_step(get)? { note_column(get,0)? } else { "" }
+}

@@ -1,0 +1,395 @@
+/// What Ask reads before it answers: the few passages of the whole library that fit the question, picked on
+/// the device by the search index. Nothing else of the library goes with the question.
+namespace app
+
+pub struct AskReach {
+    dir: str
+    /// Whether his notes and drafts may be looked through. He switches it on in Settings.
+    writing: bool = false
+    /// The index of his writing folder and the folder itself, when he has one.
+    notes: str = ""
+    folder: NoteRoot = NoteRoot { path: "",identity: "" }
+    /// The book that is open and the chapter on screen.
+    open: str = ""
+    chapter: u64 = 0
+    /// Whether the question was asked from a page, and so may be about that alone.
+    page: bool = false
+    /// Pieces whose passages are picked already.
+    had: Vec<str> = []
+}
+pub const ASK_MOST: u64 = 8
+pub const ASK_EACH: u64 = 3
+priv const ASK_POOL: u64 = 80
+priv const ASK_ALL: u64 = 9223372036854775807
+
+/// The first chapter of a book he hasn't got past. That one and what follows aren't his to be told yet.
+/// A book he hasn't begun, or has finished, holds nothing back.
+pub fn ask_till(reach: AskReach,e: books.library.Entry) -> u64 {
+    let till = ASK_ALL
+    let begun = e.position.chapter > 0 || e.position.fraction > 0.0f32
+    if e.format != .Article && e.chapters != 1 && begun && e.progress() < 0.98f32 { till = e.position.chapter }
+    // Looking something up further on doesn't make it read.
+    if e.id.value == reach.open { till = std.num.min(till,reach.chapter) }
+    till
+}
+fn ask_name(e: books.library.Entry) -> str { if e.format == .Pdf { document_title(e.title) } else { e.title.clone() } }
+
+/// Words a question is made of, whatever it is about.
+priv fn ask_common(word: str) -> bool {
+    let words: Vec<str> = ["a","about","all","also","an","and","any","anything","are","article","articles","as","at","be","been","book","books","but","by","can","compare",
+        "could","did","do","does","draft","drafts","each","ever","every","everything","explain","find","for","from","get","give","had","has","have","he","her","here","highlight",
+        "highlighted","highlights","him","his","how","i","if","in","inkling","into","is","it","its","just","know","let","library","like","list","many","me","mean","means","mine",
+        "more","most","much","my","no","not","note","notes","of","on","one","or","other","our","out","passage","passages","please","quote","quotes","read","reading","really","s",
+        "said","saved","say","saying","says","she","should","show","so","some","something","summarise","summarize","t","tell","than","that","the","their","them","then","there",
+        "these","they","thing","things","think","this","those","to","up","us","was","we","were","what","when","where","whether","which","who","whom","whose","why","will","with",
+        "without","would","write","writer","writing","written","wrote","you","your"]
+    words.contains(word)
+}
+fn ask_terms(asked: str) -> Vec<FindTerm> {
+    let kept: Vec<str> = []
+    let at = 0u64
+    let word = ""
+    while kept.len() < FIND_TERMS {
+        let span = find_next(asked,at,mut word)
+        if span.end == span.start { break }
+        at = span.end
+        if !ask_common(word) && !kept.contains(word) { kept.push(word.clone()) }
+    }
+    find_read("${std.text.join(kept," ")} ")
+}
+
+pub fn ask_library(reach: AskReach,asked: str,most: u64) -> Vec<core.conversation.Citation> needs { native.Apple,std.sys.Fs } {
+    let file = find_file(reach.dir)
+    if !(std.sys.Fs.exists(file) ?? false) { return [] }
+    let conn = find_ready(file) ?? return []
+    defer find_close(conn)
+    if !(find_whole(conn) ?? false) { return [] }
+    ask_pick(conn,reach,asked,most) ?? []
+}
+
+priv struct AskFound { hit: FindHit, met: f64, score: f64 }
+/// How much a word says about where the answer is: the fewer passages have it, the more.
+priv fn ask_weight(conn: u64,t: FindTerm,all: f64) -> f64 needs { native.Apple } fails { NoteError } {
+    let words: Vec<str> = []
+    for w in if t.run.is_empty() { t.any } else { t.run } { words.push("'$w'") }
+    let n = note_number(find_one(conn,"SELECT coalesce(max(doc),0) FROM term WHERE term IN (${std.text.join(words,",")})")?).to_f64()
+    std.f64.ln(1.0+all/(1.0+n))
+}
+/// Passages that have more of the question's words come first, and the rarer ones count for more, then the ones the index finds likelier. A word
+/// in the name of a piece or its writer counts as said in every passage of it.
+priv fn ask_pick(conn: u64,reach: AskReach,asked: str,most: u64) -> Vec<core.conversation.Citation> needs { native.Apple,std.sys.Fs } fails { NoteError } {
+    let out: Vec<core.conversation.Citation> = []
+    let terms = find_mend(conn,ask_terms(asked))?
+    if terms.is_empty() { return out }
+    let any = find_all(terms," OR ")
+    let passages = note_number(find_one(conn,"SELECT count(*) FROM passage")?).to_f64()
+    let (weights,total): (Vec<f64>,f64) = ([],0.0)
+    for t in terms { let w = ask_weight(conn,t,passages)?; weights.push(w); total += w }
+    let live = AskLive { reach: reach.clone(),lib: try open_library("${reach.dir}/library") }
+    let kinds = if reach.writing { "1" } else { "(piece.key GLOB 'read:*' OR piece.key GLOB 'marks:*')" }
+    let shut = ask_shut(conn,live)?
+    let named: Vec<str> = []
+    let names = agent_query(conn,"SELECT piece.pk FROM word JOIN piece ON piece.pk=word.rowid/$FIND_ROOM WHERE word MATCH ? AND $kinds LIMIT 40",["name : ($any)"])?
+    defer { let _ = native.Apple.sql_finalize(names) }
+    while note_step(names)? { named.push(note_column(names,0)?) }
+    let found: Vec<AskFound> = []
+    let seen: Set<u64> = Set.new()
+    for only in ["","AND piece.pk IN (${std.text.join(named,",")})"] {
+        if !only.is_empty() && named.is_empty() { continue }
+        let rows = agent_query(conn,"SELECT piece.pk,word.rowid,rank FROM word JOIN piece ON piece.pk=word.rowid/$FIND_ROOM WHERE word MATCH ? AND $kinds $only $shut ORDER BY rank LIMIT $ASK_POOL",["words : ($any)"])?
+        defer { let _ = native.Apple.sql_finalize(rows) }
+        while note_step(rows)? {
+            let row = FindRow { piece: note_number(note_column(rows,0)?),row: note_number(note_column(rows,1)?),score: find_rank(note_column(rows,2)?) }
+            if !seen.insert(row.row) { continue }
+            let hit = find_hit(conn,row)? ?? continue
+            let id = if hit.key.starts_with("read:") { hit.key[5..].clone() } else { hit.key.clone() }
+            if reach.had.contains(id) { continue }
+            let (met,said) = (0.0f64,Set.new<u64>())
+            for (_,t) in find_hits("${hit.title}\n${hit.byline}\n${find_plain(hit.raw)}",terms.view_of()) { if said.insert(t) { met += weights[t] } }
+            let score = met*100.0+hit.score
+            found.push(AskFound { hit,met,score })
+        }
+    }
+    found.sort_by { a,b => if a.score == b.score { a.hit.key.cmp(b.hit.key) } else if a.score > b.score { .Less } else { .Greater } }
+    if found.is_empty() { return out }
+    // What has only a stray word of a longer question isn't about it. From a page the question is likely about
+    // that page, so there the library has to have a good part of what it asks.
+    let least = std.f64.max(if reach.page { total*0.4 } else { 0.0 },found[0].met*0.4)
+    let from: Map<str,u64> = Map.new()
+    for f in found {
+        if out.len() >= most || f.met < least { break }
+        let had = from.get_cloned(f.hit.key) ?? 0u64
+        if had >= ASK_EACH { continue }
+        let made = live.source(f.hit,terms,weights) ?? continue
+        let _ = from.insert(f.hit.key.clone(),had+1)
+        made.n = out.len().to_u32()+1
+        out.push(made)
+    }
+    out
+}
+/// Leaves out of the search what can't be sent anyway, so it doesn't crowd out what can.
+priv fn ask_shut(conn: u64,live: AskLive) -> str needs { native.Apple } fails { NoteError } {
+    let out = ""
+    let .Ok(lib) = live.lib else { return out }
+    for e in lib.entries() {
+        let till = if live.reach.had.contains(e.id.value) { 0u64 } else { ask_till(live.reach,e) }
+        if till == ASK_ALL { continue }
+        let get = agent_query(conn,"SELECT pk FROM piece WHERE key=?",["read:${e.id.value}"])?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        if !note_step(get)? { continue }
+        let low = note_number(note_column(get,0)?)*FIND_ROOM
+        let from = if till == 0 { low } else { note_number(find_one(conn,"SELECT coalesce(min(id),0) FROM passage WHERE id>$low AND id<${low+FIND_ROOM} AND chapter>=$till")?) }
+        if from > 0 { out.push(" AND word.rowid NOT BETWEEN $from AND ${low+FIND_ROOM-1}") }
+    }
+    out
+}
+
+/// What is on the device now. The index can be a little behind, and words he has since changed, moved out
+/// or deleted must not be sent: a passage that isn't there word for word any more is left out.
+priv struct AskLive {
+    reach: AskReach
+    lib: Result<books.library.Library,std.sys.IoError>
+    read: Map<str,books.book.Book> = Map.new()
+}
+priv fn ask_there(text: str,h: FindHit) -> bool { h.start < h.end && core.review.valid(text,h.start,h.end) && text[h.start..h.end] == h.raw }
+priv fn AskLive.source(mut live: AskLive,h: FindHit,terms: Vec<FindTerm>,weights: Vec<f64>) -> Option<core.conversation.Citation> needs { native.Apple,std.sys.Fs } {
+    let id = h.key[(h.key.find(":") ?? return .None)+1..].clone()
+    let made = core.conversation.Citation { n: 0,item: h.key.clone(),title: h.title.clone(),chapter: 0,start: h.start,end: h.end,words: h.raw.clone() }
+    if h.key.starts_with("read:") {
+        let .Ok(lib) = live.lib else { return .None }
+        let e = lib.entry(books.book.BookId.new(id))?
+        if h.chapter >= ask_till(live.reach,e) { return .None }
+        if live.read.get_view(id) is .None { let _ = live.read.insert(id.clone(),lib.load(e.id) ?? return .None) }
+        let book = live.read.get_view(id)?
+        if h.chapter >= book.chapters.len() || !ask_there(book.chapters[h.chapter].text,h) { return .None }
+        made.item = id
+        made.title = ask_name(e)
+        made.chapter = h.chapter.to_u32()
+        if book.chapters.len() > 1 { made.place = book.chapters[h.chapter].label(h.chapter) }
+        return .Some(made)
+    }
+    if h.key.starts_with("marks:") {
+        let catalog = sources.SourceCatalog.load(live.reach.dir) ?? return .None
+        let book = catalog.notebooks.get_cloned(id)?
+        let (text,parts) = find_notebook(book)
+        if !ask_there(text,h) { return .None }
+        // His own comments are his writing, and stay behind.
+        let marks: Vec<str> = []
+        let most = 0.0f64
+        for part in parts {
+            let (a,b) = (std.num.max(part.span.start,h.start),std.num.min(part.span.end,h.end))
+            if part.note || a >= b { continue }
+            marks.push(text[a..b].trim().clone())
+            // It opens at the one that has most of what he asked about.
+            let (met,said) = (0.0f64,Set.new<u64>())
+            for (_,t) in find_hits(find_plain(text[a..b]),terms.view_of()) { if said.insert(t) { met += weights[t] } }
+            if met > most { most = met; made.mark = book.marks[part.mark].id.clone() }
+        }
+        made.title = book.title.clone()
+        made.place = "Highlights"
+        made.words = std.text.join(marks,"\n\n")
+        // Only a comment had the words he asked about, and it can't be what the answer rests on.
+        if made.words.trim().is_empty() || find_hits("${book.title}\n${book.author ?? ""}\n${find_plain(made.words)}",terms.view_of()).is_empty() { return .None }
+        return .Some(made)
+    }
+    if !live.reach.writing { return .None }
+    if h.key.starts_with("note:") {
+        if live.reach.notes.is_empty() { return .None }
+        let path = note_lookup(live.reach.notes,id)?.file.path
+        if !ask_there(note_read(live.reach.folder,path)?,h) { return .None }
+        made.title = note_stem(path)
+        made.place = "Your note"
+        return .Some(made)
+    }
+    // A draft that moved into the folder is a note there.
+    if !live.reach.notes.is_empty() && note_lookup(live.reach.notes,id) is .Some(_) { return .None }
+    let body = core.documents.Documents.new(live.reach.dir).read(id) ?? return .None
+    if !ask_there(body,h) { return .None }
+    let title = core.documents.title(body)
+    made.title = if title.is_empty() { "Untitled" } else { title }
+    made.place = "Your draft"
+    .Some(made)
+}
+
+/// What went along with a question and isn't cited in its answer.
+pub fn ask_uncited(all: Vec<core.conversation.Citation>,cited: Vec<core.conversation.Citation>) -> Vec<core.conversation.Citation> {
+    let out: Vec<core.conversation.Citation> = []
+    for c in all {
+        let had = for k in cited { if k.n == c.n { break true } } else { false }
+        if !had { out.push(c.clone()) }
+    }
+    out
+}
+
+priv fn ask_text(id: str,title: str,chapters: [str]) -> books.book.Book {
+    let made: Vec<books.book.Chapter> = []
+    for c in chapters { made.push(books.book.Chapter { text: c.clone() }) }
+    books.book.Book { id: books.book.BookId.new(id),title: title.clone(),format: if chapters.len == 1 { .Article } else { .Epub },chapters: made }
+}
+/// A library, drafts and highlights, and the index of them.
+priv fn ask_shelf(dir: str) needs { native.Apple,std.sys.Fs,std.sys.Clock } fails { std.sys.IoError,sources.SourceFailure,NoteError } {
+    let lib = books.library.Library.open("$dir/library")?
+    let _ = lib.insert(ask_text("walden","Walden",["I find it wholesome to be alone, says Thoreau. I never found the companion that was so companionable as solitude, not in all my years."]))?
+    let _ = lib.insert(ask_text("bees","On Bees",["The hive is never in solitude, and its winter is long."]))?
+    let _ = lib.insert(ask_text("sea","The Sea",["Tides and salt, and a long winter."]))?
+    let _ = lib.insert(ask_text("novel","A Manor Novel",["The gardener arrives at the house in the rain, and is shown at once to the kitchen by the cook.","The gardener is seen at the gate with a lantern, long after everyone else has gone up to bed.","The gardener did it, and everyone in the house had known about it since the very first evening."]))?
+    let docs = core.documents.Documents.new(dir)
+    std.sys.Fs.make_dir_all("$dir/documents")?
+    docs.write("mine","Letter\n\nDear friend, solitude suits me.")?
+    let catalog = sources.SourceCatalog.new()
+    let _ = catalog.notebooks.insert("k",sources.SourceNotebook { id: "k",title: "On Tides",marks: [
+        sources.SourceMark { id: "1",text: "The moon pulls twice.",note: .Some("moon secret") },
+        sources.SourceMark { id: "2",text: "Salt keeps.",note: .Some("ask Ardia") },
+        sources.SourceMark { id: "3",text: "A long estuary. ".repeat(200),note: .Some("too long") }] })
+    catalog.save(dir)?
+    ask_fill(dir)?
+}
+priv fn ask_fill(dir: str) needs { native.Apple,std.sys.Fs } fails { NoteError } {
+    let conn = find_ready(find_file(dir))?
+    defer find_close(conn)
+    let _ = find_gather(conn,dir,"")?
+}
+priv fn ask_items(all: Vec<core.conversation.Citation>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in all { out.push(c.item.clone()) }
+    out
+}
+test "a question picks passages by what it is about, and leaves his writing out until he says so" {
+    provide { native.Apple,std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("ask-library")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path().clone()
+        ask_shelf(dir)?
+        let reach = AskReach { dir: dir.clone() }
+        let all = ask_library(reach,"What does Thoreau say about solitude?",ASK_MOST)
+        assert all[0].item == "walden" && all[0].n == 1
+        for c in all { assert !c.item.contains(":") }
+        let mine = ask_library(AskReach { dir: dir.clone(),writing: true },"What have I written about solitude?",ASK_MOST)
+        assert mine.len() == 3 && ask_items(mine).contains("draft:mine")
+        // Nothing goes with a question that is about nothing in particular, or about what isn't there.
+        assert ask_library(reach,"What does this mean?",ASK_MOST).is_empty() && ask_library(reach,"zeppelins?",ASK_MOST).is_empty()
+        // A stray shared word is not enough from a page.
+        assert ask_library(AskReach { dir: dir.clone(),page: true },"Is winter colder up in the mountains?",ASK_MOST).is_empty()
+        // Highlights go without his comments, and not at all for words that only a comment has.
+        let moon = ask_library(reach,"moon",ASK_MOST)
+        assert moon.len() == 1 && moon[0].words.starts_with("The moon pulls twice.\n\nSalt keeps.") && moon[0].place == "Highlights"
+        assert ask_library(reach,"Who is Ardia?",ASK_MOST).is_empty()
+        let long = ask_library(reach,"estuary",ASK_MOST)
+        assert long.len() == ASK_EACH
+        for c in long { assert !c.words.contains("too long") && !c.words.contains("secret") && !c.words.contains("Ardia") }
+    }
+}
+test "every passage is kept as it was sent, and a highlight knows which one it is" {
+    provide { native.Apple,std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("ask-whole")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path().clone()
+        let same = "A gardener of the walled court writes down what came up, what failed 🌊 and what the snails had. ".repeat(9)
+        let lib = books.library.Library.open("$dir/library")?
+        let text = "$same\n\n$same\n\n${same}Then the amaranth."
+        let _ = lib.insert(ask_text("beds","Beds in Order",[text.clone()]))?
+        let catalog = sources.SourceCatalog.new()
+        let marks: Vec<sources.SourceMark> = []
+        for i in 0u64..40 {
+            let moon = i == 2 || i == 37
+            marks.push(sources.SourceMark { id: "m$i",text: if moon { "The moon pulls the estuary." } else { "Highlight $i is about sandbanks, channels and the buoys that mark them, and goes on." },
+                note: if moon { .Some("comment $i on the estuary") } else { .None } })
+        }
+        let _ = catalog.notebooks.insert("k",sources.SourceNotebook { id: "k",title: "On Tides",marks })
+        catalog.save(dir)?
+        ask_fill(dir)?
+        let reach = AskReach { dir: dir.clone() }
+        let found = ask_library(reach,"Where is the amaranth?",ASK_MOST)
+        assert found.len() == 1 && found[0].words.len() > 240 && found[0].words.ends_with("Then the amaranth.")
+        assert text[found[0].start..found[0].end] == found[0].words && found[0].start > 2*same.len()
+        // Three alike are three places.
+        let alike = ask_library(reach,"What did the snails have?",ASK_MOST)
+        assert alike.len() == ASK_EACH && alike[0].start != alike[1].start && alike[1].start != alike[2].start
+        // None are cut or moved for the list of what was sent, whichever were cited.
+        assert ask_uncited(alike,[]) == alike && ask_uncited(alike,[alike[1].clone()]) == [alike[0].clone(),alike[2].clone()]
+        let moons = ask_library(reach,"What pulls the estuary?",ASK_MOST)
+        let ids: Vec<str> = []
+        for c in moons { ids.push(c.mark.clone()); assert !c.words.contains("comment") }
+        ids.sort()
+        assert ids == ["m2","m37"]
+    }
+}
+test "Ask never sends words that were changed, deleted or moved since the index was made" {
+    provide { native.Apple,std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","ask-stale")?
+        defer { let _ = try temp.close() }
+        let dir = native.text(native.get(native.file(temp.path()),c"path"))
+        ask_shelf(dir)?
+        let (notes,home) = ("$dir/notes.sqlite","$dir/Writing")
+        std.sys.Fs.make_dir_all("$home/Garden")?
+        std.sys.write_text("$home/Beds.md","The trellis wants rope.")?
+        std.sys.write_text("$home/Pond.md","Newts like the trellis too.")?
+        let folder = NoteRoot { path: home.clone(),identity: note_root(home) ?? "" }
+        let walk = note_list(notes,folder) ?? fail NoteError {}
+        assert note_catch_up(notes,folder,walk.files.len()) == .Some(0)
+        let conn = find_ready(find_file(dir))?
+        let _ = find_gather(conn,dir,notes)?
+        find_close(conn)
+        let reach = AskReach { dir: dir.clone(),writing: true,notes: notes.clone(),folder: folder.clone() }
+        assert ask_library(reach,"trellis",ASK_MOST).len() == 2
+        assert ask_library(AskReach { dir: dir.clone(),notes: notes.clone(),folder: folder.clone() },"trellis",ASK_MOST).is_empty()
+        // Changed behind the index, then moved by the app, then taken away.
+        std.sys.write_text("$home/Pond.md","Newts like the pond.")?
+        assert ask_library(reach,"trellis",ASK_MOST).len() == 1
+        std.sys.Fs.rename("$home/Beds.md","$home/Garden/Rows.md")?
+        assert ask_library(reach,"trellis",ASK_MOST).is_empty()
+        assert note_list(notes,folder).is_some()
+        let moved = ask_library(reach,"trellis",ASK_MOST)
+        assert moved.len() == 1 && moved[0].title == "Rows"
+        std.sys.Fs.remove("$home/Garden/Rows.md")?
+        assert ask_library(reach,"trellis",ASK_MOST).is_empty()
+        // A draft, a highlight and an article.
+        let docs = core.documents.Documents.new(dir)
+        assert ask_items(ask_library(reach,"solitude",ASK_MOST)).contains("draft:mine")
+        docs.write("mine","Letter\n\nDear friend, company suits me.")?
+        assert !ask_items(ask_library(reach,"solitude",ASK_MOST)).contains("draft:mine")
+        docs.remove("mine")?
+        assert !ask_items(ask_library(reach,"friend solitude",ASK_MOST)).contains("draft:mine")
+        let catalog = sources.SourceCatalog.load(dir)?
+        let _ = catalog.notebooks.insert("k",sources.SourceNotebook { id: "k",title: "On Tides",marks: [sources.SourceMark { id: "1",text: "The sun pulls once." }] })
+        catalog.save(dir)?
+        assert ask_library(reach,"moon",ASK_MOST).is_empty()
+        let lib = books.library.Library.open("$dir/library")?
+        let _ = lib.remove(books.book.BookId.new("walden"))?
+        assert ask_items(ask_library(reach,"solitude",ASK_MOST)) == ["bees"]
+    }
+}
+test "a book under way gives nothing away, whether or not he names it, and what he attached is all there is" {
+    provide { native.Apple,std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("ask-named")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path().clone()
+        ask_shelf(dir)?
+        let reach = AskReach { dir: dir.clone() }
+        let (asked,named) = ("Who is the gardener?","In A Manor Novel, who is the gardener?")
+        // Not begun, all of it is there.
+        assert ask_library(reach,asked,ASK_MOST).len() == 3 && passages(reach,named,"",[]).len() == 3
+        let lib = books.library.Library.open("$dir/library")?
+        lib.set_position(books.book.BookId.new("novel"),books.book.Position { chapter: 1,fraction: 0.5f32 })?
+        for c in [ask_library(reach,asked,ASK_MOST),passages(reach,named,"",[]),passages(reach,asked,"",["novel"])] { assert c.len() == 1 && c[0].chapter == 0 }
+        // On screen further on than he has read, and further back.
+        let ahead = AskReach { dir: dir.clone(),open: "novel",chapter: 2 }
+        assert ask_library(ahead,asked,ASK_MOST).len() == 1 && passages(ahead,named,"",[]).len() == 1
+        assert ask_library(AskReach { dir: dir.clone(),open: "novel" },asked,ASK_MOST).is_empty()
+        lib.set_position(books.book.BookId.new("novel"),books.book.Position { chapter: 2,fraction: 1.0f32 })?
+        assert passages(reach,named,"",[]).len() == 3
+        // Another title in the question doesn't reach past what he attached.
+        for c in passages(reach,"Is the gardener in A Manor Novel as alone as the companion of solitude?","",["walden"]) { assert c.item == "walden" }
+        assert passages(reach,named,"",["walden"]).is_empty()
+        // Three from each of four would be twelve. Each still has its say.
+        let many: Vec<str> = []
+        for i in 0u64..4 {
+            let line = "The lighthouse keeper of island $i counts ships at dusk, and writes every one of them down in a long book."
+            let _ = lib.insert(ask_text("isle$i","Island $i",["$line\n\n$line Again.\n\n$line Once more.\n\n$line And at last."]))?
+            many.push("isle$i")
+        }
+        let shared = passages(reach,"What does the lighthouse keeper count?","",many)
+        assert shared.len() == ASK_MOST && shared[3].item == "isle3" && shared[7].n == 8
+        for id in many { let n = 0u64; for c in shared { if c.item == id { n += 1 } }; assert n > 0 && n <= ASK_EACH }
+    }
+}

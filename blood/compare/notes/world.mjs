@@ -27,13 +27,14 @@ export function statements(sql) {
 }
 
 export function bundle(entry, name) {
-  const file = path.join(out, name);
+  const file = path.resolve(out, name);
   execFileSync("bun", ["build", entry, "--target=browser", "--format=esm", "--external=cloudflare:*", "--outfile", file], { stdio: "pipe" });
   return file;
 }
 
 export async function world(tmp, { script, migrations = 99 } = {}) {
-  script ??= bundle(path.join(root, "blood/compare/notes/entry.ts"), "worker.mjs");
+  // Its own copy, so that several can run at once.
+  script ??= bundle(path.join(root, "blood/compare/notes/entry.ts"), path.join(tmp, "worker.mjs"));
   const config = (file) => ({
     resourcePersistencePath: path.join(tmp, "server"),
     workers: [
@@ -113,6 +114,11 @@ export class Device {
     this.index = path.join(this.home, "index.sqlite");
   }
 
+  /** Its index of the notes, once it has synced. */
+  indexed() {
+    return this.index;
+  }
+
   /** `dies` milliseconds in, it is killed. */
   sync({ dies = 0, open = "" } = {}) {
     return this.run(open ? [open] : [], dies);
@@ -173,6 +179,14 @@ export class MacApp extends Device {
     fs.mkdirSync(this.folder);
     this.data = path.join(this.home, "Data");
     fs.mkdirSync(this.data);
+  }
+
+  /** The app names it after the folder's identity. */
+  indexed() {
+    const dir = path.join(this.data, "Folders");
+    const all = fs.readdirSync(dir).filter((f) => f.endsWith(".sqlite"));
+    assert.equal(all.length, 1, all.join(", "));
+    return path.join(dir, all[0]);
   }
 
   sync({ dies = 0, mode = "on" } = {}) {

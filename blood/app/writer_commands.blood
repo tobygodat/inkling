@@ -83,11 +83,47 @@ pub fn writer_input(db: native.Obj, editor: native.Obj, range: native.Range, tex
     apply_edit(db,body,edit)
 }
 
-pub fn writer_task(root: native.Obj, gesture: native.Obj) needs { native.Apple } {
+/// The text view follows the button until it is let go. A press that selected nothing was a click.
+@c_fn("ink_writer_mouse")
+pub fn writer_mouse(move editor: native.Obj, move cmd: native.Obj, move event: native.Obj) {
+    provide { Services,native.Apple,Events } {
+        let root = native.get(editor,c"delegate")
+        // Shift extends a selection, and Control brings up the menu.
+        let plain = native.get(event,c"clickCount").bits() == 1 && native.get(event,c"modifierFlags").bits() & 393216 == 0
+        let point = native.Apple.convert_point(editor,native.Apple.sel(c"convertPoint:fromView:"),native.Apple.dimensions(event,native.Apple.sel(c"locationInWindow")),native.nil())
+        // A heading's arrow folds its section, and the caret stays where it was.
+        if fold_hit(store(root),point) is .Some(i) { let _ = fold_turn(store(root),i); return }
+        // A quick second click on a box unticks it again. The text view would select the box instead.
+        if native.get(event,c"clickCount").bits() > 1 && native.get(event,c"modifierFlags").bits() & 393216 == 0 && writer_on_box(root,point) { writer_press(root,point); return }
+        native.set(editor,c"mouseOriginal:",event)
+        if plain && native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).length == 0 { writer_press(root,point) }
+    }
+}
+
+pub fn writer_task(root: native.Obj, gesture: native.Obj) needs { native.Apple,Library,Events } {
+    let db = store(root)
+    let point = native.Apple.point(gesture,native.Apple.sel(c"locationInView:"),node(db,"writer.editor"))
+    if gesture == node(db,"writer.foldTap") {
+        if fold_hit(db,point) is .Some(i) { let _ = fold_turn(db,i) }
+        return
+    }
+    writer_press(root,point)
+}
+priv fn on_box(line: str, at: u64) -> bool { if markup.task_box(line) is .Some(range) { at >= range.start && at <= range.end } else { false } }
+/// Whether a click at `point` in the Mac's draft is on a box.
+priv fn writer_on_box(root: native.Obj, point: native.Size) -> bool needs { native.Apple } {
+    let editor = node(store(root),"writer.editor")
+    let text = native.get(native.get(editor,c"textStorage"),c"string")
+    let at = native.Apple.at(editor,native.Apple.sel(c"characterIndexForInsertionAtPoint:"),point).bits()
+    if at > native.get(text,c"length").bits() || in_code(store(root),at) { return false }
+    let line = native.Apple.range_for(text,native.Apple.sel(c"lineRangeForRange:"),native.Range { location: at,length: 0 })
+    on_box(native.text(native.Apple.substring(text,native.Apple.sel(c"substringWithRange:"),line)),at-line.location)
+}
+/// A tap or a click at `point` in the draft: it ticks a box or opens a link.
+priv fn writer_press(root: native.Obj, point: native.Size) needs { native.Apple,Library,Events } {
     let db = store(root)
     let editor = node(db,"writer.editor")
     if !allowed(db,editor) { return }
-    let point = native.Apple.point(gesture,native.Apple.sel(c"locationInView:"),editor)
     let at = if native.phone() {
         let pos = native.Apple.at(editor,native.Apple.sel(c"closestPositionToPoint:"),point)
         if pos == native.nil() { return }
@@ -95,12 +131,19 @@ pub fn writer_task(root: native.Obj, gesture: native.Obj) needs { native.Apple }
         if point.h < rect.y-5.0 || point.h > rect.y+rect.h+5.0 || std.f64.abs(point.w-rect.x) > 16.0 { return }
         native.msg_two(editor,native.Apple.sel(c"offsetFromPosition:toPosition:"),native.get(editor,c"beginningOfDocument"),pos).bits()
     } else { native.Apple.at(editor,native.Apple.sel(c"characterIndexForInsertionAtPoint:"),point).bits() }
+    if native.snapshots() { native.put(db,"writer.pressed",native.string("${native.text(node(db,"writer.pressed"))} $at")) }
     let text = native.get(native.get(editor,c"textStorage"),c"string")
-    if at >= native.get(text,c"length").bits() || in_code(db,at) { return }
+    let length = native.get(text,c"length").bits()
+    if at > length || length == 0 { return }
+    // The end of the last line belongs to its last letter.
+    let spot = std.num.min(at,length-1)
+    if in_code(db,spot) { return }
     let line = native.Apple.range_for(text,native.Apple.sel(c"lineRangeForRange:"),native.Range { location: at,length: 0 })
     let source = native.text(native.Apple.substring(text,native.Apple.sel(c"substringWithRange:"),line))
-    let range = markup.task_box(source) ?? return
-    if at < line.location+range.start || at > line.location+range.end { return }
+    if !on_box(source,at-line.location) {
+        if native.phone() || link_under(editor,at,point) { let _ = link_tap(root,source,markup.utf16_to_utf8(source,at-line.location)) }
+        return
+    }
     let body = writer_body(db) ?? return
     let caret = selected_bytes(editor,body) ?? return
     let i = markup.utf16_to_utf8(body,at)

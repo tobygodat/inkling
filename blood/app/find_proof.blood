@@ -1,0 +1,268 @@
+namespace app
+
+/// Puts words in the field as typing does. Nothing is answered before the run loop turns.
+pub fn find_enter(root: native.Obj,words: str) needs { native.Apple } {
+    let field = node(store(root),"search")
+    text(field,native.string(words))
+    native.set(root,c"searchChanged:",field)
+}
+/// Waits for the answer to these words, and says whether it came.
+pub fn find_answered(db: native.Obj,words: str) -> bool needs { native.Apple } {
+    for _ in 0u64..1000 {
+        if native.text(node(db,"find.for")) == words && value(db,"find.looking") == 0.0 { return true }
+        proof_wait(0.01)
+    }
+    false
+}
+/// Brings the index up to date now.
+pub fn find_fill_now(root: native.Obj) -> bool needs { native.Apple,Events } {
+    let db = store(root)
+    save(db,"find.due",1.0)
+    find_tick(root)
+    for _ in 0u64..600 { if value(db,"find.filling") == 0.0 { return value(db,"find.works") != 0.0 }; proof_wait(0.05) }
+    false
+}
+pub fn find_type(root: native.Obj,words: str) needs { native.Apple } {
+    find_enter(root,words)
+    let _ = find_answered(store(root),words)
+}
+priv fn find_top(db: native.Obj) -> str needs { native.Apple } { native.text(node(find_item(db,0),"title")) }
+
+/// Searches the demo library as he would on the Mac, and opens what it finds.
+pub fn find_proof(root: native.Obj,win: native.Obj,frame: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let (book,saved) = ("","")
+    let docs = core.documents.Documents.new(directory(db))
+    docs.write("find-proof","On keeping bees\n\nThe hive hums before rain.\n\nA second paragraph about smoke and honeycomb.") ?? return 2
+    draft_items(db,directory(db))
+    if !find_fill_now(root) { return 3 }
+    for tone in 1u64..3 {
+        native.appearance(win,tone == 2)
+        dispatch(root,30+tone)
+        let name = if tone == 1 { "light" } else { "dark" }
+        dispatch(root,1)
+        dispatch(root,41)
+        find_type(root,"pemberley housekeeper")
+        if find_top(db) != "Pride and Prejudice" { return 4 }
+        find_type(root,"the woods")
+        if native.get(node(db,"visible"),c"count").bits() == 0 { return 5 }
+        if !native.render(frame,tone == 2,"$dir/find-$name.png") { return 6 }
+        find_type(root,"pemberly housekeeper")
+        if find_top(db) != "Pride and Prejudice" { return 7 }
+        let place = value(find_item(db,0),"progress")
+        book = native.text(node(find_item(db,0),"id"))
+        saved = find_saved(db,book)
+        if saved.is_empty() { return 35 }
+        dispatch(root,1000+FIND_ROW)
+        if !find_settled(db,book) { return 19 }
+        // Anything that moves the page late would count as him reading on from here.
+        proof_wait(1.5)
+        // As AppKit's own layout does. The words are on the top line, so this puts another line there.
+        find_nudge(db,-0.9)
+        proof_wait(0.1)
+        remember(db)
+        if value(db,"tab") != 1.0 || native.text(node(node(db,"loaded"),"title")) != "Pride and Prejudice" { return 8 }
+        if value(node(db,"reader.model"),"reader.peek") != 1.0 { return 36 }
+        if value(node(db,"loaded"),"progress") != place { return 16 }
+        if find_saved(db,book) != saved { return 37 }
+        if value(node(db,"reader.model"),"reader.cited") == 0.0 { return 9 }
+        // The bar says where he is looking, not the place he left.
+        if value(node(db,"loaded"),"chapter") == value(node(db,"reader.model"),"reader.peekChapter") || reader_here(db).0 != value(node(db,"reader.model"),"reader.peekChapter").to_u64() || !native.text(native.get(node(db,"reader.place"),c"stringValue")).contains("XLIII") { return 18 }
+        if !native.render(frame,tone == 2,"$dir/find-$name-open.png") { return 6 }
+        if find_top(db) != "Pride and Prejudice" { return 10 }
+        find_type(root,"honeycomb")
+        if find_top(db) != "On keeping bees" { return 11 }
+        dispatch(root,1000+FIND_ROW)
+        proof_wait(0.3)
+        if value(db,"tab") != 2.0 || native.text(node(db,"writer.id")) != "find-proof" { return 12 }
+        if !native.render(frame,tone == 2,"$dir/find-$name-draft.png") { return 6 }
+        dispatch(root,1)
+        if value(db,"searching") != 0.0 { return 15 }
+        dispatch(root,41)
+        find_type(root,"zzqqxv")
+        if native.get(node(db,"visible"),c"count").bits() != 0 { return 13 }
+        // The message is placed from the top of the list the first time it shows.
+        let views = node(db,"emptyViews")
+        if bounds(node(views,"card")).h-frame_of(node(views,"title")).y > 100.0 { return 17 }
+        if !native.render(frame,tone == 2,"$dir/find-$name-none.png") { return 6 }
+        dispatch(root,41)
+        if node(db,"find.items") != native.nil() || native.get(node(db,"visible"),c"count").bits() == 0 { return 14 }
+    }
+    if !find_back(root,book,saved) { return 38 }
+    // Reading on from what was found does move his place.
+    dispatch(root,1)
+    dispatch(root,41)
+    find_type(root,"pemberley housekeeper")
+    dispatch(root,1000+FIND_ROW)
+    if !find_settled(db,book) { return 19 }
+    find_nudge(db,300.0)
+    proof_wait(0.1)
+    remember(db)
+    if node(node(db,"reader.model"),"reader.peek") != native.nil() || find_saved(db,book) == saved { return 39 }
+    find_elsewhere(root,win,frame,dir)
+}
+pub fn find_nudge(db: native.Obj,by: f64) needs { native.Apple } {
+    let clip = native.get(node(db,"paper"),c"contentView")
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: bounds(clip).y+by })
+}
+/// The place the disk has for him in a book.
+pub fn find_saved(db: native.Obj,id: str) -> str needs { native.Apple,std.sys.Fs } {
+    let lib = open_library("${directory(db)}/library") ?? return ""
+    if lib.entry(books.book.BookId.new(id)) is .Some(e) { "${e.position.chapter} ${e.position.fraction}" } else { "" }
+}
+/// Waits until this book is on the page, at the words asked for, with all the text above it laid out.
+pub fn find_settled(db: native.Obj,id: str) -> bool needs { native.Apple } {
+    for _ in 0u64..2000 {
+        let item = node(db,"loaded")
+        let m = node(db,"reader.model")
+        if m != native.nil() && native.text(node(item,"id")) == id && node(item,"ask.passage") == native.nil() && node(m,"reader.goal") == native.nil() && node(m,"reader.near") == native.nil() { return true }
+        proof_wait(0.01)
+    }
+    false
+}
+/// Opened from the shelf after another book, it is where he left it, not where he looked something up.
+priv fn find_back(root: native.Obj,id: str,saved: str) -> bool needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    dispatch(root,2)
+    let (here,other) = (0u64,0u64)
+    let all = native.get(node(db,"items1"),c"count").bits()
+    for i in 0u64..all { if native.text(node(entry(db,1,i),"id")) == id { here = i } else { other = i } }
+    for i in [other,here] {
+        let opened = native.text(node(entry(db,1,i),"id"))
+        dispatch(root,1000+i)
+        if !find_settled(db,opened) { return false }
+    }
+    let m = node(db,"reader.model")
+    native.text(node(node(db,"loaded"),"id")) == id && node(m,"reader.peek") == native.nil() && saved.starts_with("${reader_here(db).0} ") && find_saved(db,id) == saved
+}
+
+pub fn find_again(root: native.Obj) -> bool needs { native.Apple,Events } {
+    let db = store(root)
+    value(db,"find.due") != 0.0 && find_fill_now(root)
+}
+/// A draft edited, highlights that came without their book, and a note in his folder.
+priv fn find_elsewhere(root: native.Obj,win: native.Obj,frame: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    native.appearance(win,false)
+    dispatch(root,31)
+    core.documents.Documents.new(directory(db)).write("find-proof","On keeping bees\n\nThe queen is marked with vermilion.") ?? return 20
+    let catalog = sources.SourceCatalog.load(directory(db)) ?? return 21
+    let _ = catalog.notebooks.insert("find-kindle",sight_notebook())
+    catalog.save(directory(db)) ?? return 21
+    native.put(db,"sources.catalog",native.string(catalog.to_json()))
+    core.documents.Documents.new(directory(db)).write("find-long",sight_draft("On pigments")) ?? return 20
+    draft_items(db,directory(db))
+    sync_soon(db)
+    if !find_again(root) { return 22 }
+    dispatch(root,1)
+    dispatch(root,41)
+    find_type(root,"honeycomb")
+    if native.get(node(db,"visible"),c"count").bits() != 0 { return 23 }
+    find_type(root,"vermilion")
+    if find_top(db) != "On keeping bees" { return 24 }
+    find_type(root,"estuary")
+    if find_top(db) != "On Tides" { return 25 }
+    if !native.render(frame,false,"$dir/find-light-marks.png") { return 6 }
+    // Only a build of its own may have a writing folder.
+    if note_enabled(db) {
+        let failed = find_note(root,frame,dir)
+        if failed != 0 { return failed }
+    }
+    let failed = sight_marks(root,dir)
+    if failed != 0 { return failed }
+    let failed = sight_writing(root,frame,dir)
+    if failed != 0 { return failed }
+    let failed = find_backs(root,frame,dir)
+    if failed != 0 { return failed }
+    side_found(root,frame,dir)
+}
+priv fn find_note(root: native.Obj,frame: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let folder = "$dir-notes"
+    std.sys.Fs.make_dir_all("$folder/Garden") ?? return 26
+    std.sys.write_text("$folder/Garden/Beds.md","Rows of beans.\n\nThe trellis wants rope and patience.\n") ?? return 26
+    std.sys.write_text("$folder/Garden/Rows.md",sight_draft("Rows")) ?? return 26
+    if !note_choose(root,folder) || !note_await(db) { return 27 }
+    if !find_again(root) { return 28 }
+    dispatch(root,1)
+    if node(db,"find.items") == native.nil() { dispatch(root,41) }
+    find_type(root,"trellis")
+    if find_top(db) != "Beds" { return 29 }
+    dispatch(root,1000+FIND_ROW)
+    proof_wait(0.5)
+    let editor = node(db,"writer.editor")
+    let chosen = native.text_range(editor,c"selectedRange")
+    if native.text(node(node(db,"writer.item"),"path")) != "Garden/Beds.md" { return 30 }
+    if native.text(native.Apple.substring(native.get(editor,c"string"),native.Apple.sel(c"substringWithRange:"),chosen)) != "trellis" { return 31 }
+    if !native.render(frame,false,"$dir/find-light-note.png") { return 6 }
+    // Far into a note, and in its last line. The draft that says the same is another result.
+    for word in ["cinnabar","ochre"] {
+        sight_open(root,word,"Rows")
+        proof_wait(0.5)
+        if !native.render(frame,false,"$dir/find-light-note-$word.png") { return 6 }
+        if native.text(node(node(db,"writer.item"),"path")) != "Garden/Rows.md" { return 33 }
+        if !sight_chosen(db,word) { return 34 }
+    }
+    0
+}
+
+/// Times the index and search on a made-up library, for `INKLING_FIND_BENCH=<a folder of notes>`.
+pub fn find_bench(root: native.Obj,dir: str,folder: str) -> u8 needs { native.Apple,std.sys.Fs,Events } {
+    let notes = "$dir/find-notes.sqlite"
+    let place = NoteRoot { path: folder.clone(),identity: note_root(folder) ?? return 40 }
+    if !(std.sys.Fs.exists(notes) ?? false) {
+        let walk = note_list(notes,place) ?? return 41
+        let _ = note_catch_up(notes,place,walk.files.len()) ?? return 42
+    }
+    let out = std.text.Builder.new()
+    let clock = native.Apple.media_time()
+    let file = find_file(dir)
+    for end in ["","-wal","-shm"] { std.sys.Fs.remove("$file$end") ?? {} }
+    clock = native.Apple.media_time()
+    if !(find_pass(file,dir,notes) ?? return 43) { return 44 }
+    out.push_str("fill: ${((native.Apple.media_time()-clock)*1000.0).to_u64()} ms\n")
+    clock = native.Apple.media_time()
+    if find_pass(file,dir,notes) ?? return 43 { return 45 }
+    out.push_str("nothing new: ${((native.Apple.media_time()-clock)*1000.0).to_u64()} ms\n")
+    // How long the main thread is ever kept from the next event, with nothing going on and then while the index fills.
+    let db = store(root)
+    native.put(db,"notes.db",native.string(notes))
+    save(db,"notes.enabled",1.0)
+    for filling in [false,true] {
+        if filling {
+            for end in ["","-wal","-shm"] { std.sys.Fs.remove("$file$end") ?? {} }
+            save(db,"find.due",1.0)
+            find_tick(root)
+            if value(db,"find.filling") == 0.0 { return 48 }
+        }
+        let (longest,over,turns) = (0.0f64,0u64,0u64)
+        let begun = native.Apple.media_time()
+        while if filling { value(db,"find.filling") != 0.0 } else { native.Apple.media_time()-begun < 5.0 } {
+            let at = native.Apple.media_time()
+            proof_wait(0.002)
+            let late = (native.Apple.media_time()-at)*1000.0-2.0
+            longest = std.f64.max(longest,late)
+            if late > 8.0 { over += 1 }
+            turns += 1
+        }
+        out.push_str("${if filling { "filling" } else { "at rest" }}: main thread late by ${(longest*10.0).to_u64().to_f64()/10.0} ms at most, over 8 ms $over of $turns times\n")
+    }
+    save(db,"notes.enabled",0.0)
+    forget(db,"notes.db")
+    clock = native.Apple.media_time()
+    for query in ["kingfisher","kingfihser","the","t","th","tha","thank","because of the","well good world","\"of the\"","people time year","zuqe","ann writer","page 777","world make very year still see own work"] {
+        let (best,worst,hits) = (std.f64.MAX,0.0f64,0u64)
+        for _ in 0u64..7 {
+            let pool = native.pool()
+            defer native.Apple.pop(pool)
+            let at = native.Apple.media_time()
+            hits = (find_answer(file,query) ?? return 46).hits.len()
+            let took = (native.Apple.media_time()-at)*1000.0
+            best = std.f64.min(best,took)
+            worst = std.f64.max(worst,took)
+        }
+        out.push_str("$query: best ${(best*10.0).to_u64().to_f64()/10.0} worst ${(worst*10.0).to_u64().to_f64()/10.0} ms, $hits found\n")
+    }
+    std.sys.write_text("$dir/timings.txt",out.finish()) ?? return 47
+    0
+}

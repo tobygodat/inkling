@@ -17,6 +17,16 @@ pub fn quote_layout(root: native.Obj, editor: native.Obj) needs { native.Apple }
             return
         }
         native.Apple.register(quoted)
+        let plain = native.Apple.create(base,c"InklingParagraph",0)
+        if native.Apple.method(plain,native.Apple.sel(c"drawText:inContext:"),original.bits(),c"v@:{CGPoint=dd}^{CGContext=}") &&
+           native.method(plain,c"drawAtPoint:inContext:",native.Apple.draw_paragraph(),c"v@:{CGPoint=dd}^{CGContext=}") { native.Apple.register(plain) }
+        else { native.Apple.discard(plain) }
+        let head = native.Apple.create(base,c"InklingHeading",0)
+        if native.Apple.method(head,native.Apple.sel(c"textSurface"),surface.bits(),c"{CGRect={CGPoint=dd}{CGSize=dd}}@:") &&
+           native.method(head,c"renderingSurfaceBounds",native.Apple.quote_bounds(),c"{CGRect={CGPoint=dd}{CGSize=dd}}@:") &&
+           native.Apple.method(head,native.Apple.sel(c"drawText:inContext:"),original.bits(),c"v@:{CGPoint=dd}^{CGContext=}") &&
+           native.method(head,c"drawAtPoint:inContext:",native.Apple.draw_heading(),c"v@:{CGPoint=dd}^{CGContext=}") { native.Apple.register(head) }
+        else { native.Apple.discard(head) }
         let _ = native.method(native.Apple.object_class(root),c"textLayoutManager:textLayoutFragmentForLocation:inTextElement:",native.Apple.fragment(),c"@@:@@@")
     }
     native.set(native.get(editor,c"textLayoutManager"),c"setDelegate:",root)
@@ -26,15 +36,20 @@ pub fn quote_layout(root: native.Obj, editor: native.Obj) needs { native.Apple }
 pub fn fragment(move root: native.Obj, move cmd: native.Obj, move manager: native.Obj, move loc: native.Obj, move element: native.Obj) -> native.Obj {
     provide { native.Apple } {
         let tint = native.nil()
+        let level = native.nil()
         if native.send(element,c"isKindOfClass:",native.Apple.cls(c"NSTextParagraph")).bits() != 0 {
             let text = native.get(element,c"attributedString")
             if native.get(text,c"length").bits() > 0 {
                 tint = native.msg_three(text,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("writer.quote"),native.nil(),native.nil())
+                // A page in a window of its own has no folds, so its headings have no arrows.
+                if node(store(root),"loose.main") == native.nil() { level = native.msg_three(text,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("writer.level"),native.nil(),native.nil()) }
             }
         }
-        let cls = if tint == native.nil() { native.Apple.cls(c"NSTextLayoutFragment") } else { native.Apple.cls(c"InklingQuote") }
+        let cls = native.Apple.cls(if level != native.nil() { c"InklingHeading" } else if tint == native.nil() { c"InklingParagraph" } else { c"InklingQuote" })
+        if cls == native.nil() { cls = native.Apple.cls(c"NSTextLayoutFragment") }
         let part = native.Apple.auto(native.msg_two(native.get(cls,c"alloc"),native.Apple.sel(c"initWithTextElement:range:"),element,native.get(element,c"elementRange")))
         if tint != native.nil() { native.Apple.associate(part,native.Apple.sel(c"quoteColor"),tint,1) }
+        if level != native.nil() { native.Apple.associate(part,native.Apple.sel(c"headLevel"),level,1) }
         part
     }
 }
@@ -49,8 +64,13 @@ pub fn draw_quote(move part: native.Obj, move cmd: native.Obj, move at: native.S
         native.Graphics.fill_color(ctx,native.get(color,c"CGColor"))
         native.Graphics.fill_rect(ctx,rect)
         native.Graphics.restore_state(ctx)
-        native.Apple.draw_fragment(part,native.Apple.sel(c"drawText:inContext:"),at,ctx)
+        draw_lit(part,at,ctx)
     }
+}
+
+@c_fn("ink_draw_paragraph")
+pub fn draw_paragraph(move part: native.Obj, move cmd: native.Obj, move at: native.Size, move ctx: native.Obj) {
+    provide { native.Apple, native.Graphics } { draw_lit(part,at,ctx) }
 }
 
 /// TextKit clips drawing to the fragment's own surface. Include the inset
@@ -76,17 +96,63 @@ pub fn writer_class() -> native.Obj needs { native.Apple } {
     if cls == native.nil() { return base }
     let ok = if native.phone() {
         let insert = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(c"insertText:"))
+        let size = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(c"setContentSize:"))
+        let show = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(c"scrollRangeToVisible:inDocument:"))
         native.Apple.method(cls,native.Apple.sel(c"insertOriginal:"),insert.bits(),c"v@:@") &&
+            native.Apple.method(cls,native.Apple.sel(c"showFound:inDocument:"),show.bits(),c"v@:@@") &&
+            native.method(cls,c"scrollRangeToVisible:inDocument:",native.Apple.fold_found(),c"v@:@@") &&
+            native.Apple.method(cls,native.Apple.sel(c"setTextSize:"),size.bits(),c"v@:{CGSize=dd}") &&
+            native.method(cls,c"setContentSize:",native.Apple.writer_size(),c"v@:{CGSize=dd}") &&
             native.method(cls,c"insertText:",native.Apple.writer_insert(),c"v@:@") &&
             native.method(cls,c"keyCommands",native.Apple.writer_keys(),c"@@:")
     } else {
         let paste = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(c"pasteAsPlainText:"))
+        let mouse = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(c"mouseDown:"))
         native.Apple.method(cls,native.Apple.sel(c"paste:"),paste.bits(),c"v@:@") &&
+            native.Apple.method(cls,native.Apple.sel(c"mouseOriginal:"),mouse.bits(),c"v@:@") &&
+            native.method(cls,c"mouseDown:",native.Apple.writer_mouse(),c"v@:@") &&
             native.method(cls,c"textContainerOrigin",native.Apple.writer_origin(),c"{CGPoint=dd}@:")
     }
     if !ok { native.Apple.discard(cls); return base }
     native.Apple.register(cls)
     cls
+}
+
+/// Paper under the last line. As an inset, UIKit would bring it up along with the caret.
+@c_fn("ink_writer_size")
+pub fn writer_size(move view: native.Obj, move cmd: native.Obj, move size: native.Size) {
+    provide { native.Apple } {
+        let root = native.get(view,c"delegate")
+        let foot = if root == native.nil() { 0.0 } else { writer_foot(root) }
+        native.Apple.size(view,native.Apple.sel(c"setTextSize:"),native.Size { w: size.w,h: size.h+foot })
+    }
+}
+
+/// On the iPhone only a touch on an arrow is that gesture's, so all others are as quick as before.
+@c_fn("ink_fold_touch")
+pub fn fold_touch(move root: native.Obj, move cmd: native.Obj, move gesture: native.Obj, move touch: native.Obj) -> bool {
+    provide { native.Apple } {
+        let db = store(root)
+        if db == native.nil() || node(db,"writer.foldTap") != gesture { return true }
+        let editor = node(db,"writer.editor")
+        fold_hit(db,native.Apple.point(touch,native.Apple.sel(c"locationInView:"),editor)) is .Some(_)
+    }
+}
+
+/// The iPhone's find bar marks words without selecting them. Those in a fold come back first.
+@c_fn("ink_fold_found")
+pub fn fold_found(move view: native.Obj, move cmd: native.Obj, move range: native.Obj, move document: native.Obj) {
+    provide { native.Apple } {
+        let db = store(native.get(view,c"delegate"))
+        if db != native.nil() && range != native.nil() {
+            let gap = native.Apple.sel(c"offsetFromPosition:toPosition:")
+            let start = native.get(range,c"start")
+            fold_open(db,native.Range { location: native.msg_two(view,gap,native.get(view,c"beginningOfDocument"),start).bits(),
+                length: native.msg_two(view,gap,start,native.get(range,c"end")).bits() })
+            let _ = native.get(view,c"layoutIfNeeded")
+        }
+        let _ = native.msg_two(view,native.Apple.sel(c"showFound:inDocument:"),range,document)
+    }
 }
 
 @c_fn("ink_writer_keys")
@@ -96,5 +162,11 @@ pub fn writer_keys(move view: native.Obj, move cmd: native.Obj) -> native.Obj {
 
 @c_fn("ink_writer_origin")
 pub fn writer_origin(move view: native.Obj, move cmd: native.Obj) -> native.Size {
-    provide { native.Apple } { native.Apple.dimensions(view,native.Apple.sel(c"textContainerInset")) }
+    provide { native.Apple } {
+        let inset = native.Apple.dimensions(view,native.Apple.sel(c"textContainerInset"))
+        // Only the draft's own page has paper under its last line, which AppKit would share with the top.
+        let page = native.get(view,c"delegate")
+        if page != native.nil() && node(store(page),"loose.main") != native.nil() { return inset }
+        native.Size { w: inset.w,h: MAC_PAGE_TOP }
+    }
 }

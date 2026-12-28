@@ -1,5 +1,12 @@
 namespace app
 
+/// How many of the note's versions have the letter the checkout cases compose.
+priv fn fault_kept(index: str,id: str) -> u64 needs { native.Apple } {
+    let n = 0u64
+    for version in note_versions(index,id) { if note_version(index,id,version.seq) == .Some("original朝") { n += 1 } }
+    n
+}
+
 pub fn note_fault(root: native.Obj,mode: str) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
     let db = store(root)
     let dir = directory(db)
@@ -36,9 +43,21 @@ pub fn note_fault(root: native.Obj,mode: str) -> u8 needs { native.Apple,Library
         if note_read(folder,"Paper.md") != .Some("original typed") || !note_intents(index).is_empty() { return 113 }
         return 0
     }
-    if mode == "checkout" {
+    // git replaces the open note: before its composed letter is saved, or after.
+    let checkout = mode == "checkout" || mode == "checkout-saved"
+    if checkout {
         proof_type(node(db,"writer.editor"),"朝",true)
         if !composing(node(db,"writer.editor")) { return 95 }
+        if mode == "checkout" {
+            // However long git takes, the letter must still be unsaved when it is done.
+            let _ = native.msg_three(native.Apple.cls(c"NSObject"),native.Apple.sel(c"cancelPreviousPerformRequestsWithTarget:selector:object:"),root,native.Apple.sel(c"writerSave:"),native.nil())
+        } else {
+            for _ in 0u64..2000 {
+                if value(db,"writer.dirty") == 0.0 && value(db,"writer.saving") == 0.0 { break }
+                proof_wait(0.005)
+            }
+            if note_read(folder,"Paper.md") != .Some("original朝") || fault_kept(index,row.id) != 1 { return 117 }
+        }
     } else {
         let stage = "${std.path.parent(index) ?? return 96}/Inkling-swap-fixture"
         let intent = NoteIntent { id: row.id.clone(),path: row.file.path.clone(),stage,base: "original",body: "typed" }
@@ -56,9 +75,12 @@ pub fn note_fault(root: native.Obj,mode: str) -> u8 needs { native.Apple,Library
     if native.msg_two(native.data("ready"),native.Apple.sel(c"writeToFile:atomically:"),native.string("$dir/ready"),native.num(1)).bits() == 0 { return 100 }
     for _ in 0u64..2000 {
         proof_wait(0.005)
-        if mode == "checkout" && note_read(folder,"Paper.md") == .Some("edited") {
+        if checkout && note_read(folder,"Paper.md") == .Some("edited") {
             if !composing(node(db,"writer.editor")) || writer_body(db) != .Some("original朝") { return 101 }
-            if !writer_leave(db) || note_read(folder,"Paper.md") != .Some("original朝") { return 102 }
+            if mode == "checkout" && (value(db,"writer.dirty") != 1.0 || fault_kept(index,row.id) != 0) { return 118 }
+            // Unsaved words go into the file. Saved ones were replaced, and stay among the note's versions.
+            if !writer_leave(db) || note_read(folder,"Paper.md") != .Some(if mode == "checkout" { "original朝" } else { "edited" }) { return 102 }
+            if fault_kept(index,row.id) == 0 { return 119 }
             break
         }
         if mode == "late" && note_read(folder,"Paper.md") == .Some("typed") && (std.sys.Fs.exists("$dir/done") ?? false) {
@@ -67,7 +89,7 @@ pub fn note_fault(root: native.Obj,mode: str) -> u8 needs { native.Apple,Library
             return 0
         }
     }
-    if mode != "checkout" || !note_await(db) { return 105 }
+    if !checkout || !note_await(db) { return 105 }
     if note_rows(index,"","checkedout").len() != 100 || !note_rows(index,"","scratchmarker").is_empty() { return 106 }
     0
 }

@@ -133,7 +133,12 @@ static void draft(void) {
     act(3);
     later(0.8, ^{
         shot(@"list");
-        act(1000);
+        // The list starts with folders, or the offer of a first one.
+        NSUInteger row = [db[@"items2"] indexOfObjectPassingTest:^BOOL(NSDictionary *item, NSUInteger i, BOOL *stop) {
+            return [item[@"kind"] isEqual:@"Note"];
+        }];
+        require(row != NSNotFound, @"a note in the list");
+        act(1000 + row);
         later(1, ^{
             UITextView *editor = db[@"writer.editor"];
             require(editor.window && editor.text.length > 10, @"demo draft");

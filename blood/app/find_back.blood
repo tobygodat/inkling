@@ -1,0 +1,140 @@
+/// Proves on the Mac that Back from a result is to the same results, as far down as they were.
+namespace app
+
+const BACK_DOWN: f64 = 530.0
+priv fn back_down(db: native.Obj) -> f64 needs { native.Apple } {
+    let clip = bounds(native.get(node(db,"rows"),c"contentView"))
+    bounds(node(db,"doc")).h-clip.h-clip.y
+}
+/// Brings the list back beside or over the page, and says whether it is the one he left.
+priv fn back_same(root: native.Obj,l: Layout,count: u64,id: str) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    if !panel_visible(db,l) { dispatch(root,70) }
+    if !panel_visible(db,l) || native.yes(node(db,"rows"),c"isHidden") || native.yes(node(db,"search"),c"isHidden") { return 74 }
+    if value(db,"searching") != 1.0 || native.text(native.get(node(db,"search"),c"stringValue")) != "the" || native.get(node(db,"find.items"),c"count").bits() != count { return 75 }
+    if std.f64.abs(back_down(db)-BACK_DOWN) > 0.5 { return 76 }
+    for i in 0u64..count { if native.text(node(find_item(db,i),"id")) == id { return if find_is_open(db,find_item(db,i)) { 0 } else { 77 } } }
+    77
+}
+/// The first result of a kind: an article, a book, a draft or a note.
+priv fn back_find(db: native.Obj,kind: str) -> Option<u64> needs { native.Apple } {
+    for i in 0u64..native.get(node(db,"find.items"),c"count").bits() {
+        let item = find_item(db,i)
+        let key = native.text(node(item,"find.key"))
+        let name = native.text(node(item,"title"))
+        let is = match kind {
+            "article" => key.starts_with("read:") && value(item,"sources.library") == 0.0,
+            "book" => key.starts_with("read:") && value(item,"sources.library") == 1.0,
+            "draft" => key.starts_with("draft:") && name.starts_with("Lantern"),
+            _ => key.starts_with("note:") && name.starts_with("Quay"),
+        }
+        if is { return .Some(i) }
+    }
+    .None
+}
+pub fn find_backs(root: native.Obj,frame: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let win = native.get(root,c"window")
+    let words = "At dusk the lantern on the quay was lit, and the boats came in under it one by one."
+    let docs = core.documents.Documents.new(directory(db))
+    for i in 0u64..24 { docs.write("lit$i","# Lantern ${i+10}\n\n$words") ?? return 70 }
+    let folder = note_enabled(db)
+    if folder {
+        for i in 0u64..4 { std.sys.write_text("$dir-notes/Garden/Quay $i.md","$words\n") ?? return 70 }
+        note_schedule(root,true)
+        proof_wait(0.3)
+        if !note_await(db) { return 70 }
+    }
+    draft_items(db,directory(db))
+    save(db,"find.due",1.0)
+    if !find_fill_now(root) { return 70 }
+    for (w,h,dark) in [(1280.0f64,800.0f64,false),(420.0,420.0,false),(1280.0,800.0,true)] {
+        native.appearance(win,dark)
+        dispatch(root,if dark { 32 } else { 31 })
+        native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w,h })
+        proof_wait(0.1)
+        let l = measure(w,h,0.0,0.0,17.0,false,side_width(db))
+        for from in 1u64..4 {
+            for kind in ["article","book","draft","note"] {
+                if kind == "note" && !folder { continue }
+                // The folder has a search of its own. The one for everything is over the drafts.
+                if folder { save(db,"notes.show",0.0); forget(db,"notes.item") }
+                dispatch(root,from)
+                save(db,"panel.overlay",1.0)
+                save(db,"dirty",1.0)
+                refresh(root,false)
+                if value(db,"searching") == 0.0 { dispatch(root,41) }
+                find_enter(root,"the")
+                if !find_answered(db,"the") { return 71 }
+                let count = native.get(node(db,"find.items"),c"count").bits()
+                let clip = native.get(node(db,"rows"),c"contentView")
+                native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: bounds(node(db,"doc")).h-bounds(clip).h-BACK_DOWN })
+                if std.f64.abs(back_down(db)-BACK_DOWN) > 0.5 { return 71 }
+                let at = "$dir/back-${w.to_u64()}${if dark { "-dark" } else { "" }}-from$from-$kind"
+                let shown = kind == "note" || (from == 1 && kind == "book")
+                if shown && !native.render(frame,dark,"$at.png") { return 6 }
+                let i = back_find(db,kind) ?? return 72
+                let id = native.text(node(find_item(db,i),"id"))
+                let reads = kind == "article" || kind == "book"
+                let saved = if reads { find_saved(db,id) } else { "" }
+                dispatch(root,1000+FIND_ROW+i)
+                if reads && !find_settled(db,id) { return 72 }
+                // What opening a piece sets off is done by now.
+                proof_wait(0.5)
+                if value(db,"page") != 1.0 || (l.compact && panel_visible(db,l)) { return 72 }
+                if reads {
+                    if value(db,"tab") != (if kind == "book" { 1.0 } else { 0.0 }) || native.text(node(node(db,"loaded"),"id")) != id { return 72 }
+                    if value(node(db,"reader.model"),"reader.peek") != 1.0 || value(node(db,"reader.model"),"reader.cited") == 0.0 { return 73 }
+                } else {
+                    if value(db,"tab") != 2.0 || native.text(node(node(db,"writer.item"),"id")) != id && native.text(node(db,"writer.id")) != id { return 72 }
+                    if !sight_chosen(db,"the") { return 73 }
+                }
+                if shown && !native.render(frame,dark,"$at-open.png") { return 6 }
+                let bad = back_same(root,l,count,id)
+                // His words are chosen in the field, in the colours of the list around them.
+                if shown {
+                    native.set(node(db,"search"),c"selectText:",native.nil())
+                    if !native.render(frame,dark,"$at-back.png") { return 6 }
+                    let editor = native.get(node(db,"search"),c"currentEditor")
+                    if editor == native.nil() || native.text_range(editor,c"selectedRange").length != 3 || native.system_dark(editor) != dark { return 83 }
+                    // Going from the note to the search leaves the results where they are.
+                    if bad == 0 && !panel_visible(db,l) { return 74 }
+                }
+                if bad != 0 { std.sys.write_text("$dir/back.txt","${w.to_u64()} from tab $from, $kind: ${back_down(db)} down\n") ?? {}; return bad }
+                if reads {
+                    if value(node(db,"reader.model"),"reader.peek") != 1.0 || find_saved(db,id) != saved { return 78 }
+                    // AppKit moves the page twice by half a point as its height changes. Half a point at a time by hand still adds up.
+                    let page = node(db,"reader")
+                    for _ in 0u64..2 {
+                        native.Apple.size(page,native.Apple.sel(c"setFrameSize:"),native.Size { w: bounds(page).w,h: bounds(page).h+10.0 })
+                        find_nudge(db,-0.5)
+                    }
+                    if value(node(db,"reader.model"),"reader.peek") != 1.0 { return 84 }
+                    for _ in 0u64..80 { find_nudge(db,0.5) }
+                    if value(node(db,"reader.model"),"reader.peek") != 0.0 { return 85 }
+                    // Reading on saves his place, which draws the list again. It is further each time, as the match is the same.
+                    find_nudge(db,240.0+from.to_f64()*60.0+(if l.compact { 30.0 } else { 0.0 }))
+                    remember(db)
+                    refresh(root,false)
+                    if find_saved(db,id) == saved { return 82 }
+                    if back_same(root,l,count,id) != 0 { return 79 }
+                }
+                if kind == "note" {
+                    // From the note straight to another result, and back again.
+                    let next = back_find(db,"draft") ?? return 72
+                    let other = native.text(node(find_item(db,next),"id"))
+                    for (row,opened) in [(next,other),(i,id)] {
+                        dispatch(root,1000+FIND_ROW+row)
+                        proof_wait(0.3)
+                        if back_same(root,l,count,opened) != 0 { return 80 }
+                    }
+                }
+                dispatch(root,41)
+                if value(db,"searching") != 0.0 || node(db,"find.items") != native.nil() { return 81 }
+                // His folder is back in the list with the note still open.
+                if kind == "note" && (native.yes(node(db,"notes.panel"),c"isHidden") || !native.yes(node(db,"rows"),c"isHidden") || !note_selected(db)) { return 81 }
+            }
+        }
+    }
+    0
+}

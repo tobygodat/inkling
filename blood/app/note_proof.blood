@@ -142,6 +142,10 @@ priv fn note_pages_proof(root: native.Obj,frame: native.Obj,film: bool) -> u8 ne
     native.set(tree,c"treeAction:",tree)
     if native.text(node(node(db,"writer.item"),"note")) != essay || !native.render(frame,false,"$dir/page-open.png") { return 183 }
     if film && !note_film(frame,dir,mut tick,14) { return 51 }
+    if !film {
+        let heard = note_listen_proof(root,frame,dir)
+        if heard != 0 { return heard }
+    }
     // What it says it holds brings up the tree with it unfolded.
     if native.yes(node(db,"notes.inside"),c"isHidden") || native.text(native.get(node(db,"notes.inside"),c"title")) != "1 page" { return 186 }
     dispatch(root,969)
@@ -172,6 +176,17 @@ priv fn note_film(frame: native.Obj,dir: str,mut tick: u64,count: u64) -> bool n
     true
 }
 
+priv fn proof_renamed(db: native.Obj,id: str,path: str) -> bool needs { native.Apple } {
+    let index = note_database(db)
+    for _ in 0u64..3000 {
+        let row = note_lookup(index,id) ?? return false
+        if !note_selected(db) || native.text(node(node(db,"writer.item"),"note")) != id { return false }
+        if row.file.path == path && native.text(node(node(db,"writer.item"),"path")) == path { return note_await(db) && note_lookup(index,id).is_some() }
+        proof_wait(0.01)
+    }
+    false
+}
+
 pub fn note_proof(root: native.Obj,frame: native.Obj,env: native.Obj) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
     let db = store(root)
     if !note_enabled(db) || !isolated() || native.text(node(env,"INKLING_FAKE_AI")) != "1" { return 31 }
@@ -191,8 +206,13 @@ pub fn note_proof(root: native.Obj,frame: native.Obj,env: native.Obj) -> u8 need
         if !note_choose(root,vault) { return 33 }
     }
     if !note_await(db) { return 34 }
+    if node(env,"INKLING_SIDE_PROOF") != native.nil() { return side_proof(root,frame,native.text(node(env,"INKLING_SIDE_PROOF")),native.text(node(env,"INKLING_SIDE_SUITE"))) }
     if node(env,"INKLING_AGENT_PROOF") != native.nil() { return agent_proof(root,frame,film) }
     if node(env,"INKLING_NOTE_PAGES") != native.nil() { return note_pages_proof(root,frame,film) }
+    if node(env,"INKLING_NOTE_LINKS") != native.nil() { return note_links_proof(root,frame) }
+    if node(env,"INKLING_NOTE_LEADS") != native.nil() { return note_leads_proof(root,frame) }
+    if node(env,"INKLING_LEADS_BENCH") != native.nil() { return leads_measure(root) }
+    if node(env,"INKLING_NOTE_OFFER") != native.nil() { return note_offer_measure(root) }
     if node(env,"INKLING_NOTE_BENCH") != native.nil() { return note_measure(root,frame,env) }
     if node(env,"INKLING_NOTE_SYNC") != native.nil() { return note_sync_proof(root,native.text(node(env,"INKLING_NOTE_SYNC"))) }
     if node(env,"INKLING_NOTE_FAULT") != native.nil() { return note_fault(root,native.text(node(env,"INKLING_NOTE_FAULT"))) }
@@ -236,16 +256,18 @@ pub fn note_proof(root: native.Obj,frame: native.Obj,env: native.Obj) -> u8 need
     if !native.render(frame,false,"$dir/reload.png") { return 45 }
     let moved = "Essays/Early evening.md"
     std.sys.Fs.rename("$vault/$path","$vault/$moved") ?? return 75
-    proof_wait(0.4)
-    if !note_await(db) || (note_lookup(index,row.id) ?? return 76).file.path != moved { return 77 }
+    // At no moment on the way is it another note, gone, or closed.
+    if !proof_renamed(db,row.id,moved) { return 76 }
     std.sys.Fs.rename("$vault/$moved","$vault/$path") ?? return 78
-    proof_wait(0.4)
-    if !note_await(db) || native.text(node(node(db,"writer.item"),"path")) != path { return 79 }
+    if !proof_renamed(db,row.id,path) || note_versions(index,row.id).len() != 2 { return 79 }
     let editor = node(db,"writer.editor")
     let words = "\n\nI follow it home."
     proof_type(editor,words,false)
     if film && !note_film(frame,dir,mut tick,13) { return 51 }
-    proof_wait(0.8)
+    for _ in 0u64..1000 {
+        if value(db,"writer.dirty") == 0.0 { break }
+        proof_wait(0.01)
+    }
     if value(db,"writer.dirty") != 0.0 || note_read(note_local(db),path) != .Some("$changed$words") { return 53 }
     let manager = native.get(editor,c"undoManager")
     let _ = native.get(manager,c"undo")
@@ -257,6 +279,36 @@ pub fn note_proof(root: native.Obj,frame: native.Obj,env: native.Obj) -> u8 need
     if film && !note_film(frame,dir,mut tick,16) { return 51 }
     dispatch(root,966)
     if writer_body(db) != .Some(changed.clone()) || note_read(note_local(db),path) != .Some(changed.clone()) { return 57 }
+    // Restoring over words not saved yet keeps them as a version, and restoring that brings them back.
+    let fresh = "$changed\n\nNot saved yet 🌙."
+    proof_type(editor,"\n\nNot saved yet 🌙.",false)
+    if value(db,"writer.dirty") != 1.0 { return 80 }
+    dispatch(root,961)
+    dispatch(root,966)
+    if writer_body(db) != .Some(changed.clone()) || note_read(note_local(db),path) != .Some(changed.clone()) { return 81 }
+    dispatch(root,961)
+    if native.text(node(db,"notes.preview")) != fresh { return 82 }
+    dispatch(root,32)
+    if !native.render(frame,false,"$dir/history-dark.png") { return 86 }
+    dispatch(root,31)
+    // When the versions can't be read, the page stays as it is and so do the words.
+    let real = node(db,"notes.db")
+    native.put(db,"notes.db",native.string("$dir/missing/notes.db"))
+    dispatch(root,465)
+    let held = native.text(node(db,"notes.preview")) == fresh && value(db,"notes.compare") == 0.0
+    dispatch(root,967)
+    dispatch(root,961)
+    held = held && node(db,"notes.preview") == native.nil() && writer_body(db) == .Some(changed.clone())
+    native.put(db,"notes.db",real)
+    if !held { return 83 }
+    dispatch(root,961)
+    dispatch(root,966)
+    if writer_body(db) != .Some(fresh.clone()) || note_read(note_local(db),path) != .Some(fresh.clone()) { return 84 }
+    dispatch(root,961)
+    dispatch(root,966)
+    if writer_body(db) != .Some(changed.clone()) { return 85 }
+    let kept = version_proof(root,frame,"$vault/$path",changed)
+    if kept != 0 { return kept }
     proof_type(editor,"\n\nThe river falls quiet.",false)
     let outside = "$changed\n\nThe river glows in the moonlight."
     if native.msg_two(native.data(outside),native.Apple.sel(c"writeToFile:atomically:"),native.string("$vault/$path"),native.num(1)).bits() == 0 { return 58 }
@@ -268,7 +320,10 @@ pub fn note_proof(root: native.Obj,frame: native.Obj,env: native.Obj) -> u8 need
     let both = "Evening walk.\n\n$ours\n\nNightjar."
     proof_type(editor,"\n\nNightjar.",false)
     if native.msg_two(native.data("Evening walk.\n\n$ours"),native.Apple.sel(c"writeToFile:atomically:"),native.string("$vault/$path"),native.num(1)).bits() == 0 { return 60 }
-    proof_wait(0.8)
+    for _ in 0u64..1000 {
+        if note_read(note_local(db),path) == .Some(both.clone()) && writer_body(db) == .Some(both.clone()) { break }
+        proof_wait(0.01)
+    }
     if !note_await(db) || note_read(note_local(db),path) != .Some(both.clone()) { return 61 }
     note_refresh(root)
     if writer_body(db) != .Some(both.clone()) { return 62 }
@@ -318,6 +373,8 @@ pub fn note_proof(root: native.Obj,frame: native.Obj,env: native.Obj) -> u8 need
     dispatch(root,411); dispatch(root,413)
     if !writer_leave(db) || !(note_read(note_local(db),"Field guide.md") ?? "").ends_with("crosses the grain, i dont want, which holds.") { return 73 }
     dispatch(root,507)
+    let own = own_proof(root,vault)
+    if own != 0 { return own }
     dispatch(root,20)
     native.set(tree,c"treeAction:",node(db,"tree.drafts"))
     if note_browsing(db) || note_selected(db) { return 48 }

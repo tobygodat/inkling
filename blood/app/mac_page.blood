@@ -6,7 +6,7 @@ pub const MAC_PAGE_TOP: f64 = 40.0
 pub const MAC_BAR: f64 = 132.0
 /// How much of the page you left is shown before it is opened again.
 pub const MAC_LINES: f64 = 7.0
-const MAC_PAGE_Y: f64 = 60.0
+pub const MAC_PAGE_Y: f64 = 60.0
 
 /// What stands beside the list while no page is open: the one you are in the middle of, where the
 /// reader will put it, or a line that says what to do.
@@ -140,6 +140,58 @@ pub fn reader_mac_headed(db: native.Obj) needs { native.Apple } {
         hidden(v,!there)
         if there && !was { native.fade(v,0.15) }
     }
+}
+
+/// A draft's bar says how much is written and that it is kept. Its title comes in over that once the
+/// draft's own first line has gone under it.
+pub fn writer_mac_head(db: native.Obj) needs { native.Apple } {
+    if value(db,"tab") != 2.0 { return }
+    let editor = node(db,"writer.editor")
+    let lm = native.get(editor,c"textLayoutManager")
+    let first = native.send(lm,c"textLayoutFragmentForLocation:",native.get(native.get(lm,c"documentRange"),c"location"))
+    let line = if first == native.nil() { 0.0 } else { let r = native.Apple.bounds(first,native.Apple.sel(c"layoutFragmentFrame")); std.f64.min(60.0,r.y+r.h) }
+    let y = bounds(native.get(node(db,"writer.scroll"),c"contentView")).y
+    let there = value(db,"review.active") != 0.0 || node(db,"notes.preview") != native.nil() || y > MAC_PAGE_TOP+line-8.0
+    let (title,status) = (node(db,"writer.title"),node(db,"writer.status"))
+    let was = value(db,"writer.headed") == 1.0
+    save(db,"writer.headed",if there { 1.0 } else { 0.0 })
+    let (x,room) = (value(db,"writer.headX"),value(db,"writer.headRoom"))
+    alpha(title,if there { 1.0 } else { 0.0 })
+    native.set(title,c"setAccessibilityElement:",native.num(if there { 1 } else { 0 }))
+    // A few letters say nothing.
+    if room < 60.0 { for v in [title,status] { hidden(v,true) } }
+    place(title,x,14.0,room,20.0)
+    place(status,x,if there { 34.0 } else { 25.0 },room,18.0)
+    if there != was { for v in [title,status] { native.fade(v,0.15) } }
+}
+
+/// Where the controls over the draft stand, from the right: Appearance, Outline, the voice, then the folder's own.
+/// The title comes first in a small window. While the draft is read aloud the folder's buttons go for it, and Outline
+/// goes wherever there would still be no room. All of them are in the menus too.
+pub fn writer_mac_tools(root: native.Obj, w: f64, p: native.Palette) needs { native.Apple } {
+    let db = store(root)
+    let voice = voice_draft_room(db)
+    let list = node(db,"writer.outline")
+    let side = if node(db,"writer.disk") == native.nil() || value(db,"review.active") != 0.0 { 0.0 } else { 40.0f64 }
+    let left = w-value(db,"writer.headX")-voice-70.0
+    let folder = if !note_browsing(db) { 0.0 } else if note_pages_open(db) > 0 { 173.0 } else { 87.0f64 }
+    let tucked = folder > 0.0 && voice > 38.0 && left-side-folder < 160.0
+    if tucked { folder = 0.0 }
+    if left-side-folder < 60.0 { side = 0.0 }
+    save(db,"notes.tucked",if tucked { 1.0 } else { 0.0 })
+    save(db,"writer.toolRoom",voice+side)
+    save(db,"writer.headRoom",std.f64.max(0.0,left-side-folder))
+    panel_icon(list,"list.bullet","outline","Outline",15.0,p.muted,p.ground)
+    hidden(list,side == 0.0)
+    place(list,w-92.0,15.0,38.0,38.0)
+    voice_draft_mac(db,w-side,p)
+}
+
+pub fn writer_mac_scrolled(db: native.Obj) needs { native.Apple } {
+    let y = bounds(native.get(node(db,"writer.scroll"),c"contentView")).y
+    // Between these two only typing and layout can change it.
+    if (y > MAC_PAGE_TOP+60.0) == (value(db,"writer.headed") == 1.0) && (y > MAC_PAGE_TOP+60.0 || y <= 0.0) { return }
+    writer_mac_head(db)
 }
 
 /// What AppKit draws in the window, its fields, menus and scrollers, is light or dark with the paper.

@@ -78,7 +78,7 @@ pub fn reader_install(root:native.Obj,job:native.Obj) needs { native.Apple,Libra
         reader_nearby(db,job,at,within)
     }
     let display=node(job,"reader.display")
-    native.set(storage,c"setAttributedString:",if display==native.nil() { formatted } else { display })
+    reader_swap(storage,if display==native.nil() { formatted } else { display })
     if native.phone() {
         let _=native.get(view,c"setNeedsLayout")
         let _=native.get(view,c"layoutIfNeeded")
@@ -87,14 +87,26 @@ pub fn reader_install(root:native.Obj,job:native.Obj) needs { native.Apple,Libra
         reader_drop(item,"ask.passage")
         reader_drop(job,"ask.passage")
         if node(job,"reader.cited")!=native.nil() {
-            reader_jump(root,value(job,"reader.cited").to_u64(),0.0,.Arrive)
+            // Looking something up leaves the place he is reading at, until he reads on from here.
+            reader_jump(root,value(job,"reader.cited").to_u64(),0.0,.Open)
             return
         }
+        reader_drop(job,"reader.peek")
+        if value(job,"reader.found")==1.0 { reader_jump(root,at,within,.Open); return }
         issue(db,"Couldn’t find these words on the page. The answer is still saved, but the page’s words have changed.")
     }
     if !reader_destination(root,job) { reader_jump(root,at,within,.Open) }
     voice_page_came(root,model,job)
     voice_warm(root)
+}
+
+/// Word spacing gives a page a run for every word. Set over an old page like that, the new runs go in one
+/// at a time in front of the old ones and move them all, which held a long book for 20 seconds.
+pub fn reader_swap(storage:native.Obj,text:native.Obj) needs { native.Apple } {
+    let _=native.get(storage,c"beginEditing")
+    let _=native.msg_two(storage,native.Apple.sel(c"deleteCharactersInRange:"),native.num(0),native.get(storage,c"length"))
+    native.set(storage,c"setAttributedString:",text)
+    let _=native.get(storage,c"endEditing")
 }
 
 /// The room around the iPhone's text, set by the page's layout.
@@ -169,7 +181,7 @@ pub fn reader_jump(root:native.Obj,target:u64,within:f64,motion:ReaderMotion) ne
         reader_slice(root)
         return
     }
-    if !move_place && node(db,"reader.held")==native.nil() { alpha(node(db,"reader"),0.0) }
+    if !move_place && node(db,"reader.held")==native.nil() && value(db,"reader.finding")==0.0 { alpha(node(db,"reader"),0.0) }
     if node(db,"reader.link")==native.nil() {
         let link=native.msg_two(native.Apple.cls(c"CADisplayLink"),native.Apple.sel(c"displayLinkWithTarget:selector:"),root,native.Apple.sel(c"readerSlice:"))
         native.put(db,"reader.link",link)
@@ -328,6 +340,12 @@ pub fn reader_slice(root:native.Obj) needs { native.Apple,Library } {
         remember(db)
     } else {
         // Opening a book is not reading it: a saved place here would overrule a newer one from sync.
+        if value(m,"reader.peek")==1.0 {
+            let (i,within)=reader_where(m,at,finished)
+            save(m,"reader.peekChapter",i.to_f64())
+            save(m,"reader.peekFraction",within)
+            native.put(db,"content",node(m,"reader.raw$i"))
+        }
         reader_status(db)
         if value(node(db,"reader.item"),"reader.rereadMoved")!=0.0 {
             reader_drop(node(db,"reader.item"),"reader.rereadMoved")
@@ -415,11 +433,19 @@ priv fn reader_head(db:native.Obj,m:native.Obj,lm:native.Obj,y:f64) needs { nati
     save(db,"reader.headed",clamp((y+8.0-r.y-r.h-16.0)/22.0))
 }
 
+/// The chapter on the page and how far into it. While he looks something up that is where he is
+/// looking, and his own place stays in the item.
+pub fn reader_here(db:native.Obj) -> (u64,f64) needs { native.Apple } {
+    let m=node(db,"reader.model")
+    let item=node(db,"reader.item")
+    if value(m,"reader.peek")==1.0 && node(m,"reader.peekChapter")!=native.nil() { return (value(m,"reader.peekChapter").to_u64(),value(m,"reader.peekFraction")) }
+    (value(item,"chapter").to_u64(),value(item,"fraction"))
+}
 pub fn reader_status(db:native.Obj) needs { native.Apple } {
     let m=node(db,"reader.model")
     let item=node(db,"reader.item")
-    let i=value(item,"chapter").to_u64()
-    let progress=reader_progress(i,value(m,"reader.count").to_u64(),value(item,"fraction"))
+    let (i,within)=reader_here(db)
+    let progress=reader_progress(i,value(m,"reader.count").to_u64(),within)
     save(db,"read",progress)
     let article=value(m,"reader.article")==1.0
     let minute=std.f64.ceil(value(item,"minutes")*(1.0-progress))
@@ -445,18 +471,23 @@ pub fn reader_status(db:native.Obj) needs { native.Apple } {
     }
 }
 
-pub fn reader_position(db:native.Obj,at:u64,end:bool) needs { native.Apple } {
-    let item=node(db,"reader.item")
-    let m=node(db,"reader.model")
+/// The chapter a place in the page's text is in, and how far into it.
+priv fn reader_where(m:native.Obj,at:u64,end:bool) -> (u64,f64) needs { native.Apple } {
     let count=value(m,"reader.count").to_u64()
-    if count==0 || item!=node(db,"loaded") { return }
     let i=if end { count-1 } else { 0u64 }
     let hi=count
     while i+1<hi {
         let mid=(i+hi)/2
         if value(m,"reader.start$mid")<=at.to_f64() { i=mid } else { hi=mid }
     }
-    let fraction=if end { 1.0 } else { clamp((at.to_f64()-value(m,"reader.start$i"))/std.f64.max(1.0,value(m,"reader.span$i"))) }
+    (i,if end { 1.0 } else { clamp((at.to_f64()-value(m,"reader.start$i"))/std.f64.max(1.0,value(m,"reader.span$i"))) })
+}
+pub fn reader_position(db:native.Obj,at:u64,end:bool) needs { native.Apple } {
+    let item=node(db,"reader.item")
+    let m=node(db,"reader.model")
+    if value(m,"reader.count")==0.0 || item!=node(db,"loaded") { return }
+    let (i,fraction)=reader_where(m,at,end)
+    reader_drop(m,"reader.peek")
     native.put(db,"content",node(m,"reader.raw$i"))
     save(item,"chapter",i.to_f64())
     save(item,"fraction",fraction)
@@ -479,7 +510,14 @@ pub fn reader_scrolled(root:native.Obj) needs { native.Apple,Library } {
     let phone=native.phone()
     let clip=if phone { v } else { native.get(node(db,"paper"),c"contentView") }
     let y=bounds(clip).y
-    if std.f64.abs(y-value(db,"scrollY"))<0.25 { return }
+    // AppKit moves the page by part of a point as it lays out. That is not him reading on, and
+    // `scrollY` stays as it was, so however slowly he scrolls it adds up.
+    // It does so each time the page's height changes, which his scrolling never does. Two half points are not a whole one.
+    if !phone && bounds(v).h!=value(m,"reader.tall") {
+        save(m,"reader.tall",bounds(v).h)
+        if std.f64.abs(y-value(db,"scrollY"))<1.0 { save(db,"scrollY",y); return }
+    }
+    if std.f64.abs(y-value(db,"scrollY"))<(if phone { 0.25 } else { 1.0 }) { return }
     let length=if phone {
         let len=native.get(node(m,"reader.text"),c"length").bits()
         if value(m,"reader.laid").to_u64()>=len {

@@ -1,3 +1,4 @@
+import Vision
 import XCTest
 
 final class FoundationJourney: XCTestCase {
@@ -288,6 +289,391 @@ final class FoundationJourney: XCTestCase {
         app.buttons["pages-The harbour in winter"].tap()
         XCTAssertTrue(ice.waitForExistence(timeout: 5))
         XCTAssertTrue(tides.exists)
+    }
+
+    /// Notes that link to each other: opening one, the way back, names in place of the buttons, and a new note.
+    @MainActor func testLinksInNotes() throws {
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let writing = data.appending(path: "Writing")
+        try FileManager.default.createDirectory(at: writing.appending(path: "Essays"), withIntermediateDirectories: true)
+        let harbour = writing.appending(path: "The harbour in winter.md")
+        try "[[A walk at dusk]] has the light.\n\n[[Ice reports]] is still to write.\n\nIt freezes in January, and the ferries stop.\n".write(to: harbour, atomically: true, encoding: .utf8)
+        try "A kingfisher dips below the bridge.".write(to: writing.appending(path: "Essays/A walk at dusk.md"), atomically: true, encoding: .utf8)
+        try "Stone.".write(to: writing.appending(path: "Walls by the water.md"), atomically: true, encoding: .utf8)
+        func text(_ path: String) -> String { (try? String(contentsOf: writing.appending(path: path), encoding: .utf8)) ?? "" }
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        app.buttons["tab-writing"].tap()
+        let editor = app.textViews["editor"], row = app.buttons["doc-The harbour in winter"], back = app.buttons["BackButton"]
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        capture("links-note")
+        func words() -> String { editor.value as? String ?? "" }
+        func tap(_ x: CGFloat, _ y: CGFloat) { editor.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y)).tap() }
+        let first = CGPoint(x: 90, y: 36)
+
+        tap(first.x, first.y)
+        sleep(1)
+        XCTAssertTrue(words().contains("kingfisher"), words())
+        XCTAssertFalse(app.keyboards.firstMatch.exists, "opening a link leaves the keyboard down")
+        XCTAssertEqual(back.label, "The harbour in winter")
+        capture("links-opened")
+        back.tap()
+        sleep(1)
+        XCTAssertTrue(words().contains("ferries"), "back is the note the link is in")
+        XCTAssertEqual(back.label, "Writing")
+        tap(first.x, first.y)
+        sleep(1)
+        editor.swipeRight()
+        sleep(1)
+        XCTAssertTrue(words().contains("ferries"), "a swipe goes back there too")
+
+        // The end of a line is no link, so the keyboard comes up.
+        editor.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        editor.typeText("I think of [[wal")
+        let name = app.buttons["link-note-1"]
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        XCTAssertTrue(name.label.hasPrefix("A walk at dusk"), name.label)
+        sleep(1)
+        capture("links-names")
+        name.tap()
+        XCTAssertTrue(name.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["format-1"].isHittable, "the buttons are back")
+        editor.typeText(" and ")
+        app.buttons["format-6"].tap()
+        XCTAssertTrue(app.buttons["link-note-0"].waitForExistence(timeout: 5), "the Link button offers notes")
+        sleep(1)
+        capture("links-button")
+        editor.typeText("Low water")
+        let fresh = app.buttons["New note “Low water”"]
+        XCTAssertTrue(fresh.waitForExistence(timeout: 5))
+        capture("links-new")
+        fresh.tap()
+        sleep(2)
+        XCTAssertTrue(words().contains("I think of [[A walk at dusk]] and [[Low water]]"), words())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: writing.appending(path: "Low water.md").path))
+        app.buttons["done-typing"].tap()
+        sleep(1)
+
+        back.tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        app.buttons["doc-Essays"].tap()
+        let walk = app.buttons["doc-A walk at dusk"]
+        XCTAssertTrue(walk.waitForExistence(timeout: 5))
+        walk.press(forDuration: 1)
+        app.buttons["Rename…"].tap()
+        let field = app.alerts.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.buttons.firstMatch.tap()
+        field.typeText("A walk at dawn")
+        app.alerts.buttons["Rename"].tap()
+        XCTAssertTrue(app.buttons["doc-A walk at dawn"].waitForExistence(timeout: 5))
+        for _ in 0..<20 where text("The harbour in winter.md").contains("dusk") { usleep(250_000) }
+        XCTAssertTrue(text("The harbour in winter.md").hasPrefix("[[A walk at dawn]] has the light."), text("The harbour in winter.md"))
+        XCTAssertFalse(text("The harbour in winter.md").contains("dusk"))
+    }
+
+    /// What leads to a note, at the foot of its page: found by VoiceOver, opened without the keyboard, gone while he
+    /// writes, and a name made a link and taken back.
+    @MainActor func testNoteLeads() throws {
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let writing = data.appending(path: "Writing")
+        try FileManager.default.createDirectory(at: writing.appending(path: "Days"), withIntermediateDirectories: true)
+        func write(_ path: String, _ words: String) throws { try words.write(to: writing.appending(path: path), atomically: true, encoding: .utf8) }
+        func text(_ path: String) -> String { (try? String(contentsOf: writing.appending(path: path), encoding: .utf8)) ?? "" }
+        let letters = "You asked about a walk at DUSK, and I never answered."
+        try write("A walk at dusk.md", "# A walk at dusk\n\nA kingfisher dips below the bridge, and the river takes the last of the light with it.")
+        try write("The harbour in winter.md", "# The harbour in winter\n\n" + String(repeating: "It freezes in January, and the ferries stop.\n\n", count: 40)
+            + "I wrote about the light here in [[A walk at dusk]], the year before the bridge was closed.\n\n" + String(repeating: "Nobody crosses now.\n\n", count: 20))
+        try write("Letters.md", letters)
+        for n in 1...7 { try write("Days/Day \(n).md", "High water at \(n), after [[A walk at dusk|the walk]].") }
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        continueAfterFailure = false
+        app.launch()
+        defer { app.terminate() }
+        app.buttons["tab-writing"].tap()
+        let editor = app.textViews["editor"], row = app.buttons["doc-A walk at dusk"], back = app.buttons["BackButton"], keys = app.keyboards.firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        func words() -> String { editor.value as? String ?? "" }
+        let mention = app.buttons["mention-Letters"], link = app.buttons["link-Letters"], linked = app.buttons["linked-Letters"]
+        XCTAssertTrue(app.staticTexts["Linked from"].waitForExistence(timeout: 10), app.debugDescription)
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'linked-'"))
+        XCTAssertEqual(rows.count, 4, "four, and the rest behind a button")
+        sleep(1)
+        capture("leads-top")
+
+        // Every row says its note and the words around the place, and is as big as a finger.
+        for i in 0..<4 {
+            XCTAssertTrue(rows.element(boundBy: i).label.contains("walk"), rows.element(boundBy: i).label)
+            XCTAssertGreaterThanOrEqual(rows.element(boundBy: i).frame.height, 44)
+        }
+        let more = app.buttons["Show 4 more"]
+        XCTAssertTrue(more.exists)
+        XCTAssertGreaterThanOrEqual(more.frame.height, 44)
+        func reach(_ button: XCUIElement) { for _ in 0..<8 where !button.isHittable || button.frame.maxY > app.frame.height - 110 { editor.swipeUp(velocity: .slow) } }
+        reach(more)
+        more.tap()
+        XCTAssertTrue(app.buttons["linked-The harbour in winter"].waitForExistence(timeout: 5))
+        XCTAssertEqual(rows.count, 8)
+        XCTAssertFalse(more.exists)
+        XCTAssertFalse(keys.exists, "showing more leaves the keyboard down")
+        reach(link)
+        sleep(1)
+        capture("leads-foot")
+        XCTAssertTrue(app.staticTexts["Mentioned in"].exists)
+        XCTAssertEqual(mention.label, "Letters. \(letters)")
+        XCTAssertEqual(link.label, "Link the name in Letters")
+        XCTAssertGreaterThanOrEqual(min(link.frame.width, link.frame.height), 44)
+
+        // One tap makes the link and keeps his words, and the notice takes it back.
+        link.tap()
+        XCTAssertTrue(linked.waitForExistence(timeout: 5))
+        XCTAssertFalse(mention.exists)
+        XCTAssertEqual(text("Letters.md"), "You asked about [[A walk at dusk|a walk at DUSK]], and I never answered.")
+        XCTAssertFalse(keys.exists)
+        let undo = app.buttons["undo-archive"]
+        XCTAssertTrue(undo.exists)
+        capture("leads-linked")
+        undo.tap()
+        XCTAssertTrue(mention.waitForExistence(timeout: 5))
+        XCTAssertEqual(text("Letters.md"), letters)
+        XCTAssertFalse(undo.exists)
+
+        // A tap on a row opens its note at the place, with no caret and no keyboard, and Back is where he was.
+        let harbour = app.buttons["linked-The harbour in winter"]
+        for _ in 0..<8 where !harbour.isHittable { editor.swipeDown(velocity: .slow) }
+        sleep(1)
+        let place = harbour.frame
+        harbour.tap()
+        sleep(1)
+        XCTAssertTrue(words().contains("Nobody crosses now."), words())
+        XCTAssertFalse(keys.exists, "opening a row leaves the keyboard down")
+        XCTAssertEqual(back.label, "A walk at dusk")
+        capture("leads-opened")
+        back.tap()
+        XCTAssertTrue(harbour.waitForExistence(timeout: 5))
+        sleep(1)
+        XCTAssertTrue(words().contains("kingfisher"))
+        XCTAssertFalse(keys.exists)
+        XCTAssertEqual(harbour.frame.minY, place.minY, accuracy: 2, "the page is where it was")
+        capture("leads-back")
+
+        // While he writes there is only the writing, and nothing on the page moves.
+        for _ in 0..<4 { editor.swipeDown() }
+        sleep(1)
+        let before = editor.screenshot().image
+        // Between his last line and the foot, where a tap goes on writing.
+        editor.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 330, dy: 150)).tap()
+        XCTAssertTrue(keys.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Linked from"].waitForNonExistence(timeout: 3), "gone while he writes")
+        XCTAssertEqual(rows.count, 0)
+        XCTAssertFalse(mention.exists)
+        editor.typeText(" Quietly.")
+        sleep(1)
+        capture("leads-writing")
+        XCTAssertEqual(rows.count, 0)
+        app.buttons["done-typing"].tap()
+        XCTAssertTrue(keys.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Linked from"].waitForExistence(timeout: 5))
+        XCTAssertTrue(words().hasSuffix("with it. Quietly."), words())
+        sleep(1)
+        let first = XCTAttachment(image: before)
+        first.name = "leads-before-writing"
+        first.lifetime = .keepAlways
+        add(first)
+        capture("leads-written")
+        XCTAssertTrue(text("A walk at dusk.md").contains("Quietly."))
+
+        // The note changed elsewhere since: no link, and its words are as they are there.
+        reach(link)
+        try write("Letters.md", "Never mind a walk at dusk.")
+        link.tap()
+        XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 5))
+        capture("leads-changed")
+        app.alerts.buttons.firstMatch.tap()
+        XCTAssertEqual(text("Letters.md"), "Never mind a walk at dusk.")
+        XCTAssertFalse(keys.exists)
+    }
+
+    /// Three notes of one name: told apart, scrolled to, linked, and still the right one after a rename and a new launch.
+    @MainActor func testLinksToNotesOfOneName() throws {
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let writing = data.appending(path: "Writing")
+        for (path, body) in [("Home/Drafts/Poem", "The kettle sings at home."), ("Work/Drafts/Poem", "The lift hums at work."), ("Workshop/Poem", "The plane curls the oak."), ("Reading list", "First")] {
+            let file = writing.appending(path: "\(path).md")
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try body.write(to: file, atomically: true, encoding: .utf8)
+        }
+        func text(_ path: String) -> String { (try? String(contentsOf: writing.appending(path: path), encoding: .utf8)) ?? "" }
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        app.buttons["tab-writing"].tap()
+        let editor = app.textViews["editor"], list = app.buttons["doc-Reading list"], back = app.buttons["BackButton"]
+        XCTAssertTrue(list.waitForExistence(timeout: 10))
+        list.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        func words() -> String { editor.value as? String ?? "" }
+        /// The labels VoiceOver reads, for as many names as are offered.
+        func offered() -> [String] {
+            (0..<8).compactMap { let b = app.buttons["link-note-\($0)"]; return b.exists ? b.label : nil }
+        }
+        func offer(_ query: String) {
+            editor.typeText(query)
+            XCTAssertTrue(app.buttons["link-note-0"].waitForExistence(timeout: 5))
+            sleep(1)
+        }
+        func chip(_ label: String) -> XCUIElement { app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'link-note-' AND label == %@", label)).firstMatch }
+        let screen = app.windows.firstMatch.frame
+
+        editor.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        offer(" [[Poem")
+        XCTAssertEqual(offered().sorted(), ["Poem, in Home/Drafts", "Poem, in Work/Drafts", "Poem, in Workshop"])
+        capture("twins-offered")
+        let last = app.buttons["link-note-2"], first = app.buttons["link-note-0"]
+        XCTAssertGreaterThan(last.frame.maxX, screen.maxX, "they don't fit side by side")
+        first.swipeLeft()
+        sleep(1)
+        XCTAssertTrue(last.isHittable)
+        XCTAssertLessThanOrEqual(last.frame.maxX, screen.maxX)
+        capture("twins-scrolled")
+        last.swipeRight()
+        sleep(1)
+        XCTAssertGreaterThanOrEqual(first.frame.minX, 0, "and back again")
+        XCTAssertEqual(words(), "First [[Poem", "a swipe picks nothing")
+        let work = chip("Poem, in Work/Drafts")
+        work.tap()
+        XCTAssertTrue(first.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(words(), "First [[Work/Drafts/Poem]]")
+
+        // "Work" is a folder, and "Workshop" only begins like it.
+        editor.typeText(" [[")
+        offer("Work/")
+        XCTAssertEqual(offered(), ["Poem, in Work/Drafts"], "and no new note without a name")
+        editor.typeText("Drafts/Poem")
+        sleep(1)
+        XCTAssertEqual(offered(), ["Poem, in Work/Drafts"], "nor one that is there")
+        for _ in 0..<11 { editor.typeText(XCUIKeyboardKey.delete.rawValue) }
+        capture("twins-folder")
+        for _ in 0..<5 { editor.typeText(XCUIKeyboardKey.delete.rawValue) }
+        offer("Works/")
+        XCTAssertEqual(offered(), ["Poem, in Workshop"])
+        for _ in 0..<9 { editor.typeText(XCUIKeyboardKey.delete.rawValue) }
+        app.buttons["done-typing"].tap()
+        sleep(1)
+        XCTAssertEqual(words(), "First [[Work/Drafts/Poem]]")
+
+        func open(_ body: String, _ shot: String) {
+            editor.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 150, dy: 36)).tap()
+            sleep(1)
+            XCTAssertEqual(words(), body)
+            XCTAssertEqual(back.label, "Reading list")
+            capture(shot)
+            back.tap()
+            sleep(1)
+        }
+        open("The lift hums at work.", "twins-opened")
+
+        back.tap()
+        app.buttons["doc-Work"].tap()
+        app.buttons["doc-Drafts"].tap()
+        let poem = app.buttons["doc-Poem"]
+        XCTAssertTrue(poem.waitForExistence(timeout: 5))
+        poem.press(forDuration: 1)
+        app.buttons["Rename…"].tap()
+        let field = app.alerts.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.buttons.firstMatch.tap()
+        field.typeText("Lift")
+        app.alerts.buttons["Rename"].tap()
+        XCTAssertTrue(app.buttons["doc-Lift"].waitForExistence(timeout: 5))
+        for _ in 0..<20 where text("Reading list.md").contains("Poem") { usleep(250_000) }
+        XCTAssertEqual(text("Reading list.md"), "First [[Work/Drafts/Lift]]")
+        XCTAssertEqual(text("Work/Drafts/Lift.md"), "The lift hums at work.")
+
+        app.terminate()
+        app.launch()
+        app.buttons["tab-writing"].tap()
+        XCTAssertTrue(list.waitForExistence(timeout: 10))
+        list.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        XCTAssertEqual(words(), "First [[Work/Drafts/Lift]]")
+        open("The lift hums at work.", "twins-reopened")
+
+        editor.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        offer(" [[Poem")
+        XCTAssertEqual(offered().sorted(), ["Poem, in Home/Drafts", "Poem, in Workshop"])
+        chip("Poem, in Home/Drafts").tap()
+        sleep(1)
+        XCTAssertEqual(words(), "First [[Work/Drafts/Lift]] [[Home/Drafts/Poem]]")
+        XCTAssertEqual(text("Home/Drafts/Poem.md"), "The kettle sings at home.")
+        XCTAssertEqual(text("Workshop/Poem.md"), "The plane curls the oak.")
+    }
+
+    /// Links from a note's own folder to notes there are none of yet.
+    @MainActor func testLinksThatMakeNotes() throws {
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let writing = data.appending(path: "Writing"), plan = writing.appending(path: "Work/Plan")
+        try FileManager.default.createDirectory(at: plan, withIntermediateDirectories: true)
+        try "[[./Nearby]]\n\n[[../Up]]\n\n[[Work/.]]\n".write(to: plan.appending(path: "Notes.md"), atomically: true, encoding: .utf8)
+        func files() -> [String] {
+            (FileManager.default.enumerator(atPath: writing.path)?.allObjects as? [String] ?? []).filter { !$0.hasPrefix(".") }.sorted()
+        }
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        app.buttons["tab-writing"].tap()
+        let editor = app.textViews["editor"], back = app.buttons["BackButton"], make = app.alerts.buttons["Make Note"]
+        for name in ["doc-Work", "doc-Plan", "doc-Notes"] {
+            XCTAssertTrue(app.buttons[name].waitForExistence(timeout: 10))
+            app.buttons[name].tap()
+        }
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        let words = editor.value as? String ?? ""
+        func tap(_ line: CGFloat) { editor.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 75, dy: line)).tap() }
+        func empty() -> Bool { !(editor.value as? String ?? "").contains("[[") }
+        // Each paragraph is about 43 points under the last.
+        for (line, path) in [(CGFloat(36), "Work/Plan/Nearby.md"), (79, "Work/Up.md")] {
+            let before = files()
+            tap(line)
+            XCTAssertTrue(make.waitForExistence(timeout: 5))
+            capture("makes-asked")
+            make.tap()
+            sleep(1)
+            XCTAssertEqual(files(), (before + [path]).sorted())
+            XCTAssertTrue(empty(), "the new note is open")
+            back.tap()
+            sleep(1)
+            XCTAssertEqual(editor.value as? String, words)
+            tap(line)
+            sleep(1)
+            XCTAssertFalse(make.exists, "the link has its note now")
+            XCTAssertTrue(empty())
+            back.tap()
+            sleep(1)
+        }
+        let before = files()
+        tap(122)
+        sleep(1)
+        XCTAssertFalse(make.exists)
+        XCTAssertEqual(editor.value as? String, words)
+        XCTAssertEqual(files(), before)
+        capture("makes-none")
     }
 
     /// Run by compare/notes/phone.mjs, which has the server and the Mac's side.
@@ -647,9 +1033,10 @@ final class FoundationJourney: XCTestCase {
     }
 
     @MainActor func testSearchInTheThreeLists() {
+        continueAfterFailure = false
         let app = XCUIApplication()
         let fixtures = ProcessInfo.processInfo.environment["INKLING_FIXTURES"] ?? ""
-        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": "light", "INKLING_DEMO": "bundled",
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled",
                                  "INKLING_FIXTURES": fixtures, "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
         app.launch()
         defer { app.terminate() }
@@ -664,38 +1051,44 @@ final class FoundationJourney: XCTestCase {
         XCTAssertEqual(walking.frame.minY, before.minY, accuracy: 0.5)
         XCTAssertTrue(idlers.exists)
         XCTAssertFalse(clear.exists && clear.isHittable)
-        field.typeText("wal")
+
+        // Every list searches everything, by any word inside it. A row shows the words around what it found.
+        let austen = app.buttons["item-Pride and Prejudice"]
+        field.typeText("pemberley housekeeper")
+        XCTAssertTrue(austen.waitForExistence(timeout: 30))
+        XCTAssertTrue(austen.label.lowercased().contains("housekeeper"), "a row shows where: \(austen.label)")
         XCTAssertTrue(idlers.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(walking.exists)
-        XCTAssertTrue(emerson.label.contains("Ralph Waldo Emerson"), "a row found by its author names the author")
-        capture("search-found")
+        capture("search-inside")
         clear.tap()
         XCTAssertTrue(idlers.waitForExistence(timeout: 5))
 
-        // Found only in its first lines, a row shows the words around it.
         field.typeText("admonition")
         XCTAssertTrue(walking.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(emerson.label.contains("admonition"), "a row found by its excerpt shows where: \(emerson.label)")
-        capture("search-excerpt")
+        XCTAssertTrue(emerson.label.contains("admonition"), "\(emerson.label)")
         clear.tap()
-        XCTAssertTrue(idlers.waitForExistence(timeout: 5))
-
-        // What the Inbox doesn't have, the Library may.
-        field.typeText("pride")
-        let elsewhere = app.buttons["search-elsewhere"]
-        XCTAssertTrue(elsewhere.waitForExistence(timeout: 5))
-        capture("search-elsewhere")
-        elsewhere.tap()
-        let austen = app.buttons["item-Pride and Prejudice"]
+        field.typeText("the woods")
         XCTAssertTrue(austen.waitForExistence(timeout: 5))
-        XCTAssertEqual(field.value as? String, "pride")
-        XCTAssertFalse(app.buttons["item-Walden"].exists)
+        sleep(1)
+        capture("search-found")
+        clear.tap()
+        field.typeText("zzqqxv")
+        XCTAssertTrue(app.staticTexts["No Results for “zzqqxv”"].waitForExistence(timeout: 5))
+        capture("search-none")
+        clear.tap()
+
+        // A slip is forgiven. A book opens at the words, in its own list, and Back is to the results.
+        field.typeText("pemberly housekeeper")
+        XCTAssertTrue(austen.waitForExistence(timeout: 5))
         austen.tap()
         XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
-        sleep(1)
+        sleep(2)
+        XCTAssertTrue(app.descendants(matching: .any)["place"].firstMatch.label.contains("XLIII"), "the bar says where the words are")
+        capture("search-opened")
         app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 38, dy: 84)).tap()
         XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5), "the words are still there after a book")
-        XCTAssertEqual(field.value as? String, "pride")
+        XCTAssertEqual(field.value as? String, "pemberly housekeeper")
+        XCTAssertTrue(austen.exists)
+        XCTAssertFalse(app.buttons["item-Walden"].exists)
         close.tap()
         XCTAssertTrue(app.buttons["item-Walden"].waitForExistence(timeout: 5))
         XCTAssertFalse(field.exists)
@@ -703,14 +1096,189 @@ final class FoundationJourney: XCTestCase {
         XCTAssertTrue(idlers.waitForExistence(timeout: 5))
         XCTAssertFalse(field.exists, "the search went to the Library")
 
-        app.buttons["tab-writing"].tap()
+        // A draft is found from any list too, and opens in Writing.
         app.buttons["list-search"].tap()
         XCTAssertTrue(field.waitForExistence(timeout: 5))
-        field.typeText("desk")
-        XCTAssertTrue(app.buttons["doc-On Keeping a Quiet Desk"].waitForExistence(timeout: 5))
-        capture("search-writing")
+        field.typeText("quiet desk")
+        let desk = app.buttons["doc-On Keeping a Quiet Desk"]
+        XCTAssertTrue(desk.waitForExistence(timeout: 5))
+        sleep(1)
+        capture("search-draft")
+        desk.tap()
+        XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
+        sleep(2)
+        capture("search-draft-opened")
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 38, dy: 84)).tap()
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(field.value as? String, "quiet desk")
         close.tap()
         XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+    }
+
+    /// What a search finds is on the screen once it is open: one short highlight of many, the comment on one,
+    /// a line far into a long one, and words far into a draft. Back is to the results each time.
+    @MainActor func testSearchOpensAtTheWords() throws {
+        continueAfterFailure = false
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let documents = data.appending(path: "documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        let marks: [[String: Any]] = (0..<90).map { i in
+            var mark: [String: Any] = ["id": "k\(i)", "text": "Passage \(i) on the tide."]
+            switch i {
+            case 40: mark["text"] = "The moon pulls the estuary twice a day."
+            case 52: mark["note"] = "Ask the harbourmaster."
+            case 60: mark["text"] = (0..<90).map { "Line \($0) of a highlight that goes on for pages. " }.joined() + "Then a kittiwake calls." + (0..<30).map { " And line \($0) after it." }.joined()
+            case 89: mark["text"] = "The last light is on the saltmarsh."
+            default: break
+            }
+            return mark
+        }
+        let book: [String: Any] = ["id": "kindle", "title": "On Tides", "author": "A. Tidewater", "marks": marks]
+        let catalog: [String: Any] = ["connections": [Any](), "destinations": [String: Any](), "channels": [String: Any](), "references": [String: Any](), "defaults": [String: Any](), "notebooks": ["kindle": book]]
+        try JSONSerialization.data(withJSONObject: catalog).write(to: data.appending(path: "sources.json"))
+        let draft = "On pigments" + (0..<160).map { i in
+            switch i {
+            case 90: return "\n\nThe pigment they called cinnabar came by sea."
+            case 159: return "\n\nIt ends in ochre."
+            default: return "\n\nParagraph \(i) is about nothing much, and runs on a little so that it takes a second line of the page."
+            }
+        }.joined()
+        try draft.write(to: documents.appending(path: "pigments.md"), atomically: true, encoding: .utf8)
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        let field = app.textFields["list-search"]
+        XCTAssertTrue(app.buttons["list-search"].waitForExistence(timeout: 15))
+        app.buttons["list-search"].tap()
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        for (word, title, away) in [("estuary", "On Tides", "passage 32 on"), ("harbourmaster", "On Tides", "passage 40 on"), ("kittiwake", "On Tides", "line 0 of"),
+                                    ("saltmarsh", "On Tides", "passage 70 on"), ("cinnabar", "On pigments", "paragraph 80 is"), ("ochre", "On pigments", "paragraph 140 is")] {
+            field.typeText(word)
+            let row = app.buttons["doc-\(title)"]
+            XCTAssertTrue(row.waitForExistence(timeout: 30), word)
+            XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            sleep(1)
+            row.tap()
+            XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
+            sleep(2)
+            capture("search-at-\(word)")
+            // Between the bar at the top and the dock at the foot.
+            let shown = wordsShown(from: 0.13, to: 0.86)
+            XCTAssertTrue(shown.contains(word), "\(word) is not in sight: \(shown)")
+            XCTAssertFalse(shown.contains(away), "\(word) opened at the start: \(shown)")
+            app.buttons["BackButton"].tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5), "Back is to the results")
+            XCTAssertEqual(field.value as? String, word)
+            XCTAssertTrue(row.exists)
+            app.buttons["clear-draft-search"].tap()
+        }
+    }
+
+    /// Back from a result is to the same rows where they were, in whichever list the piece belongs to: an
+    /// article from the Inbox it was looked for in, then a book and a draft that are in other lists.
+    @MainActor func testSearchKeepsItsRows() throws {
+        continueAfterFailure = false
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let documents = data.appending(path: "documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        for i in 10..<34 {
+            try "Lantern \(i)\n\nAt dusk the lantern on the quay was lit, and the boats came in under it one by one.".write(to: documents.appending(path: "lit\(i).md"), atomically: true, encoding: .utf8)
+        }
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled",
+                                 "INKLING_FIXTURES": ProcessInfo.processInfo.environment["INKLING_FIXTURES"] ?? "", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        let field = app.textFields["list-search"], rows = app.collectionViews.firstMatch
+        XCTAssertTrue(app.buttons["list-search"].waitForExistence(timeout: 15))
+        let lanterns = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'doc-Lantern'"))
+        for name in ["item-An Apology for Idlers", "item-Walden", "doc-Lantern"] {
+            app.buttons["tab-inbox"].tap()
+            XCTAssertTrue(app.buttons["list-search"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+            app.buttons["list-search"].tap()
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            field.typeText("the")
+            XCTAssertTrue(lanterns.firstMatch.waitForExistence(timeout: 30))
+            sleep(1)
+            // A slow drag, let go at rest, until the row is clear of the bar and the keyboard. All three are too far down to be there at first.
+            let middle = app.frame.height * 0.2 ... app.frame.height * 0.55
+            var row = app.buttons[name], turns = 0
+            repeat {
+                rows.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.62)).press(forDuration: 0.05, thenDragTo: rows.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)), withVelocity: .slow, thenHoldForDuration: 0.3)
+                turns += 1
+                if name == "doc-Lantern" { row = lanterns.allElementsBoundByIndex.first { $0.isHittable && middle.contains($0.frame.midY) } ?? row }
+            } while turns < 12 && !(row.exists && row.isHittable && middle.contains(row.frame.midY))
+            XCTAssertTrue(row.exists && row.isHittable, "\(name) is among the results")
+            let id = row.identifier, before = row.frame
+            capture("search-rows-\(name)")
+            row.tap()
+            XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
+            sleep(2)
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 38, dy: 84)).tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            sleep(1)
+            capture("search-rows-back-\(name)")
+            XCTAssertEqual(field.value as? String, "the")
+            XCTAssertTrue(app.buttons[id].exists, "\(id) is still in sight")
+            XCTAssertEqual(app.buttons[id].frame.minY, before.minY, accuracy: 1, "\(id) is where it was")
+            app.buttons["close-search"].tap()
+            XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+        }
+    }
+
+    /// Finds words far into a book, one after another, with the page following.
+    /// What the screen shows between two heights, read from its picture. Asking for elements takes
+    /// half a minute with a whole book open, and gives its words whether or not they are in sight.
+    @MainActor func wordsShown(from top: CGFloat, to foot: CGFloat) -> String {
+        guard let image = XCUIScreen.main.screenshot().image.cgImage else { return "" }
+        let high = CGFloat(image.height)
+        guard let shown = image.cropping(to: CGRect(x: 0, y: high * top, width: CGFloat(image.width), height: high * (foot - top))) else { return "" }
+        let read = VNRecognizeTextRequest()
+        try? VNImageRequestHandler(cgImage: shown).perform([read])
+        return (read.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ").lowercased()
+    }
+
+    @MainActor func testFindInsideABook() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let env = ProcessInfo.processInfo.environment
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": env["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled",
+                                 "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "", "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
+        app.launch()
+        defer { app.terminate() }
+        let austen = app.buttons["item-Pride and Prejudice"]
+        XCTAssertTrue(app.buttons["tab-library"].waitForExistence(timeout: 15))
+        app.buttons["tab-library"].tap()
+        XCTAssertTrue(austen.waitForExistence(timeout: 5))
+        austen.tap()
+        @MainActor func touch(_ x: Double, _ y: Double) { app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y)).tap() }
+        sleep(4)
+        XCTAssertTrue(wordsShown(from: 0.07, to: 0.13).contains("30%"))
+        touch(0.48, 0.096)
+        let find = app.buttons["find-from-reader"]
+        XCTAssertTrue(find.waitForExistence(timeout: 60))
+        capture("find-details")
+        find.tap()
+        XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 60))
+        app.typeText("saloon")
+        sleep(4)
+        capture("find-first")
+        let first = wordsShown(from: 0.14, to: 0.58)
+        XCTAssertTrue(first.contains("saloon"), "the found word is on the page: \(first)")
+        XCTAssertFalse(wordsShown(from: 0.07, to: 0.13).contains("30%"), "the bar says where it is")
+        app.typeText("\n")
+        sleep(2)
+        touch(0.908, 0.957)
+        sleep(4)
+        capture("find-next")
+        let next = wordsShown(from: 0.14, to: 0.92)
+        XCTAssertTrue(next.contains("saloon"), "so is the next one: \(next)")
+        XCTAssertNotEqual(first, next)
+        touch(0.1, 0.957)
+        sleep(2)
+        capture("find-done")
+        XCTAssertTrue(app.buttons["tab-library"].isHittable, "the tab bar is back")
     }
 
     /// Collections made, filled, opened, renamed, merged and deleted by hand, and still there the next time.
@@ -1066,6 +1634,195 @@ final class FoundationJourney: XCTestCase {
         capture("writing-titled")
     }
 
+    /// Folding by the arrows beside headings, jumping by the outline's menu, deleting under a fold with
+    /// the keyboard, and restoring a version and what it replaced.
+    @MainActor func testOutlineFoldsAndVersions() throws {
+        continueAfterFailure = false
+        let body = "# A quiet desk\n\nIt holds almost nothing.\n\n## Morning light\n\nThe lamp stays off until dusk.\n\n### The kettle\n\nIt boils while I read. ☕️\n\n## What stays\n\nA cup and a pencil."
+        for tone in ["light", "dark"] {
+            let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+            let writing = data.appending(path: "Writing")
+            try FileManager.default.createDirectory(at: writing, withIntermediateDirectories: true)
+            let file = writing.appending(path: "A quiet desk.md")
+            try body.write(to: file, atomically: true, encoding: .utf8)
+            let app = XCUIApplication()
+            app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": tone, "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+            app.launch()
+            app.buttons["tab-writing"].tap()
+            let row = app.buttons["doc-A quiet desk"]
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            row.tap()
+            let editor = app.textViews["editor"], outline = app.buttons["outline"]
+            XCTAssertTrue(editor.waitForExistence(timeout: 10))
+            sleep(1)
+            func at(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate { app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y)) }
+            XCTAssertEqual(marginArrows(app).count, 3, "an arrow beside each heading but the title")
+            capture("folds-open-\(tone)")
+
+            // A tap on an arrow folds, and doesn't bring the keyboard.
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 2, "the heading inside is folded away too")
+            XCTAssertEqual(app.keyboards.count, 0)
+            XCTAssertEqual(editor.value as? String, body)
+            capture("folds-one-\(tone)")
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 3, "a second tap opens it")
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+
+            // The menu knows what is folded, and a heading chosen in it comes out of its fold.
+            outline.tap()
+            let kettle = app.buttons.matching(NSPredicate(format: "label CONTAINS 'The kettle'")).firstMatch
+            XCTAssertTrue(kettle.waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["Open All Sections"].exists)
+            capture("folds-menu-\(tone)")
+            kettle.tap()
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 3)
+
+            // Find reaches words that are folded away, and opens the section they are in.
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 2)
+            at(200, marginArrows(app)[1]).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            let find = app.searchFields.firstMatch
+            app.typeKey("f", modifierFlags: .command)
+            // Once the app has been opened a second time, the simulator spends the first hardware key on
+            // putting the on-screen keyboard away. It does so with or without folds, and the next key arrives.
+            if !find.waitForExistence(timeout: 5) { app.typeKey("f", modifierFlags: .command) }
+            XCTAssertTrue(find.waitForExistence(timeout: 5))
+            find.typeText("boils while\n")
+            sleep(1)
+            capture("folds-find-\(tone)")
+            app.buttons["find.doneButton"].tap()
+            XCTAssertTrue(find.waitForNonExistence(timeout: 5))
+            if app.buttons["done-typing"].exists { app.buttons["done-typing"].tap() }
+            sleep(1)
+            // It scrolled to the words, which can put the first heading out of sight.
+            editor.swipeDown()
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 3, "the section found in is open")
+            XCTAssertEqual(editor.value as? String, body)
+
+            // Delete at the start of the heading under a fold opens it. Only the next one deletes.
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+            at(24, marginArrows(app)[1]).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            sleep(1)
+            editor.typeText(XCUIKeyboardKey.delete.rawValue)
+            sleep(1)
+            XCTAssertEqual(editor.value as? String, body, "nothing unseen is deleted")
+            capture("folds-delete-\(tone)")
+            editor.typeText(XCUIKeyboardKey.delete.rawValue)
+            let edited = body.replacingOccurrences(of: "☕️\n\n##", with: "☕️\n##")
+            XCTAssertEqual(editor.value as? String, edited)
+            app.buttons["done-typing"].tap()
+            sleep(1)
+
+            // Restore the text from before, then what that replaced.
+            for want in [body, edited] {
+                outline.tap()
+                let versions = app.buttons["Versions…"]
+                XCTAssertTrue(versions.waitForExistence(timeout: 5))
+                versions.tap()
+                let restore = app.buttons["restore-version"]
+                XCTAssertTrue(restore.waitForExistence(timeout: 5))
+                sleep(1)
+                capture("versions-\(want == body ? "older" : "back")-\(tone)")
+                restore.tap()
+                XCTAssertTrue(restore.waitForNonExistence(timeout: 5))
+                XCTAssertEqual(editor.value as? String, want)
+                XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), want)
+            }
+            app.terminate()
+        }
+    }
+
+    /// What leads to a note stays right under the last line that shows as its sections fold, and leaves an older version alone.
+    @MainActor func testNoteLeadsUnderFolds() throws {
+        continueAfterFailure = false
+        let light = String(repeating: "The lamp stays off until dusk, and the window does the rest.\n\n", count: 12)
+        let body = "# A quiet desk\n\nIt holds almost nothing.\n\n## Morning light\n\n\(light)## What stays\n\n\(light)A cup and a pencil."
+        for tone in ["light", "dark"] {
+            let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+            let writing = data.appending(path: "Writing")
+            try FileManager.default.createDirectory(at: writing, withIntermediateDirectories: true)
+            try body.write(to: writing.appending(path: "A quiet desk.md"), atomically: true, encoding: .utf8)
+            try "# Letters\n\n## To Maya\n\n\(light)I am at [[A quiet desk]] again.\n\n\(light)".write(to: writing.appending(path: "Letters.md"), atomically: true, encoding: .utf8)
+            let app = XCUIApplication()
+            app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": tone, "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+            app.launch()
+            app.buttons["tab-writing"].tap()
+            let row = app.buttons["doc-A quiet desk"]
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            row.tap()
+            let editor = app.textViews["editor"], outline = app.buttons["outline"], head = app.staticTexts["Linked from"], linked = app.buttons["linked-Letters"]
+            func choose(_ name: String) {
+                outline.tap()
+                let item = app.buttons[name]
+                XCTAssertTrue(item.waitForExistence(timeout: 5), name)
+                item.tap()
+                sleep(1)
+            }
+            XCTAssertTrue(head.waitForExistence(timeout: 10))
+            sleep(1)
+            let open = head.frame.minY
+            XCTAssertGreaterThan(open, app.frame.height)
+            choose("Fold All Sections")
+            let arrows = marginArrows(app)
+            XCTAssertEqual(arrows.count, 2)
+            let folded = head.frame.minY
+            XCTAssertTrue((60...110).contains(folded - arrows[1]), "right under the last heading: \(folded) \(arrows)")
+            XCTAssertTrue(linked.isHittable)
+            capture("leads-folded-\(tone)")
+
+            // One section opens and moves it down, and folds and brings it back.
+            let last = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 8, dy: arrows[1]))
+            last.tap()
+            sleep(1)
+            XCTAssertGreaterThan(head.frame.minY, folded + 300)
+            last.tap()
+            sleep(1)
+            XCTAssertEqual(head.frame.minY, folded, accuracy: 2)
+
+            // A row opens its note at the place, and Back has this one folded as it was.
+            linked.tap()
+            XCTAssertTrue(app.staticTexts["Linked from"].waitForNonExistence(timeout: 5))
+            sleep(1)
+            XCTAssertTrue((editor.value as? String ?? "").contains("I am at"))
+            capture("leads-folded-row-\(tone)")
+            app.buttons["BackButton"].tap()
+            XCTAssertTrue(linked.waitForExistence(timeout: 5))
+            sleep(1)
+            XCTAssertEqual(head.frame.minY, folded, accuracy: 2, "folded as it was left")
+            choose("Open All Sections")
+            XCTAssertEqual(head.frame.minY, open, accuracy: 2)
+
+            // An older version covers the page and what leads to it.
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 200, dy: marginArrows(app)[0])).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            editor.typeText(" again")
+            app.buttons["done-typing"].tap()
+            sleep(1)
+            choose("Fold All Sections")
+            let before = head.frame.minY
+            choose("Versions…")
+            XCTAssertTrue(app.buttons["restore-version"].waitForExistence(timeout: 5))
+            XCTAssertFalse(head.exists)
+            XCTAssertFalse(linked.exists)
+            capture("leads-version-\(tone)")
+            app.buttons["close-versions"].tap()
+            XCTAssertTrue(head.waitForExistence(timeout: 5))
+            sleep(1)
+            XCTAssertEqual(head.frame.minY, before, accuracy: 2)
+            app.terminate()
+        }
+    }
+
     /// Fills Up Next from the menus, listens with every page closed, and answers where to listen from.
     @MainActor func testListening() {
         for tone in ["light", "dark"] {
@@ -1150,6 +1907,27 @@ final class FoundationJourney: XCTestCase {
         }
     }
 
+    /// The middle of each arrow in the page's left margin, from the top. Nothing else is drawn there.
+    @MainActor private func marginArrows(_ app: XCUIApplication) -> [CGFloat] {
+        let image = app.screenshot().image, scale = image.scale
+        guard let cg = image.cgImage else { return [] }
+        let strip = CGRect(x: 2 * scale, y: 110 * scale, width: 12 * scale, height: CGFloat(cg.height) - 210 * scale)
+        guard let part = cg.cropping(to: strip) else { return [] }
+        let (w, h) = (part.width, part.height)
+        var gray = [UInt8](repeating: 0, count: w * h)
+        gray.withUnsafeMutableBytes {
+            CGContext(data: $0.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)?
+                .draw(part, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        let paper = Int(gray[0])
+        var found: [CGFloat] = [], first = -1, last = -1
+        for y in 0..<h {
+            if (0..<w).contains(where: { abs(Int(gray[y * w + $0]) - paper) > 24 }) { if first < 0 { first = y }; last = y }
+            else if first >= 0, y - last > Int(4 * scale) { found.append(CGFloat(first + last) / 2 / scale + 110); first = -1 }
+        }
+        return found
+    }
+
     /// Settings for listening, then a book played in full at no volume. A simulator never draws the
     /// player on its Lock Screen, for any app; its log shows what the system was told.
     @MainActor func testListeningOutside() {
@@ -1194,6 +1972,51 @@ final class FoundationJourney: XCTestCase {
             tap(app.buttons["listen"].firstMatch)
             XCTAssertTrue(app.buttons["stop-listening"].wait(for: \.isHittable, toEqual: true, timeout: 10))
             shoot("playing")
+            app.terminate()
+        }
+    }
+
+    /// A draft is read back, a tap into it pauses, and Play beside Done goes on from the words he typed.
+    @MainActor func testListeningDraft() {
+        for tone in ["light", "dark"] {
+            let app = demo(tone)
+            @MainActor func tap(_ button: XCUIElement, line: UInt = #line) {
+                XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 10), "\(button)", line: line)
+                button.tap()
+            }
+            @MainActor func shoot(_ name: String) { sleep(1); capture("draft-\(tone)-\(name)") }
+            tap(app.buttons["tab-writing"])
+            tap(app.buttons["doc-On Keeping a Quiet Desk"])
+            let listen = app.buttons["listen"].firstMatch
+            XCTAssertTrue(listen.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            shoot("page")
+            listen.tap()
+            tap(app.buttons["next-sentence"])
+            tap(app.buttons["next-sentence"])
+            shoot("playing")
+            tap(app.buttons["voice-settings"].firstMatch)
+            XCTAssertTrue(app.buttons["voice-skips"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            shoot("voice")
+            tap(app.buttons["close-voice-settings"])
+            let editor = app.textViews["editor"]
+            editor.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap()
+            XCTAssertTrue(app.buttons["done-typing"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["pause-listening"].exists)
+            XCTAssertTrue(app.buttons["resume-listening"].firstMatch.isHittable)
+            editor.typeText("zz")
+            shoot("typed")
+            tap(app.buttons["resume-listening"].firstMatch)
+            XCTAssertTrue(app.buttons["pause-listening"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            shoot("again")
+            tap(app.buttons["pause-listening"])
+            shoot("paused")
+            tap(app.buttons["stop-listening"])
+            XCTAssertTrue(app.buttons["listen"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            tap(app.buttons["listen"].firstMatch)
+            tap(app.buttons["BackButton"].firstMatch)
+            sleep(1)
+            XCTAssertFalse(app.buttons["strip-pause"].exists)
+            shoot("left")
             app.terminate()
         }
     }
@@ -1274,6 +2097,236 @@ final class FoundationJourney: XCTestCase {
             XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 5))
             if onProfile { XCTAssertTrue(app.navigationBars["Profile"].exists) }
         }
+    }
+
+    /// Asks the whole library, reads what was sent, and lets Ask into his drafts.
+    @MainActor func testAskTheLibrary() {
+        continueAfterFailure = false
+        let app = demo(ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light")
+        defer { app.terminate() }
+        let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+        let inbox = app.buttons["tab-inbox"]
+        @MainActor func ask(_ question: String) {
+            XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            inbox.press(forDuration: 1.5)
+            app.buttons["Ask"].tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            field.tap()
+            field.typeText(question)
+            app.buttons["ask-send"].tap()
+        }
+        // The index is made in the seconds after the library is here.
+        sleep(8)
+        ask("What do my books say about solitude in the woods?")
+        let sent = app.buttons["ask-sent-0"]
+        XCTAssertTrue(sent.waitForExistence(timeout: 20))
+        sleep(2)
+        capture("ask-library")
+        XCTAssertTrue(app.buttons["citation-1"].exists)
+        XCTAssertFalse(app.buttons["citation-3"].exists)
+        sent.tap()
+        XCTAssertTrue(app.buttons["citation-3"].waitForExistence(timeout: 5))
+        sleep(1)
+        capture("ask-sent")
+        // It opens at its start, under the line that was tapped.
+        XCTAssertTrue(sent.isHittable && app.buttons["citation-3"].isHittable && app.buttons["citation-4"].isHittable)
+        app.buttons["ask-close"].tap()
+        XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        app.navigationBars.buttons["open-profile"].tap()
+        let provider = app.buttons["profile-provider"]
+        XCTAssertTrue(provider.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        provider.tap()
+        let writing = app.switches["ask-writing"]
+        XCTAssertTrue(writing.waitForExistence(timeout: 5))
+        XCTAssertEqual(writing.value as? String, "0")
+        writing.tap()
+        sleep(1)
+        XCTAssertEqual(writing.value as? String, "1")
+        sleep(1)
+        capture("ask-writing")
+    }
+
+    /// Every word that was sent can be read, and what an answer cites opens at the very highlight or line.
+    @MainActor func testWhatAnAnswerCites() throws {
+        continueAfterFailure = false
+        let moon = "The moon pulls the estuary twice a day."
+        // The same words were highlighted twice, far apart. His own comment stays behind.
+        var marks: [[String: Any]] = (0..<40).map { ["id": "s\($0)", "text": "Highlight \($0) is about sandbanks, channels and the buoys that mark them, and it goes on for a line or two."] }
+        marks.insert(["id": "again", "text": moon], at: 3)
+        marks.append(["id": "last", "text": moon, "note": "Private thought"])
+        let none: [String: Any] = [:]
+        let catalog: [String: Any] = ["connections": [], "destinations": none, "channels": none, "references": none, "defaults": none,
+                                      "notebooks": ["ask-kindle": ["id": "ask-kindle", "title": "On Tides", "marks": marks]]]
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        try FileManager.default.createDirectory(at: data.appending(path: "documents"), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: catalog).write(to: data.appending(path: "sources.json"))
+        let rows = String(repeating: String(repeating: "Rows of beans and a line for each bed, turned twice before the frost. ", count: 6) + "\n\n", count: 30)
+        try "Beds\n\n\(rows)The vermilion trellis wants rope and patience.\n".write(to: data.appending(path: "documents/beds.md"), atomically: true, encoding: .utf8)
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light",
+                                 "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+        let inbox = app.buttons["tab-inbox"]
+        @MainActor func open() {
+            XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 20))
+            inbox.press(forDuration: 1.5)
+            app.buttons["Ask"].tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+        @MainActor func ask(_ question: String) {
+            open()
+            field.tap()
+            field.typeText(question)
+            app.buttons["ask-send"].tap()
+        }
+        XCTAssertTrue(app.buttons["item-Walking"].waitForExistence(timeout: 20))
+        sleep(8)
+        ask("What pulls the estuary?")
+        XCTAssertTrue(app.buttons["citation-2"].waitForExistence(timeout: 20))
+        sleep(2)
+        var cards: [String: Int] = [:]
+        for n in 1...2 {
+            let card = app.buttons["citation-\(n)"], more = app.buttons["citation-whole-\(n)"]
+            XCTAssertTrue(card.label.hasSuffix("…"), card.label)
+            more.tap()
+            XCTAssertTrue(more.wait(for: \.label, toEqual: "Show less", timeout: 5))
+            XCTAssertTrue(card.label.contains(moon) && !card.label.contains("Private") && !card.label.hasSuffix("…"), card.label)
+            cards[card.label.contains("Highlight 39 is") ? "last" : "again"] = n
+            sleep(1)
+            if n == 1 { capture("ask-whole") }
+            more.tap()
+            XCTAssertTrue(more.wait(for: \.label, toEqual: "Show the whole passage", timeout: 5))
+        }
+        // Each opens at its own of the two, not at the first that reads the same.
+        for (which, name) in ["last", "again"].enumerated() {
+            if which > 0 { open() }
+            let card = app.buttons["citation-\(try XCTUnwrap(cards[name]))"]
+            XCTAssertTrue(card.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            sleep(1)
+            card.tap()
+            let said = app.textViews.matching(NSPredicate(format: "label == %@", moon))
+            XCTAssertTrue(said.element(boundBy: 1).waitForExistence(timeout: 10))
+            sleep(2)
+            capture("ask-highlight-\(name)")
+            let window = app.windows.firstMatch.frame
+            let seen = (0..<2).map { window.contains(said.element(boundBy: $0).frame) && said.element(boundBy: $0).isHittable }
+            XCTAssertEqual(seen, name == "last" ? [false, true] : [true, false])
+            app.buttons["BackButton"].firstMatch.tap()
+            sleep(1)
+        }
+        app.navigationBars.buttons["open-profile"].tap()
+        let provider = app.buttons["profile-provider"]
+        XCTAssertTrue(provider.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        provider.tap()
+        let writing = app.switches["ask-writing"]
+        XCTAssertTrue(writing.waitForExistence(timeout: 5))
+        writing.tap()
+        sleep(1)
+        XCTAssertEqual(writing.value as? String, "1")
+        for _ in 0..<2 { app.buttons["BackButton"].firstMatch.tap(); sleep(1) }
+        ask("What does the vermilion trellis want?")
+        let draft = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'citation-' AND label CONTAINS 'Beds · Your note'")).firstMatch
+        XCTAssertTrue(draft.wait(for: \.isHittable, toEqual: true, timeout: 20))
+        sleep(2)
+        draft.tap()
+        sleep(3)
+        capture("ask-draft")
+        // The passage is taller than the screen. The line he asked about is the one that shows.
+        XCTAssertTrue(try onScreen().contains("trellis"))
+        // The notebook comes back the other way round, without one of the two. The other opens where it is now,
+        // and the one that is gone doesn't pass for it.
+        app.terminate()
+        let fewer = Array(marks.reversed().filter { $0["id"] as? String != "again" })
+        var next = catalog
+        next["notebooks"] = ["ask-kindle": ["id": "ask-kindle", "title": "On Tides", "marks": fewer] as [String: Any]]
+        try JSONSerialization.data(withJSONObject: next).write(to: data.appending(path: "sources.json"))
+        app.launch()
+        XCTAssertTrue(app.buttons["item-Walking"].waitForExistence(timeout: 20))
+        let turns = app.descendants(matching: .any).matching(identifier: "ask-turn")
+        for name in ["again", "last"] {
+            if name == "again" { open() }
+            let card = turns.element(boundBy: 0).buttons["citation-\(try XCTUnwrap(cards[name]))"]
+            XCTAssertTrue(card.waitForExistence(timeout: 5))
+            for _ in 0..<4 where !card.isHittable { turns.firstMatch.swipeDown() }
+            card.tap()
+            sleep(2)
+            capture("ask-changed-\(name)")
+            if name == "again" {
+                XCTAssertTrue(field.exists, "Ask stays open")
+                XCTAssertTrue(try onScreen().contains("no longer in the library"))
+            } else {
+                XCTAssertTrue(try onScreen().contains("The moon pulls the estuary"))
+            }
+        }
+    }
+
+    /// The words that can be read on the page, above the tab bar.
+    @MainActor func onScreen() throws -> String {
+        let request = VNRecognizeTextRequest()
+        try VNImageRequestHandler(cgImage: XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)).perform([request])
+        return (request.results ?? []).filter { $0.boundingBox.minY > 0.12 }.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+    }
+
+    /// Two questions bring the same passage of a note, for words at its two ends. Each card opens at its own, also after a relaunch.
+    @MainActor func testTheSamePassageForTwoQuestions() throws {
+        continueAfterFailure = false
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        try FileManager.default.createDirectory(at: data.appending(path: "documents"), withIntermediateDirectories: true)
+        let rows = String(repeating: String(repeating: "Rows of beans and a line for each bed, turned twice before the frost. ", count: 12) + "\n\n", count: 12)
+        let ends = "Cinnabar pots stand by the door. " + String(repeating: "They are filled in spring and emptied when the leaves have gone. ", count: 12) + "Heliotrope closes the row."
+        try "Pots\n\n\(rows)\(ends)\n\n\(rows)".write(to: data.appending(path: "documents/pots.md"), atomically: true, encoding: .utf8)
+        try #"{"provider":"Claude","ask_writing":true}"#.write(to: data.appending(path: "settings.json"), atomically: true, encoding: .utf8)
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light",
+                                 "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+        let inbox = app.buttons["tab-inbox"]
+        let turns = app.descendants(matching: .any).matching(identifier: "ask-turn")
+        @MainActor func open() {
+            XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 20))
+            inbox.press(forDuration: 1.5)
+            app.buttons["Ask"].tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+        @MainActor func check(_ turn: Int, _ word: String, not other: String, _ shot: String) throws {
+            open()
+            let card = turns.element(boundBy: turn).buttons["citation-1"]
+            XCTAssertTrue(card.waitForExistence(timeout: 5))
+            for _ in 0..<4 where !card.isHittable { turns.firstMatch.swipeDown() }
+            card.tap()
+            sleep(3)
+            capture(shot)
+            let seen = try onScreen()
+            XCTAssertTrue(seen.contains(word), seen)
+            XCTAssertFalse(seen.contains(other), seen)
+            app.buttons["BackButton"].firstMatch.tap()
+            sleep(1)
+            inbox.tap()
+            sleep(1)
+        }
+        XCTAssertTrue(app.buttons["item-Walking"].waitForExistence(timeout: 20))
+        sleep(8)
+        for (n, word) in ["cinnabar", "heliotrope"].enumerated() {
+            open()
+            field.tap()
+            field.typeText("Where is the \(word)?")
+            app.buttons["ask-send"].tap()
+            XCTAssertTrue(turns.element(boundBy: n).buttons["citation-1"].waitForExistence(timeout: 20))
+            sleep(2)
+            app.buttons["ask-close"].tap()
+        }
+        try check(0, "Cinnabar", not: "Heliotrope", "ask-first-card")
+        try check(1, "Heliotrope", not: "Cinnabar", "ask-second-card")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["item-Walking"].waitForExistence(timeout: 20))
+        sleep(2)
+        try check(0, "Cinnabar", not: "Heliotrope", "ask-first-card-again")
+        try check(1, "Heliotrope", not: "Cinnabar", "ask-second-card-again")
     }
 
     @MainActor func capture(_ name: String) {

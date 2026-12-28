@@ -1,0 +1,118 @@
+/// Where one sentence ends and the next begins, for the page that fades all but the one being written.
+namespace markup
+
+priv const SHORT: [str;30] = ["mr","mrs","ms","dr","prof","st","sr","jr","vs","etc","e.g","i.e","cf","al","fig","no","vol","pp","p","ch","ed","eds","approx","inc","ltd","co","dept","gen","rev","hon"]
+
+/// Bytes of a mark that can end a sentence at `i`, and whether the next needs no space before it.
+priv fn stop_at(b: [u8], i: u64) -> (u64,bool) {
+    let c = b[i]
+    if c == '.' || c == '!' || c == '?' { return (1,false) }
+    if i+2 < b.len {
+        if c == 0xe2 && b[i+1] == 0x80 && b[i+2] == 0xa6 { return (3,false) }
+        if c == 0xe3 && b[i+1] == 0x80 && b[i+2] == 0x82 { return (3,true) }
+        if c == 0xef && b[i+1] == 0xbc && (b[i+2] == 0x81 || b[i+2] == 0x9f) { return (3,true) }
+    }
+    (0,false)
+}
+
+/// Bytes of a quote, bracket or Markdown mark that stays with the sentence before it.
+priv fn closer_at(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c == '"' || c == '\'' || c == ')' || c == ']' || c == '*' || c == '_' || c == '`' || c == '~' || c == '=' { return 1 }
+    if i+2 < b.len {
+        if c == 0xe2 && b[i+1] == 0x80 && (b[i+2] == 0x99 || b[i+2] == 0x9d) { return 3 }
+        if c == 0xe3 && b[i+1] == 0x80 && (b[i+2] == 0x8d || b[i+2] == 0x8f) { return 3 }
+    }
+    0
+}
+
+/// Between words, or between lines.
+priv fn gap(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// A full stop after a short form, an initial or a list's number ends nothing.
+priv fn shortened(text: str, from: u64, dot: u64) -> bool {
+    let start = dot
+    while start > from && !gap(text.byte(start-1)) && dot-start < 12 { start -= 1 }
+    while start < dot && (text.byte(start) == '(' || text.byte(start) == '"' || text.byte(start) == '*' || text.byte(start) == '_') { start += 1 }
+    if start == dot || !text.is_char_boundary(start) { return false }
+    if dot-start == 1 && text.byte(start) >= 'A' && text.byte(start) <= 'Z' { return text.byte(start) != 'I' }
+    let digits = true
+    for i in start..dot { if text.byte(i) < '0' || text.byte(i) > '9' { digits = false } }
+    if digits {
+        for i in 0u64..start { if !gap(text.byte(i)) { return false } }
+        return true
+    }
+    for known in SHORT {
+        if known.len() == dot-start && short_form(text[start..dot],known) { return true }
+    }
+    false
+}
+
+priv fn short_form(a: [u8], small: [u8]) -> bool {
+    for i in 0u64..a.len {
+        let c = a[i]
+        if (if c >= 'A' && c <= 'Z' { c+32 } else { c }) != small[i] { return false }
+    }
+    true
+}
+
+/// The sentence of one paragraph that a caret at `at` is in, with the space after it. Past the last
+/// one it is still the last, until something new is written.
+pub fn sentence_at(text: str, at: u64) -> ByteRange {
+    let b: [u8] = text
+    let n = text.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        let (size,close) = stop_at(b,i)
+        if size == 0 { i += 1; continue }
+        let first = i
+        i += size
+        while i < n {
+            let (more,wide) = stop_at(b,i)
+            if more == 0 { break }
+            close = close || wide
+            i += more
+        }
+        let single = i-first == 1 && b[first] == '.'
+        while i < n {
+            let more = closer_at(b,i)
+            if more == 0 { break }
+            i += more
+        }
+        let next = i
+        while next < n && gap(b[next]) { next += 1 }
+        if next == n { break }
+        if next == i && !close { continue }
+        if single && shortened(text,start,first) { continue }
+        let word = next
+        while word < n && (b[word] == '"' || b[word] == '\'' || b[word] == '(' || b[word] == '[' || b[word] == '*' || b[word] == '_') { word += 1 }
+        // "Really?" he said.
+        if word < n && b[word] >= 'a' && b[word] <= 'z' { continue }
+        if at < next { return ByteRange.new(start,next) }
+        start = next
+        i = next
+    }
+    ByteRange.new(start,n)
+}
+
+test "a caret is in one sentence, and past the last it stays there" {
+    let text = "One day. Mr. J. Smith left at 3.5 miles on foot! \"Really?\" he said. **Bold one.** Last… "
+    let cases: Vec<(str,str)> = [
+        ("One day. ","day"),
+        ("Mr. J. Smith left at 3.5 miles on foot! ","Smith"),
+        ("\"Really?\" he said. ","he said"),
+        ("**Bold one.** ","one."),
+        ("Last… ","Last"),
+    ]
+    for (want,near) in cases {
+        let r = sentence_at(text,text.find(near)?)
+        assert text[r.start..r.end] == want
+    }
+    let end = sentence_at(text,text.len())
+    assert text[end.start..end.end] == "Last… "
+    assert sentence_at("",0) == ByteRange.new(0,0)
+    assert sentence_at("1. Milk and eggs",9) == ByteRange.new(0,16)
+    let wide = "今日は。明日も！"
+    assert sentence_at(wide,0) == ByteRange.new(0,12) && sentence_at(wide,12) == ByteRange.new(12,24)
+}

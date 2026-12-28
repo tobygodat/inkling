@@ -1,0 +1,469 @@
+/// What leads to the open note, on its own page under the last line: the notes that link to it, and those that only
+/// say its name, each with a button that makes the name a link. With neither there is nothing there.
+///
+/// Tag 821 opens one, 822 makes a link, 823 and 824 show more of each kind, 825 takes a link back. The room it takes is in the page's own
+/// inset, so the page scrolls to it like to anything else on it.
+namespace app
+
+/// Under his last line, and part of the page he writes on: a tap there goes on writing.
+priv const FOOT_GAP: f64 = 64.0
+priv const FOOT_FEW: u64 = 4
+priv const FOOT_MORE: u64 = 40
+
+/// The room under the writing, in all.
+pub fn foot_room(db: native.Obj) -> f64 needs { native.Apple } { if value(db,"foot.on") == 1.0 { value(db,"foot.room") } else { value(db,"foot.hold") } }
+
+/// What Back needs to find the page as it was left: how much of the foot was open, and its room.
+pub fn foot_spot(db: native.Obj,spot: native.Obj) needs { native.Apple } {
+    for key in ["foot.fewLinks","foot.fewNames"] { save(spot,key,value(db,key)) }
+    save(spot,"foot.hold",foot_room(db))
+}
+/// The page is there again before what leads to it is, so its room is kept until then.
+pub fn foot_return(root: native.Obj,spot: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    if value(spot,"foot.hold") == 0.0 || value(db,"foot.on") == 1.0 { return }
+    for key in ["foot.fewLinks","foot.fewNames","foot.hold"] { save(db,key,value(spot,key)) }
+    writer_insets(db)
+    foot_ask(root,true)
+}
+
+/// Looks up what leads to the open note, away from the main thread. Asked again when a note opens and after
+/// anything in the folder changed.
+pub fn foot_ask(root: native.Obj,again: bool) needs { native.Apple } {
+    let db = store(root)
+    let id = if note_selected(db) && value(db,"tab") == 2.0 { native.text(node(node(db,"writer.item"),"note")) } else { "" }
+    let other = native.text(node(db,"foot.id")) != id
+    if !other && !again { return }
+    if other {
+        native.put(db,"foot.id",native.string(id))
+        for key in ["foot.links","foot.names","foot.sign"] { forget(db,key) }
+        for key in ["foot.linked","foot.named","foot.on","foot.hold"] { save(db,key,0.0) }
+        for key in ["foot.fewLinks","foot.fewNames"] { save(db,key,FOOT_FEW.to_f64()) }
+        if node(db,"foot.view") != native.nil() { hidden(node(db,"foot.view"),true); foot_spoken(db) }
+        writer_insets(db)
+    }
+    if id.is_empty() { return }
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"root",root)
+    native.put(job,"notes.db",node(db,"notes.db"))
+    native.put(job,"foot.id",node(db,"foot.id"))
+    let turn = value(db,"foot.turn")+1.0
+    save(db,"foot.turn",turn)
+    save(job,"foot.turn",turn)
+    // The rows he sees stay as they are until the new ones are here.
+    save(job,"foot.few",std.f64.max(value(db,"foot.fewLinks"),value(db,"foot.fewNames")))
+    native.Apple.delayed(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"writerLeads:"),job,0.0)
+}
+pub fn foot_send(job: native.Obj) needs { native.Apple,Events } { native.Apple.post(native.Apple.background(0,0),native.Apple.retain(job),Events.foot_work()) }
+
+@c_fn("ink_foot_work")
+pub fn foot_work(move job: native.Obj) {
+    provide { native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let all = note_leads(native.text(node(job,"notes.db")),native.text(node(job,"foot.id")),value(job,"foot.few").to_u64())
+        save(job,"foot.linked",all.linked.to_f64())
+        save(job,"foot.named",all.named.to_f64())
+        native.put(job,"foot.links",foot_rows(all.links,false))
+        native.put(job,"foot.names",foot_rows(all.names,true))
+        native.post(job,Events.foot_done())
+    }
+}
+priv fn foot_rows(leads: [NoteLead],names: bool) -> native.Obj needs { native.Apple } {
+    let rows = native.make(c"NSMutableArray")
+    for lead in leads {
+        let row = native.make(c"NSMutableDictionary")
+        for (key,words) in [("id",lead.id.clone()),("name",note_stem(lead.path)),("before",lead.before.clone()),("words",lead.words.clone()),("after",lead.after.clone()),("sum",lead.sum.clone())] { native.put(row,key,native.string(words)) }
+        save(row,"named",if names { 1.0 } else { 0.0 })
+        save(row,"at",lead.at.to_f64())
+        native.set(rows,c"addObject:",row)
+    }
+    rows
+}
+
+@c_fn("ink_foot_done")
+pub fn foot_done(move job: native.Obj) {
+    provide { native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let root = node(job,"root")
+        let db = store(root)
+        if db == native.nil() || value(db,"foot.turn") != value(job,"foot.turn") || native.text(node(db,"foot.id")) != native.text(node(job,"foot.id")) { return }
+        for key in ["foot.links","foot.names","foot.linked","foot.named"] { native.put(db,key,node(job,key)) }
+        foot_draw(root)
+    }
+}
+
+/// The page's insets: its margins, and under the last line the room for what leads to the note.
+pub fn writer_insets(db: native.Obj) needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let side = value(db,"writer.side")
+    if editor == native.nil() || side == 0.0 { return }
+    if native.phone() {
+        let _ = native.Apple.rect(editor,native.Apple.sel(c"setTextContainerInset:"),native.frame(20.0+value(db,"notes.stripRoom"),side,CARET_ROOM+foot_room(db),side))
+    } else {
+        // Paper under the last line lets the line he writes on stay at its height. What leads to the note lies on it.
+        let foot = foot_room(db)
+        let paper = std.f64.max(std.f64.round(bounds(node(db,"writer.scroll")).h*0.58),if foot > 0.0 { foot+MAC_PAGE_TOP } else { 0.0 })
+        // AppKit has it the same above and below, and `writer_origin` keeps the first line where it is.
+        let (now,next) = (native.Apple.dimensions(editor,native.Apple.sel(c"textContainerInset")),(MAC_PAGE_TOP+paper)/2.0)
+        if now.w == side && now.h == next { return }
+        native.Apple.size(editor,native.Apple.sel(c"setTextContainerInset:"),native.Size { w: side,h: next })
+        // The page is as long as that at once, so that a place far down it can be scrolled to.
+        if now.h != next {
+            let high = std.f64.max(native.Apple.dimensions(editor,native.Apple.sel(c"minSize")).h,foot_words_end(db)+next*2.0)
+            native.Apple.size(editor,native.Apple.sel(c"setFrameSize:"),native.Size { w: bounds(editor).w,h: high })
+        }
+    }
+}
+
+/// A Mac label keeps two points clear beside its words.
+priv fn foot_side(db: native.Obj) -> f64 needs { native.Apple } { value(db,"writer.side")-(if native.phone() { 0.0 } else { 2.0 }) }
+
+/// Draws it if anything it shows changed, and puts it under the last line.
+pub fn foot_draw(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let editor = node(db,"writer.editor")
+    let side = value(db,"writer.side")
+    let links = node(db,"foot.links")
+    let names = node(db,"foot.names")
+    let any = value(db,"foot.linked")+value(db,"foot.named") > 0.0 && links != native.nil()
+    if side == 0.0 { return }
+    if !any {
+        if value(db,"foot.on") == 1.0 || (value(db,"foot.hold") > 0.0 && links != native.nil()) {
+            for key in ["foot.on","foot.hold"] { save(db,key,0.0) }
+            hidden(node(db,"foot.view"),true)
+            foot_spoken(db)
+            writer_insets(db)
+        }
+        return
+    }
+    let p = writer_palette(db)
+    let wide = bounds(editor).w-side*2.0
+    let sign = "${native.text(native.get(links,c"description"))}${native.text(native.get(names,c"description"))} ${value(db,"foot.linked")} ${value(db,"foot.named")} ${value(db,"foot.fewLinks")} ${value(db,"foot.fewNames")} $wide ${p.ground} ${p.ink} ${p.accent} ${native.sight()} ${native.scaled_size(100.0)} ${value(db,"notes.writable")}"
+    if value(db,"foot.on") == 1.0 && native.text(node(db,"foot.sign")) == sign { foot_place(db); return }
+    let came = value(db,"foot.on") == 0.0
+    native.put(db,"foot.sign",native.string(sign))
+    if node(db,"foot.view") != native.nil() { let _ = native.get(node(db,"foot.view"),c"removeFromSuperview") }
+    let foot = box(db,editor,"foot.view")
+    native.identify(foot,"note-leads","What leads to this note")
+    // The page it is laid out on needs its size first: on the Mac its own places count from the foot.
+    let tall = foot_fill(root,foot,p,wide,false)
+    let _ = native.Apple.rect(foot,native.Apple.sel(c"setFrame:"),native.frame(foot_side(db),0.0,wide,tall))
+    let _ = foot_fill(root,foot,p,wide,true)
+    save(db,"foot.room",FOOT_GAP+tall)
+    save(db,"foot.on",1.0)
+    save(db,"foot.hold",0.0)
+    writer_insets(db)
+    foot_dim(db)
+    foot_place(db)
+    foot_spoken(db)
+    if came { native.fade(foot,native.INKLINGMOTION_REDUCEDDURATION) }
+}
+/// On the iPhone a text view hides from VoiceOver what lies on it, so the page names the foot itself while it shows.
+priv fn foot_spoken(db: native.Obj) needs { native.Apple } {
+    if !native.phone() { return }
+    let page = node(db,"writer.page")
+    let foot = node(db,"foot.view")
+    // A text view tells VoiceOver of every view in it, hidden or not, so one out of sight leaves it.
+    if native.get(foot,c"isHidden").bits() & 1 != 0 {
+        native.set(page,c"setAccessibilityElements:",native.nil())
+        let _ = native.get(foot,c"removeFromSuperview")
+        return
+    }
+    let editor = node(db,"writer.editor")
+    if native.get(foot,c"superview") != editor { native.add(editor,foot) }
+    let all = native.make(c"NSMutableArray")
+    native.set(all,c"addObjectsFromArray:",native.get(page,c"subviews"))
+    native.set(all,c"addObject:",foot)
+    native.set(page,c"setAccessibilityElements:",all)
+}
+
+/// Lays out both lists, and draws them on `draw`. Returns how tall they are.
+priv fn foot_fill(root: native.Obj,foot: native.Obj,p: native.Palette,wide: f64,draw: bool) -> f64 needs { native.Apple } {
+    let db = store(root)
+    let y: f64 = 0.0
+    for names in [false,true] {
+        let all = value(db,if names { "foot.named" } else { "foot.linked" }).to_u64()
+        let rows = node(db,if names { "foot.names" } else { "foot.links" })
+        let shown = std.num.min(native.get(rows,c"count").bits(),value(db,if names { "foot.fewNames" } else { "foot.fewLinks" }).to_u64())
+        if shown == 0 { continue }
+        if y > 0.0 { y += 22.0 }
+        let small = native.scaled_size(if native.phone() { 13.0 } else { 12.0 })
+        if draw {
+            let head = label(db,foot,"foot.head","")
+            text(head,native.string(if names { "Mentioned in" } else { "Linked from" }))
+            style(head,"Inter-Medium",small,p.muted)
+            place(head,0.0,y,wide,small*1.5)
+            heading_trait(head)
+        }
+        y += small*1.5+10.0
+        for i in 0u64..shown { y = foot_row(root,foot,p,native.send(rows,c"objectAtIndex:",native.num(i)),names,wide,y,draw) }
+        if all > shown {
+            let more = std.num.min(all-shown,FOOT_MORE)
+            let high = if native.phone() { 44.0 } else { 28.0 }
+            if draw {
+                let b = button(root,foot,"foot.more","Show $more more",if names { 824 } else { 823 })
+                foot_word(b,p,small+1.0)
+                place(b,0.0,y,if native.phone() { std.f64.max(44.0,words_width(native.get(b,c"titleLabel"))) } else { words_width(b) },high)
+            }
+            y += high
+        }
+    }
+    y+12.0
+}
+/// A button that is only its word, in the accent.
+priv fn foot_word(b: native.Obj,p: native.Palette,size: f64) needs { native.Apple } {
+    if native.phone() {
+        native.set(b,c"setBackgroundColor:",native.nil())
+        native.set(native.get(b,c"titleLabel"),c"setFont:",measured_font("Inter-Medium",size))
+        let _ = native.msg_two(b,native.Apple.sel(c"setTitleColor:forState:"),native.color(native.navigation(p)),native.nil())
+        return
+    }
+    native.set(native.get(b,c"layer"),c"setBackgroundColor:",native.nil())
+    native.set(b,c"setFont:",measured_font("Inter-Medium",size))
+    native.set(b,c"setContentTintColor:",native.color(native.navigation(p)))
+    native.set(b,c"setRefusesFirstResponder:",native.num(1))
+}
+
+priv fn foot_row(root: native.Obj,foot: native.Obj,p: native.Palette,row: native.Obj,names: bool,wide: f64,y: f64,draw: bool) -> f64 needs { native.Apple } {
+    let db = store(root)
+    let phone = native.phone()
+    let (big,small) = (native.scaled_size(if phone { 17.0 } else { 16.0 }),native.scaled_size(15.0))
+    let title = native.text(node(row,"name"))
+    let can = names && value(db,"notes.writable") == 1.0
+    let aside = if can { if phone { std.f64.max(56.0,native.scaled_size(56.0)) } else { 52.0 } } else { 0.0 }
+    let room = wide-(if aside > 0.0 { aside+12.0 } else { 0.0 })
+    let words = label(db,foot,"foot.words","")
+    lines(words,if large_type() { 4 } else { 2 })
+    rich(words,foot_words(row,small,p))
+    let high = std.f64.min(words_height(words,room),small*1.45*(if large_type() { 4.0 } else { 2.0 })+2.0)
+    let end = y+big*1.4+2.0+high+18.0
+    if !draw { let _ = native.get(words,c"removeFromSuperview"); return end }
+    let name = label(db,foot,"foot.name","")
+    text(name,native.string(title))
+    style(name,"SourceSerif4-Semibold",big,p.ink)
+    lines(name,1)
+    place(name,0.0,y,room,big*1.4)
+    place(words,0.0,y+big*1.4+2.0,room,high)
+    // The button over them says both.
+    for v in [name,words] { quiet(v) }
+    let said = "${native.text(node(row,"before"))}${native.text(node(row,"words"))}${native.text(node(row,"after"))}"
+    let open = button(root,foot,"foot.open","",821)
+    native.identify(open,if names { "mention-$title" } else { "linked-$title" },"$title. $said")
+    native.Apple.associate(open,native.Apple.sel(c"inkValue"),row,1)
+    foot_clear(open)
+    place(open,-8.0,y-6.0,room+16.0,end-y-6.0)
+    if can {
+        let link = button(root,foot,"foot.link","Link",822)
+        native.identify(link,"link-$title","Link the name in $title")
+        native.Apple.associate(link,native.Apple.sel(c"inkValue"),row,1)
+        foot_word(link,p,native.scaled_size(if phone { 15.0 } else { 13.0 }))
+        let tall = if phone { 44.0 } else { 28.0 }
+        place(link,wide-aside,y+(end-18.0-y-tall)/2.0,aside,tall)
+    }
+    end
+}
+/// It takes the press, and the words are drawn under it.
+priv fn foot_clear(b: native.Obj) needs { native.Apple } {
+    if native.phone() { native.set(b,c"setBackgroundColor:",native.nil()); return }
+    native.set(b,c"setTransparent:",native.num(1))
+    native.set(native.get(b,c"layer"),c"setBackgroundColor:",native.nil())
+    native.set(b,c"setRefusesFirstResponder:",native.num(1))
+}
+/// His words around the place, quiet, and the link itself in ink.
+priv fn foot_words(row: native.Obj,size: f64,p: native.Palette) -> native.Obj needs { native.Apple } {
+    let out = native.make(c"NSMutableAttributedString")
+    let style = native.make(c"NSMutableParagraphStyle")
+    let _ = native.Apple.scalar(style,native.Apple.sel(c"setLineSpacing:"),2.0)
+    native.set(style,c"setLineBreakMode:",if native.phone() { native.num(4) } else { native.nil() })
+    for key in ["before","words","after"] {
+        let attrs = native.make(c"NSMutableDictionary")
+        native.put(attrs,"NSFont",measured_font("SourceSerif4-Regular",size))
+        native.put(attrs,"NSColor",native.color(if key == "words" { p.ink } else { p.muted }))
+        native.put(attrs,"NSParagraphStyle",style)
+        append_span(out,native.text(node(row,key)),attrs)
+    }
+    out
+}
+
+/// How far down the last line ends. New colors and sizes leave TextKit knowing only the lines it has set again, so
+/// it is asked to finish first. In a long note it sets just the end, and says when the rest makes the page taller.
+priv const FOOT_WHOLE: u64 = 20000
+priv fn foot_words_end(db: native.Obj) -> f64 needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let lm = native.get(editor,c"textLayoutManager")
+    let whole = native.get(lm,c"documentRange")
+    let (length,step) = (native.get(native.get(editor,c"textStorage"),c"length").bits(),native.Apple.sel(c"locationFromLocation:withOffset:"))
+    // Where the text ends in a fold, the last line is the last that shows.
+    let last = fold_last(db) ?? length-std.num.min(length,1)
+    let at = if length == 0 { native.nil() } else { native.msg_two(lm,step,native.get(whole,c"location"),native.num(last)) }
+    let all = whole
+    if length > FOOT_WHOLE {
+        all = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSTextRange"),c"alloc"),native.Apple.sel(c"initWithLocation:endLocation:"),at,native.get(whole,c"endLocation")))
+    }
+    native.set(lm,c"ensureLayoutForRange:",all)
+    // The layout's own size can be a guess long after its lines are set, so it is the last of them that says.
+    let part = if at == native.nil() { at } else { native.send(lm,c"textLayoutFragmentForLocation:",at) }
+    let line = native.Apple.bounds(if part == native.nil() { lm } else { part },native.Apple.sel(if part == native.nil() { c"usageBoundsForTextContainer" } else { c"layoutFragmentFrame" }))
+    line.y+line.h
+}
+
+/// It fades with the rest of the page while he writes, and scrolling brings it back.
+pub fn foot_dim(db: native.Obj) needs { native.Apple } {
+    if value(db,"foot.on") == 1.0 { alpha(node(db,"foot.view"),if value(db,"writer.dim") == 1.0 { FAINT } else { 1.0 }) }
+}
+
+/// Under the last line, wherever that is now. On the iPhone it is gone while he writes, and on both while an older version is shown.
+pub fn foot_place(db: native.Obj) needs { native.Apple } {
+    if value(db,"foot.on") != 1.0 { return }
+    let foot = node(db,"foot.view")
+    let y = (if native.phone() { 20.0+value(db,"notes.stripRoom") } else { MAC_PAGE_TOP })+foot_words_end(db)+FOOT_GAP
+    let r = frame_of(foot)
+    if std.f64.abs(r.y-y) > 0.25 || std.f64.abs(r.x-foot_side(db)) > 0.25 {
+        let _ = native.Apple.rect(foot,native.Apple.sel(c"setFrame:"),native.frame(foot_side(db),y,r.w,r.h))
+    }
+    let was = native.get(foot,c"isHidden").bits() & 1 != 0
+    let now = (native.phone() && value(db,"writer.focus") == 1.0) || value(db,"review.active") != 0.0 || node(db,"notes.preview") != native.nil()
+    if was == now { return }
+    hidden(foot,now)
+    foot_spoken(db)
+    if !now { native.fade(foot,native.INKLINGMOTION_REDUCEDDURATION) }
+}
+
+/// AppKit made the page longer or shorter. With words folded away it counts wrong, and does so at every layout.
+pub fn foot_tall(db: native.Obj) needs { native.Apple } {
+    if value(db,"foot.sizing") == 1.0 { return }
+    if folded_any(db) { foot_page(db) }
+    foot_place(db)
+}
+/// After a fold. The lines in sight are set first, as TextKit has the ones under them too high until then.
+pub fn foot_folded(db: native.Obj) needs { native.Apple } {
+    let seen = native.get(native.get(node(db,"writer.editor"),c"textLayoutManager"),c"textViewportLayoutController")
+    save(db,"foot.sizing",1.0)
+    // Again if what he was looking at was folded away, as other lines are in sight then.
+    for _ in 0u64..2 {
+        let _ = native.get(seen,c"layoutViewport")
+        if !foot_page(db) { break }
+    }
+    save(db,"foot.sizing",0.0)
+    foot_place(db)
+}
+/// Ends the Mac's page where the words that show do. Returns whether that moved it.
+priv fn foot_page(db: native.Obj) -> bool needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let scroll = node(db,"writer.scroll")
+    if native.phone() || scroll == native.nil() { return false }
+    let busy = value(db,"foot.sizing")
+    save(db,"foot.sizing",1.0)
+    defer save(db,"foot.sizing",busy)
+    let high = std.f64.max(native.Apple.dimensions(editor,native.Apple.sel(c"minSize")).h,foot_words_end(db)+native.Apple.dimensions(editor,native.Apple.sel(c"textContainerInset")).h*2.0)
+    if std.f64.abs(bounds(editor).h-high) > 0.5 { native.Apple.size(editor,native.Apple.sel(c"setFrameSize:"),native.Size { w: bounds(editor).w,h: high }) }
+    let clip = native.get(scroll,c"contentView")
+    let end = std.f64.max(0.0,bounds(editor).h-bounds(clip).h)
+    if bounds(clip).y <= end { return false }
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: end })
+    native.set(scroll,c"reflectScrolledClipView:",clip)
+    true
+}
+
+/// Puts a place in the note on the page, and leaves a page that shows it already where it is.
+priv fn foot_reach(db: native.Obj,place: native.Range) needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    fold_open(db,place)
+    let (line,top,high) = if native.phone() {
+        let _ = native.get(editor,c"layoutIfNeeded")
+        let at = native.msg_two(editor,native.Apple.sel(c"positionFromPosition:offset:"),native.get(editor,c"beginningOfDocument"),native.num(place.location))
+        (native.Apple.text_box(editor,native.Apple.sel(c"caretRectForPosition:"),at),native.Apple.dimensions(editor,native.Apple.sel(c"contentOffset")).h,bounds(editor).h)
+    } else {
+        let _ = native.get(editor,c"layoutSubtreeIfNeeded")
+        let clip = bounds(native.get(node(db,"writer.scroll"),c"contentView"))
+        (link_box(editor,place),clip.y,clip.h)
+    }
+    if line.h > 0.0 && line.y >= top && line.y+line.h*2.0 <= top+high { native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),place) } else { link_scroll(db,place) }
+}
+priv fn foot_lead(row: native.Obj) -> NoteLead needs { native.Apple } {
+    NoteLead { id: native.text(node(row,"id")),path: "",before: native.text(node(row,"before")),words: native.text(node(row,"words")),after: native.text(node(row,"after")),at: value(row,"at").to_u64(),sum: native.text(node(row,"sum")),near: native.text(node(row,"near")) }
+}
+/// The link a row was made into, as Undo has it.
+priv fn foot_made(row: native.Obj) -> NoteMade needs { native.Apple } {
+    NoteMade { id: native.text(node(row,"id")),link: native.text(node(row,"made.link")),said: native.text(node(row,"made.said")),before: native.text(node(row,"before")),after: native.text(node(row,"after")),at: value(row,"made.at").to_u64(),sum: native.text(node(row,"made.sum")),near: native.text(node(row,"near")) }
+}
+
+pub fn foot_action(root: native.Obj,tag: u64) needs { native.Apple,Library } {
+    let db = store(root)
+    if tag == 823 || tag == 824 {
+        let key = if tag == 823 { "foot.fewLinks" } else { "foot.fewNames" }
+        save(db,key,value(db,key)+FOOT_MORE.to_f64())
+        foot_ask(root,true)
+        return
+    }
+    let row = node(db,"foot.chosen")
+    if row == native.nil() { return }
+    // Opening the note takes the rows away, and this one with them.
+    let seen = foot_lead(row)
+    let to = native.text(node(db,"foot.id"))
+    if tag == 821 {
+        forget(db,"foot.chosen")
+        let index = note_database(db)
+        link_go(root,seen.id,"")
+        if link_from(db) != seen.id { foot_ask(root,true); return }
+        let body = writer_body(db) ?? return
+        let at = note_lead_at(index,body,to,seen) ?? return
+        if native.convert_range(body,native.Range { location: at,length: 0 },false) is .Some(place) { foot_reach(db,place) }
+        return
+    }
+    if tag == 822 {
+        // Undo is asked for once the page may show another note.
+        let made = native.make(c"NSMutableDictionary")
+        native.set(made,c"addEntriesFromDictionary:",row)
+        native.put(made,"to",native.string(to))
+        foot_link(root,made)
+    }
+    if tag == 825 { hide_undo(root); foot_link(root,native.Apple.auto(native.get(row,c"copy"))) }
+    forget(db,"foot.chosen")
+}
+
+/// Makes the name in `row` a link, or takes that link back where `made` says it is one. Each can undo the other: on
+/// the Mac with the rest of what he did to the page, on the iPhone from the notice.
+pub fn foot_link(root: native.Obj,row: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let seen = foot_lead(row)
+    let to = native.text(node(row,"to"))
+    let name = native.text(node(row,"name"))
+    let made = value(row,"made") == 1.0
+    lock_index()
+    let link: Option<NoteMade> = if made { .None } else { note_name_link(note_database(db),note_local(db),to,seen) }
+    let did = if made { note_name_unlink(note_database(db),note_local(db),to,foot_made(row)) } else { link.is_some() }
+    unlock_index()
+    foot_ask(root,true)
+    if !did {
+        issue(db,if made { "“$name” has changed since, so its link stays. Nothing in it was changed. Open it to take the link out yourself." }
+            else { "“$name” has changed since, so no link was made. Nothing in it was changed. Open it to add the link yourself." })
+        return
+    }
+    if note_syncs(db) { sync_soon(db) }
+    let back = native.make(c"NSMutableDictionary")
+    native.set(back,c"addEntriesFromDictionary:",row)
+    save(back,"made",if made { 0.0 } else { 1.0 })
+    if link is .Some(now) {
+        for (key,words) in [("made.link",now.link.clone()),("made.said",now.said.clone()),("made.sum",now.sum.clone()),("near",now.near.clone())] { native.put(back,key,native.string(words)) }
+        save(back,"made.at",now.at.to_f64())
+    }
+    if native.phone() {
+        if !made { feel(.Kept); undo_say(root,"Linked in “$name”",825,back) }
+        return
+    }
+    let manager = native.get(node(db,"writer.editor"),c"undoManager")
+    let _ = native.get(node(db,"writer.editor"),c"breakUndoCoalescing")
+    let _ = native.msg_three(manager,native.Apple.sel(c"registerUndoWithTarget:selector:object:"),root,native.Apple.sel(c"footUndo:"),back)
+    native.set(manager,c"setActionName:",native.string("Link"))
+    native.say(if made { "Link removed" } else { "Linked in $name" })
+}
+/// Undo and Redo of a link made in another note. It leaves this page as it is.
+pub fn foot_undo(root: native.Obj,row: native.Obj) needs { native.Apple } {
+    save(store(root),"foot.undoing",1.0)
+    foot_link(root,row)
+}

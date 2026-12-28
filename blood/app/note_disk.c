@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/fsgetpath.h>
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/stat.h>
@@ -99,6 +100,22 @@ int ink_note_next(DIR *list, char *out, size_t size) {
     if (!ent->d_namlen || ent->d_namlen > size) return -1;
     memcpy(out, ent->d_name, ent->d_namlen);
     return ent->d_namlen;
+}
+
+// Where the file with this number is in the folder `root`, without looking through it. Returns the length of the
+// path, 0 if the file is gone or somewhere else, and -1 if the system can't say.
+int ink_note_find(int root, uint64_t inode, char *out, size_t size) {
+    struct stat st;
+    struct statfs fs;
+    char base[PATH_MAX], path[PATH_MAX];
+    if (fstat(root, &st) || fstatfs(root, &fs) || fsgetpath(base, sizeof base, &fs.f_fsid, st.st_ino) <= 0) return -1;
+    if (fsgetpath(path, sizeof path, &fs.f_fsid, inode) <= 0) return errno == ENOENT ? 0 : -1;
+    size_t n = strlen(base);
+    if (strncmp(base, path, n) || path[n] != '/') return 0;
+    size_t length = strlen(path + n + 1);
+    if (!length || length > size) return -1;
+    memcpy(out, path + n + 1, length);
+    return (int)length;
 }
 
 bool ink_note_outside(int root, int dir) {
