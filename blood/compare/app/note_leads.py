@@ -35,5 +35,10 @@ with tempfile.TemporaryDirectory(prefix="inkling-notes.", dir="/private/tmp") as
     for image in data.glob("leads*.png"):
         shutil.copyfile(image, frames / image.name)
     if code:
+        for p in sorted(vault.rglob("*.md")):
+            if p.parent.name != "Days":
+                print(p.relative_to(vault), repr(p.read_text()[:300]))
+        if (data / "leads-stop.txt").exists():
+            print((data / "leads-stop.txt").read_text())
         raise SystemExit(f"stopped at {code}")
     print("Mac leads: the links, the names, one made a link, the place it opens at and the way back passed")
