@@ -84,6 +84,7 @@ pub fn group(items:native.Obj,title:str,symbol:str,options:u64,children:native.O
 priv fn item_menu(root:native.Obj,items:native.Obj,item:native.Obj) needs { native.Apple,Events } {
     let id = node(item,"id")
     with(offer(root,items,"Ask","text.bubble",4),c"askItem",id)
+    voice_offer_item(root,items,native.text(id))
     if value(item,"sources.restore")>0.0 { with(offer(root,items,"Restore images and notes","arrow.clockwise",647),c"inkItem",id) }
     if value(item,"sources.library")>0.0 {
         let done = value(item,"progress")>=0.98
@@ -112,6 +113,11 @@ pub fn filter_menu(root:native.Obj,books:bool,current:u64) -> native.Obj needs {
     }
     group(items,"","",1,choices)
     collection_filters(root,items)
+    let listen = native.make(c"NSMutableArray")
+    let next = pick_action(root,"Up Next",312)
+    native.set(next,c"setImage:",native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string("headphones")))
+    native.set(listen,c"addObject:",next)
+    group(items,"","",1,listen)
     if !books && collection_open(store(root)).is_empty() {
         native.set(items,c"addObject:",pick_action(root,"Browse openings",130))
         let more = pick_action(root,"More Filters…",42)
@@ -211,7 +217,9 @@ pub fn held_menu(move root:native.Obj,move cmd:native.Obj,move held:native.Obj,m
         if db==native.nil() || view==native.nil() { return native.nil() }
         let tag = native.get(view,c"tag").bits()
         let items = native.make(c"NSMutableArray")
-        if tag==757 || (tag>=1000 && value(db,"tab")<2.0) {
+        let chapter = native.Apple.associated(view,native.Apple.sel(c"inkListen"))
+        if chapter!=native.nil() { voice_offer_chapter(root,items,native.get(chapter,c"unsignedLongLongValue").bits()) }
+        else if tag==757 || (tag>=1000 && value(db,"tab")<2.0) {
             let item = if tag==757 { native.Apple.associated(view,native.Apple.sel(c"inkArchive")) } else { entry(db,value(db,"tab").to_u64(),tag-1000) }
             // An open row has its own button showing.
             if item==native.nil() || node(db,"profile.reveal")!=native.nil() { return native.nil() }
@@ -338,6 +346,9 @@ pub fn spoken_row(root:native.Obj,row:native.Obj,item:native.Obj,label:str,draft
     else {
         let id = node(item,"id")
         spoken_action(root,actions,"Ask",4,c"askItem",id)
+        spoken_action(root,actions,"Listen",315,c"inkValue",id)
+        if voice_queued(store(root),books.listening.Entry { item: native.text(id) }) { spoken_action(root,actions,"Remove from Up Next",314,c"inkValue",id) }
+        else { spoken_action(root,actions,"Add to Up Next",313,c"inkValue",id) }
         spoken_action(root,actions,if value(item,"archived")>0.0 { "Bring Back" } else { "Archive" },642,c"inkValue",id)
         if value(item,"sources.library")>0.0 {
             spoken_action(root,actions,if value(item,"progress")>=0.98 { "Mark as Unread" } else { "Mark as Finished" },644,c"inkValue",id)
@@ -355,6 +366,7 @@ pub fn spoken(move root:native.Obj,move cmd:native.Obj,move action:native.Obj) -
             let v = native.Apple.associated(action,native.Apple.sel(key))
             if v!=native.nil() { native.put(db,name,v) }
         }
+        native.put(db,"voice.sender",action)
         dispatch(root,native.get(native.Apple.associated(action,native.Apple.sel(c"inkTag")),c"unsignedLongLongValue").bits())
         true
     }

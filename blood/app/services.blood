@@ -20,6 +20,8 @@ pub service Library {
     fn reader_notebook(db:native.Obj,book_id:str);
     fn reader_saved_highlight(dir:str,id:str,words:str,occurrence:u64) -> Option<books.highlights.Highlight>;
     fn typeset(job:native.Obj, sync:bool);
+    fn listening(db:native.Obj,move change:ListeningChange) -> bool;
+    fn carry(db:native.Obj,item:native.Obj,chapters:u64);
     fn opening(job:native.Obj);
     fn writer(db: native.Obj, operation: WriterIO) -> bool;
     fn name(db: native.Obj, tab: u64, row: u64) -> str;
@@ -63,6 +65,21 @@ pub layer Shelf: Library needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sy
         ok
     }
     fn typeset(job:native.Obj, sync:bool) { reader_submit(job,sync) }
+    fn listening(db:native.Obj,move change:ListeningChange) -> bool { voice_listening(db,change) }
+    /// Saves the place in an item whose page isn't on screen.
+    fn carry(db:native.Obj,item:native.Obj,chapters:u64) {
+        let dir = directory(db)
+        if dir.is_empty() || chapters == 0 { return }
+        let id = books.book.BookId.new(native.text(node(item,"id")))
+        let position = books.book.Position { chapter: value(item,"chapter").to_u64(),fraction: value(item,"fraction").to_f32() }
+        if put_place("$dir/library",id,chapters,position,value(item,"placeAt").to_u64(),native.text(node(item,"reader.file"))) is .Noted(at) {
+            save(item,"placeAt",at.to_f64())
+            save(item,"progress",books.library.progress_of(position,chapters).to_f64())
+            native.Apple.post(native.Apple.background(17,0),native.Apple.retain(node(db,"directory")),ReaderEvents.settle_places())
+            place_soon(db)
+            save(db,"dirty",1.0)
+        }
+    }
     fn opening(job:native.Obj) { native.Apple.post(native.Apple.background(25,0),native.Apple.retain(job),ReaderEvents.browse_load()) }
     fn writer(db: native.Obj, operation: WriterIO) -> bool {
         // Hold the same lock as apply_delivery from the base comparison through
