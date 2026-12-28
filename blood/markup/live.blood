@@ -104,6 +104,8 @@ pub enum LiveTypingStyle {
 @derive(std.Json)
 pub struct LiveStyler {
     pub hides_syntax: bool
+    /// Show the marks of the phrase the selection is in and no others, not those of its whole line.
+    pub by_phrase: bool
     priv revealed: Option<ByteRange>
     priv fence_blocks: Vec<ByteRange>
     priv last_line_in_fence: bool
@@ -113,6 +115,7 @@ pub struct LiveStyler {
 pub fn LiveStyler.new(hides_syntax: bool) -> LiveStyler {
     LiveStyler {
         hides_syntax,
+        by_phrase: false,
         revealed: .None,
         fence_blocks: [],
         last_line_in_fence: false,
@@ -544,6 +547,22 @@ priv const QUOTE_CTX: InlineContext = InlineContext {
     base: .Italic, bold: .BoldItalic, italic: .Regular, bold_italic: .Bold,
 }
 
+/// Which marks are out of sight: all of a line's, or those of every phrase the selection isn't in.
+@derive(Copy)
+priv struct Veil {
+    priv whole: bool
+    priv near: Option<ByteRange>
+}
+
+@inline(always)
+priv fn Veil.over(v: Veil, start: u64, end: u64) -> bool {
+    if v.whole { return true }
+    match v.near {
+        .Some(at) => at.start > end || at.end < start,
+        .None => false,
+    }
+}
+
 priv fn style_non_code_line(s: LiveStyler, bytes: [u8], line_range: ByteRange, content_range: ByteRange, is_first: bool) -> LiveStyledLine {
     let revealed_touches: bool = match s.revealed {
         .Some(rev) => rev.start <= content_range.end && rev.end >= line_range.start,
@@ -551,6 +570,7 @@ priv fn style_non_code_line(s: LiveStyler, bytes: [u8], line_range: ByteRange, c
     }
     let hiding: bool = s.hides_syntax && !revealed_touches
     let runs: Vec<LiveStyleRun> = []
+    let veil = Veil { whole: hiding, near: if s.by_phrase { s.revealed } else { .None } }
 
     if content_range.is_empty() {
         return LiveStyledLine {
@@ -564,7 +584,7 @@ priv fn style_non_code_line(s: LiveStyler, bytes: [u8], line_range: ByteRange, c
         push_mark(mut runs, prefix, .HeadingPrefix, hiding)
         let text_start: u64 = content_range.start + heading.prefix_len
         if content_range.end > text_start {
-            style_inlines(bytes, ByteRange { start: text_start, end: content_range.end }, HEADING_CTX, hiding, mut runs, 0u64)
+            style_inlines(bytes, ByteRange { start: text_start, end: content_range.end }, HEADING_CTX, veil, mut runs, 0u64)
         }
         return LiveStyledLine {
             line_range, content_range,
@@ -586,7 +606,7 @@ priv fn style_non_code_line(s: LiveStyler, bytes: [u8], line_range: ByteRange, c
         push_mark(mut runs, prefix, .BlockquotePrefix, hiding)
         let text_start: u64 = content_range.start + quote_prefix
         if content_range.end > text_start {
-            style_inlines(bytes, ByteRange { start: text_start, end: content_range.end }, QUOTE_CTX, hiding, mut runs, 0u64)
+            style_inlines(bytes, ByteRange { start: text_start, end: content_range.end }, QUOTE_CTX, veil, mut runs, 0u64)
         }
         return LiveStyledLine {
             line_range, content_range, block: .Blockquote, hiding_syntax: hiding, runs,
@@ -603,7 +623,7 @@ priv fn style_non_code_line(s: LiveStyler, bytes: [u8], line_range: ByteRange, c
             op: .ListMarker,
         })
         if content_range.end > marker_end {
-            style_inlines(bytes, ByteRange { start: marker_end, end: content_range.end }, BODY_CTX, hiding, mut runs, 0u64)
+            style_inlines(bytes, ByteRange { start: marker_end, end: content_range.end }, BODY_CTX, veil, mut runs, 0u64)
         }
         return LiveStyledLine {
             line_range, content_range,
@@ -618,7 +638,7 @@ priv fn style_non_code_line(s: LiveStyler, bytes: [u8], line_range: ByteRange, c
     }
 
     // 5. Ordinary body paragraph
-    style_inlines(bytes, content_range, BODY_CTX, hiding, mut runs, 0u64)
+    style_inlines(bytes, content_range, BODY_CTX, veil, mut runs, 0u64)
     LiveStyledLine {
         line_range, content_range, block: .Body, hiding_syntax: hiding, runs,
     }
@@ -647,7 +667,7 @@ priv fn next_scalar(bytes: [u8], i: u64, end: u64) -> u64 {
 priv const MAX_LIVE_NESTING: u64 = 16u64
 
 @overflow(wrap)
-priv fn style_inlines(bytes: [u8], range: ByteRange, ctx: InlineContext, hiding: bool, mut runs: Vec<LiveStyleRun>, depth: u64) {
+priv fn style_inlines(bytes: [u8], range: ByteRange, ctx: InlineContext, veil: Veil, mut runs: Vec<LiveStyleRun>, depth: u64) {
     if depth >= MAX_LIVE_NESTING { return }
     let end: u64 = range.end
     let i: u64 = range.start
@@ -659,6 +679,7 @@ priv fn style_inlines(bytes: [u8], range: ByteRange, ctx: InlineContext, hiding:
         if ch == 0x5cu8 && i + 1u64 < end {
             let next: u8 = bytes[i + 1u64]
             if is_ascii_punct(next) {
+                let hiding = veil.over(i, i + 2u64)
                 push_mark(mut runs, ByteRange { start: i, end: i + 1u64 }, .Escape, hiding)
                 i += 2u64
                 continue
@@ -671,6 +692,7 @@ priv fn style_inlines(bytes: [u8], range: ByteRange, ctx: InlineContext, hiding:
             while i + ticks < end && bytes[i + ticks] == 0x60u8 { ticks += 1u64 }
             if find_matching_ticks(bytes, i + ticks, end, ticks) is .Some(close) {
                 let full = ByteRange { start: i, end: close + ticks }
+                let hiding = veil.over(i, close + ticks)
                 runs.push(LiveStyleRun { range: full, op: .InlineCode })
                 push_mark(mut runs, ByteRange { start: i, end: i + ticks }, .CodeTicks, hiding)
                 push_mark(mut runs, ByteRange { start: close, end: close + ticks }, .CodeTicks, hiding)
@@ -684,6 +706,7 @@ priv fn style_inlines(bytes: [u8], range: ByteRange, ctx: InlineContext, hiding:
         // Link (and image's `[alt](url)`): [label](destination)
         if ch == 0x5bu8 {
             if parse_live_link(bytes, i, end) is .Some(link) {
+                let hiding = veil.over(i, link.tail.end)
                 let is_image: bool = i > range.start && bytes[i - 1u64] == '!'
                 push_mark(mut runs, ByteRange { start: i, end: i + 1u64 }, .LinkOpen, hiding)
                 if link.label.end > link.label.start {
@@ -700,6 +723,7 @@ priv fn style_inlines(bytes: [u8], range: ByteRange, ctx: InlineContext, hiding:
 
         if (ch == '~' || ch == '=') && i + 1u64 < end && bytes[i + 1u64] == ch {
             if find_pair(bytes, ch, i + 2u64, end) is .Some(close) {
+                let hiding = veil.over(i, close + 2u64)
                 let mark: LiveMarkKind = if ch == '=' { .HighlightDelim } else { .StrikethroughDelim }
                 push_mark(mut runs, ByteRange { start: i, end: i + 2u64 }, mark, hiding)
                 if close > i + 2u64 {
@@ -726,6 +750,7 @@ priv fn style_inlines(bytes: [u8], range: ByteRange, ctx: InlineContext, hiding:
             if run == 3u64 {
                 if find_delim_run(bytes, ch, 3u64, i + 3u64, end) is .Some(close) {
                     if close > i + 3u64 {
+                        let hiding = veil.over(i, close + 3u64)
                         push_mark(mut runs, ByteRange { start: i, end: i + 3u64 }, .EmphasisDelim, hiding)
                         runs.push(LiveStyleRun {
                             range: ByteRange { start: i + 3u64, end: close },
@@ -740,6 +765,7 @@ priv fn style_inlines(bytes: [u8], range: ByteRange, ctx: InlineContext, hiding:
             if run >= 2u64 {
                 if find_delim_run(bytes, ch, 2u64, i + 2u64, end) is .Some(close) {
                     if close > i + 2u64 {
+                        let hiding = veil.over(i, close + 2u64)
                         push_mark(mut runs, ByteRange { start: i, end: i + 2u64 }, .EmphasisDelim, hiding)
                         let inner = ByteRange { start: i + 2u64, end: close }
                         runs.push(LiveStyleRun {
@@ -752,7 +778,7 @@ priv fn style_inlines(bytes: [u8], range: ByteRange, ctx: InlineContext, hiding:
                             italic: ctx.bold_italic,
                             bold_italic: ctx.bold_italic,
                         }
-                        style_inlines(bytes, inner, nested, hiding, mut runs, depth + 1u64)
+                        style_inlines(bytes, inner, nested, veil, mut runs, depth + 1u64)
                         push_mark(mut runs, ByteRange { start: close, end: close + 2u64 }, .EmphasisDelim, hiding)
                         i = close + 2u64
                         continue
@@ -762,6 +788,7 @@ priv fn style_inlines(bytes: [u8], range: ByteRange, ctx: InlineContext, hiding:
             if run == 1u64 {
                 if find_single_delim(bytes, ch, i + 1u64, end) is .Some(close) {
                     if close > i + 1u64 {
+                        let hiding = veil.over(i, close + 1u64)
                         push_mark(mut runs, ByteRange { start: i, end: i + 1u64 }, .EmphasisDelim, hiding)
                         runs.push(LiveStyleRun {
                             range: ByteRange { start: i + 1u64, end: close },

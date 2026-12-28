@@ -143,10 +143,17 @@ fn SharedArticleQueue.file_path(q: SharedArticleQueue, article: SharedArticle) -
     std.path.join(q.folder, SharedArticleQueue.file_name(article))
 }
 
-pub fn SharedArticleQueue.enqueue(q: SharedArticleQueue, article: SharedArticle) needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+/// Keeps a share, the app and `tidy` out of each other's way, until the folder is closed again. The system lets go
+/// for a process that ends.
+fn SharedArticleQueue.hold(q: SharedArticleQueue) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(q.folder)?
-    let path = q.file_path(article)
-    std.sys.Fs.write_atomic(path, article.url)?
+    let folder = std.sys.Fs.open(q.folder, .Read)?
+    if (try std.sys.Fs.lock(folder, .Exclusive)) is .Err(e) { let _ = try std.sys.Fs.close(move folder); fail e }
+    folder
+}
+
+pub fn SharedArticleQueue.enqueue(q: SharedArticleQueue, article: SharedArticle) needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+    let _ = q.take(article, "")?
 }
 
 struct PendingEntry {
@@ -202,14 +209,13 @@ pub fn SharedArticleQueue.pending(q: SharedArticleQueue) -> Vec<SharedArticle> n
 }
 
 pub fn SharedArticleQueue.remove(q: SharedArticleQueue, article: SharedArticle) needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
-    let path = q.file_path(article)
-    let _ = try {
-        std.sys.Fs.remove(path)?
-        true
-    } catch {
-        std.sys.IoError { kind, .. } if kind == std.sys.IoKind.NotFound => false,
-        _ => ?,
-    }
+    let folder = q.hold()?
+    defer { let _ = try std.sys.Fs.close(move folder) }
+    q.drop(article)?
+}
+fn SharedArticleQueue.drop(q: SharedArticleQueue, article: SharedArticle) needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+    SharedArticleQueue.gone(q.file_path(article))?
+    SharedArticleQueue.gone(q.page_path(article))?
 }
 
 /// Preferences service contract for the iOS share extension's `sharedLinksGoToLibrary` flag.

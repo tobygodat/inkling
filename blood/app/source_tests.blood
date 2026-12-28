@@ -270,6 +270,486 @@ test "shared receipt remains on failure and is removed only after indexing the r
     }
 }
 
+test "a page he was signed in to see is saved whole, and one that can't be read is downloaded" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled } {
+        let queue = sources.SharedArticleQueue.new("group/PendingArticles")
+        let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move downloads)
+        provide { QueuePages(queue),QueueEvents(downloads) } {
+            let start = "The tide comes in twice a day, and every fisherman along this shore keeps his own book of it. Mine begins in the winter my father sold the second boat."
+            let rest = "Members read on from here. The harbour was still then, and nobody had thought to measure it until the engineers arrived with their poles and their patience."
+            // The site refuses a download of this one, so only his own copy can save it.
+            let members = sources.SharedArticle { url: "https://coast.example/failed" }
+            let _ = queue.take(members,"<html><head><title>The tide book</title></head><body><article><h1>The tide book</h1><p>$start</p><p>$rest</p></article></body></html>")?
+            assert receive_pending("data",queue)?.received && queue.pending()?.is_empty() && queue.page(members).is_none()
+            let id = books.import.article_id(members.url)
+            assert open_library("data/library")?.load(id)?.chapters[0].text.contains("engineers arrived")
+            // Cut short when he saved it first, whole once he shares it signed in.
+            let short = sources.SharedArticle { url: "https://coast.example/cut" }
+            let .Some(one) = store_page("data/library",short,"<html><head><title>Cut</title></head><body><article><h1>Cut</h1><p>$start</p></article></body></html>") else { assert false; return }
+            let cut = books.import.article_id(short.url)
+            assert one.added && !open_library("data/library")?.load(cut)?.chapters[0].text.contains("engineers arrived")
+            let _ = queue.take(short,"<html><head><title>Cut</title></head><body><article><h1>Cut</h1><p>$start</p><p>$rest</p></article></body></html>")?
+            assert receive_pending("data",queue)?.received
+            let _ = reread_article("data/library",cut)
+            assert open_library("data/library")?.load(cut)?.chapters[0].text.contains("engineers arrived")
+            // Nothing to read in it, so the site is asked.
+            let canonical = sources.SharedArticle { url: "https://coast.example/shore" }
+            let _ = queue.take(canonical,"")?
+            assert receive_pending("data",queue)?.received && queue.pending()?.is_empty()
+            assert open_library("data/library")?.entry(books.import.article_id(canonical.url)) is .Some(_)
+        }
+    }
+}
+test "a shared page doesn't stay when its link can't be saved" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-fault")?
+        defer { let _ = try temp.close() }
+        let queue = sources.SharedArticleQueue.new(temp.path())
+        let page = sources.SharedArticle { url: "https://coast.example/members" }
+        for kind in [FaultKind.DiskFull,.PermDenied,.ShortWrite,.FailRename] {
+            let failed = 0u64
+            for n in 1u64..10u64 {
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind,target_op: n } }
+                let was = provide { FaultFs(ctrl) } { try queue.take(page,"<p>Private</p>") }
+                if was.is_ok() { queue.remove(page)? } else { failed += 1u64 }
+                assert std.sys.Fs.list(temp.path())?.is_empty()
+            }
+            // The page's write, then the link's.
+            assert failed > 1
+        }
+    }
+}
+/// Everything in the queue's folder, to the byte. A disk that also refuses to delete can keep a hidden half-written
+/// file, which nothing reads.
+priv fn left_there(q: sources.SharedArticleQueue) -> Vec<(str,Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str,Vec<u8>)> = []
+    for e in std.sys.Fs.list(q.folder)? { if e.name.starts_with(".") { continue }; out.push((e.name.clone(),std.sys.Fs.read(std.path.join(q.folder,e.name))?)) }
+    out.sort_by { a, b => std.text.cmp(a.0,b.0) }
+    out
+}
+priv fn half_written(q: sources.SharedArticleQueue) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(q.folder)? { if e.name.starts_with(".") { return true } }
+    false
+}
+test "a waiting page is the same to the byte after any failed write of another" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-page")?
+        defer { let _ = try temp.close() }
+        let q = sources.SharedArticleQueue.new(temp.path())
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let _ = q.take(a,"\u{FEFF}<p>First 🌊</p>\r\n\0")?
+        let first = left_there(q)?
+        assert first.len() == 2
+        for kind in [FaultKind.DiskFull,.PermDenied,.ShortWrite,.FailRename] {
+            let failed = 0u64
+            for n in 1u64..12u64 {
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind,target_op: n } }
+                let was = provide { FaultFs(ctrl) } { try q.take(a,"<p>Second</p>") }
+                let tripped = std.sync.Shared.with_mutex(ctrl) { st => st.tripped }
+                if was is .Ok(before) {
+                    assert q.page(a) == .Some("<p>Second</p>")
+                    assert q.give_back(before)?
+                } else { failed += 1u64 }
+                assert !tripped || failed > 0
+                assert left_there(q)? == first && !half_written(q)?
+            }
+            assert failed > 0
+        }
+        // Undo that can't bring the first page back says so, and leaves what is there.
+        let before = q.take(a,"<p>Second</p>")?
+        let second = left_there(q)?
+        for kind in [FaultKind.DiskFull,.PermDenied,.ShortWrite,.FailRename] {
+            std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind,target_op: if kind == .ShortWrite { 2 } else { 1 } } }
+            provide { FaultFs(ctrl) } { assert (try q.give_back(before)).is_err() }
+            assert left_there(q)? == second && !half_written(q)?
+        }
+        // A page that can't be read can't be given back, so it isn't replaced.
+        let odd: Vec<u8> = [0xFFu8,0xFEu8]
+        std.sys.Fs.write(std.path.join(q.folder,"${host.sha256_hex(a.url)}.page"),odd)?
+        let third = left_there(q)?
+        assert (try q.take(a,"<p>Third</p>")).is_err() && left_there(q)? == third
+    }
+}
+test "a share that fails anywhere takes its words back, or says that some are left" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-whole")?
+        defer { let _ = try temp.close() }
+        let q = sources.SharedArticleQueue.new(temp.path())
+        let (a,b) = (sources.SharedArticle { url: "https://coast.example/members" },sources.SharedArticle { url: "https://coast.example/guide" })
+        let (one,two) = ("<p>First 🌊</p>\r\n","<p>Second</p>")
+        let _ = q.take(a,one)?
+        let _ = q.enqueue_words("Waiting\n")?
+        let first = left_there(q)?
+        let orders: Vec<Vec<sources.SharedArticle>> = [[a.clone(),b.clone()],[b.clone(),a.clone()]]
+        let (nothing,part,stuck) = (0u64,0u64,0u64)
+        for links in orders {
+            // CrashBefore is a disk that takes nothing more from there on. The others fail once.
+            for kind in [FaultKind.DiskFull,.PermDenied,.ShortWrite,.FailRename,.CrashBefore] {
+                for n in 1u64..24u64 {
+                    std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind,target_op: n } }
+                    let (kept,done) = provide { FaultFs(ctrl) } { q.keep("Call Mi\n",links,.Some(a.clone()),two) }
+                    let tripped = std.sync.Shared.with_mutex(ctrl) { st => st.tripped }
+                    let same = left_there(q)? == first
+                    match kept {
+                        .All => { assert !tripped && q.words().len() == 2 && q.has(b) && q.page(a) == .Some(two.clone()) }
+                        .Nothing => { assert same; nothing += 1u64 }
+                        .Part => { assert !same && kind == .CrashBefore; part += 1u64 }
+                    }
+                    assert kind == .CrashBefore || !half_written(q)?
+                    assert q.has(a) && q.words().len() > 0 && (q.page(a) == .Some(one.clone()) || q.page(a) == .Some(two.clone()))
+                    if kept == .All {
+                        // Undo, failing in the same places.
+                        std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind,target_op: n } }
+                        let back = provide { FaultFs(ctrl) } { q.take_back(done) }
+                        assert back == (left_there(q)? == first)
+                        assert q.has(a) && (q.page(a) == .Some(one.clone()) || q.page(a) == .Some(two.clone()))
+                        if !back { stuck += 1u64 }
+                    }
+                    for e in std.sys.Fs.list(q.folder)? { std.sys.Fs.remove(std.path.join(q.folder,e.name))? }
+                    for (name,bytes) in first { std.sys.Fs.write(std.path.join(q.folder,name),bytes)? }
+                }
+            }
+        }
+        assert nothing > 0 && part > 0 && stuck > 0
+        // The link's receipt is what fails: his new words go, and the page that waited is as it was.
+        std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { deny_path: "${host.sha256_hex(b.url)}.link" } }
+        let (kept,_) = provide { FaultFs(ctrl) } { q.keep("Call Mi\n",[a.clone(),b.clone()],.Some(a),two) }
+        assert kept == .Nothing && left_there(q)? == first
+    }
+}
+test "a page left by a share that was stopped never joins another share" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-stopped")?
+        defer { let _ = try temp.close() }
+        let q = sources.SharedArticleQueue.new(temp.path())
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let own = std.path.join(q.folder,host.sha256_hex(a.url))
+        let left = 0u64
+        for n in 1u64..12u64 {
+            // Stopped before its nth write: nothing after it happens, the cleanup neither.
+            std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind: .CrashBefore,target_op: n } }
+            let _ = provide { FaultFs(ctrl) } { q.keep("",[a.clone()],.Some(a.clone()),"<p>Private</p>") }
+            let whole = q.has(a)
+            if !whole && q.page(a) is .Some(_) { left += 1u64 }
+            let (kept,done) = q.keep("",[a.clone()],.None,"")
+            // A share that got as far as its link is whole. Anything less isn't used.
+            assert kept == .All && q.has(a) && q.page(a) == (if whole { .Some("<p>Private</p>") } else { .None })
+            assert q.take_back(done) && q.has(a) == whole
+            for e in std.sys.Fs.list(q.folder)? { std.sys.Fs.remove(std.path.join(q.folder,e.name))? }
+        }
+        assert left > 0
+        // One that can't be read, or that isn't text, is no different.
+        let odd: Vec<u8> = [0xFFu8,0xFEu8]
+        std.sys.Fs.write("$own.page",odd)?
+        assert q.keep("",[a.clone()],.None,"").0 == .All && !std.sys.Fs.exists("$own.page")?
+        q.remove(a)?
+        // Only the link fails: the old page is gone, and so is all of this share.
+        std.sys.write_text("$own.page","<p>Private</p>")?
+        std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind: .FailRename,target_op: 1 } }
+        assert provide { FaultFs(ctrl) } { q.keep("Call Mi\n",[a.clone()],.None,"").0 } == .Nothing
+        std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind: .FailRename,target_op: 2 } }
+        assert provide { FaultFs(ctrl) } { q.keep("Call Mi\n",[a.clone()],.None,"").0 } == .Nothing
+        assert !q.has(a) && q.page(a).is_none() && q.words().is_empty()
+        // A page that waits beside its link is his, and a link shared again keeps it.
+        let _ = q.take(a,"<p>Waiting</p>")?
+        assert q.keep("",[a.clone()],.None,"").0 == .All && q.page(a) == .Some("<p>Waiting</p>")
+    }
+}
+priv fn aged(q: sources.SharedArticleQueue,minutes: i64) needs { std.sys.Fs,std.sys.Clock } fails { std.sys.IoError } {
+    let then = std.time.Timestamp { ns: std.sys.Clock.wall().ns-minutes*60000000000 }
+    for e in std.sys.Fs.list(q.folder)? { std.sys.Fs.set_times(std.path.join(q.folder,e.name),.Omit,.At(then))? }
+}
+test "what stopped shares left goes after an hour, and nothing else does" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-tidy")?
+        defer { let _ = try temp.close() }
+        let q = sources.SharedArticleQueue.new(temp.path())
+        let (a,b) = (sources.SharedArticle { url: "https://coast.example/members" },sources.SharedArticle { url: "https://coast.example/guide" })
+        // Real half-written files, of words, a page and a link, from shares stopped in the middle of each.
+        for (words,html) in [("Call Mi\n",""),("","<p>Private</p>"),("","")] {
+            std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind: .CrashBefore,target_op: 3 } }
+            let _ = provide { FaultFs(ctrl) } { q.keep(words,[b.clone()],.Some(b.clone()),html) }
+        }
+        let partial: Vec<str> = []
+        for e in std.sys.Fs.list(q.folder)? { if e.name.starts_with(".") { partial.push(e.name.clone()) } }
+        assert partial.len() == 3
+        for end in [".words",".page",".link"] { assert std.text.join(partial," ").contains("$end.blood-tmp-") }
+        for e in std.sys.Fs.list(q.folder)? { if !e.name.starts_with(".") { std.sys.Fs.remove(std.path.join(q.folder,e.name))? } }
+        let orphan = "${host.sha256_hex(b.url)}.page"
+        std.sys.write_text(std.path.join(q.folder,orphan),"<p>Private</p>")?
+        let _ = q.take(a,"<p>Waiting</p>")?
+        let _ = q.enqueue_words("Waiting\n")?
+        let hex = host.sha256_hex("x")
+        for other in [".DS_Store","notes.page","$hex.page.txt",".notes.page.blood-tmp-1-2",".$hex.page.blood-tmp-1-b",".$hex.page.blood-tmp-1",".$hex.page.other-tmp-1-2","$hex.page.blood-tmp-1-2",".$hex.txt.blood-tmp-1-2"] { std.sys.write_text(std.path.join(q.folder,other),"Other")? }
+        let folder = std.path.join(q.folder,".$hex.page.blood-tmp-3-4")
+        std.sys.Fs.make_dir_all(folder)?
+        let count = std.sys.Fs.list(q.folder)?.len()
+        aged(q,55)?
+        q.tidy()
+        assert std.sys.Fs.list(q.folder)?.len() == count
+        aged(q,65)?
+        // One of them is being written again right now.
+        std.sys.write_text(std.path.join(q.folder,partial[0]),"Fresh")?
+        q.tidy()
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(q.folder)? { names.push(e.name.clone()) }
+        assert names.len() == count-3 && names.contains(partial[0]) && !names.contains(partial[1]) && !names.contains(partial[2]) && !names.contains(orphan)
+        assert q.page(a) == .Some("<p>Waiting</p>") && q.pending()? == [a.clone()] && q.words().len() == 1
+    }
+}
+test "a link shared while its page is still being saved waits, and leaves that page alone" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,std.tasks.PoolTasks,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-both")?
+        defer { let _ = try temp.close() }
+        let q = sources.SharedArticleQueue.new(temp.path())
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let own = std.path.join(q.folder,host.sha256_hex(a.url))
+        // Another share holds the folder: its page is there and its link isn't yet.
+        let folder = std.sys.Fs.open(q.folder,.Read)?
+        defer { let _ = try std.sys.Fs.close(move folder) }
+        std.sys.Fs.lock(folder,.Exclusive)?
+        std.sys.write_text("$own.page","<p>Private</p>")?
+        scope {
+            let second = fork { provide { host.PureHash,FaultFs(ctrl) } { q.keep("",[a.clone()],.None,"").0 } }
+            // It asks for the folder, which it can't have yet, or it is wrong and is done.
+            while std.sync.Shared.with_mutex(ctrl,{ st => st.locks }) == 0 && !q.has(a) {}
+            let alone = q.page(a) == .Some("<p>Private</p>") && !q.has(a)
+            let linked = (try std.sys.write_text("$own.link",a.url)).is_ok()
+            let _ = try std.sys.Fs.lock(folder,.Unlock)
+            let kept = std.tasks.Task.join_ok(move second)
+            assert kept == .All && linked && alone && q.page(a) == .Some("<p>Private</p>") && q.pending()? == [a.clone()]
+        }
+    }
+}
+test "words a share may still take back are not taken in" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,std.tasks.PoolTasks,host.PureHash } {
+        for stays in [false,true] {
+            let temp = std.r#test.TempDir.with_prefix("inkling-share-words")?
+            defer { let _ = try temp.close() }
+            let q = sources.SharedArticleQueue.new(temp.path())
+            // A share holds the folder: its words are there, and the rest of it isn't yet.
+            let folder = std.sys.Fs.open(q.folder,.Read)?
+            defer { let _ = try std.sys.Fs.close(move folder) }
+            std.sys.Fs.lock(folder,.Exclusive)?
+            let name = q.enqueue_words("Call Mi\n")?
+            let before = std.sync.Shared.with_mutex(ctrl) { st => st.locks }
+            let drafts = std.path.join(temp.path(),"data")
+            scope {
+                let second = fork { provide { FaultFs(ctrl),std.sys.Clock.Live } { q.hand_over(name) { body => words_draft(drafts,body) } } }
+                while std.sync.Shared.with_mutex(ctrl,{ st => st.locks }) == before && !(std.sys.Fs.exists(drafts) ?? true) {}
+                let early = std.sys.Fs.exists(drafts) ?? true
+                let gone = stays || (try q.remove_words(name)).is_ok()
+                let _ = try std.sys.Fs.lock(folder,.Unlock)
+                let took = std.tasks.Task.join_ok(move second)
+                assert !early && gone && took == stays && q.words().is_empty()
+                assert core.documents.Documents.new(drafts).list().len() == (if stays { 1 } else { 0 })
+            }
+        }
+    }
+}
+/// The first download of a link ends just as he shares that same link again, from Safari.
+priv layer SharedAgain(queue: sources.SharedArticleQueue,left: std.sync.Shared<std.sync.Mutex<u64>>,html: str,works: bool): Pages needs { std.sys.Fs,host.Hash } {
+    fn load(link: sources.SharedArticle,preview: bool) -> ArticlePage fails { PageError } {
+        let first = std.sync.Shared.with_mutex(left) { mut n => if n > 0 { n -= 1; true } else { false } }
+        if first { let _ = queue.take(link,html) ?? fail PageError.Offline }
+        if !works || !first { fail PageError.Failed { message: "The site returned an error (503)." } }
+        ArticlePage { link: link.clone(),html: "<html><head><title>The tide book</title></head><body><article><h1>The tide book</h1><p>The tide comes in twice a day, and every fisherman along this shore keeps his own book of it. Mine begins in the winter my father sold the second boat.</p></article></body></html>" }
+    }
+}
+test "a page shared while the same link is being saved waits, and is saved next" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled } {
+        let whole = "<html><head><title>The tide book</title></head><body><article><h1>The tide book</h1><p>The tide comes in twice a day, and every fisherman along this shore keeps his own book of it. Mine begins in the winter my father sold the second boat.</p><p>Members read on from here. The harbour was still then, and nobody had thought to measure it until the engineers arrived with their poles and their patience.</p></article></body></html>"
+        // The site gives the first download, or refuses it.
+        for works in [true,false] {
+            let temp = std.r#test.TempDir.with_prefix("inkling-share-again")?
+            defer { let _ = try temp.close() }
+            let dir = std.path.join(temp.path(),"data")
+            let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+            let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+            defer std.sync.Shared.release_mutex(move downloads)
+            let left = std.sync.Shared.new_mutex(1u64)
+            defer std.sync.Shared.release_mutex(move left)
+            let a = sources.SharedArticle { url: "https://coast.example/members" }
+            let id = books.import.article_id(a.url)
+            let undo = q.take(a,"")?
+            provide { SharedAgain(q,left,whole,works),QueueEvents(downloads) } {
+                let first = receive_pending(dir,q)?
+                assert first.rescan && first.received == works && first.failures.len() == (if works { 0 } else { 1 })
+                assert q.pending()? == [a.clone()] && q.page(a) == .Some(whole.clone())
+                if works { assert !open_library("$dir/library")?.load(id)?.chapters[0].text.contains("engineers arrived") }
+                // The first share's Undo comes too late for either.
+                assert !q.give_back(undo)? && q.page(a) == .Some(whole.clone())
+                if works {
+                    // The newer page can't be written beside the article he has now. It waits, whole.
+                    std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: "$dir/library/arriving/${id.value}/",kind: .DiskFull,target_op: 1 } }
+                    let full = provide { FaultFs(ctrl) } { receive_pending(dir,q)? }
+                    assert std.sync.Shared.with_mutex(ctrl) { st => st.tripped && st.ops[0].contains("page.html") }
+                    assert !full.received && !full.rescan && full.failures.len() == 1 && q.page(a) == .Some(whole.clone())
+                }
+                let second = receive_pending(dir,q)?
+                assert second.received && !second.rescan && second.failures.is_empty() && q.pending()?.is_empty() && q.page(a).is_none()
+                if works { let _ = reread_article("$dir/library",id) }
+                assert open_library("$dir/library")?.load(id)?.chapters[0].text.contains("engineers arrived")
+                assert open_library("$dir/library")?.entries().len == 1
+            }
+        }
+    }
+}
+/// The site's own copy of a page, which leaves out what only members see. Counts how often it is asked.
+priv layer PublicCopy(asked: std.sync.Shared<std.sync.Mutex<u64>>): Pages {
+    fn load(link: sources.SharedArticle,preview: bool) -> ArticlePage fails { PageError } {
+        std.sync.Shared.with_mutex(asked) { mut n => n += 1 }
+        ArticlePage { link: link.clone(),html: tide_book("") }
+    }
+}
+priv fn tide_book(more: str) -> str { "<html><head><title>The tide book</title></head><body><article><h1>The tide book</h1><p>The tide comes in twice a day, and every fisherman along this shore keeps his own book of it. Mine begins in the winter my father sold the second boat.</p>$more</article></body></html>" }
+priv const TIDE_REST: str = "<p>Members read on from here. The harbour was still then, and nobody had thought to measure it until the engineers arrived with their poles and their patience.</p>"
+test "a shared page this iPhone can't read or save just now waits, and no shorter copy takes its place" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-disk")?
+        defer { let _ = try temp.close() }
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let id = books.import.article_id(a.url)
+        // An article he hasn't, and one he has with fewer words.
+        for had in [false,true] {
+            for fault in ["read","claim","save"] {
+                let (n,tripped,waited) = (0u64,true,0u64)
+                while tripped {
+                    n += 1
+                    let base = std.path.join(temp.path(),"$had-$fault-$n")
+                    let dir = "$base/data"
+                    let q = sources.SharedArticleQueue.new("$base/PendingArticles")
+                    if had { assert store_page("$dir/library",a,tide_book("")) is .Some(_) }
+                    let undo = q.take(a,tide_book(TIDE_REST))?
+                    std.sync.Shared.with_mutex(ctrl) { mut st => st = match fault {
+                        "read" => FaultState { misread: ".page" }
+                        "claim" => FaultState { watch_prefix: q.folder.clone(),kind: .DiskFull,target_op: 1 }
+                        _ => FaultState { watch_prefix: "$dir/library",kind: .DiskFull,target_op: n }
+                    } }
+                    let pass = provide { FaultFs(ctrl) } { receive_pending(dir,q)? }
+                    tripped = std.sync.Shared.with_mutex(ctrl) { st => fault == "save" && st.tripped }
+                    if fault != "save" { assert pass.failures.len() == 1 && q.has(a) }
+                    if !pass.failures.is_empty() {
+                        waited += 1
+                        // It says why, waits as it is, and isn't tried again at once.
+                        assert pass.failures[0].reason.contains("storage") && !pass.rescan && q.page(a) == .Some(tide_book(TIDE_REST))
+                        // Nothing took it, so it can still be undone.
+                        if fault != "save" && had { assert q.give_back(undo)? && !q.has(a); break }
+                        assert receive_pending(dir,q)?.failures.is_empty()
+                    }
+                    assert q.pending()?.is_empty()
+                    let _ = reread_article("$dir/library",id)
+                    assert open_library("$dir/library")?.load(id)?.chapters[0].text.contains("engineers arrived")
+                    assert std.sync.Shared.with_mutex(asked) { n => n } == 0
+                }
+                assert waited > 0
+            }
+        }
+    }
+}
+test "words taken in can't be undone, even when their file can't be deleted" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-taken")?
+        defer { let _ = try temp.close() }
+        let q = sources.SharedArticleQueue.new(temp.path())
+        let drafts = std.path.join(temp.path(),"data")
+        let (_,done) = q.keep("Call Mi\n",[],.None,"")
+        // Not taken in, they wait and can be undone.
+        std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: q.folder.clone(),kind: .FailRename,target_op: 1 } }
+        assert !(provide { FaultFs(ctrl) } { q.hand_over(done.words) { body => words_draft(drafts,body) } })
+        assert core.documents.Documents.new(drafts).list().is_empty() && q.words().len() == 1
+        std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { stuck: ".words" } }
+        assert provide { FaultFs(ctrl) } { q.hand_over(done.words) { body => words_draft(drafts,body) } }
+        assert !q.take_back(done) && core.documents.Documents.new(drafts).list().len() == 1
+        // Nor do they become a second note.
+        assert q.words().is_empty()
+    }
+}
+test "Remove takes only the share he was asked about" {
+    provide { std.sys.Host,host.PureHash,native.Apple,SingleWriter } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let a = sources.SharedArticle { url: "https://coast.example/a" }
+        let b = sources.SharedArticle { url: "https://coast.example/b" }
+        for case in ["remove","again","tried","againTried","replaced","cancel"] {
+            let temp = std.r#test.TempDir.with_prefix("inkling-share-remove")?
+            defer { let _ = try temp.close() }
+            let q = sources.SharedArticleQueue.new(temp.path())
+            let _ = q.take(a,"<p>First</p>")?
+            let _ = q.take(b,"<p>Other</p>")?
+            let db = native.make(c"NSMutableDictionary")
+            let failed = [a.clone(),b.clone()]
+            show_failures(db,q,failed)?
+            assert native.text(node(db,"sources.url")) == a.url
+            assert ask_removal(db) == a.url
+            // He is still being asked when this happens.
+            if case.starts_with("again") { let _ = q.take(a,"<p>Newer</p>")? }
+            // inkling tries both again behind the question, and still can't save them.
+            if case.ends_with("ried") { show_failures(db,q,failed)? }
+            if case == "replaced" { let now = [b.clone(),a.clone()]; show_failures(db,q,now)?; assert native.text(node(db,"sources.url")) == b.url }
+            if case == "cancel" {
+                assert q.page(a) == .Some("<p>First</p>") && q.page(b) == .Some("<p>Other</p>") && native.get(node(db,"sources.failures"),c"count").bits() == 2
+                continue
+            }
+            let job = native.make(c"NSMutableDictionary")
+            native.put(job,"sources.op",native.string("discard"))
+            native.put(job,"sources.url",node(db,"sources.url"))
+            native.put(job,"sources.removing",node(db,"sources.removing"))
+            discard_failed(job,q)?
+            finished_receiving(db,job)
+            assert q.page(b) == .Some("<p>Other</p>") && q.has(b)
+            assert q.page(a) == (if case.starts_with("again") { .Some("<p>Newer</p>") } else { .None }) && q.has(a) == case.starts_with("again")
+            // The newer one is read next. What is left of the list is the other link.
+            assert (value(db,"sources.rescan") > 0.0) == case.starts_with("again")
+            assert native.get(node(db,"sources.failures"),c"count").bits() == (if case == "againTried" { 2 } else { 1 })
+            assert native.text(node(db,"sources.url")) == (if case == "againTried" { a.url } else { b.url })
+        }
+    }
+}
+priv fn show_failures(db: native.Obj,q: sources.SharedArticleQueue,links: [sources.SharedArticle]) needs { native.Apple,std.sys.Fs,host.Hash } fails { std.sys.IoError } {
+    let errors = native.make(c"NSMutableArray")
+    for l in links {
+        let .Some(claim) = q.claim(l)? else { continue }
+        native.set(errors,c"addObject:",failure_row(SharedFailure { url: l.url.clone(),reason: "Offline.",version: claim.version.clone(),was: claim.was.clone() }))
+    }
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"sources.op",native.string("receive"))
+    native.put(job,"sources.failures",errors)
+    finished_receiving(db,job)
+}
+test "shared text becomes a draft named by its words" {
+    provide { std.sys.MemFs,std.sys.Clock.Live } {
+        assert words_draft("data","> Nobody waits for it.\n") && words_draft("data","Another")
+        assert core.documents.Documents.new("data").list().len() == 2
+        assert words_title("> > Nobody waits for it.\n") == "Nobody waits for it." && words_title("Plain\nmore") == "Plain"
+    }
+}
+
 test "offline article finishing defers the site, failed pages do not retry, and the reading place survives" {
     provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled } {
         let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
@@ -347,4 +827,563 @@ test "restoring notes uses the saved HTML without visiting the site or reopening
             assert restore_article("shelf",id).contains("503")
         }
     }
+}
+
+test "a page taken in from the share sheet is kept until it is read, whatever is shared after it" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let id = books.import.article_id(a.url)
+        for mode in ["ordinary","unreadable","bare","stopped","settledBare","settledStopped"] {
+            let temp = std.r#test.TempDir.with_prefix("inkling-review-members")?
+            defer { let _ = try temp.close() }
+            let dir = std.path.join(temp.path(),"data")
+            let lib = "$dir/library"
+            let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+            assert store_page(lib,a,tide_book("")) is .Some(_)
+            let _ = q.take(a,tide_book(TIDE_REST))?
+            let pass = receive_pending(dir,q)?
+            assert pass.received && pass.failures.is_empty() && q.pending()?.is_empty()
+            assert arrived(lib,id) && arrived_page(lib,id) == .Some(tide_book(TIDE_REST))
+            assert !open_library(lib)?.load(id)?.chapters[0].text.contains("engineers arrived")
+            if mode == "unreadable" {
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { misread: "/arriving/${id.value}/page.html" } }
+                let _ = provide { FaultFs(ctrl) } { reread_article(lib,id) }
+                assert std.sync.Shared.with_mutex(ctrl) { st => st.misread.is_empty() }
+            }
+            if mode.starts_with("settled") { let _ = reread_article(lib,id); assert open_library(lib)?.load(id)?.chapters[0].text.contains("engineers arrived") }
+            if mode == "bare" || mode == "settledBare" {
+                let _ = q.take(a,"")?
+                let _ = receive_pending(dir,q)?
+            }
+            if mode == "stopped" || mode == "settledStopped" {
+                let _ = q.take(a,tide_book(""))?
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { deny_path: "/arriving/${id.value}/page.html" } }
+                let stopped = provide { FaultFs(ctrl) } { receive_pending(dir,q)? }
+                assert !stopped.received && stopped.failures.len() == 1 && q.page(a) == .Some(tide_book(""))
+            }
+            let _ = reread_article(lib,id)
+            let _ = reread_article(lib,id)
+            assert open_library(lib)?.load(id)?.chapters[0].text.contains("engineers arrived")
+            assert std.sys.Fs.read_text(books.library.original_path(lib,id,.Article))? == tide_book(TIDE_REST)
+            // Only the share that couldn't be kept is still in the queue.
+            assert q.pending()?.len() == (if mode.ends_with("topped") { 1 } else { 0 })
+        }
+    }
+}
+
+test "a shared page with more words is kept over one whose picture never came" {
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let id = books.import.article_id(a.url)
+        let extra = "<p>The extra edition tells how all the old maps were recovered and who on the crew made the journey across the sea.</p>"
+        let photo = "<div class='relative overflow-hidden'><picture><img alt='The tide' src='/chart.png'></picture></div>"
+        for comes in [false,true] {
+            for (had,has) in [(false,false),(true,true),(true,false),(false,true)] {
+                let temp = std.r#test.TempDir.with_prefix("inkling-share-picture")?
+                defer { let _ = try temp.close() }
+                let dir = std.path.join(temp.path(),"data")
+                let lib = "$dir/library"
+                let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+                assert store_page(lib,a,tide_book("")) is .Some(_)
+                for page in [tide_book("$TIDE_REST${if had { photo } else { "" }}"),tide_book("$TIDE_REST${if has { photo } else { "" }}$extra")] {
+                    let _ = q.take(a,page)?
+                    let pass = if comes { provide { Dots } { receive_pending(dir,q)? } } else { receive_pending(dir,q)? }
+                    // Only a picture that is really here holds up the newer page, which then waits.
+                    let held = comes && had && !has && page.contains(extra)
+                    assert pass.received != held && pass.failures.len() == (if held { 1 } else { 0 }) && q.has(a) == held
+                }
+                let _ = reread_article(lib,id)
+                let _ = reread_article(lib,id)
+                let text = open_library(lib)?.load(id)?.chapters[0].text
+                let newer = !(comes && had && !has)
+                assert text.contains("engineers arrived") && text.contains("old maps were recovered") == newer
+                assert std.sys.Fs.read_text(books.library.original_path(lib,id,.Article))?.contains("old maps were recovered") == newer
+                assert text.contains("](images/") == (comes && (had || has))
+            }
+        }
+    }
+}
+
+test "a shared page that says more but lacks a picture he has waits, and neither is lost" {
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let id = books.import.article_id(a.url)
+        let extra = "<p>The extra edition tells how all the old maps were recovered and who on the crew made the journey across the sea.</p>"
+        let photo = "<div class='relative overflow-hidden'><picture><img alt='The tide' src='/chart.png'></picture></div>"
+        let moved = photo.replace("/chart.png","/chart.png?signed=2")
+        // What the second page has for the picture, whether it comes, whether it says more, and whether it must wait.
+        for (name,second,comes,more,waits) in [("both",moved.clone(),true,true,false),("same",photo.clone(),false,true,false),("moved",moved.clone(),false,true,true),("movedSame",moved.clone(),false,false,false),("removed","",false,true,true),("removedSame","",false,false,false)] {
+            // Before the first page is read, and after.
+            for settled in [false,true] {
+                let temp = std.r#test.TempDir.with_prefix("inkling-share-apart")?
+                defer { let _ = try temp.close() }
+                let dir = std.path.join(temp.path(),"data")
+                let lib = "$dir/library"
+                let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+                assert store_page(lib,a,tide_book("")) is .Some(_)
+                let _ = q.take(a,tide_book("$TIDE_REST$photo"))?
+                assert (provide { Dots } { receive_pending(dir,q)? }).received
+                if settled { assert reread_article(lib,id) }
+                let page = tide_book("$TIDE_REST$second${if more { extra } else { "" }}")
+                let _ = q.take(a,page)?
+                let pass = if comes { provide { Dots } { receive_pending(dir,q)? } } else { receive_pending(dir,q)? }
+                // Once it is read, the picture he has is in its place whatever its address is now.
+                let held = waits && !(settled && name == "moved")
+                assert pass.received != held && !pass.rescan && pass.failures.len() == (if held { 1 } else { 0 })
+                if held { assert pass.failures[0].reason == APART && q.page(a) == .Some(page.clone()) } else { assert q.pending()?.is_empty() }
+                let _ = reread_article(lib,id)
+                let _ = reread_article(lib,id)
+                let text = open_library(lib)?.load(id)?.chapters[0].text
+                assert text.contains("](images/") && text.contains("engineers arrived") && text.contains("old maps were recovered") == (more && !held)
+                if !held { continue }
+                // A link on its own changes nothing, and what waits still does.
+                let _ = q.take(a,"")?
+                let again = receive_pending(dir,q)?
+                assert !again.rescan
+                if name == "moved" {
+                    // Trying again keeps both, now that the first is read.
+                    assert again.received && again.failures.is_empty() && q.pending()?.is_empty()
+                    assert reread_article(lib,id)
+                    let both = open_library(lib)?.load(id)?.chapters[0].text
+                    assert both.contains("](images/") && both.contains("old maps were recovered")
+                    continue
+                }
+                assert !again.received && again.failures.len() == 1 && again.failures[0].reason == APART && q.page(a) == .Some(page.clone())
+                if settled {
+                    // Remove gives it up, and leaves what he has.
+                    assert q.discard(a,again.failures[0].version)? && q.pending()?.is_empty() && q.page(a).is_none()
+                    assert open_library(lib)?.load(id)?.chapters[0].text == text
+                } else {
+                    // With the article deleted, the other copy is saved whole.
+                    let library = open_library(lib)?
+                    let _ = library.remove(id)?
+                    let last = receive_pending(dir,q)?
+                    assert last.received && last.failures.is_empty() && q.pending()?.is_empty()
+                    let now = open_library(lib)?.load(id)?.chapters[0].text
+                    assert now.contains("engineers arrived") && now.contains("old maps were recovered")
+                }
+            }
+        }
+        assert std.sync.Shared.with_mutex(asked) { n => n } == 0
+    }
+}
+test "a shared page without words he marked waits, and one that says less, or a link on its own, is quiet" {
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let id = books.import.article_id(a.url)
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-marked")?
+        defer { let _ = try temp.close() }
+        let dir = std.path.join(temp.path(),"data")
+        let lib = "$dir/library"
+        let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+        assert store_page(lib,a,tide_book(TIDE_REST)) is .Some(_)
+        let had = open_library(lib)?.load(id)?
+        open_library(lib)?.edit_highlights(id,[mark_of(had,"engineers arrived")],[])?
+        let sign = "<html><head><title>The tide book</title></head><body><article><h1>The tide book</h1><p>Sign in to read this article, which is only for those who have an account with us.</p><p>It takes a minute, and costs nothing at all.</p></article></body></html>"
+        for page in ["",tide_book(TIDE_REST),tide_book(""),sign] {
+            let _ = q.take(a,page)?
+            let pass = receive_pending(dir,q)?
+            assert pass.received && pass.failures.is_empty() && q.pending()?.is_empty()
+        }
+        let other = tide_book("<p>A new ending says that nobody had thought to measure it until the surveyors came, with poles and patience, and that they stayed for the whole of that long summer.</p>")
+        let _ = q.take(a,other)?
+        let pass = receive_pending(dir,q)?
+        assert !pass.received && !pass.rescan && pass.failures.len() == 1 && pass.failures[0].reason == APART && q.page(a) == .Some(other)
+        let _ = reread_article(lib,id)
+        assert open_library(lib)?.load(id)? == had
+    }
+}
+
+/// Answers every picture with the same thing, which can be no picture at all.
+priv layer Answers(body: Vec<u8>): books.import.ImageFetcher { fn fetch(_url: str) -> Option<Vec<u8>> { .Some(body.clone()) } }
+test "an answer that is no picture never takes the place of one he has, and one that is does" {
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    let sign = std.bytes.of_str("<html><body>Please sign in to see this picture.</body></html>")
+    let drawing = std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100' viewBox='0 0 200 100'><rect width='180' height='80' fill='red'/></svg>")
+    let answers: Vec<(str,Vec<u8>,bool)> = [("page",sign,false),("empty",[],false),("cut",dot()[..3].to_vec(),false),("script",std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg'><script>1</script>"),false),("drawing",drawing,true),("photo",dot(),true)]
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let id = books.import.article_id(a.url)
+        let extra = "<p>The extra edition tells how all the old maps were recovered and who on the crew made the journey across the sea.</p>"
+        let photo = "<div class='relative overflow-hidden'><picture><img alt='The tide' src='/chart.png'></picture></div>"
+        for (name,body,good) in answers {
+            for more in [false,true] {
+                let temp = std.r#test.TempDir.with_prefix("inkling-share-answer")?
+                defer { let _ = try temp.close() }
+                let dir = std.path.join(temp.path(),"data")
+                let lib = "$dir/library"
+                let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+                assert store_page(lib,a,tide_book("")) is .Some(_)
+                let first = tide_book("$TIDE_REST$photo")
+                let _ = q.take(a,first)?
+                assert (provide { Dots } { receive_pending(dir,q)? }).received
+                let page = tide_book("$TIDE_REST${photo.replace("/chart.png","/chart.png?signed=2")}${if more { extra } else { "" }}")
+                let _ = q.take(a,page)?
+                let pass = provide { Answers(body) } { receive_pending(dir,q)? }
+                let held = more && !good
+                assert pass.received != held && !pass.rescan && pass.failures.len() == (if held { 1 } else { 0 }) && q.has(a) == held
+                assert arrived_page(lib,id) == .Some(if good { page.clone() } else { first })
+                assert reread_article(lib,id)
+                let _ = reread_article(lib,id)
+                let kept = open_library(lib)?.load(id)?.chapters[0].text
+                let at = kept.split("](images/")
+                assert at.len() == 2 && kept.contains("engineers arrived") && kept.contains("old maps were recovered") == (more && good)
+                let bytes = std.sys.Fs.read("$lib/images/${at[1].split(")")[0]}")?
+                assert if name == "drawing" { std.bytes.find(bytes,0,bytes.len(),"<svg") < bytes.len() } else { bytes == dot() }
+                if !held { continue }
+                assert q.page(a) == .Some(page)
+                // Once the first page is read, trying again keeps its picture beside the new words.
+                assert receive_pending(dir,q)?.received && q.pending()?.is_empty() && reread_article(lib,id)
+                let both = open_library(lib)?.load(id)?.chapters[0].text
+                assert both.contains("](images/") && both.contains("old maps were recovered")
+            }
+        }
+    }
+}
+
+test "a page taken in before he marked words it lacks goes back to what he shared, and nothing is lost" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        for mode in ["retry","remove","newer","bare","fuller","deleted","unwritten","undeleted"] {
+            let temp = std.r#test.TempDir.with_prefix("inkling-share-late")?
+            defer { let _ = try temp.close() }
+            let dir = std.path.join(temp.path(),"data")
+            let lib = "$dir/library"
+            let folder = std.path.join(temp.path(),"PendingArticles")
+            let q = sources.SharedArticleQueue.new(folder)
+            let book = old_pier(lib)?
+            let id = book.id
+            let a = sources.SharedArticle { url: PIER.clone() }
+            open_library(lib)?.edit_highlights(id,[],[mark_of(book,"the birds came back")])?
+            let page = pier_page(KEEPER).replace("After the chart the birds came back to the flats.","After the chart nothing more was seen of them.")
+            let _ = q.take(a,page)?
+            assert receive_pending(dir,q)?.received && q.pending()?.is_empty() && arrived(lib,id)
+            // One that can still be used isn't given back.
+            assert !share_again(lib,id,q)? && arrived(lib,id)
+            open_library(lib)?.edit_highlights(id,[mark_of(book,"the birds came back")],[])?
+            let mark = open_library(lib)?.highlights(id)[0].clone()
+            for _ in 0u64..3 { let _ = reread_article(lib,id) }
+            assert arrived_page(lib,id) == .Some(page.clone()) && !reads(lib,id,"brass measure")?
+            if mode == "newer" || mode == "bare" || mode == "fuller" {
+                // He shared it again meanwhile, so that one keeps its place in the queue, and this one its own.
+                let next = match mode { "newer" => pier_page(HARBOR), "bare" => "", _ => pier_page("$KEEPER$HARBOR") }
+                let _ = q.take(a,next)?
+                let was = q.version(a)?
+                assert !share_again(lib,id,q)? && q.version(a)? == was && arrived_page(lib,id) == .Some(page.clone())
+                let pass = receive_pending(dir,q)?
+                assert !pass.rescan
+                if mode == "fuller" {
+                    // It says all of this one and more.
+                    assert pass.received && q.pending()?.is_empty() && reread_article(lib,id)
+                    assert reads(lib,id,"brass measure")? && reads(lib,id,"harbor board")? && open_library(lib)?.highlights(id) == [mark]
+                    continue
+                }
+                assert arrived_page(lib,id) == .Some(page.clone())
+                if mode == "newer" {
+                    assert pass.failures.len() == 1 && pass.failures[0].reason == APART && q.page(a) == .Some(next)
+                    assert q.discard(a,pass.failures[0].version)?
+                }
+                assert q.pending()?.is_empty()
+            }
+            if mode == "deleted" {
+                // What he deleted doesn't come back by itself.
+                let library = open_library(lib)?
+                let gone = library.remove(id)?
+                assert !(share_again(lib,id,q) ?? false) && q.pending()?.is_empty()
+                library.restore(move gone)?
+            }
+            if mode == "unwritten" {
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: folder.clone(),kind: .DiskFull,target_op: 1 } }
+                assert !(provide { FaultFs(ctrl) } { share_again(lib,id,q) ?? false }) && arrived_page(lib,id) == .Some(page.clone())
+            }
+            if mode == "undeleted" {
+                // Stopped with it in both places, either is enough.
+                assert q.put_again(a,page)? && receive_pending(dir,q)?.received && q.pending()?.is_empty() && arrived(lib,id)
+                assert q.put_again(a,page)?
+            }
+            assert share_again(lib,id,q)? && !arrived(lib,id) && q.page(a) == .Some(page.clone())
+            assert !share_again(lib,id,q)?
+            // Another link shared then is saved as ever.
+            let other = sources.SharedArticle { url: "https://coast.example/members" }
+            let _ = q.take(other,tide_book(TIDE_REST))?
+            let pass = receive_pending(dir,q)?
+            assert pass.received && !pass.rescan && !q.has(other) && pass.failures.len() == 1 && pass.failures[0].reason == APART
+            assert q.page(a) == .Some(page.clone()) && !arrived(lib,id) && open_library(lib)?.highlights(id) == [mark.clone()]
+            assert books.library.load(lib,id)?.chapters[0].text.contains("the birds came back")
+            if mode == "remove" {
+                assert q.discard(a,pass.failures[0].version)? && q.pending()?.is_empty()
+                let _ = reread_article(lib,id)
+                assert !reads(lib,id,"brass measure")? && open_library(lib)?.highlights(id) == [mark]
+                continue
+            }
+            // Without the highlight, trying again brings the new words in.
+            open_library(lib)?.edit_highlights(id,[],[mark])?
+            let again = receive_pending(dir,q)?
+            assert again.received && again.failures.is_empty() && q.pending()?.is_empty() && reread_article(lib,id)
+            assert reads(lib,id,"brass measure")? && std.sys.Fs.read_text(books.library.original_path(lib,id,.Article))? == page && !arrived(lib,id)
+        }
+    }
+}
+/// How many pictures wait for a page of the article that went back to the queue.
+priv fn returned_files(lib: str,id: books.book.BookId) -> u64 needs { std.sys.Fs } {
+    let n = 0u64
+    for f in std.sys.Fs.list(returned(lib,id)) ?? [] { if (std.num.parse_u64(f.name) ?? 0) > 0 { n += 1 } }
+    n
+}
+test "the pictures of a page that went back to the queue wait with it, for that page only" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,native.Apple,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        // Whether the page has new words, or only pictures.
+        for words in [true,false] {
+            for mode in ["offline","expired","online","bare","misread","unmoved","restored","inflight","remove","newer","newerApart"] {
+                let temp = std.r#test.TempDir.with_prefix("inkling-share-returned")?
+                defer { let _ = try temp.close() }
+                let dir = std.path.join(temp.path(),"data")
+                let lib = "$dir/library"
+                let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+                let book = old_pier(lib)?
+                let id = book.id
+                let a = sources.SharedArticle { url: PIER.clone() }
+                let first = mark_of(book,"the birds came back")
+                open_library(lib)?.edit_highlights(id,[],[first.clone()])?
+                let marked = "<p>After the chart the birds came back to the flats.</p>"
+                let page = pier_page(if words { KEEPER } else { "" }).replace(marked,"<p>After the chart the flats.</p>")
+                let _ = q.take(a,page)?
+                assert (provide { Dots } { receive_pending(dir,q)? }).received && arrived(lib,id) && waited(lib,id)?.all.all.len() == 2
+                open_library(lib)?.edit_highlights(id,[first],[])?
+                let mark = open_library(lib)?.highlights(id)[0].clone()
+                let _ = reread_article(lib,id)
+                assert arrived_page(lib,id) == .Some(page.clone())
+                if mode == "unmoved" {
+                    // It waits in both places, with every picture still here.
+                    std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: "$lib/arriving",kind: .FailRename,target_op: 1 } }
+                    assert !(provide { FaultFs(ctrl) } { share_again(lib,id,q) ?? false })
+                    assert std.sync.Shared.with_mutex(ctrl) { st => st.tripped }
+                    assert arrived(lib,id) && waited(lib,id)?.all.all.len() == 2 && q.page(a) == .Some(page.clone())
+                }
+                if mode == "inflight" {
+                    // The queue has the same page, which inkling began to save before this one came back.
+                    assert q.put_again(a,page)?
+                    let .Some(claim) = q.claim(a)? else { assert false; return }
+                    assert share_again(lib,id,q)?
+                    settle_returned(lib,q,claim,true)
+                    assert !q.retire(claim)?
+                } else { assert share_again(lib,id,q)? }
+                assert !arrived(lib,id) && all_arrived(lib).is_empty() && returned_files(lib,id) == 2 && q.page(a) == .Some(page.clone())
+                // As long as his highlight is in the way it waits, however often it is tried.
+                for _ in 0u64..2 {
+                    let pass = receive_pending(dir,q)?
+                    assert !pass.received && !pass.rescan && pass.failures.len() == 1 && pass.failures[0].reason == APART
+                }
+                assert returned_files(lib,id) == 2 && open_library(lib)?.highlights(id) == [mark.clone()] && books.library.load(lib,id)? == book
+                let .Some(e) = open_library(lib)?.entry(id) else { assert false; return }
+                assert e.position.fraction == 0.75f32
+                if mode == "remove" {
+                    let last = receive_pending(dir,q)?
+                    let job = native.make(c"NSMutableDictionary")
+                    native.put(job,"directory",native.string(dir))
+                    native.put(job,"sources.removing",failure_row(last.failures[0]))
+                    discard_failed(job,q)?
+                    assert q.pending()?.is_empty() && !std.sys.Fs.exists(returned(lib,id))?
+                    // Shared once more, it has only what comes then.
+                    let _ = q.take(a,page)?
+                }
+                let other = pier_page("${if words { KEEPER } else { "" }}$HARBOR").replace(marked,"<p>After the chart the flats.</p>")
+                if mode == "newer" || mode == "newerApart" { let _ = q.take(a,other)? }
+                if mode == "newerApart" {
+                    // It can't be combined either, and has the same addresses.
+                    let pass = receive_pending(dir,q)?
+                    assert !pass.received && q.page(a) == .Some(other.clone()) && !std.sys.Fs.exists(returned(lib,id))?
+                }
+                if mode == "bare" {
+                    let _ = q.take(a,"")?
+                    assert !receive_pending(dir,q)?.received && returned_files(lib,id) == 2
+                }
+                if mode == "restored" {
+                    let library = open_library(lib)?
+                    let gone = library.remove(id)?
+                    assert returned_files(lib,id) == 0
+                    library.restore(move gone)?
+                    assert returned_files(lib,id) == 2
+                }
+                open_library(lib)?.edit_highlights(id,[],[mark])?
+                if mode == "misread" {
+                    // A page or picture that can't be read just now isn't gone.
+                    for fault in [FaultState { misread: ".returned/page.html" },FaultState { deny_path: "${returned(lib,id)}/1" }] {
+                        std.sync.Shared.with_mutex(ctrl) { mut st => st = fault.clone() }
+                        let pass = provide { FaultFs(ctrl) } { receive_pending(dir,q)? }
+                        assert !pass.received && pass.failures.len() == 1 && returned_files(lib,id) == 2 && q.page(a) == .Some(page.clone())
+                    }
+                }
+                let pass = match mode {
+                    "online" => provide { Dots } { receive_pending(dir,q)? }
+                    "expired" => provide { Answers(std.bytes.of_str("<html>Sign in</html>")) } { receive_pending(dir,q)? }
+                    _ => receive_pending(dir,q)?
+                }
+                assert pass.received && !pass.rescan && pass.failures.is_empty() && q.pending()?.is_empty() && !std.sys.Fs.exists(returned(lib,id))?
+                for _ in 0u64..2 { let _ = reread_article(lib,id) }
+                let own = mode != "remove" && mode != "newer" && mode != "newerApart"
+                assert pictures_in(books.library.load(lib,id)?) == (if own { 2 } else { 0 })
+                assert reads(lib,id,"brass measure")? == words && !arrived(lib,id)
+            }
+        }
+        assert std.sync.Shared.with_mutex(asked) { n => n } == 0
+    }
+}
+/// Counts how often a picture of a page is asked for. Its site's icon is none.
+priv layer Counted(n: std.sync.Shared<std.sync.Mutex<u64>>): books.import.ImageFetcher {
+    fn fetch(url: str) -> Option<Vec<u8>> { if url.ends_with("favicon.ico") { return .None }; std.sync.Shared.with_mutex(n) { mut c => c += 1 }; .Some(dot()) }
+}
+test "a page with new pictures that can't be combined waits from the first, and one with nothing new is quiet" {
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let fetched = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move fetched)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,SingleWriter,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads),Counted(fetched) } {
+        let fresh = pier_page("").replace("/cover.png","/new-cover.png").replace("/chart.png","/new-chart.png")
+        let marked = "<p>After the chart the birds came back to the flats.</p>"
+        let less = "<p>After the chart the flats.</p>"
+        let inside = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        let sign = "<html><head><title>The pier</title></head><body><main><article><h1>The pier</h1><p>Sign in to read this article, which is only for those who have an account with us.</p><img alt='Our lighthouse' width=1600 src='/new-cover.png'><p>It takes a minute, and costs nothing at all.</p></article></body></html>"
+        // The page, and whether it waits.
+        let cases: Vec<(str,str,bool)> = [
+            ("pictures",fresh.replace(marked,less),true),
+            // It also lacks more words than an article may lose.
+            ("shorter",fresh.replace(marked,""),true),
+            ("inside",pier_page("").replace("/chart.png",inside).replace(marked,less),true),
+            ("text",pier_page("").replace("<img width=1600 src='/cover.png'>","").replace("<img alt='Its length by year' src='/chart.png'>","").replace(marked,less),false),
+            // The page he has names these, and is asked for them when he opens it.
+            ("own",pier_page("").replace(marked,less),false),
+            ("sign",sign,false),
+            ("link","",false),
+        ]
+        for (name,page,waits) in cases {
+            for end in ["retry","remove","newer","bare","stale"] {
+                if !waits && end != "retry" { continue }
+                let temp = std.r#test.TempDir.with_prefix("inkling-share-first")?
+                defer { let _ = try temp.close() }
+                let dir = std.path.join(temp.path(),"data")
+                let lib = "$dir/library"
+                let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+                let book = old_pier(lib)?
+                let id = book.id
+                let a = sources.SharedArticle { url: PIER.clone() }
+                let marks = open_library(lib)?.highlights(id)
+                let _ = q.take(a,page)?
+                std.sync.Shared.with_mutex(fetched) { mut n => n = 0 }
+                for _ in 0u64..2 {
+                    let pass = receive_pending(dir,q)?
+                    if !waits { assert pass.failures.is_empty() && !pass.rescan && q.pending()?.is_empty(); continue }
+                    assert !pass.received && !pass.rescan && pass.failures.len() == 1 && pass.failures[0].reason == APART && q.page(a) == .Some(page.clone())
+                }
+                let _ = reread_article(lib,id)
+                // What can't be used isn't asked for, and what he has stays as it is.
+                assert std.sync.Shared.with_mutex(fetched) { n => n } == 0 && !arrived(lib,id) && !std.sys.Fs.exists(returned(lib,id))?
+                assert open_library(lib)?.highlights(id) == marks && books.library.load(lib,id)?.chapters[0].text.contains("the birds came back")
+                if !waits { continue }
+                if end == "remove" {
+                    assert q.discard(a,q.version(a)?)? && q.pending()?.is_empty()
+                    open_library(lib)?.edit_highlights(id,[],marks)?
+                    let _ = reread_article(lib,id)
+                    assert !receive_pending(dir,q)?.received && pictures_in(books.library.load(lib,id)?) == 0
+                    continue
+                }
+                if end == "newer" {
+                    // Undo of the newer one gives this one back, with its page.
+                    let done = q.take(a,pier_page(HARBOR))?
+                    assert q.give_back(done)? && q.page(a) == .Some(page.clone())
+                    let _ = q.take(a,pier_page(HARBOR))?
+                    assert receive_pending(dir,q)?.received && q.pending()?.is_empty() && reread_article(lib,id)
+                    assert reads(lib,id,"harbor board")? && open_library(lib)?.highlights(id) == marks
+                    continue
+                }
+                if end == "bare" { let _ = q.take(a,"")?; assert receive_pending(dir,q)?.failures.len() == 1 && q.page(a) == .Some(page.clone()) }
+                if end == "stale" {
+                    let .Some(claim) = q.claim(a)? else { assert false; return }
+                    let _ = q.take(a,page)?
+                    assert !q.retire(claim)? && q.page(a) == .Some(page.clone())
+                }
+                open_library(lib)?.edit_highlights(id,[],marks)?
+                let pass = receive_pending(dir,q)?
+                // One that lacks too many words still can't take its place, marked or not.
+                assert pass.received == (name != "shorter") && q.has(a) == (name == "shorter")
+                let _ = reread_article(lib,id)
+                assert pictures_in(books.library.load(lib,id)?) == (if name == "shorter" { 0 } else { 2 })
+            }
+        }
+        assert std.sync.Shared.with_mutex(asked) { n => n } == 1
+    }
+}
+test "pictures he has at new addresses are nothing new, and one more beside them is" {
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        // One without a caption, so another next to it has the same place.
+        let pool = "<p><img src='/pool.png' width=800></p>"
+        // Before the first page is read, and after.
+        for settled in [false,true] {
+            for place in ["","after","beside"] {
+                let more = !place.is_empty()
+                let temp = std.r#test.TempDir.with_prefix("inkling-share-moved")?
+                defer { let _ = try temp.close() }
+                let dir = std.path.join(temp.path(),"data")
+                let lib = "$dir/library"
+                let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+                let id = old_pier(lib)?.id
+                let a = sources.SharedArticle { url: PIER.clone() }
+                let _ = q.take(a,pier_page("$KEEPER$pool"))?
+                assert (provide { Dots } { receive_pending(dir,q)? }).received
+                if settled { assert reread_article(lib,id) }
+                let next = pier_page("$KEEPER$pool").replace("/cover.png","/cover.png?signed=2").replace("/chart.png","/chart.png?signed=2").replace("/pool.png","/pool.png?signed=2").replace("After the chart the birds came back to the flats.","After the chart the flats.")
+                if place == "beside" { next = next.replace("<p><img src='/pool.png?signed=2' width=800></p>","<p><img src='/pool.png?signed=2' width=800></p><p><img src='/wide.png' width=800></p>"); assert next.contains("wide.png") }
+                if place == "after" { next = next.replace("</picture></div>","</picture></div><div class='relative overflow-hidden'><picture><img alt='Its width' src='/width.png'></picture></div>") }
+                let _ = q.take(a,next)?
+                let pass = receive_pending(dir,q)?
+                assert pass.received != more && pass.failures.len() == (if more { 1 } else { 0 }) && q.has(a) == more && !pass.rescan
+                let _ = reread_article(lib,id)
+                assert pictures_in(books.library.load(lib,id)?) == 3 && open_library(lib)?.highlights(id).len() == 1 && reads(lib,id,"brass measure")?
+            }
+        }
+    }
+}
+test "what he is told of a share that can't be combined asks him to delete nothing" {
+    assert APART_SHORT.contains("saved copy is safe") && !APART_SHORT.contains("delete")
+    assert APART.contains("saved copy, which is safe") && APART.contains("discards only this share") && !APART.contains("delete")
 }

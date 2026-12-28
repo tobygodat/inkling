@@ -1,0 +1,216 @@
+/// Keeps the index in step with what is on the device, away from the main thread, a few pieces at a time
+/// so that nothing waits for it.
+namespace app
+
+priv fn find_stat(path: str) -> str needs { std.sys.Fs } { let s = std.sys.Fs.stat(path) ?? return "-"; "${s.modified.ns}.${s.len}" }
+
+/// One pass over everything. What can't be read now keeps what the index had of it.
+pub fn find_gather(conn: u64,dir: str,notes: str) -> bool needs { native.Apple,std.sys.Fs } fails { NoteError } {
+    let known = find_known(conn)?
+    let here: Set<str> = Set.new()
+    let work = FindBatch { conn }
+    let library = find_library(mut work,dir,known,mut here) ?? { work.drop(); false }
+    let marks = find_notebooks(mut work,dir,known,mut here) ?? { work.drop(); false }
+    let writing = find_writing(mut work,dir,notes,known,mut here) ?? { work.drop(); false }
+    work.done()?
+    for key in known.keys_view() {
+        if here.contains(key) { continue }
+        let kept = if key.starts_with("read:") { !library } else if key.starts_with("marks:") { !marks } else { !writing }
+        if kept { continue }
+        let (_,pk) = known.lookup(key) ?? continue
+        work.start()?
+        find_forget(conn,pk)?
+        work.bytes += 1
+        work.any = true
+        work.step()?
+    }
+    work.done()?
+    if work.any && work.total > 4000000 { note_exec(conn,"PRAGMA wal_checkpoint(TRUNCATE)")? }
+    if !find_whole(conn)? { note_exec(conn,"PRAGMA application_id=1")? }
+    work.any
+}
+
+/// Changes go to disk together, but never so many that a search waits long for them.
+@derive(Copy) priv struct FindBatch { conn: u64, open: bool = false, bytes: u64 = 0, total: u64 = 0, any: bool = false }
+priv fn FindBatch.start(mut b: FindBatch) needs { native.Apple } fails { NoteError } { if !b.open { note_exec(b.conn,"BEGIN IMMEDIATE")?; b.open = true } }
+priv fn FindBatch.done(mut b: FindBatch) needs { native.Apple } fails { NoteError } { if b.open { note_exec(b.conn,"COMMIT")?; b.open = false }; b.total += b.bytes; b.bytes = 0 }
+priv fn FindBatch.drop(mut b: FindBatch) needs { native.Apple } { if b.open { note_exec(b.conn,"ROLLBACK") ?? {}; b.open = false }; b.bytes = 0 }
+priv fn FindBatch.step(mut b: FindBatch) needs { native.Apple } fails { NoteError } { if b.bytes > 1000000 { b.done()? } }
+priv fn FindBatch.put(mut b: FindBatch,known: Map<str,(str,u64)>,piece: FindPiece,texts: Vec<FindText>,marks: Vec<str>) needs { native.Apple } fails { NoteError } {
+    b.start()?
+    let old = if known.lookup(piece.key) is .Some((_,pk)) { pk } else { 0u64 }
+    find_put(b.conn,old,piece,texts,marks)?
+    b.any = true
+    b.bytes += 200
+    for t in texts { b.bytes += t.words.len() }
+    b.step()?
+}
+priv fn find_same(known: Map<str,(str,u64)>,key: str,stamp: str) -> bool { if known.lookup(key) is .Some((was,_)) { was == stamp } else { false } }
+
+priv fn find_library(mut work: FindBatch,dir: str,known: Map<str,(str,u64)>,mut here: Set<str>) -> bool needs { native.Apple,std.sys.Fs } fails { NoteError } {
+    let shelf = "$dir/library"
+    let lib = open_library(shelf) ?? return false
+    for e in lib.entries() {
+        let key = "read:${e.id.value}"
+        let _ = here.insert(key.clone())
+        let by: Vec<str> = []
+        for part in [e.author.clone(),e.site.clone()] { if part is .Some(name) { if !by.contains(name) { by.push(name.clone()) } } }
+        let byline = std.text.join(by," ")
+        let stamp = "${books.library.text_stamp(shelf,e.id)}|${find_stat("$shelf/highlights/${e.id.value}.json")}|${find_stat("$shelf/unsent/${e.id.value}.json")}|${e.title}|$byline"
+        if find_same(known,key,stamp) { continue }
+        let book = lib.load(e.id) ?? continue
+        let texts: Vec<FindText> = []
+        if !books.library.is_placeholder(book) {
+            for i in 0u64..book.chapters.len() {
+                texts.push(FindText { chapter: i,name: if book.chapters.len() > 1 { book.chapters[i].label(i) } else { "" },words: book.chapters[i].text.clone() })
+            }
+        }
+        let marks: Vec<str> = []
+        for h in lib.shown_highlights(e.id) { marks.push(h.words.clone()) }
+        work.put(known,FindPiece { key,stamp,title: if e.format == .Pdf { document_title(e.title) } else { e.title.clone() },byline,at: e.added*1000 },texts,marks)?
+    }
+    true
+}
+/// Highlights that came from another service, of books that may not be here themselves.
+priv fn find_notebooks(mut work: FindBatch,dir: str,known: Map<str,(str,u64)>,mut here: Set<str>) -> bool needs { native.Apple,std.sys.Fs } fails { NoteError } {
+    let catalog = sources.SourceCatalog.load(dir) ?? return false
+    for id in catalog.notebooks.keys_view() {
+        let .Some(book) = catalog.notebooks.get_cloned(id) else { continue }
+        let key = "marks:$id"
+        let _ = here.insert(key.clone())
+        let (text,_) = find_notebook(book)
+        let sum = 14695981039346656037u64
+        for b in std.bytes.of_str("$text${book.title}") { sum = (sum ^ b.to_u64()).wrapping_mul(1099511628211) }
+        if find_same(known,key,"$sum") { continue }
+        work.put(known,FindPiece { key,stamp: "$sum",title: book.title.clone(),byline: book.author.clone() ?? "" },[FindText { chapter: 0,name: "",words: text }],[])?
+    }
+    true
+}
+priv struct FindNote { id: str, path: str, stamp: str, at: u64, pending: bool }
+priv fn find_writing(mut work: FindBatch,dir: str,notes: str,known: Map<str,(str,u64)>,mut here: Set<str>) -> bool needs { native.Apple,std.sys.Fs } fails { NoteError } {
+    let moved: Set<str> = Set.new()
+    if !notes.is_empty() {
+        let from = note_open(notes)?
+        defer { let _ = native.Apple.sql_close(from) }
+        let all: Vec<FindNote> = []
+        let list = note_prepare(from,"SELECT id,path,stamp,CAST(substr(stamp,instr(stamp,':')+1) AS INTEGER)*1000,pending FROM notes WHERE gone=0 AND folder=0")?
+        defer { let _ = native.Apple.sql_finalize(list) }
+        while note_step(list)? { all.push(FindNote { id: note_column(list,0)?,path: note_column(list,1)?,stamp: note_column(list,2)?,at: note_number(note_column(list,3)?),pending: note_column(list,4)? == "1" }) }
+        for n in all {
+            let key = "note:${n.id}"
+            let _ = here.insert(key.clone())
+            let _ = moved.insert(n.id.clone())
+            let stamp = "${n.stamp}|${n.path}"
+            // One that changed and hasn't been read yet comes with the next pass.
+            if n.pending || find_same(known,key,stamp) { continue }
+            let body = agent_query(from,"SELECT f.body FROM notes n JOIN note_fts f ON f.rowid=n.pk WHERE n.id=?",[n.id.clone()])?
+            defer { let _ = native.Apple.sql_finalize(body) }
+            if !note_step(body)? { continue }
+            work.put(known,FindPiece { key,stamp,title: note_stem(n.path),path: n.path.clone(),at: n.at },[FindText { chapter: 0,name: "",words: note_column(body,0)? }],[])?
+        }
+    }
+    let docs = core.documents.Documents.new(dir)
+    for d in docs.list() {
+        // On the iPhone a draft that moved into the folder is a note there.
+        if moved.contains(d.id) { continue }
+        let key = "draft:${d.id}"
+        let _ = here.insert(key.clone())
+        let stamp = "${find_stat("$dir/documents/${d.id}.md")}|${d.title}"
+        if find_same(known,key,stamp) { continue }
+        let body = docs.read(d.id) ?? continue
+        work.put(known,FindPiece { key,stamp,title: if d.title.is_empty() { "Untitled" } else { d.title.clone() },at: (d.changed.ns/1000000).to_u64() },[FindText { chapter: 0,name: "",words: body }],[])?
+    }
+    true
+}
+
+// --- When ---
+
+/// Something changed. The index hears of it once things are quiet.
+pub fn find_soon(db: native.Obj) needs { native.Apple } { if value(db,"find.due") == 0.0 { save(db,"find.due",wall()+3.0) } }
+pub fn find_tick(root: native.Obj) needs { native.Apple,Events } {
+    let db = store(root)
+    let due = value(db,"find.due")
+    if due == 0.0 || wall() < due || value(db,"find.filling") != 0.0 || value(db,"sources.background") != 0.0 || directory(db).is_empty() { return }
+    save(db,"find.due",0.0)
+    save(db,"find.filling",1.0)
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"root",root)
+    native.put(job,"directory",node(db,"directory"))
+    if note_enabled(db) && node(db,"notes.db") != native.nil() { native.put(job,"notes.db",node(db,"notes.db")) }
+    native.Apple.post(native.Apple.background(17,0),native.Apple.retain(job),Events.find_fill())
+}
+@c_fn("ink_find_fill")
+pub fn find_fill(move job: native.Obj) {
+    provide { Services,native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let file = find_file(directory(job))
+        let result = native.make(c"NSMutableDictionary")
+        native.put(result,"root",node(job,"root"))
+        match (try find_pass(file,directory(job),note_database(job))) {
+            .Ok(changed) => { save(result,"works",1.0); save(result,"changed",if changed { 1.0 } else { 0.0 }) }
+            .Err(_) => {}
+        }
+        native.post(result,Events.find_filled())
+    }
+}
+fn find_pass(file: str,dir: str,notes: str) -> bool needs { native.Apple,std.sys.Fs } fails { NoteError } {
+    let conn = find_ready(file)?
+    defer find_close(conn)
+    // It can be made again from what is backed up already.
+    let url = native.send(native.Apple.cls(c"NSURL"),c"fileURLWithPath:",native.string(std.path.parent(file) ?? fail NoteError {}))
+    let _ = native.msg_three(url,native.Apple.sel(c"setResourceValue:forKey:error:"),native.number(1.0),native.string("NSURLIsExcludedFromBackupKey"),native.nil())
+    find_gather(conn,dir,notes)?
+}
+@c_fn("ink_find_filled")
+pub fn find_filled(move result: native.Obj) {
+    provide { Services,native.Apple,Events } {
+        defer native.Apple.release(result)
+        let root = node(result,"root")
+        let db = store(root)
+        save(db,"find.filling",0.0)
+        save(db,"find.works",value(result,"works"))
+        // A search that is up now sees what came in.
+        if !find_query(db).is_empty() { forget(db,"find.asked"); refresh(root,false) }
+    }
+}
+
+test "the index follows the library, the drafts and what is taken away" {
+    provide { native.Apple,std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("find-gather")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path().clone()
+        let lib = books.library.Library.open("$dir/library")?
+        let _ = lib.insert(stored("a","Whales","# Whales\n\nThe sperm whale dives a mile down."))?
+        let _ = lib.insert(stored("b","Empty yet","# Empty yet\n\nx"))?
+        std.sys.Fs.make_dir_all("$dir/documents")?
+        let docs = core.documents.Documents.new(dir)
+        docs.write("one","A draft\n\nabout lighthouses")?
+        let conn = find_ready(find_file(dir))?
+        defer find_close(conn)
+        assert find_gather(conn,dir,"")? && !find_gather(conn,dir,"")?
+        assert find_look(conn,"sperm",9)?.0.len() == 1 && find_look(conn,"lighthouse",9)?.0[0].key == "draft:one"
+        assert find_look(conn,"empty",9)?.0[0].named
+        docs.write("one","A draft\n\nabout windmills, at last")?
+        assert find_gather(conn,dir,"")?
+        assert find_look(conn,"lighthouses ",9)?.0.is_empty() && find_look(conn,"windmill",9)?.0.len() == 1
+        docs.remove("one")?
+        assert find_gather(conn,dir,"")? && find_known(conn)?.len() == 2
+        // What he marked is found as he marked it, and what came from another service without its book.
+        let shelf = books.library.Library.open("$dir/library")?
+        for e in shelf.entries() {
+            if e.title == "Whales" { shelf.edit_highlights(e.id,[books.highlights.Highlight { chapter: 0,start: 26,end: 38,words: "dives a mile",made: 1 }],[])? }
+        }
+        assert find_gather(conn,dir,"")? && !find_gather(conn,dir,"")? && find_look(conn,"mile",9)?.0[0].marked
+        let catalog = sources.SourceCatalog.new()
+        let _ = catalog.notebooks.insert("kindle",sources.SourceNotebook { id: "kindle",title: "On Tides",marks: [sources.SourceMark { id: "1",text: "The moon pulls twice.",note: .Some("ask Ardia") }] })
+        catalog.save(dir)?
+        assert find_gather(conn,dir,"")? && find_look(conn,"moon",9)?.0[0].key == "marks:kindle" && find_look(conn,"ardia",9)?.0.len() == 1
+        sources.SourceCatalog.new().save(dir)?
+        assert find_gather(conn,dir,"")? && find_look(conn,"moon",9)?.0.is_empty()
+        // A library that can't be read takes nothing out.
+        std.sys.write_text("$dir/library/library.json","{")?
+        assert !find_gather(conn,dir,"")? && find_known(conn)?.len() == 2
+    }
+}

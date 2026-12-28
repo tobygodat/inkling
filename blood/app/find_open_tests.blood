@@ -1,0 +1,57 @@
+namespace app
+
+fn find_tides(n: u64) -> sources.SourceNotebook {
+    let marks: Vec<sources.SourceMark> = []
+    for i in 0u64..n { marks.push(sources.SourceMark { id: "m$i",text: "Passage $i on the tide.",note: if i % 7 == 3 { .Some("Comment $i") } else { .None } }) }
+    sources.SourceNotebook { id: "tides",title: "On Tides",marks }
+}
+fn find_marked(book: sources.SourceNotebook,p: FindPlace) -> FindMark { find_mark(book,p) ?? FindMark { id: "",index: 0,note: false,start: 0,end: 0 } }
+/// What the index gives for a search of this notebook.
+fn find_seen(book: sources.SourceNotebook,query: str) -> FindPlace {
+    let (text,_) = find_notebook(book)
+    let terms = find_read(query)
+    for c in find_cut(text) { if !find_hits(text[c.start..c.end],terms.view_of()).is_empty() { return FindPlace { key: "marks:tides",start: c.start,end: c.end,words: text[c.start..c.end].clone(),terms } } }
+    FindPlace { key: "marks:tides",terms }
+}
+test "a match late in a passage of many highlights is found in its own" {
+    let book = find_tides(41)
+    book.marks[40].text = "The moon pulls the estuary twice a day."
+    let p = find_seen(book,"estuary")
+    assert !p.words.starts_with("The moon")
+    let m = find_marked(book,p)
+    assert m.id == "m40" && m.index == 40 && !m.note && book.marks[40].text[m.start..m.end] == "estuary"
+    // Only the note on it says so.
+    book.marks[38].note = .Some("ask Ardia")
+    let n = find_marked(book,find_seen(book,"ardia"))
+    assert n.id == "m38" && n.note && n.start == 4 && n.end == 9
+    // The one with all of the words, not the first with one of them.
+    book.marks[36].text = "The moon is far."
+    assert find_marked(book,find_seen(book,"moon estuary")).id == "m40"
+}
+test "highlights that say the same are told apart by where they are" {
+    let book = find_tides(80)
+    for i in [2u64,75] { book.marks[i].text = "The same words about an estuary." }
+    let (text,parts) = find_notebook(book)
+    let span = for part in parts { if part.mark == 75 { break part.span } } else { FindSpan { start: 0,end: 0 } }
+    let p = FindPlace { key: "marks:tides",start: span.start,end: span.end,words: text[span.start..span.end].clone(),terms: find_read("estuary") }
+    assert find_marked(book,p).id == "m75"
+    // Without terms, as an answer may cite it, it is the one the words begin in.
+    assert find_marked(book,FindPlace { key: p.key.clone(),start: p.start,end: p.end,words: p.words.clone() }).id == "m75"
+    // Highlights came in before it since it was indexed.
+    book.marks.insert(0,sources.SourceMark { id: "new",text: "One more." })?
+    let moved = find_marked(book,p)
+    assert moved.id == "m75" && moved.index == 76
+    // Its neighbours changed, so the passage is not there as it was.
+    let wide = find_seen(book,"estuary")
+    let _ = book.marks.remove(4)?
+    assert find_marked(book,wide).id == "m2"
+    // And then it went.
+    book.marks = [sources.SourceMark { id: "x",text: "Nothing of it." }]
+    assert find_mark(book,wide) is .None && find_mark(sources.SourceNotebook { id: "e",title: "" },wide) is .None
+}
+test "words that moved are found nearest to where they were" {
+    let text = "tide one, tide two, tide three 🌊"
+    assert find_where(text,"tide",10) == .Some(10) && find_where(text,"tide",12) == .Some(10)
+    assert find_where(text,"tide",17) == .Some(20) && find_where(text,"tide",900) == .Some(20)
+    assert find_where(text,"ebb",0) is .None && find_where(text,"",0) is .None
+}

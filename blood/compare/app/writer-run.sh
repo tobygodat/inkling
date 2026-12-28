@@ -9,13 +9,16 @@ export INKLING_FIXTURES="$PWD/target/fixtures" INKLING_DEMO=bundled
 status=0
 mac() {
   (cd blood; blood pkg fetch && timeout 480 compare/app/writer.sh) || status=$?
-  (cd blood; timeout 300 ./build.sh mac && timeout 75 out/mac/Inkling.app/Contents/MacOS/Inkling) || {
-    status=$?
-    echo "Mac writer failed $status"
-  }
-  timeout 125 python3 blood/compare/app/writer-exits.py || status=$?
+  # Both launches use this one build. Without it there is nothing to launch.
+  local app
+  if app=$(blood/compare/app/mac-build.sh); then
+    timeout 75 python3 -B blood/compare/app/mac_proof.py "$app" || { status=$?; echo "Mac writer failed $status"; }
+    INKLING_MAC_APP="$app" timeout 125 python3 -B blood/compare/app/writer-exits.py || status=$?
+  else
+    status=1
+  fi
   mkdir -p "$OUT/mac"
-  for f in "$INKLING_DATA_DIR"/*.png "$INKLING_DATA_DIR"/{trace,mac-typing,context,exits}.txt; do
+  for f in "$INKLING_DATA_DIR"/*.png "$INKLING_DATA_DIR"/{trace,undo,mac-typing,context,exits}.txt; do
     if [[ -e $f ]]; then cp "$f" "$OUT/mac/"; fi
   done
   if [[ -e "$OUT/mac/mac-typing.txt" ]]; then sort -n "$OUT/mac/mac-typing.txt" | awk '{t[NR]=$1} END {print "Mac typing samples",NR,"median",t[26],"worst",t[NR],"us"}'; fi

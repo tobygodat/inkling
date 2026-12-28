@@ -1,3 +1,4 @@
+import Vision
 import XCTest
 
 final class FoundationJourney: XCTestCase {
@@ -647,9 +648,10 @@ final class FoundationJourney: XCTestCase {
     }
 
     @MainActor func testSearchInTheThreeLists() {
+        continueAfterFailure = false
         let app = XCUIApplication()
         let fixtures = ProcessInfo.processInfo.environment["INKLING_FIXTURES"] ?? ""
-        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": "light", "INKLING_DEMO": "bundled",
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled",
                                  "INKLING_FIXTURES": fixtures, "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
         app.launch()
         defer { app.terminate() }
@@ -664,38 +666,44 @@ final class FoundationJourney: XCTestCase {
         XCTAssertEqual(walking.frame.minY, before.minY, accuracy: 0.5)
         XCTAssertTrue(idlers.exists)
         XCTAssertFalse(clear.exists && clear.isHittable)
-        field.typeText("wal")
+
+        // Every list searches everything, by any word inside it. A row shows the words around what it found.
+        let austen = app.buttons["item-Pride and Prejudice"]
+        field.typeText("pemberley housekeeper")
+        XCTAssertTrue(austen.waitForExistence(timeout: 30))
+        XCTAssertTrue(austen.label.lowercased().contains("housekeeper"), "a row shows where: \(austen.label)")
         XCTAssertTrue(idlers.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(walking.exists)
-        XCTAssertTrue(emerson.label.contains("Ralph Waldo Emerson"), "a row found by its author names the author")
-        capture("search-found")
+        capture("search-inside")
         clear.tap()
         XCTAssertTrue(idlers.waitForExistence(timeout: 5))
 
-        // Found only in its first lines, a row shows the words around it.
         field.typeText("admonition")
         XCTAssertTrue(walking.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(emerson.label.contains("admonition"), "a row found by its excerpt shows where: \(emerson.label)")
-        capture("search-excerpt")
+        XCTAssertTrue(emerson.label.contains("admonition"), "\(emerson.label)")
         clear.tap()
-        XCTAssertTrue(idlers.waitForExistence(timeout: 5))
-
-        // What the Inbox doesn't have, the Library may.
-        field.typeText("pride")
-        let elsewhere = app.buttons["search-elsewhere"]
-        XCTAssertTrue(elsewhere.waitForExistence(timeout: 5))
-        capture("search-elsewhere")
-        elsewhere.tap()
-        let austen = app.buttons["item-Pride and Prejudice"]
+        field.typeText("the woods")
         XCTAssertTrue(austen.waitForExistence(timeout: 5))
-        XCTAssertEqual(field.value as? String, "pride")
-        XCTAssertFalse(app.buttons["item-Walden"].exists)
+        sleep(1)
+        capture("search-found")
+        clear.tap()
+        field.typeText("zzqqxv")
+        XCTAssertTrue(app.staticTexts["No Results for “zzqqxv”"].waitForExistence(timeout: 5))
+        capture("search-none")
+        clear.tap()
+
+        // A slip is forgiven. A book opens at the words, in its own list, and Back is to the results.
+        field.typeText("pemberly housekeeper")
+        XCTAssertTrue(austen.waitForExistence(timeout: 5))
         austen.tap()
         XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
-        sleep(1)
+        sleep(2)
+        XCTAssertTrue(app.descendants(matching: .any)["place"].firstMatch.label.contains("XLIII"), "the bar says where the words are")
+        capture("search-opened")
         app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 38, dy: 84)).tap()
         XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5), "the words are still there after a book")
-        XCTAssertEqual(field.value as? String, "pride")
+        XCTAssertEqual(field.value as? String, "pemberly housekeeper")
+        XCTAssertTrue(austen.exists)
+        XCTAssertFalse(app.buttons["item-Walden"].exists)
         close.tap()
         XCTAssertTrue(app.buttons["item-Walden"].waitForExistence(timeout: 5))
         XCTAssertFalse(field.exists)
@@ -703,14 +711,189 @@ final class FoundationJourney: XCTestCase {
         XCTAssertTrue(idlers.waitForExistence(timeout: 5))
         XCTAssertFalse(field.exists, "the search went to the Library")
 
-        app.buttons["tab-writing"].tap()
+        // A draft is found from any list too, and opens in Writing.
         app.buttons["list-search"].tap()
         XCTAssertTrue(field.waitForExistence(timeout: 5))
-        field.typeText("desk")
-        XCTAssertTrue(app.buttons["doc-On Keeping a Quiet Desk"].waitForExistence(timeout: 5))
-        capture("search-writing")
+        field.typeText("quiet desk")
+        let desk = app.buttons["doc-On Keeping a Quiet Desk"]
+        XCTAssertTrue(desk.waitForExistence(timeout: 5))
+        sleep(1)
+        capture("search-draft")
+        desk.tap()
+        XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
+        sleep(2)
+        capture("search-draft-opened")
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 38, dy: 84)).tap()
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(field.value as? String, "quiet desk")
         close.tap()
         XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+    }
+
+    /// What a search finds is on the screen once it is open: one short highlight of many, the comment on one,
+    /// a line far into a long one, and words far into a draft. Back is to the results each time.
+    @MainActor func testSearchOpensAtTheWords() throws {
+        continueAfterFailure = false
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let documents = data.appending(path: "documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        let marks: [[String: Any]] = (0..<90).map { i in
+            var mark: [String: Any] = ["id": "k\(i)", "text": "Passage \(i) on the tide."]
+            switch i {
+            case 40: mark["text"] = "The moon pulls the estuary twice a day."
+            case 52: mark["note"] = "Ask the harbourmaster."
+            case 60: mark["text"] = (0..<90).map { "Line \($0) of a highlight that goes on for pages. " }.joined() + "Then a kittiwake calls." + (0..<30).map { " And line \($0) after it." }.joined()
+            case 89: mark["text"] = "The last light is on the saltmarsh."
+            default: break
+            }
+            return mark
+        }
+        let book: [String: Any] = ["id": "kindle", "title": "On Tides", "author": "A. Tidewater", "marks": marks]
+        let catalog: [String: Any] = ["connections": [Any](), "destinations": [String: Any](), "channels": [String: Any](), "references": [String: Any](), "defaults": [String: Any](), "notebooks": ["kindle": book]]
+        try JSONSerialization.data(withJSONObject: catalog).write(to: data.appending(path: "sources.json"))
+        let draft = "On pigments" + (0..<160).map { i in
+            switch i {
+            case 90: return "\n\nThe pigment they called cinnabar came by sea."
+            case 159: return "\n\nIt ends in ochre."
+            default: return "\n\nParagraph \(i) is about nothing much, and runs on a little so that it takes a second line of the page."
+            }
+        }.joined()
+        try draft.write(to: documents.appending(path: "pigments.md"), atomically: true, encoding: .utf8)
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        let field = app.textFields["list-search"]
+        XCTAssertTrue(app.buttons["list-search"].waitForExistence(timeout: 15))
+        app.buttons["list-search"].tap()
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        for (word, title, away) in [("estuary", "On Tides", "passage 32 on"), ("harbourmaster", "On Tides", "passage 40 on"), ("kittiwake", "On Tides", "line 0 of"),
+                                    ("saltmarsh", "On Tides", "passage 70 on"), ("cinnabar", "On pigments", "paragraph 80 is"), ("ochre", "On pigments", "paragraph 140 is")] {
+            field.typeText(word)
+            let row = app.buttons["doc-\(title)"]
+            XCTAssertTrue(row.waitForExistence(timeout: 30), word)
+            XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            sleep(1)
+            row.tap()
+            XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
+            sleep(2)
+            capture("search-at-\(word)")
+            // Between the bar at the top and the dock at the foot.
+            let shown = wordsShown(from: 0.13, to: 0.86)
+            XCTAssertTrue(shown.contains(word), "\(word) is not in sight: \(shown)")
+            XCTAssertFalse(shown.contains(away), "\(word) opened at the start: \(shown)")
+            app.buttons["BackButton"].tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5), "Back is to the results")
+            XCTAssertEqual(field.value as? String, word)
+            XCTAssertTrue(row.exists)
+            app.buttons["clear-draft-search"].tap()
+        }
+    }
+
+    /// Back from a result is to the same rows where they were, in whichever list the piece belongs to: an
+    /// article from the Inbox it was looked for in, then a book and a draft that are in other lists.
+    @MainActor func testSearchKeepsItsRows() throws {
+        continueAfterFailure = false
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let documents = data.appending(path: "documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        for i in 10..<34 {
+            try "Lantern \(i)\n\nAt dusk the lantern on the quay was lit, and the boats came in under it one by one.".write(to: documents.appending(path: "lit\(i).md"), atomically: true, encoding: .utf8)
+        }
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled",
+                                 "INKLING_FIXTURES": ProcessInfo.processInfo.environment["INKLING_FIXTURES"] ?? "", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        let field = app.textFields["list-search"], rows = app.collectionViews.firstMatch
+        XCTAssertTrue(app.buttons["list-search"].waitForExistence(timeout: 15))
+        let lanterns = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'doc-Lantern'"))
+        for name in ["item-An Apology for Idlers", "item-Walden", "doc-Lantern"] {
+            app.buttons["tab-inbox"].tap()
+            XCTAssertTrue(app.buttons["list-search"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+            app.buttons["list-search"].tap()
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            field.typeText("the")
+            XCTAssertTrue(lanterns.firstMatch.waitForExistence(timeout: 30))
+            sleep(1)
+            // A slow drag, let go at rest, until the row is clear of the bar and the keyboard. All three are too far down to be there at first.
+            let middle = app.frame.height * 0.2 ... app.frame.height * 0.55
+            var row = app.buttons[name], turns = 0
+            repeat {
+                rows.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.62)).press(forDuration: 0.05, thenDragTo: rows.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)), withVelocity: .slow, thenHoldForDuration: 0.3)
+                turns += 1
+                if name == "doc-Lantern" { row = lanterns.allElementsBoundByIndex.first { $0.isHittable && middle.contains($0.frame.midY) } ?? row }
+            } while turns < 12 && !(row.exists && row.isHittable && middle.contains(row.frame.midY))
+            XCTAssertTrue(row.exists && row.isHittable, "\(name) is among the results")
+            let id = row.identifier, before = row.frame
+            capture("search-rows-\(name)")
+            row.tap()
+            XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
+            sleep(2)
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 38, dy: 84)).tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            sleep(1)
+            capture("search-rows-back-\(name)")
+            XCTAssertEqual(field.value as? String, "the")
+            XCTAssertTrue(app.buttons[id].exists, "\(id) is still in sight")
+            XCTAssertEqual(app.buttons[id].frame.minY, before.minY, accuracy: 1, "\(id) is where it was")
+            app.buttons["close-search"].tap()
+            XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+        }
+    }
+
+    /// Finds words far into a book, one after another, with the page following.
+    /// What the screen shows between two heights, read from its picture. Asking for elements takes
+    /// half a minute with a whole book open, and gives its words whether or not they are in sight.
+    @MainActor func wordsShown(from top: CGFloat, to foot: CGFloat) -> String {
+        guard let image = XCUIScreen.main.screenshot().image.cgImage else { return "" }
+        let high = CGFloat(image.height)
+        guard let shown = image.cropping(to: CGRect(x: 0, y: high * top, width: CGFloat(image.width), height: high * (foot - top))) else { return "" }
+        let read = VNRecognizeTextRequest()
+        try? VNImageRequestHandler(cgImage: shown).perform([read])
+        return (read.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ").lowercased()
+    }
+
+    @MainActor func testFindInsideABook() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let env = ProcessInfo.processInfo.environment
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": env["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled",
+                                 "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "", "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
+        app.launch()
+        defer { app.terminate() }
+        let austen = app.buttons["item-Pride and Prejudice"]
+        XCTAssertTrue(app.buttons["tab-library"].waitForExistence(timeout: 15))
+        app.buttons["tab-library"].tap()
+        XCTAssertTrue(austen.waitForExistence(timeout: 5))
+        austen.tap()
+        @MainActor func touch(_ x: Double, _ y: Double) { app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y)).tap() }
+        sleep(4)
+        XCTAssertTrue(wordsShown(from: 0.07, to: 0.13).contains("30%"))
+        touch(0.48, 0.096)
+        let find = app.buttons["find-from-reader"]
+        XCTAssertTrue(find.waitForExistence(timeout: 60))
+        capture("find-details")
+        find.tap()
+        XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 60))
+        app.typeText("saloon")
+        sleep(4)
+        capture("find-first")
+        let first = wordsShown(from: 0.14, to: 0.58)
+        XCTAssertTrue(first.contains("saloon"), "the found word is on the page: \(first)")
+        XCTAssertFalse(wordsShown(from: 0.07, to: 0.13).contains("30%"), "the bar says where it is")
+        app.typeText("\n")
+        sleep(2)
+        touch(0.908, 0.957)
+        sleep(4)
+        capture("find-next")
+        let next = wordsShown(from: 0.14, to: 0.92)
+        XCTAssertTrue(next.contains("saloon"), "so is the next one: \(next)")
+        XCTAssertNotEqual(first, next)
+        touch(0.1, 0.957)
+        sleep(2)
+        capture("find-done")
+        XCTAssertTrue(app.buttons["tab-library"].isHittable, "the tab bar is back")
     }
 
     /// Collections made, filled, opened, renamed, merged and deleted by hand, and still there the next time.
@@ -1194,6 +1377,51 @@ final class FoundationJourney: XCTestCase {
             tap(app.buttons["listen"].firstMatch)
             XCTAssertTrue(app.buttons["stop-listening"].wait(for: \.isHittable, toEqual: true, timeout: 10))
             shoot("playing")
+            app.terminate()
+        }
+    }
+
+    /// A draft is read back, a tap into it pauses, and Play beside Done goes on from the words he typed.
+    @MainActor func testListeningDraft() {
+        for tone in ["light", "dark"] {
+            let app = demo(tone)
+            @MainActor func tap(_ button: XCUIElement, line: UInt = #line) {
+                XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 10), "\(button)", line: line)
+                button.tap()
+            }
+            @MainActor func shoot(_ name: String) { sleep(1); capture("draft-\(tone)-\(name)") }
+            tap(app.buttons["tab-writing"])
+            tap(app.buttons["doc-On Keeping a Quiet Desk"])
+            let listen = app.buttons["listen"].firstMatch
+            XCTAssertTrue(listen.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            shoot("page")
+            listen.tap()
+            tap(app.buttons["next-sentence"])
+            tap(app.buttons["next-sentence"])
+            shoot("playing")
+            tap(app.buttons["voice-settings"].firstMatch)
+            XCTAssertTrue(app.buttons["voice-skips"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            shoot("voice")
+            tap(app.buttons["close-voice-settings"])
+            let editor = app.textViews["editor"]
+            editor.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap()
+            XCTAssertTrue(app.buttons["done-typing"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["pause-listening"].exists)
+            XCTAssertTrue(app.buttons["resume-listening"].firstMatch.isHittable)
+            editor.typeText("zz")
+            shoot("typed")
+            tap(app.buttons["resume-listening"].firstMatch)
+            XCTAssertTrue(app.buttons["pause-listening"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            shoot("again")
+            tap(app.buttons["pause-listening"])
+            shoot("paused")
+            tap(app.buttons["stop-listening"])
+            XCTAssertTrue(app.buttons["listen"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            tap(app.buttons["listen"].firstMatch)
+            tap(app.buttons["BackButton"].firstMatch)
+            sleep(1)
+            XCTAssertFalse(app.buttons["strip-pause"].exists)
+            shoot("left")
             app.terminate()
         }
     }
