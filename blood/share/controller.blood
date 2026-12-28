@@ -24,57 +24,62 @@ priv fn state(c: native.Obj) -> native.Obj needs { native.Apple } {
 priv fn items(c: native.Obj) -> native.Obj needs { native.Apple } {
     native.get(native.get(c,c"extensionContext"),c"inputItems")
 }
-priv fn detect(text: native.Obj) -> native.Obj needs { native.Apple,Callbacks } {
-    let n = native.get(text,c"length").bits()
-    if n == 0 || n > 1048576 { return native.nil() }
-    if sources.SharedArticle.parse(native.text(text)) is .Some(a) { return native.string(a.url) }
+/// The web links in a text, and the text without them.
+priv fn detect(original: str) -> (Vec<sources.SharedArticle>,str) needs { native.Apple,Callbacks } {
+    let out: Vec<sources.SharedArticle> = []
+    if sources.SharedArticle.parse(original) is .Some(a) { out.push(a); return (out,"") }
+    let text = native.string(original)
     let detector = native.msg_two(native.Apple.cls(c"NSDataDetector"),native.Apple.sel(c"dataDetectorWithTypes:error:"),native.num(32),native.nil())
-    let matches = Callbacks.matches(detector,native.Apple.sel(c"matchesInString:options:range:"),text,0,native.Range { location: 0,length: n })
-    if native.get(matches,c"count").bits() != 1 { return native.nil() }
-    // NSDataDetector infers http for a bare domain. Inspect its original
-    // UTF-16 range to distinguish that default from an explicit http link.
-    let found = native.get(matches,c"firstObject")
-    let link = native.get(native.get(found,c"URL"),c"absoluteString")
-    let .Some(a) = sources.SharedArticle.parse(native.text(link)) else { return native.nil() }
-    let original = native.text(text)
-    let .Some(r) = native.convert_range(original,native.Apple.selection(found,native.Apple.sel(c"range")),true) else { return native.nil() }
-    let raw = original[r.location..r.location+r.length]
-    if a.url.starts_with("http://") && !std.text.lower(raw).starts_with("http:") {
-        return native.string("https:${a.url[5..a.url.len()]}")
+    let matches = Callbacks.matches(detector,native.Apple.sel(c"matchesInString:options:range:"),text,0,native.Range { location: 0,length: native.get(text,c"length").bits() })
+    let rest = ""
+    let at = 0u64
+    for i in 0u64..native.get(matches,c"count").bits() {
+        let found = native.send(matches,c"objectAtIndex:",native.num(i))
+        let .Some(a) = sources.SharedArticle.parse(native.text(native.get(native.get(found,c"URL"),c"absoluteString"))) else { continue }
+        let .Some(r) = native.convert_range(original,native.Apple.selection(found,native.Apple.sel(c"range")),true) else { continue }
+        let raw = original[r.location..r.location+r.length]
+        // NSDataDetector takes a bare domain for http. Only a link that says http is one.
+        if a.url.starts_with("http://") && !std.text.lower(raw).starts_with("http:") { a = sources.SharedArticle { url: "https:${a.url[5..a.url.len()]}" } }
+        rest.push(original[at..r.location])
+        at = r.location+r.length
+        if !out.contains(a) { out.push(a) }
     }
-    native.string(a.url)
+    rest.push(original[at..original.len()])
+    (out,rest)
 }
-priv fn read(c: native.Obj,first: u64) needs { native.Apple,Callbacks } {
+/// Everything he shared, one after another. A page from Safari, links and text can come together.
+priv fn read(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.Clock,host.Hash } {
+    let db = state(c)
+    let todo = native.make(c"NSMutableArray")
     let input = items(c)
-    let n = native.get(input,c"count").bits()
-    if n > 128 { draw(c,""); return }
-    for step in first..2 {
-        let kind = native.string(if step == 0 { "public.url" } else { "public.plain-text" })
-        let provider = native.nil()
-        for i in 0u64..n {
-            let list = native.get(native.send(input,c"objectAtIndex:",native.num(i)),c"attachments")
-            let count = native.get(list,c"count").bits()
-            if count > 128 { draw(c,""); return }
-            for j in 0u64..count {
-                let item = native.send(list,c"objectAtIndex:",native.num(j))
-                if native.send(item,c"hasItemConformingToTypeIdentifier:",kind).bits() == 0 { continue }
-                if provider != native.nil() { draw(c,""); return }
-                provider = item
+    for i in 0u64..std.num.min(128u64,native.get(input,c"count").bits()) {
+        let list = native.get(native.send(input,c"objectAtIndex:",native.num(i)),c"attachments")
+        for j in 0u64..std.num.min(128u64,native.get(list,c"count").bits()) {
+            let item = native.send(list,c"objectAtIndex:",native.num(j))
+            for kind in ["com.apple.property-list","public.url","public.plain-text"] {
+                if native.send(item,c"hasItemConformingToTypeIdentifier:",native.string(kind)).bits()&255 == 0 { continue }
+                let one = native.make(c"NSMutableDictionary")
+                native.put(one,"provider",item)
+                native.put(one,"kind",native.string(kind))
+                native.set(todo,c"addObject:",one)
+                break
             }
         }
-        if provider != native.nil() {
-            native.put(state(c),"next",native.number((step+1).to_f64()))
-            let block = native.Apple.auto(native.Apple.pair_block(native.Apple.retain(c),Callbacks.loaded()))
-            let _ = native.msg_three(provider,native.Apple.sel(c"loadItemForTypeIdentifier:options:completionHandler:"),kind,native.nil(),block)
-            return
-        }
     }
-    if n == 1 {
-        let link = detect(native.get(native.get(native.get(input,c"firstObject"),c"attributedContentText"),c"string"))
-        if link != native.nil() { native.put(state(c),"link",link) }
-    }
-    draw(c,"")
+    native.put(db,"todo",todo)
+    for key in ["links","texts"] { native.put(db,key,native.make(c"NSMutableArray")) }
+    next(c)
 }
+priv fn next(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.Clock,host.Hash } {
+    let todo = native.lookup(state(c),"todo")
+    let one = native.get(todo,c"firstObject")
+    if one == native.nil() { settle(c); return }
+    let block = native.Apple.auto(native.Apple.pair_block(native.Apple.retain(c),Callbacks.loaded()))
+    let (provider,kind) = (native.lookup(one,"provider"),native.lookup(one,"kind"))
+    let _ = native.msg_three(provider,native.Apple.sel(c"loadItemForTypeIdentifier:options:completionHandler:"),kind,native.nil(),block)
+    native.set(todo,c"removeObjectAtIndex:",native.nil())
+}
+priv fn is(o: native.Obj,cls: std.ffi.CStr) -> bool needs { native.Apple } { o != native.nil() && native.send(o,c"isKindOfClass:",native.Apple.cls(cls)).bits()&255 != 0 }
 @c_fn("ink_share_loaded")
 pub fn loaded(move c: native.Obj,move item: native.Obj,move error: native.Obj) {
     provide { native.Apple,Callbacks } {
@@ -83,30 +88,114 @@ pub fn loaded(move c: native.Obj,move item: native.Obj,move error: native.Obj) {
         defer native.Apple.release(c)
         let result = native.make(c"NSMutableDictionary")
         native.put(result,"controller",c)
-        let link = native.nil()
-        if native.send(item,c"isKindOfClass:",native.Apple.cls(c"NSURL")).bits() != 0 {
-            if sources.SharedArticle.parse(native.text(native.get(item,c"absoluteString"))) is .Some(a) { link = native.string(a.url) }
-        } else if native.send(item,c"isKindOfClass:",native.Apple.cls(c"NSString")).bits() != 0 { link = detect(item) }
-        else if native.send(item,c"isKindOfClass:",native.Apple.cls(c"NSData")).bits() != 0 && native.get(item,c"length").bits() <= 4194304 {
-            link = detect(native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSString"),c"alloc"),native.Apple.sel(c"initWithData:encoding:"),item,native.num(4))))
+        if is(item,c"NSDictionary") {
+            let page = native.lookup(item,"NSExtensionJavaScriptPreprocessingResultsKey")
+            if is(page,c"NSDictionary") { native.put(result,"page",page) }
+        } else if is(item,c"NSURL") { native.put(result,"link",native.get(item,c"absoluteString")) }
+        else {
+            let said = if is(item,c"NSAttributedString") { native.get(item,c"string") } else if is(item,c"NSData") && native.get(item,c"length").bits() <= 4194304 {
+                native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSString"),c"alloc"),native.Apple.sel(c"initWithData:encoding:"),item,native.num(4)))
+            } else { item }
+            if is(said,c"NSString") && native.get(said,c"length").bits() <= 1048576 { native.put(result,"text",said) }
         }
-        if link != native.nil() { native.put(result,"link",link) }
         native.post(native.Apple.auto(native.get(result,c"copy")),Callbacks.ready())
     }
 }
 @c_fn("ink_share_ready")
 pub fn ready(move result: native.Obj) {
-    provide { native.Apple,Callbacks } {
+    provide { native.Apple,Callbacks,std.sys.Host,native.CommonHash } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
         defer native.Apple.release(result)
         let c = native.lookup(result,"controller")
-        let link = native.lookup(result,"link")
-        if link == native.nil() { read(c,native.get(native.lookup(state(c),"next"),c"unsignedLongLongValue").bits()) }
-        else { native.put(state(c),"link",link); draw(c,"") }
+        let db = state(c)
+        if native.lookup(db,"closed") != native.nil() { return }
+        if native.lookup(result,"page") != native.nil() { native.put(db,"page",native.lookup(result,"page")) }
+        for (key,list) in [("link","links"),("text","texts")] {
+            if native.lookup(result,key) != native.nil() { native.set(native.lookup(db,list),c"addObject:",native.lookup(result,key)) }
+        }
+        next(c)
     }
+}
+
+struct Shared { links: Vec<sources.SharedArticle> = [], page: str = "", title: str = "", words: str = "" }
+priv fn strings(list: native.Obj) -> Vec<str> needs { native.Apple } {
+    let out: Vec<str> = []
+    for i in 0u64..native.get(list,c"count").bits() { out.push(native.text(native.send(list,c"objectAtIndex:",native.num(i)))) }
+    out
+}
+/// What to save. `detect` finds the links in a text and gives back the rest of it.
+priv fn sort(given: Vec<str>,texts: Vec<str>,page: native.Obj) -> Shared needs { native.Apple,Callbacks } {
+    let out = Shared {}
+    if page != native.nil() {
+        if sources.SharedArticle.parse(native.text(native.lookup(page,"url"))) is .Some(a) {
+            let words = native.text(native.lookup(page,"words"))
+            out.title = native.text(native.lookup(page,"title"))
+            if !words.trim().is_empty() { out.words = sources.shared_quote(words,out.title,.Some(a)); return out }
+            out.links.push(a)
+            out.page = native.text(native.lookup(page,"html"))
+            return out
+        }
+    }
+    for g in given { if sources.SharedArticle.parse(g) is .Some(a) { if !out.links.contains(a) { out.links.push(a) } } }
+    let kept = ""
+    for t in texts {
+        let (found,rest) = detect(t)
+        let matters = sources.shared_words_matter(rest) || (found.is_empty() && out.links.is_empty() && !rest.trim().is_empty())
+        if matters { if !kept.is_empty() { kept.push("\n\n") }; kept.push(t.trim()); continue }
+        for a in found { if !out.links.contains(a) { out.links.push(a.clone()) } }
+    }
+    if kept.is_empty() { return out }
+    // Words worth keeping take their links with them.
+    for a in out.links { if !kept.contains(a.url) { kept.push("\n\n${a.url}") } }
+    Shared { words: "$kept\n" }
+}
+priv fn settle(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.Clock,host.Hash } {
+    let db = state(c)
+    let texts = strings(native.lookup(db,"texts"))
+    if texts.is_empty() && native.get(native.lookup(db,"links"),c"count").bits() == 0 && native.lookup(db,"page") == native.nil() {
+        let said = native.text(native.get(native.get(native.get(items(c),c"firstObject"),c"attributedContentText"),c"string"))
+        if !said.is_empty() && said.len() <= 1048576 { texts.push(said) }
+    }
+    let s = sort(strings(native.lookup(db,"links")),texts,native.lookup(db,"page"))
+    if s.links.is_empty() && s.words.is_empty() { compose(c,"There’s nothing here inkling can save. It takes web pages, links and text."); return }
+    let dir = native.text(native.get(native.group(),c"path"))
+    if dir.is_empty() { compose(c,"Couldn’t save this. Open inkling and paste it there."); return }
+    let q = sources.SharedArticleQueue.new("$dir/PendingArticles")
+    let undo = native.make(c"NSMutableArray")
+    native.put(db,"undo",undo)
+    let full = "This couldn’t be saved on this iPhone. Check your available storage and try again."
+    if !s.words.is_empty() {
+        let name = q.enqueue_words(s.words) ?? { compose(c,full); return }
+        native.set(undo,c"addObject:",native.string(name))
+    }
+    for a in s.links {
+        // One that was waiting already isn't his to take back here.
+        let had = q.has(a)
+        if s.page.is_empty() { q.enqueue(a) ?? { compose(c,full); return } } else { q.enqueue_page(a,s.page) ?? { compose(c,full); return } }
+        if !had { native.set(undo,c"addObject:",native.string(a.url)) }
+    }
+    let id = native.send(native.bundle(),c"objectForInfoDictionaryKey:",native.string("InklingAppGroup"))
+    let defaults = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSUserDefaults"),c"alloc"),c"initWithSuiteName:",id))
+    let place = if s.links.is_empty() { "Writing" } else if native.send(defaults,c"boolForKey:",native.string("sharedLinksGoToLibrary")).bits()&255 != 0 { "Library" } else { "Inbox" }
+    let title = if s.links.len() > 1 { "${s.links.len()} links saved to $place" } else { "Saved to $place" }
+    let about = if s.links.is_empty() { s.words.replace("> ","").trim().split("\n")[0].clone() }
+        else if !s.title.trim().is_empty() { s.title.trim() }
+        else { native.text(native.get(native.url(s.links[0].url),c"host")) }
+    native.put(db,"saved",native.string(title))
+    native.put(db,"about",native.string(about))
+    compose(c,"")
+    native.set(native.make(c"UINotificationFeedbackGenerator"),c"notificationOccurred:",native.nil())
+    native.say("$title. $about")
+    // Long enough to read, or to hear with VoiceOver and find Undo.
+    leave_in(c,if native.Apple.voiceover() != 0 { 8.0 } else { 1.8 })
+}
+priv fn leave_in(c: native.Obj,seconds: f64) needs { native.Apple } {
+    native.Apple.delayed(c,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"share:"),native.nil(),seconds)
 }
 @c_fn("ink_share_layout")
 pub fn layout(move c: native.Obj,move cmd: native.Obj) {
-    provide { native.Apple,Callbacks } {
+    provide { native.Apple,Callbacks,std.sys.Host,native.CommonHash } {
         if state(c) != native.nil() {
             let card = native.lookup(state(c),"card")
             if card != native.nil() { position_card(c) }
@@ -114,8 +203,8 @@ pub fn layout(move c: native.Obj,move cmd: native.Obj) {
         }
         native.Apple.associate(c,native.Apple.sel(c"inkShare"),native.make(c"NSMutableDictionary"),1)
         native.register_fonts()
-        compose(c,"",true)
-        read(c,0)
+        compose(c,"")
+        read(c)
     }
 }
 // The extension host can shrink its presentation after loading an item.
@@ -129,7 +218,7 @@ priv fn position_card(c: native.Obj) needs { native.Apple } {
     let w = native.Apple.bounds(card,native.Apple.sel(c"bounds")).w
     let foot = std.f64.max(100.0,safe.w+20.0)
     let tall = native.Apple.dimensions(native.lookup(state(c),"scroll"),native.Apple.sel(c"contentSize")).h
-    let h = std.f64.max(120.0,std.f64.min(tall,r.h-foot-safe.x-12.0))
+    let h = std.f64.max(60.0,std.f64.min(tall,r.h-foot-safe.x-12.0))
     let at = native.frame((r.w-w)/2.0,std.f64.max(safe.x+12.0,r.h-h-foot),w,h)
     let before = native.Apple.bounds(card,native.Apple.sel(c"frame"))
     if at.x != before.x || at.y != before.y || at.h != before.h { let _ = native.Apple.rect(card,native.Apple.sel(c"setFrame:"),at) }
@@ -148,8 +237,8 @@ priv fn symbol(name: str,face: str,size: f64) -> native.Obj needs { native.Apple
     let look = native.send(native.Apple.cls(c"UIImageSymbolConfiguration"),c"configurationWithFont:",native.font(face,size))
     native.msg_two(native.Apple.cls(c"UIImage"),native.Apple.sel(c"systemImageNamed:withConfiguration:"),native.string(name),look)
 }
-priv fn draw(c: native.Obj,problem: str) needs { native.Apple } { compose(c,problem,false) }
-priv fn compose(c: native.Obj,problem: str,reading: bool) needs { native.Apple } {
+/// The card: at work, saved, or why not.
+priv fn compose(c: native.Obj,problem: str) needs { native.Apple } {
     let view = native.get(c,c"view")
     let db = state(c)
     let _ = native.get(native.lookup(db,"card"),c"removeFromSuperview")
@@ -157,116 +246,128 @@ priv fn compose(c: native.Obj,problem: str,reading: bool) needs { native.Apple }
     let p = if dark { native.DARK } else { native.LIGHT }
     let r = native.Apple.bounds(view,native.Apple.sel(c"bounds"))
     let w = std.f64.min(480.0,r.w-24.0)
-    let inner = w-40.0
     let target = native.Target { receiver: c,selector: native.Apple.sel(c"share:") }
     if native.lookup(db,"card") == native.nil() {
         let bg = native.button(view,r,"",0,0,"Inter-Regular",16.0)
+        native.set(bg,c"setAutoresizingMask:",native.num(18))
         native.fill(bg,0,0.0)
         let _ = native.Apple.scalar(bg,native.Apple.sel(c"setAlpha:"),0.24)
         native.set(bg,c"setIsAccessibilityElement:",native.nil())
         native.wire(bg,target,600)
     }
-    let sheet = native.box(view,native.frame(0.0,0.0,w,120.0),p.ground,24.0)
+    let sheet = native.box(view,native.frame(0.0,0.0,w,76.0),p.ground,24.0)
     native.set(sheet,c"setClipsToBounds:",native.num(1))
     native.put(db,"card",sheet)
-    let card = native.view(.Scroll,native.frame(0.0,0.0,w,120.0))
+    let card = native.view(.Scroll,native.frame(0.0,0.0,w,76.0))
     native.set(card,c"setAutoresizingMask:",native.num(18))
     native.set(card,c"setContentInsetAdjustmentBehavior:",native.num(2))
     native.add(sheet,card)
     native.put(db,"scroll",card)
-    let tray = native.view(.Image,native.frame(0.0,0.0,1.0,1.0))
-    native.set(tray,c"setImage:",symbol("tray.and.arrow.down","Inter-Medium",20.0))
-    native.set(tray,c"setTintColor:",native.color(p.ink))
-    native.add(card,tray)
-    let icon = native.Apple.dimensions(tray,native.Apple.sel(c"intrinsicContentSize"))
-    let x = 28.0+icon.w
-    let y = words(card,native.frame(x,12.0,w-66.0-x,44.0),"inkling","SourceSerif4-Semibold",26.0,p.ink,1)
-    move_to(tray,native.frame(20.0,12.0+(y-12.0-icon.h)/2.0,icon.w,icon.h))
-    let circle = native.box(card,native.frame(w-51.0,19.0,30.0,30.0),p.segment,15.0)
-    let close = native.button(card,native.frame(w-58.0,12.0,44.0,44.0),"",p.segment,p.ink,"Inter-SemiBold",12.5)
-    native.set(close,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
-    let _ = native.msg_two(close,native.Apple.sel(c"setImage:forState:"),symbol("xmark","Inter-SemiBold",12.5),native.nil())
-    native.set(close,c"setTintColor:",native.color(p.ink))
-    native.identify(close,"share-cancel","Cancel")
-    native.wire(close,target,600)
-    y += 16.0
-    let url = native.text(native.lookup(db,"link"))
-    if reading {
-        let spin = native.make(c"UIActivityIndicatorView")
-        native.add(card,spin)
-        move_to(spin,native.frame(20.0,y,inner,20.0))
-        let _ = native.get(spin,c"startAnimating")
-        y += 20.0
-    } else if url.is_empty() || !problem.is_empty() {
-        let message = if problem.is_empty() { "Share a single article link from your browser or another app." } else { problem.clone() }
-        y = words(card,native.frame(20.0,y,inner,0.0),message,"Inter-Regular",17.0,p.ink,0)
-    } else {
-        let host = native.text(native.get(native.url(url),c"host"))
-        y = words(card,native.frame(20.0,y,inner,0.0),host,"Inter-SemiBold",18.0,p.ink,2)+4.0
-        y = words(card,native.frame(20.0,y,inner,0.0),url,"Inter-Regular",15.0,p.muted,3)+16.0
-        y = words(card,native.frame(20.0,y,inner,0.0),"Open inkling to download the article for offline reading.","Inter-Regular",15.0,p.muted,0)+16.0
-        let id = native.send(native.bundle(),c"objectForInfoDictionaryKey:",native.string("InklingAppGroup"))
-        let defaults = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSUserDefaults"),c"alloc"),c"initWithSuiteName:",id))
-        let library = native.send(defaults,c"boolForKey:",native.string("sharedLinksGoToLibrary")).bits() != 0
-        let done = native.lookup(db,"saved") != native.nil()
-        let title = if done { "Link queued" } else if library { "Save to Library" } else { "Save to Inbox" }
-        let line = native.Apple.d(native.font("Inter-SemiBold",17.0),native.Apple.sel(c"lineHeight"))
-        let h = std.f64.max(50.0,std.f64.ceil(line)+24.0)
-        let save = native.button(card,native.frame(20.0,y,inner,h),if done { " $title" } else { title },p.ink,p.ground,"Inter-SemiBold",17.0)
-        native.set(native.get(save,c"titleLabel"),c"setAdjustsFontSizeToFitWidth:",native.num(1))
-        native.identify(save,"share-save",title)
-        native.set(save,c"setAccessibilityHint:",native.string("The article downloads when you open inkling."))
-        native.wire(save,target,601)
-        if done {
-            let _ = native.msg_two(save,native.Apple.sel(c"setImage:forState:"),symbol("checkmark","Inter-SemiBold",17.0),native.nil())
-            native.set(save,c"setTintColor:",native.color(p.ground))
-            native.set(save,c"setUserInteractionEnabled:",native.nil())
-            for v in [close,circle] { native.set(v,c"setHidden:",native.num(1)) }
-        }
-        y += h
+    let saved = native.text(native.lookup(db,"saved"))
+    let undo = !saved.is_empty() && native.get(native.lookup(db,"undo"),c"count").bits() > 0
+    let ends = saved.is_empty() || undo
+    let line = native.Apple.d(native.font("Inter-Medium",17.0),native.Apple.sel(c"lineHeight"))
+    let tall = line > 30.0
+    let edge = w-20.0
+    let name = if saved.is_empty() { "Cancel" } else { "Undo" }
+    if ends && !problem.is_empty() { name = "Close" }
+    let b = native.nil()
+    let wide = 0.0f64
+    let high = std.f64.max(44.0,std.f64.ceil(line)+16.0)
+    if ends {
+        b = native.button(card,native.frame(0.0,0.0,60.0,high),name,p.ground,native.navigation(p),"Inter-Medium",17.0)
+        native.fill(b,p.ground,0.0)
+        wide = std.f64.max(44.0,native.Apple.fit(b,native.Apple.sel(c"sizeThatFits:"),native.Size { w,h: high }).w)
+        native.identify(b,if saved.is_empty() { "share-cancel" } else { "share-undo" },name)
+        native.wire(b,target,if undo { 602 } else { 600 })
     }
-    native.Apple.size(card,native.Apple.sel(c"setContentSize:"),native.Size { w,h: y+20.0 })
+    let x = 20.0f64
+    if problem.is_empty() {
+        let mark = if saved.is_empty() { native.make(c"UIActivityIndicatorView") } else { native.view(.Image,native.frame(0.0,0.0,24.0,24.0)) }
+        native.add(card,mark)
+        if saved.is_empty() { let _ = native.get(mark,c"startAnimating") } else {
+            native.set(mark,c"setImage:",symbol("checkmark","Inter-SemiBold",17.0))
+            native.set(mark,c"setTintColor:",native.color(p.ink))
+            native.set(mark,c"setContentMode:",native.num(4))
+        }
+        native.set(mark,c"setIsAccessibilityElement:",native.nil())
+        move_to(mark,native.frame(18.0,18.0+std.f64.max(0.0,(line-20.0)/2.0),24.0,24.0))
+        x = 54.0
+    }
+    let room = if tall || !ends { edge-x } else { edge-x-wide-12.0 }
+    let y = 18.0f64
+    let said = if !problem.is_empty() { problem.clone() } else if saved.is_empty() { "Saving…" } else { saved.clone() }
+    y = words(card,native.frame(x,y,room,24.0),said,if problem.is_empty() { "Inter-SemiBold" } else { "Inter-Regular" },17.0,p.ink,0)
+    if !saved.is_empty() { y = words(card,native.frame(x,y+2.0,room,0.0),native.text(native.lookup(db,"about")),"Inter-Regular",15.0,p.muted,2) }
+    if ends {
+        if tall { move_to(b,native.frame(x,y+8.0,wide,high)); y += 8.0+high-10.0 } else { move_to(b,native.frame(edge-wide,(y+18.0-high)/2.0,wide,high)) }
+    }
+    native.Apple.size(card,native.Apple.sel(c"setContentSize:"),native.Size { w,h: std.f64.max(66.0,y+18.0) })
     position_card(c)
 }
 @c_fn("ink_share_action")
 pub fn action(move c: native.Obj,move cmd: native.Obj,move button: native.Obj) {
     provide { native.Apple,Callbacks,std.sys.Host,native.CommonHash } {
         let ctx = native.get(c,c"extensionContext")
-        if button == native.nil() {
-            let _ = native.msg_two(ctx,native.Apple.sel(c"completeRequestReturningItems:completionHandler:"),native.nil(),native.nil())
-            return
-        }
         let db = state(c)
-        if native.lookup(db,"saved") != native.nil() { return }
-        if native.get(button,c"tag").bits() == 600 {
+        if native.lookup(db,"closed") != native.nil() { return }
+        native.put(db,"closed",native.number(1.0))
+        let undo = button != native.nil() && native.get(button,c"tag").bits() == 602
+        if undo { take_back(db) }
+        if undo || native.lookup(db,"saved") == native.nil() {
             let error = native.msg_three(native.Apple.cls(c"NSError"),native.Apple.sel(c"errorWithDomain:code:userInfo:"),native.string("NSCocoaErrorDomain"),native.num(3072),native.nil())
             native.set(ctx,c"cancelRequestWithError:",error)
             return
         }
-        let dir = native.text(native.get(native.group(),c"path"))
-        if dir.is_empty() { draw(c,"Couldn’t reach your shared links. Open inkling and paste the link with Save a Link."); return }
-        let .Some(a) = sources.SharedArticle.parse(native.text(native.lookup(db,"link"))) else { return }
-        let q = sources.SharedArticleQueue.new("$dir/PendingArticles")
-        q.enqueue(a) ?? { draw(c,"The link couldn’t be saved on this iPhone. Check your available storage and try again."); return }
-        native.put(db,"saved",native.number(1.0))
-        draw(c,"")
-        native.set(native.make(c"UINotificationFeedbackGenerator"),c"notificationOccurred:",native.nil())
-        native.say("Link queued. Open inkling to download the article.")
-        native.Apple.delayed(c,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"share:"),native.nil(),1.0)
+        let _ = native.msg_two(ctx,native.Apple.sel(c"completeRequestReturningItems:completionHandler:"),native.nil(),native.nil())
     }
 }
+priv fn take_back(db: native.Obj) needs { native.Apple,std.sys.Fs,host.Hash } {
+    let q = sources.SharedArticleQueue.new("${native.text(native.get(native.group(),c"path"))}/PendingArticles")
+    for one in strings(native.lookup(db,"undo")) {
+        if one.ends_with(".words") && !one.contains("/") { q.remove_words(one) ?? continue }
+        else if sources.SharedArticle.parse(one) is .Some(a) { q.remove(a) ?? continue }
+    }
+    native.say("Not saved")
+}
 
-test "the system detector resolves one schemeless domain and rejects ambiguous or private links" {
+priv fn only(text: str) -> str needs { native.Apple,Callbacks } {
+    let (links,_) = detect(text)
+    if links.len() == 1 { links[0].url.clone() } else { "" }
+}
+test "the system detector finds links as they are written and never a private one" {
     provide { native.Apple,Callbacks } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
-        let detected = native.text(detect(native.string("Worth reading — example.com/notes.")))
-        assert detected == "https://example.com/notes"
-        assert native.text(detect(native.string("🔎 Check http://example.com/notes."))) == "http://example.com/notes"
-        assert native.text(detect(native.string("🔎 Check example.com/notes."))) == "https://example.com/notes"
-        assert detect(native.string("example.com and https://www.example.org")) == native.nil()
-        assert detect(native.string("mailto:reader@example.com")) == native.nil()
-        assert detect(native.string("https://reader:token@example.com/")) == native.nil()
-        assert native.text(detect(native.string("https://EXAMPLE.org/page#note"))) == "https://example.org/page"
+        assert only("Worth reading — example.com/notes.") == "https://example.com/notes"
+        assert only("🔎 Check http://example.com/notes.") == "http://example.com/notes"
+        assert only("🔎 Check example.com/notes.") == "https://example.com/notes"
+        let (two,rest) = detect("🔎 example.com and https://www.example.org !")
+        assert two.len() == 2 && rest == "🔎  and  !"
+        assert only("mailto:reader@example.com") == ""
+        assert only("https://reader:token@example.com/") == ""
+        assert only("https://EXAMPLE.org/page#note") == "https://example.org/page"
+    }
+}
+test "what he shared becomes a page, links or words" {
+    provide { native.Apple,Callbacks } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let none = native.nil()
+        let titled = sort([],["Notes from the tidal pools\nhttps://coast.example/pools#crabs"],none)
+        assert titled.words.is_empty() && titled.links == [sources.SharedArticle { url: "https://coast.example/pools" }]
+        let several = sort(["https://a.example/1","https://a.example/2","https://a.example/1","file:///private/x"],[],none)
+        assert several.links.len() == 2 && several.words.is_empty()
+        assert sort([],["Ask Maren about the lighthouse"],none).words == "Ask Maren about the lighthouse\n"
+        let quote = sort(["https://a.example/1"],["“The tide waits.”"],none)
+        assert quote.links.is_empty() && quote.words == "“The tide waits.”\n\nhttps://a.example/1\n"
+        assert sort(["https://a.example/1"],["A title"],none).words.is_empty()
+        let page = native.make(c"NSMutableDictionary")
+        for (key,said) in [("url","https://coast.example/pools"),("title","Pools"),("words",""),("html","<p>Whole</p>")] { native.put(page,key,native.string(said)) }
+        let whole = sort(["https://coast.example/pools"],[],page)
+        assert whole.links.len() == 1 && whole.page == "<p>Whole</p>" && whole.title == "Pools"
+        native.put(page,"words",native.string("A shell shifts."))
+        assert sort([],[],page).words == "> A shell shifts.\n\n[Pools](https://coast.example/pools)\n"
+        assert sort([],[" "],none).words.is_empty()
     }
 }
