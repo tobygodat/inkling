@@ -730,6 +730,66 @@ final class FoundationJourney: XCTestCase {
         XCTAssertTrue(field.waitForNonExistence(timeout: 5))
     }
 
+    /// What a search finds is on the screen once it is open: one short highlight of many, the comment on one,
+    /// a line far into a long one, and words far into a draft. Back is to the results each time.
+    @MainActor func testSearchOpensAtTheWords() throws {
+        continueAfterFailure = false
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let documents = data.appending(path: "documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        let marks: [[String: Any]] = (0..<90).map { i in
+            var mark: [String: Any] = ["id": "k\(i)", "text": "Passage \(i) on the tide."]
+            switch i {
+            case 40: mark["text"] = "The moon pulls the estuary twice a day."
+            case 52: mark["note"] = "Ask the harbourmaster."
+            case 60: mark["text"] = (0..<90).map { "Line \($0) of a highlight that goes on for pages. " }.joined() + "Then a kittiwake calls." + (0..<30).map { " And line \($0) after it." }.joined()
+            case 89: mark["text"] = "The last light is on the saltmarsh."
+            default: break
+            }
+            return mark
+        }
+        let book: [String: Any] = ["id": "kindle", "title": "On Tides", "author": "A. Tidewater", "marks": marks]
+        let catalog: [String: Any] = ["connections": [Any](), "destinations": [String: Any](), "channels": [String: Any](), "references": [String: Any](), "defaults": [String: Any](), "notebooks": ["kindle": book]]
+        try JSONSerialization.data(withJSONObject: catalog).write(to: data.appending(path: "sources.json"))
+        let draft = "On pigments" + (0..<160).map { i in
+            switch i {
+            case 90: return "\n\nThe pigment they called cinnabar came by sea."
+            case 159: return "\n\nIt ends in ochre."
+            default: return "\n\nParagraph \(i) is about nothing much, and runs on a little so that it takes a second line of the page."
+            }
+        }.joined()
+        try draft.write(to: documents.appending(path: "pigments.md"), atomically: true, encoding: .utf8)
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        let field = app.textFields["list-search"]
+        XCTAssertTrue(app.buttons["list-search"].waitForExistence(timeout: 15))
+        app.buttons["list-search"].tap()
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        for (word, title, away) in [("estuary", "On Tides", "passage 32 on"), ("harbourmaster", "On Tides", "passage 40 on"), ("kittiwake", "On Tides", "line 0 of"),
+                                    ("saltmarsh", "On Tides", "passage 70 on"), ("cinnabar", "On pigments", "paragraph 80 is"), ("ochre", "On pigments", "paragraph 140 is")] {
+            field.typeText(word)
+            let row = app.buttons["doc-\(title)"]
+            XCTAssertTrue(row.waitForExistence(timeout: 30), word)
+            XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            sleep(1)
+            row.tap()
+            XCTAssertTrue(app.buttons["BackButton"].waitForExistence(timeout: 10))
+            sleep(2)
+            capture("search-at-\(word)")
+            // Between the bar at the top and the dock at the foot.
+            let shown = wordsShown(from: 0.13, to: 0.86)
+            XCTAssertTrue(shown.contains(word), "\(word) is not in sight: \(shown)")
+            XCTAssertFalse(shown.contains(away), "\(word) opened at the start: \(shown)")
+            app.buttons["BackButton"].tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5), "Back is to the results")
+            XCTAssertEqual(field.value as? String, word)
+            XCTAssertTrue(row.exists)
+            app.buttons["clear-draft-search"].tap()
+        }
+    }
+
     /// Finds words far into a book, one after another, with the page following.
     /// What the screen shows between two heights, read from its picture. Asking for elements takes
     /// half a minute with a whole book open, and gives its words whether or not they are in sight.
@@ -1483,6 +1543,31 @@ final class FoundationJourney: XCTestCase {
         capture("ask-draft")
         // The passage is taller than the screen. The line he asked about is the one that shows.
         XCTAssertTrue(try onScreen().contains("trellis"))
+        // The notebook comes back the other way round, without one of the two. The other opens where it is now,
+        // and the one that is gone doesn't pass for it.
+        app.terminate()
+        let fewer = Array(marks.reversed().filter { $0["id"] as? String != "again" })
+        var next = catalog
+        next["notebooks"] = ["ask-kindle": ["id": "ask-kindle", "title": "On Tides", "marks": fewer] as [String: Any]]
+        try JSONSerialization.data(withJSONObject: next).write(to: data.appending(path: "sources.json"))
+        app.launch()
+        XCTAssertTrue(app.buttons["item-Walking"].waitForExistence(timeout: 20))
+        let turns = app.descendants(matching: .any).matching(identifier: "ask-turn")
+        for name in ["again", "last"] {
+            if name == "again" { open() }
+            let card = turns.element(boundBy: 0).buttons["citation-\(try XCTUnwrap(cards[name]))"]
+            XCTAssertTrue(card.waitForExistence(timeout: 5))
+            for _ in 0..<4 where !card.isHittable { turns.firstMatch.swipeDown() }
+            card.tap()
+            sleep(2)
+            capture("ask-changed-\(name)")
+            if name == "again" {
+                XCTAssertTrue(field.exists, "Ask stays open")
+                XCTAssertTrue(try onScreen().contains("no longer in the library"))
+            } else {
+                XCTAssertTrue(try onScreen().contains("The moon pulls the estuary"))
+            }
+        }
     }
 
     /// The words that can be read on the page, above the tab bar.

@@ -161,8 +161,14 @@ elsewhere: a damaged one, or one of another `FIND_VERSION`, is deleted and
 made again. `find_work.blood` brings it up to date on a worker after the
 library, a note or a draft changes, reading only what changed.
 `find_show.blood` puts the results in the list and opens one at its words,
-which leaves the saved reading place alone until he scrolls on. The Mac
-proof is `INKLING_FIND_PROOF=1`, and `INKLING_FIND_BENCH=<folder of notes>`
+which leaves the saved reading place alone until he scrolls on.
+`find_open.blood` opens anything that isn't in the reader: `find_open_place`
+takes a `FindPlace` and brings its words into view in a draft, a note or
+imported highlights, or gives back false if the piece is gone. A passage of
+the index holds many short highlights, so `find_mark` works out which
+highlight or comment a match is in from the notebook as it is now. The Mac
+proof is `INKLING_FIND_PROOF=1`, the iPhone's is
+`FoundationJourney/testSearchOpensAtTheWords`, and `INKLING_FIND_BENCH=<folder of notes>`
 writes timings to `timings.txt`.
 
 The iPhone build embeds InklingShare. Both bundles use the app's
@@ -192,12 +198,15 @@ drafts in; it is off at first and doesn't sync. `Turn.sent` keeps what went
 without being cited, whole, as `Turn.citations` does for the rest: at most
 200 turns, in `conversation.json` alone, which Clear empties. The words
 that went from the page itself (`reader_ask_body`, cut at the end of its
-chapter) are not kept there. `Citation.mark` is the id of the imported
-highlight to open at. Without it, or once that highlight has gone, the
-first one that says the same is opened. A card carries
-its own question (`AskCard`), so the same passage under two questions opens
-at the words of each. Earlier turns are never part of
-a request. The Mac proof is `INKLING_ASK_PROOF=1` with `INKLING_FAKE_AI=1`: it writes each
+chapter) are not kept there. A card carries its own question (`AskCard`),
+so the same passage under two questions opens at the words of each.
+`find_cited` opens notes, drafts and highlights through `find_open_place`.
+`Citation.mark` is the id of the imported highlight, and only that one is
+opened, wherever it stands in its notebook now. A conversation from before
+`mark` goes by the words. When what a card cites is gone, or his writing
+can't be saved, Ask stays open. A note or draft whose passage has changed
+opens and says so. A cited book opens like a search result: his place stays
+until he scrolls on. Earlier turns are never part of a request. The Mac proof is `INKLING_ASK_PROOF=1` with `INKLING_FAKE_AI=1`: it writes each
 request to `asked.json` in the data folder instead of sending it, and
 rebuilds the whole body from the kept turn, which has to match byte for
 byte apart from the page's own words, which it hands back to be checked.

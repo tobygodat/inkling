@@ -54,7 +54,12 @@ fn ask_real(dir: str,c: core.conversation.Citation) -> bool needs { std.sys.Fs }
             if m.note is .Some(note) && c.words.contains(note) { return false }
             left = left.replace(m.text,"")
         }
-        return left.trim().is_empty() && !c.mark.is_empty()
+        // A long highlight goes in stretches, each word for word.
+        for piece in left.split("\n\n") {
+            let whole = for m in book.marks { if m.text.contains(piece.trim()) { break true } } else { false }
+            if !whole { return false }
+        }
+        return !c.mark.is_empty()
     }
     let text = if c.item.starts_with("draft:") { core.documents.Documents.new(dir).read(id) ?? return false }
         else {
@@ -172,7 +177,7 @@ pub fn ask_proof(root: native.Obj,win: native.Obj,preferences: native.Obj,frame:
             native.put(db,"ask.chosen",ask_choice(c,tide.asked))
             dispatch(root,520)
             proof_wait(0.3)
-            if native.text(node(db,"sources.book")) != "ask-kindle" || node(db,"sources.quoteAt") != native.nil() { return 20 }
+            if native.text(node(db,"sources.book")) != "ask-kindle" || node(db,"sources.aim") != native.nil() { return 20 }
             if ask_seen(db,ASK_MOON) != seen { return 22 }
             if id == "again" { dispatch(root,1) }
         }
@@ -334,7 +339,7 @@ priv fn ask_private(root: native.Obj,win: native.Obj,frame: native.Obj,dir: str)
     draft_items(db,dir)
     if !find_fill_now(root) { return 50 }
     dispatch(root,3)
-    find_write(root,"draft:ask-proof","")
+    if !find_open_place(root,FindPlace { key: "draft:ask-proof" }) { return 50 }
     proof_wait(0.3)
     let own = ask_try(root,"What is vermilion here?") ?? return 4
     let sent = ask_went(dir,own) ?? return 51
@@ -362,6 +367,10 @@ priv fn ask_private(root: native.Obj,win: native.Obj,frame: native.Obj,dir: str)
     for c in ask_all(stale) { if c.words.contains("beetle") { return 57 } }
     if (ask_went(dir,stale) ?? return 58).contains("nobody") { return 58 }
     failed = ask_ends(root,dir)
+    if failed != 0 { return failed }
+    failed = ask_marks(root,frame,dir)
+    if failed != 0 { return failed }
+    failed = ask_kept(root,dir)
     if failed != 0 { return failed }
     if note_enabled(db) {
         failed = ask_note(root,frame,dir)
@@ -424,6 +433,144 @@ priv fn ask_ends(root: native.Obj,dir: str) -> u8 needs { native.Apple,Library,S
     dispatch(root,507)
     0
 }
+/// Clicks the card of this turn whose passage has these words in what the card holds.
+priv fn ask_press(root: native.Obj,turn: u64,has: str) -> bool needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    if value(db,"asking") == 0.0 { dispatch(root,1); dispatch(root,4) }
+    let cards = native.get(node(db,"ask.turn$turn.cards"),c"subviews")
+    for i in 0u64..native.get(cards,c"count").bits() {
+        let v = native.send(cards,c"objectAtIndex:",native.num(i))
+        if native.get(v,c"tag").bits() != 520 || !native.text(native.Apple.associated(v,native.Apple.sel(c"askPayload"))).contains(has) { continue }
+        native.set(root,c"act:",v)
+        proof_wait(0.5)
+        return true
+    }
+    false
+}
+priv fn ask_notebook(db: native.Obj,dir: str,book: Option<sources.SourceNotebook>) -> bool needs { native.Apple,std.sys.Fs } {
+    let catalog = sources.SourceCatalog.load(dir) ?? return false
+    if book is .Some(b) { let _ = catalog.notebooks.insert("find-kindle",b.clone()) } else { let _ = catalog.notebooks.remove("find-kindle") }
+    catalog.save(dir) ?? return false
+    native.put(db,"sources.catalog",native.string(catalog.to_json()))
+    true
+}
+/// Ask is still there, and says that what the card cites is not.
+priv fn ask_gone(db: native.Obj) -> bool needs { native.Apple } { value(db,"asking") == 1.0 && native.text(node(db,"ask.problem")).contains("no longer in the library") }
+/// Highlights open by themselves, however the notebook has changed, and one that is gone doesn't pass for another.
+priv fn ask_marks(root: native.Obj,frame: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let book = sight_notebook()
+    if !ask_notebook(db,dir,.Some(book.clone())) || !find_fill_now(root) { return 100 }
+    dispatch(root,1)
+    dispatch(root,20)
+    dispatch(root,507)
+    let long = ask_try(root,"Where does the kittiwake call?") ?? return 4
+    if ask_went(dir,long).is_none() { return 101 }
+    let twice = ask_try(root,"What is said about a lagoon?") ?? return 4
+    if ask_went(dir,twice).is_none() { return 101 }
+    for id in ["k2","k75"] { let n = 0u64; for c in ask_all(twice) { if c.mark == id { n += 1 } }; if n != 1 { return 102 } }
+    dispatch(root,1)
+    dispatch(root,4)
+    // Whatever wasn't cited is behind its line.
+    for i in ["0","1"] { native.put(db,"ask.chosen",native.string(i)); dispatch(root,ASK_SENT) }
+    // Pages into one highlight, the line he asked about.
+    if !ask_press(root,0,"kittiwake") { return 103 }
+    let .Some((v,above,_)) = sight_label(db,"kittiwake",0) else { return 103 }
+    let words = native.text(native.get(v,c"stringValue"))
+    let down = above+find_line(v,markup.utf16_len(words[0..words.find("kittiwake") ?? return 103]))
+    if above >= 0.0 || down < 60.0 || down > SETTINGS_HIGH-60.0 { return 104 }
+    let turned = book.clone()
+    turned.marks.reverse()
+    // As it came, then the other way round, then with the conversation read again.
+    for round in 0u64..3 {
+        if round == 1 && !ask_notebook(db,dir,.Some(turned.clone())) { return 105 }
+        if round == 2 && !Library.writer(db,.History) { return 105 }
+        for id in ["k75","k2","k75"] {
+            if !ask_press(root,1,"\"mark\":\"$id\"") { return 106 }
+            let nth = if (id == "k2") == (round == 0) { 0u64 } else { 1 }
+            if value(db,"asking") != 0.0 || !sight_whole(db,"lagoon",nth) || !sight_away(db,"lagoon",1-nth) { return 107 }
+        }
+    }
+    // One of the two is gone. The other says the same, and isn't what this answer cites.
+    let fewer = book.clone()
+    let _ = fewer.marks.remove(75) ?? return 105
+    if !ask_notebook(db,dir,.Some(fewer)) { return 105 }
+    if !ask_press(root,1,"\"mark\":\"k75\"") || !ask_gone(db) { return 108 }
+    if !native.render(frame,false,"$dir/ask-light-gone.png") { return 7 }
+    if !ask_press(root,1,"\"mark\":\"k2\"") || value(db,"asking") != 0.0 || !sight_whole(db,"lagoon",0) { return 109 }
+    if !ask_notebook(db,dir,.None) || !ask_press(root,1,"\"mark\":\"k2\"") || !ask_gone(db) { return 110 }
+    dispatch(root,500)
+    0
+}
+priv fn ask_lock(path: str,shut: bool) -> bool needs { native.Apple } {
+    let files = native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager")
+    let rule = native.make(c"NSMutableDictionary")
+    native.put(rule,"NSFilePosixPermissions",native.number(if shut { 320.0 } else { 448.0 }))
+    native.msg_three(files,native.Apple.sel(c"setAttributes:ofItemAtPath:error:"),rule,native.string(path),native.nil()).bits()&255 != 0
+}
+/// What an answer cites leaves his place in a book alone, and his writing where it is while it can't be saved.
+priv fn ask_kept(root: native.Obj,dir: str) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let lib = open_library("$dir/library") ?? return 120
+    let novel = for e in lib.entries() { if e.title == "Pride and Prejudice" { break e.id.value.clone() } } else { return 120 }
+    let saved = find_saved(db,novel)
+    dispatch(root,1)
+    dispatch(root,20)
+    dispatch(root,507)
+    let turn = ask_try(root,"In Pride and Prejudice, what does Elizabeth think of Darcy?") ?? return 4
+    let c = for c in ask_all(turn) { if c.item == novel { break c.clone() } } else { return 121 }
+    ask_open(root,c,turn.asked)
+    if !find_settled(db,novel) || value(node(db,"reader.model"),"reader.cited") == 0.0 { return 122 }
+    proof_wait(1.0)
+    find_nudge(db,-0.9)
+    proof_wait(0.1)
+    remember(db)
+    if value(node(db,"reader.model"),"reader.peek") != 1.0 || reader_here(db).0 != c.chapter.to_u64() || find_saved(db,novel) != saved { return 123 }
+    // Opened again from the shelf, it is where he left it. Read on from the passage, his place follows.
+    dispatch(root,1)
+    dispatch(root,1000)
+    proof_wait(1.0)
+    dispatch(root,2)
+    open_saved(root,novel)
+    if !find_settled(db,novel) || !saved.starts_with("${reader_here(db).0} ") || find_saved(db,novel) != saved { return 124 }
+    ask_open(root,c,turn.asked)
+    if !find_settled(db,novel) { return 125 }
+    find_nudge(db,300.0)
+    proof_wait(0.1)
+    remember(db)
+    if find_saved(db,novel) == saved || !find_saved(db,novel).starts_with("${c.chapter} ") { return 125 }
+    // A draft with the passage changed says so, and one that is gone leaves Ask open.
+    let docs = core.documents.Documents.new(dir)
+    dispatch(root,507)
+    let pots = ask_try(root,"Where is the heliotrope?") ?? return 4
+    if pots.citations.len() != 1 || pots.citations[0].item != "draft:ask-ends" { return 126 }
+    find_open_place(root,FindPlace { key: "draft:ask-proof" })
+    // His words can't be saved while the folder takes no files.
+    let editor = node(db,"writer.editor")
+    let had = native.text(native.get(editor,c"string"))
+    if !ask_lock("$dir/documents",true) { return 127 }
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: 0,length: 0 })
+    native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string("More "),native.Range { location: 0,length: 0 })
+    dispatch(root,4)
+    if !ask_press(root,0,"ask-ends") { return 127 }
+    if value(db,"asking") != 1.0 || native.text(node(db,"writer.id")) != "ask-proof" || native.text(native.get(editor,c"string")) != "More $had" { return 128 }
+    if !ask_lock("$dir/documents",false) { return 127 }
+    forget(db,"mac.alert")
+    if !ask_press(root,0,"ask-ends") || native.text(node(db,"writer.id")) != "ask-ends" || node(db,"mac.alert") != native.nil() { return 129 }
+    if (docs.read("ask-proof") ?? return 129) != "More $had" { return 129 }
+    dispatch(root,1)
+    find_open_place(root,FindPlace { key: "draft:ask-proof" })
+    docs.write("ask-ends","Pots\n\nThe heliotrope went to a neighbour.") ?? return 2
+    if !ask_press(root,0,"ask-ends") || !native.text(native.get(node(db,"mac.alert"),c"messageText")).contains("changed since the answer") { return 130 }
+    let r = native.text_range(node(db,"writer.editor"),c"selectedRange")
+    if native.text(node(db,"writer.id")) != "ask-ends" || r.location != 10 || r.length != 10 { return 131 }
+    forget(db,"mac.alert")
+    find_open_place(root,FindPlace { key: "draft:ask-proof" })
+    docs.remove("ask-ends") ?? return 2
+    if !ask_press(root,0,"ask-ends") || !ask_gone(db) || native.text(node(db,"writer.id")) != "ask-proof" { return 132 }
+    dispatch(root,500)
+    0
+}
 /// A note is cited from his folder, opens at the words, and stays behind once it has moved out.
 priv fn ask_note(root: native.Obj,frame: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
     let db = store(root)
@@ -453,5 +600,9 @@ priv fn ask_note(root: native.Obj,frame: native.Obj,dir: str) -> u8 needs { nati
     std.sys.Fs.rename("$folder/Garden/Beds.md","$dir/Beds-taken-out.md") ?? return 66
     let gone = ask_try(root,"What does the trellis want?") ?? return 4
     for c in ask_all(gone) { if c.item.starts_with("note:") { return 67 } }
+    // The card from before it went stays where it is, and says so.
+    native.put(db,"ask.chosen",ask_choice(c,turn.asked))
+    dispatch(root,520)
+    if !ask_gone(db) { return 69 }
     0
 }
