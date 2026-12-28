@@ -45,6 +45,61 @@ priv fn type_proof(root:native.Obj) -> bool needs { native.Apple,Library,std.sys
         value(db,"reader.width")==wide && native.text(node(db,"reader.face"))=="Source Serif 4"
 }
 
+priv fn proof_button(view: native.Obj,id: str) -> native.Obj needs { native.Apple } {
+    let parts = native.get(view,c"subviews")
+    for i in 0u64..native.get(parts,c"count").bits() {
+        let v = native.send(parts,c"objectAtIndex:",native.num(i))
+        if native.text(native.get(v,c"accessibilityIdentifier")) == id { return v }
+        let found = proof_button(v,id)
+        if found != native.nil() { return found }
+    }
+    native.nil()
+}
+/// The width as it is in the file, before reading it could put it right.
+priv fn width_saved(db: native.Obj,writing: bool) -> f64 needs { native.Apple,std.sys.Fs } {
+    let top = std.json.Cursor.new(core.files.read("${directory(db)}/settings.json") ?? return 0.0)
+    let look = if writing { top.field("appearance") ?? return 0.0 } else { (top.field("reading") ?? return 0.0).field("look") ?? return 0.0 }
+    look.f64_or("page_width",0.0) ?? 0.0
+}
+/// Page width stops at both ends, on Reading, on Writing and in the reader, and is the same once read back.
+priv fn width_proof(root: native.Obj) -> bool needs { native.Apple,Events,Library,std.sys.Fs,host.Secrets } {
+    let db = store(root)
+    let dir = directory(db)
+    let before = core.files.read("$dir/settings.json") ?? r#"{"provider":"Claude"}"#
+    let (low,high) = (core.appearance.NARROWEST.to_f64(),core.appearance.WIDEST.to_f64())
+    for writing in [false,true] {
+        let section = if writing { "writing" } else { "reading" }
+        settings_open(root,if writing { "writing" } else { "appearance" })
+        for up in [true,false] {
+            let end = if up { high } else { low }
+            for _ in 0u64..16 { mac_type(root,if up { TYPE_WIDE } else { TYPE_WIDE-1 }) }
+            if width_saved(db,writing) != end { return false }
+            load_settings(db,dir)
+            redraw(root)
+            if value(db,"settings.$section.width") != end { return false }
+            let body = node(db,"settings.body")
+            let (on,back) = if up { ("width-1","width-0") } else { ("width-0","width-1") }
+            let (stopped,open) = (proof_button(body,on),proof_button(body,back))
+            if stopped == native.nil() || native.yes(stopped,c"isEnabled") || !native.yes(open,c"isEnabled") { return false }
+            let _ = native.send(stopped,c"performClick:",native.nil())
+            if width_saved(db,writing) != end { return false }
+            let _ = native.send(open,c"performClick:",native.nil())
+            if width_saved(db,writing) != (if up { end-40.0 } else { end+40.0 }) { return false }
+        }
+    }
+    for tag in [239u64,238] {
+        for _ in 0u64..16 { if !Library.reader_change(db,tag) { return false } }
+        let end = if tag == 239 { high } else { low }
+        if width_saved(db,false) != end { return false }
+        load_settings(db,dir)
+        if value(db,"reader.width") != end { return false }
+    }
+    core.files.ordered(core.files.Destination { dir: dir.clone(),leaf: "settings.json",temp: "settings.tmp" },before) ?? return false
+    load_settings(db,dir)
+    settings_open(root,"appearance")
+    true
+}
+
 pub fn panel_proof(root:native.Obj,frame:native.Obj,dir:str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
     let db = store(root)
     let win = native.get(root,c"window")
@@ -64,6 +119,7 @@ pub fn panel_proof(root:native.Obj,frame:native.Obj,dir:str) -> u8 needs { nativ
         }
         settings_open(root,"appearance")
         if !type_proof(root) { return 51 }
+        if !width_proof(root) { return 52 }
         dispatch(root,10)
         // The rows' pictures come from a worker.
         proof_wait(0.1)
