@@ -898,17 +898,116 @@ test "a shared page with more words is kept over one whose picture never came" {
                 for page in [tide_book("$TIDE_REST${if had { photo } else { "" }}"),tide_book("$TIDE_REST${if has { photo } else { "" }}$extra")] {
                     let _ = q.take(a,page)?
                     let pass = if comes { provide { Dots } { receive_pending(dir,q)? } } else { receive_pending(dir,q)? }
-                    assert pass.received && pass.failures.is_empty() && q.pending()?.is_empty()
+                    // Only a picture that is really here holds up the newer page, which then waits.
+                    let held = comes && had && !has && page.contains(extra)
+                    assert pass.received != held && pass.failures.len() == (if held { 1 } else { 0 }) && q.has(a) == held
                 }
                 let _ = reread_article(lib,id)
                 let _ = reread_article(lib,id)
                 let text = open_library(lib)?.load(id)?.chapters[0].text
-                // Only a picture that is really here is kept over the newer page.
                 let newer = !(comes && had && !has)
                 assert text.contains("engineers arrived") && text.contains("old maps were recovered") == newer
                 assert std.sys.Fs.read_text(books.library.original_path(lib,id,.Article))?.contains("old maps were recovered") == newer
                 assert text.contains("](images/") == (comes && (had || has))
             }
         }
+    }
+}
+
+test "a shared page that says more but lacks a picture he has waits, and neither is lost" {
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let id = books.import.article_id(a.url)
+        let extra = "<p>The extra edition tells how all the old maps were recovered and who on the crew made the journey across the sea.</p>"
+        let photo = "<div class='relative overflow-hidden'><picture><img alt='The tide' src='/chart.png'></picture></div>"
+        let moved = photo.replace("/chart.png","/chart.png?signed=2")
+        // What the second page has for the picture, whether it comes, whether it says more, and whether it must wait.
+        for (name,second,comes,more,waits) in [("both",moved.clone(),true,true,false),("same",photo.clone(),false,true,false),("moved",moved.clone(),false,true,true),("movedSame",moved.clone(),false,false,false),("removed","",false,true,true),("removedSame","",false,false,false)] {
+            // Before the first page is read, and after.
+            for settled in [false,true] {
+                let temp = std.r#test.TempDir.with_prefix("inkling-share-apart")?
+                defer { let _ = try temp.close() }
+                let dir = std.path.join(temp.path(),"data")
+                let lib = "$dir/library"
+                let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+                assert store_page(lib,a,tide_book("")) is .Some(_)
+                let _ = q.take(a,tide_book("$TIDE_REST$photo"))?
+                assert (provide { Dots } { receive_pending(dir,q)? }).received
+                if settled { assert reread_article(lib,id) }
+                let page = tide_book("$TIDE_REST$second${if more { extra } else { "" }}")
+                let _ = q.take(a,page)?
+                let pass = if comes { provide { Dots } { receive_pending(dir,q)? } } else { receive_pending(dir,q)? }
+                // Once it is read, the picture he has is in its place whatever its address is now.
+                let held = waits && !(settled && name == "moved")
+                assert pass.received != held && !pass.rescan && pass.failures.len() == (if held { 1 } else { 0 })
+                if held { assert pass.failures[0].reason == APART && q.page(a) == .Some(page.clone()) } else { assert q.pending()?.is_empty() }
+                let _ = reread_article(lib,id)
+                let _ = reread_article(lib,id)
+                let text = open_library(lib)?.load(id)?.chapters[0].text
+                assert text.contains("](images/") && text.contains("engineers arrived") && text.contains("old maps were recovered") == (more && !held)
+                if !held { continue }
+                // A link on its own changes nothing, and what waits still does.
+                let _ = q.take(a,"")?
+                let again = receive_pending(dir,q)?
+                assert !again.rescan
+                if name == "moved" {
+                    // Trying again keeps both, now that the first is read.
+                    assert again.received && again.failures.is_empty() && q.pending()?.is_empty()
+                    assert reread_article(lib,id)
+                    let both = open_library(lib)?.load(id)?.chapters[0].text
+                    assert both.contains("](images/") && both.contains("old maps were recovered")
+                    continue
+                }
+                assert !again.received && again.failures.len() == 1 && again.failures[0].reason == APART && q.page(a) == .Some(page.clone())
+                if settled {
+                    // Remove gives it up, and leaves what he has.
+                    assert q.discard(a,again.failures[0].version)? && q.pending()?.is_empty() && q.page(a).is_none()
+                    assert open_library(lib)?.load(id)?.chapters[0].text == text
+                } else {
+                    // With the article deleted, the other copy is saved whole.
+                    let library = open_library(lib)?
+                    let _ = library.remove(id)?
+                    let last = receive_pending(dir,q)?
+                    assert last.received && last.failures.is_empty() && q.pending()?.is_empty()
+                    let now = open_library(lib)?.load(id)?.chapters[0].text
+                    assert now.contains("engineers arrived") && now.contains("old maps were recovered")
+                }
+            }
+        }
+        assert std.sync.Shared.with_mutex(asked) { n => n } == 0
+    }
+}
+test "a shared page without words he marked waits, and one that says less, or a link on its own, is quiet" {
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let id = books.import.article_id(a.url)
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-marked")?
+        defer { let _ = try temp.close() }
+        let dir = std.path.join(temp.path(),"data")
+        let lib = "$dir/library"
+        let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+        assert store_page(lib,a,tide_book(TIDE_REST)) is .Some(_)
+        let had = open_library(lib)?.load(id)?
+        open_library(lib)?.edit_highlights(id,[mark_of(had,"engineers arrived")],[])?
+        let sign = "<html><head><title>The tide book</title></head><body><article><h1>The tide book</h1><p>Sign in to read this article, which is only for those who have an account with us.</p><p>It takes a minute, and costs nothing at all.</p></article></body></html>"
+        for page in ["",tide_book(TIDE_REST),tide_book(""),sign] {
+            let _ = q.take(a,page)?
+            let pass = receive_pending(dir,q)?
+            assert pass.received && pass.failures.is_empty() && q.pending()?.is_empty()
+        }
+        let other = tide_book("<p>A new ending says that nobody had thought to measure it until the surveyors came, with poles and patience, and that they stayed for the whole of that long summer.</p>")
+        let _ = q.take(a,other)?
+        let pass = receive_pending(dir,q)?
+        assert !pass.received && !pass.rescan && pass.failures.len() == 1 && pass.failures[0].reason == APART && q.page(a) == .Some(other)
+        let _ = reread_article(lib,id)
+        assert open_library(lib)?.load(id)? == had
     }
 }

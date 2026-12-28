@@ -153,18 +153,25 @@ pub struct SavedLink { id: str,added: bool }
 pub fn store_page(dir: str,link: sources.SharedArticle,html: str) -> Option<SavedLink> needs { IndexGuard,std.sys.Clock,std.sys.Fs,std.sys.Random,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
     .Some(store_all(dir,link,html,false) ?? return .None)
 }
-/// `Page` has no article in it. `Disk` is a file that couldn't be read or written, so a later try can work.
+/// `Page` has no article in it. `Disk` is a file that couldn't be read or written, so a later try can work. `Apart`
+/// has more words than the article he has, and lacks something of it.
 @derive(Copy, Eq, Show)
-pub enum Unsaved { Page, Disk }
-/// With `whole`, a newer page of an article he has must be kept for it too, not only the article itself.
-pub fn store_all(dir: str,link: sources.SharedArticle,html: str,whole: bool) -> SavedLink needs { IndexGuard,std.sys.Clock,std.sys.Fs,std.sys.Random,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } fails { Unsaved } {
+pub enum Unsaved { Page, Disk, Apart }
+/// With `whole`, a newer page of an article he has must be kept for it too, not only the article itself. `his` is the
+/// page as he saw it, and not a download.
+pub fn store_all(dir: str,link: sources.SharedArticle,html: str,whole: bool,his: bool = false) -> SavedLink needs { IndexGuard,std.sys.Clock,std.sys.Fs,std.sys.Random,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } fails { Unsaved } {
     let current = open_library(dir) ?? fail Unsaved.Disk
     let url = if current.entry(books.import.article_id(link.url)) is .Some(_) { link.url.clone() } else { sources.source_address_cleaned(link.url) ?? link.url.clone() }
     // One he already has is read again with the page as it is now, when he isn't in the middle of it.
     let had=books.import.article_id(url)
     if current.entry(had) is .Some(_) {
         match (try books.library.load(dir,had)) {
-            .Ok(book) => if !books.library.is_placeholder(book) && (try gather_again(dir,had,html)).is_err() && whole { fail Unsaved.Disk }
+            .Ok(book) => if !books.library.is_placeholder(book) {
+                match (try gather_again(dir,had,html,his)) {
+                    .Ok(got) => if whole && got==.Apart { fail Unsaved.Apart }
+                    .Err(_) => if whole { fail Unsaved.Disk }
+                }
+            }
             // A file that is gone or broken is made again from this page.
             .Err(e) => if whole && e.kind!=.NotFound && e.kind!=.Invalid { fail Unsaved.Disk }
         }
