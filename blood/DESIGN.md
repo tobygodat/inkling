@@ -6,6 +6,8 @@ What is true of every screen today, on the iPhone first and then on the Mac. Cha
 
 **The name** is inkling, all lowercase, wherever a person sees or hears it, at the start of a sentence too. Its test version is inkling blood. If a sentence reads badly that way, reword it. The capital stays only in names a machine reads: bundle and file names, folders, settings and code. `build.sh` gives each app its shown name in `InfoPlist.strings`.
 
+**The icon** is an open book in one shape, and the space down its middle is a pencil, point down. Indigo `#233E66` on white, pale blue `#9DBBE8` on near-black in the dark. Both sides mirror each other exactly and nothing hangs below the book or is drawn on it. inkling and inkling blood share it. The drawing, the wordmark and how the files are made are in `icon/`.
+
 | | |
 |---|---|
 | Your words and theirs | Source Serif 4: titles, excerpts, pages. A page follows the chosen face |
@@ -56,6 +58,8 @@ The Mac shares the colors, the accent, the faces and what a row says. What follo
 **Rows** (`app/mac_rows.blood`). What the iPhone's rows say, in the same places, on a margin of 20 pt: title in serif 16, the small line in Inter 12, the picture on the right, 60 by 46 for an article and 36 by 54 for a cover. Every row of a list has one height, so a long list measures only what it shows. Pointing at a row lays a gray plate behind it.
 
 **Filters.** Behind one button beside Search, and under Show in the View menu. The filter in use stands beside the title in the accent, and a click on it brings the whole list back.
+
+**Collections.** Behind the same button, on both devices. An open one is the list itself, with everything in it wherever each piece lives, so search, swipes and menus work as they do elsewhere. Adding several puts a mark at the end of each row. Deleting or merging one never asks first, as it can be put back. They fill by themselves, quietly: a piece sorting added says which words it went by, in the menu that takes it out again.
 
 **Search.** The field takes the title's place, and its button becomes Close.
 
