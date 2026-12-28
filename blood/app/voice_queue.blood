@@ -6,7 +6,17 @@
 /// opens the piece's page, 370 stops, 371 shows a row's menu on the Mac.
 namespace app
 
-pub fn voice_queue_tag(tag: u64) -> bool { (tag >= 312 && tag <= 319) || (tag >= 368 && tag <= 371) }
+pub fn voice_queue_tag(tag: u64) -> bool { (tag >= 312 && tag <= 319) || (tag >= 368 && tag <= 376) }
+
+/// What was picked from a menu of the voice panel.
+pub fn voice_chosen(db: native.Obj) -> str needs { native.Apple } {
+    let chosen = native.text(node(db, "reader.option"))
+    let sender = node(db, "voice.sender")
+    if !chosen.is_empty() || native.phone() || sender == native.nil() { return chosen }
+    let vals = native.Apple.associated(sender, native.Apple.sel(c"inkVoiceVals"))
+    let i = native.get(sender, c"indexOfSelectedItem").bits()
+    if vals != native.nil() && i < voice_count(vals) { native.text(voice_at(vals, i)) } else { "" }
+}
 
 /// What the pressed button or menu item was for.
 priv fn voice_arg(db: native.Obj) -> str needs { native.Apple } {
@@ -17,12 +27,14 @@ priv fn voice_arg(db: native.Obj) -> str needs { native.Apple } {
 
 pub fn voice_queue_action(root: native.Obj, tag: u64) needs { native.Apple, Library } {
     let db = store(root)
+    if tag >= 372 { voice_remote_action(root, tag); return }
     let arg = voice_arg(db)
     if tag == 312 {
         if value(db, "reader.panel") != 300.0 {
             // Over a list, a draft or another piece it stands alone. On the piece's own page it is one of the voice's pages.
             let on_page = value(db, "page") > 0.5 && value(db, "tab") != 2.0 && node(db, "reader.model") != native.nil() && (value(db, "reader.speech") == 0.0 || voice_here(db))
             save(db, "voice.alone", if on_page { 0.0 } else { 1.0 })
+            save(db, "voice.home", 5.0)
         }
         voice_audition_stop(root)
         save(db, "voice.page", 5.0)
@@ -52,13 +64,7 @@ pub fn voice_queue_action(root: native.Obj, tag: u64) needs { native.Apple, Libr
         return
     }
     if tag == 317 {
-        let chosen = native.text(node(db, "reader.option"))
-        let sender = node(db, "voice.sender")
-        if chosen.is_empty() && !native.phone() && sender != native.nil() {
-            let vals = native.Apple.associated(sender, native.Apple.sel(c"inkVoiceVals"))
-            let i = native.get(sender, c"indexOfSelectedItem").bits()
-            if vals != native.nil() && i < voice_count(vals) { chosen = native.text(voice_at(vals, i)) }
-        }
+        let chosen = voice_chosen(db)
         if chosen == "end" { voice_sleep_set(root, -1.0) }
         else if !chosen.is_empty() { voice_sleep_set(root, (std.num.parse_u64(chosen) ?? return).to_f64()) }
         return
@@ -186,13 +192,7 @@ priv fn voice_row_menu(root: native.Obj, menu: native.Obj, e: books.listening.En
 /// The sleep timer, a row like the voice's own. Returns the height it takes.
 pub fn voice_sleep_row(root: native.Obj, page: native.Obj, p: native.Palette, w: f64, y: f64) -> f64 needs { native.Apple, Library } {
     let db = store(root)
-    let phone = native.phone()
-    let pad = if phone { ROW_SIDE } else { 18.0 }
-    let row_h = if phone { std.f64.max(48.0, vs_line(22.0)) } else { 36.0 }
-    let _ = vs_label(page, native.frame(pad, y + (row_h - 22.0) / 2.0, if large_type() { w - pad * 2.0 - 162.0 } else { 110.0 }, 22.0), "Sleep timer", "Inter-Regular", if phone { 15.0 } else { 14.0 }, p.ink, 1, 0)
     let end = voice_end_name(db)
-    let pw = if phone { 150.0 } else { 138.0 }
-    let ph = if phone { 48.0 } else { 26.0 }
     let now = voice_sleep_text(db)
     let names: Vec<str> = ["Off", "5 minutes", "10 minutes", "15 minutes", "30 minutes", "45 minutes", "1 hour", end]
     let vals: Vec<str> = ["0", "5", "10", "15", "30", "45", "60", "end"]
@@ -201,8 +201,7 @@ pub fn voice_sleep_row(root: native.Obj, page: native.Obj, p: native.Palette, w:
     if running {
         for i in 0u64..vals.len() { if vals[i] == "${value(db, "voice.sleepOf").to_u64()}" { names[i] = now.clone() } }
     }
-    let _ = vs_menu_button(root, page, native.frame(w - pad - pw, y + (row_h - ph) / 2.0, pw, ph), "Sleep timer", now, names.view_of(), vals.view_of(), 317, "", "sleep-timer", p)
-    row_h
+    voice_choice_row(root, page, p, w, y, "Sleep timer", now, names.view_of(), vals.view_of(), 317, "sleep-timer")
 }
 
 /// A piece's name, and what is said under it.
@@ -431,14 +430,19 @@ priv fn voice_strip_words(db: native.Obj) -> (str, str) needs { native.Apple } {
     let item = node(db, "voice.item")
     let title = native.text(node(item, "title"))
     if title.is_empty() { title = "Untitled" }
-    let piece = node(db, "voice.piece")
     if value(db, "reader.speech") == 1.0 && value(db, "voice.preparing") == 1.0 && node(db, "voice.curSeg") == native.nil() { return (title, "Opening…") }
+    let under = voice_under(db)
+    (title, if !under.is_empty() { under } else if value(db, "reader.speech") == 2.0 { "Paused" } else { "Listening" })
+}
+/// The chapter being heard, or where the article is from.
+pub fn voice_under(db: native.Obj) -> str needs { native.Apple } {
+    let piece = node(db, "voice.piece")
     if piece_chapters(piece) > 1 {
         let name = native.text(node(piece, "reader.title${piece_chapter(piece, value(db, "reader.segment").to_u64())}"))
-        if !name.is_empty() { return (title, name) }
+        if !name.is_empty() { return name }
     }
-    let (source, _) = row_said(item)
-    (title, if source.is_empty() { if value(db, "reader.speech") == 2.0 { "Paused" } else { "Listening" } } else { source })
+    let (source, _) = row_said(node(db, "voice.item"))
+    source
 }
 
 /// On the iPhone it stands on the tabs, and goes down with them over a page. On the Mac it is the foot

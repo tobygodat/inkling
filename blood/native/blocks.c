@@ -34,6 +34,11 @@ void *ink_detent_block(double height) {
 void *ink_menu_block(InkContext menu) {
     return Block_copy(^void *(void *suggested){ (void)suggested; return menu; });
 }
+/* A picture for the lock screen. It is asked for on any thread, at any size. */
+typedef struct { double w, h; } InkSize;
+void *ink_picture_block(InkContext picture) {
+    return Block_copy(^void *(InkSize size){ (void)size; return picture; });
+}
 void *ink_answer_block(int (*call)(void *), InkContext context) {
     return Block_copy(^_Bool(void){ return call(context) != 0; });
 }
