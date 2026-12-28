@@ -1,18 +1,33 @@
-"""Terminate only the headless app we started. Verify bytes outside TextKit."""
+"""Terminate only the headless app we started. Verify bytes outside TextKit.
+
+INKLING_MAC_APP is a proof build, by default the one mac-build.sh makes. mac_proof.py checks every launch.
+"""
 import os
 import pathlib
 import subprocess
 import tempfile
 import time
 
-binary = os.environ.get('INKLING_MAC_APP', 'blood/out/mac/Inkling.app') + '/Contents/MacOS/Inkling'
+import mac_proof
+
+app = os.environ.get('INKLING_MAC_APP') or pathlib.Path(__file__).resolve().parents[2] / 'out/mac-proof/Inkling.app'
 output = pathlib.Path(os.environ['OUT'])
-assert os.environ['INKLING_FAKE_AI'] == '1' and os.environ['INKLING_SNAPSHOTS'] == 'YES'
+
+
+def launch(start, location, flag, value, **options):
+    """Start the app with subprocess.run or Popen, once its build and environment are known to be safe."""
+    env = dict(os.environ, INKLING_DATA_DIR=location)
+    for other in ('INKLING_WRITER_BURST', 'INKLING_WRITER_EXITS', 'INKLING_WRITER_SYNC'):
+        env.pop(other, None)
+    env[flag] = value
+    return start([mac_proof.checked(app, env)], env=env, **options)
+
+
 def killed(burst):
     """Kill the app just after it types, and return whether the saved draft holds up."""
     with tempfile.TemporaryDirectory() as location:
         root = pathlib.Path(location)
-        process = subprocess.Popen([binary], env=dict(os.environ, INKLING_DATA_DIR=location, INKLING_WRITER_BURST=burst))
+        process = launch(subprocess.Popen, location, 'INKLING_WRITER_BURST', burst)
         return check_kill(root, process, burst)
 
 
@@ -56,7 +71,7 @@ with tempfile.TemporaryDirectory() as location:
     samples = {'bom': '\ufeffDesk\n\nRiver', 'nul': 'Desk\n\nRi\0ver', 'crlf': 'Desk\r\n\r\nRiver\r\n'}
     for key, text in samples.items():
         (docs / (key + '.md')).write_bytes(text.encode())
-    result = subprocess.run([binary], env=dict(os.environ, INKLING_DATA_DIR=location, INKLING_WRITER_EXITS='1'), timeout=60)
+    result = launch(subprocess.run, location, 'INKLING_WRITER_EXITS', '1', timeout=60)
     if (root / 'exits.txt').exists():
         report = (root / 'exits.txt').read_text()
         print(report)
@@ -67,6 +82,6 @@ with tempfile.TemporaryDirectory() as location:
     assert result.returncode == 0 and burst_ok and steady_ok
 
 with tempfile.TemporaryDirectory() as location:
-    result = subprocess.run([binary], env=dict(os.environ, INKLING_DATA_DIR=location, INKLING_WRITER_SYNC='1'), timeout=45)
+    result = launch(subprocess.run, location, 'INKLING_WRITER_SYNC', '1', timeout=45)
     print('Sync inside autosave delay, followed by local and remote disk comparison', result.returncode)
     assert result.returncode == 0
