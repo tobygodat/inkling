@@ -136,36 +136,36 @@ pub fn draw_lit(part: native.Obj, at: native.Size, ctx: native.Obj) needs { nati
     let end = start+native.msg_two(lm,gap,native.get(range,c"location"),native.get(range,c"endLocation")).bits()
     let (from,to) = (std.num.max(lit.location,start),std.num.min(lit.location+lit.length,end))
     if from <= start && to >= end { native.Apple.draw_fragment(part,words,at,ctx); return }
-    native.Graphics.save_state(ctx)
-    if from >= to {
-        native.Graphics.alpha(ctx,FAINT)
-        native.Apple.draw_fragment(part,words,at,ctx)
-        native.Graphics.restore_state(ctx)
-        return
-    }
-    let spots: Vec<native.Rect> = []
+    // Line by line, so only one the light ends in is drawn in pieces. A clip of several
+    // shapes becomes a mask, and putting a paragraph's letters through one nearly doubled the drawing.
     let lines = native.get(part,c"textLineFragments")
     for i in 0u64..native.get(lines,c"count").bits() {
         let line = native.send(lines,c"objectAtIndex:",native.num(i))
         let r = native.Apple.selection(line,native.Apple.sel(c"characterRange"))
-        let (a,b) = (std.num.max(from-start,r.location),std.num.min(to-start,r.location+r.length))
-        if a >= b { continue }
         let box = native.Apple.bounds(line,native.Apple.sel(c"typographicBounds"))
-        let x = native.Apple.sel(c"locationForCharacterAtIndex:")
-        let left = if a == r.location { -1000.0 } else { box.x+native.Apple.character(line,x,a).w }
-        let right = if b == r.location+r.length { 5000.0 } else { box.x+native.Apple.character(line,x,b).w }
-        spots.push(native.frame(at.w+left,at.h+box.y,right-left,box.h))
+        let spot = native.Size { w: at.w+box.x,h: at.h+box.y }
+        let (a,b) = (std.num.max(from,start+r.location),std.num.min(to,start+r.location+r.length))
+        if a >= b { draw_ink(line,spot,ctx,FAINT,-REACH,REACH); continue }
+        let edge = native.Apple.sel(c"locationForCharacterAtIndex:")
+        // On whole points the clip stays a plain rectangle.
+        let left = if a == start+r.location { -REACH } else { std.f64.round(spot.w+native.Apple.character(line,edge,a-start).w) }
+        let right = if b == start+r.location+r.length { REACH } else { std.f64.round(spot.w+native.Apple.character(line,edge,b-start).w) }
+        draw_ink(line,spot,ctx,FAINT,-REACH,left)
+        draw_ink(line,spot,ctx,1.0,left,right)
+        draw_ink(line,spot,ctx,FAINT,right,REACH)
     }
+}
+
+/// Further than any line goes to either side.
+priv const REACH: f64 = 10000.0
+
+/// The part of a line between two places across the page.
+priv fn draw_ink(line: native.Obj, at: native.Size, ctx: native.Obj, ink: f64, left: f64, right: f64) needs { native.Apple,native.Graphics } {
+    if left >= right { return }
     native.Graphics.save_state(ctx)
-    for r in spots { native.Graphics.add_rect(ctx,r) }
-    native.Graphics.clip(ctx)
-    native.Apple.draw_fragment(part,words,at,ctx)
-    native.Graphics.restore_state(ctx)
-    native.Graphics.add_rect(ctx,native.frame(at.w-2000.0,at.h-2000.0,10000.0,200000.0))
-    for r in spots { native.Graphics.add_rect(ctx,r) }
-    native.Graphics.clip_odd(ctx)
-    native.Graphics.alpha(ctx,FAINT)
-    native.Apple.draw_fragment(part,words,at,ctx)
+    if left > -REACH || right < REACH { native.Graphics.clip(ctx,native.frame(left,-REACH,right-left,2.0*REACH)) }
+    if ink < 1.0 { native.Graphics.alpha(ctx,ink) }
+    native.Apple.draw_fragment(line,native.Apple.sel(c"drawAtPoint:inContext:"),at,ctx)
     native.Graphics.restore_state(ctx)
 }
 
