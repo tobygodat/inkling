@@ -6,14 +6,26 @@ Comments cite ADRs, `DESIGN.md` and `PRODUCT.md`, which were removed in `c7c4a61
 
 ## Commands
 
-Prepend Homebrew rustup first: `export PATH=/opt/homebrew/opt/rustup/bin:$PATH`
+On the Mac, prepend Homebrew rustup first: `export PATH=/opt/homebrew/opt/rustup/bin:$PATH`
 
 - Rust workspace: `books/fetch-fixtures.sh && cargo test --workspace && cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - App (when `apple/` or `ffi/` UniFFI surface changes): `apple/core.sh && swift test --package-path apple/InklingCore && apple/snap.sh mac` and `apple/snap.sh iphone <udid>` (CI only compiles the iPhone journeys, so run them here)
 - Worker (`server/`): `cd server && bun install && bun run lint && bun run check && bun run test` (CI deploys on push to `main`)
 - Install on the Mac, without opening it: `apple/install.sh`
 - Free the disk that idle worktrees' builds take: `tools/clean-targets.sh` lists it, `--delete` deletes it
+- Blood (`blood/`): PRs go to `blood-main`. Every push there that passes CI installs itself on Toby's Mac and iPhone page as Inkling Blood; `blood/ship/install.sh --off` stops it
 - Real-device dev OTA (`com.tobygodat.inkling.dev`, no Apple upload): `apple/ota.sh`
+
+## Blood and the cloud
+
+Inkling is being ported to the Blood language on `blood-main`, and will move there in full. Until the port matches, the Rust, Swift and TypeScript on `main` are the reference and the shipping app. Run work in the cloud unless it needs Toby's Mac.
+
+- Start port work with `git fetch origin blood-main` and a branch from it, then read `blood/PORTING.md`. Merge `main` into `blood-main` after a fix lands on `main`, and port the fix.
+- The cloud environment's setup script installs Blood 0.0.19, clang 20 (the Worker's WebAssembly build fails on Ubuntu's clang 18) and the Rust toolchain. When `.github/actions/blood` pins a new Blood, change the script too.
+- Linux checks, from `blood/`: `blood pkg fetch && blood check && blood lint && ./test.sh core books markup sources server html feeds sync mcp host rendering`. The Worker, from `blood/server/`: `bun install --frozen-lockfile && bun run check && bun run lint && bun run test`.
+- Rust checks work there too, except `pride_and_prejudice_epub`: the Wayback Machine, which has the book it needs, doesn't answer from the cloud. Pass `-- --skip pride_and_prejudice_epub`; CI runs it.
+- `app`, `native`, `speech`, `pdftext`, `share` and `importing` need macOS. A PR to `blood-main` tests them on GitHub's Macs, builds both apps and uploads the Mac screenshots, so a cloud thread needs no Mac for that.
+- Only these need Toby's Mac: signing and installing Inkling Blood (`blood/ship/`), and `apple/install.sh`, `apple/ota.sh` and `apple/snap.sh iphone`. TestFlight builds of the Swift app come from the TestFlight workflow, when Toby asks.
 
 ## Product & Design Restraint
 
