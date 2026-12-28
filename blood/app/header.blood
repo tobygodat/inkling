@@ -126,7 +126,8 @@ pub fn reader_chrome_style(ctx: ChromeContext) -> (u64, bool) {
 }
 
 pub fn reader_system_dark(root: native.Obj) -> bool needs { native.Apple } {
-    if !native.phone() { return native.system_dark(root) }
+    // The views in the window follow the paper, so ask the window.
+    if !native.phone() { let win = native.get(root,c"window"); return native.system_dark(if win==native.nil() { root } else { win }) }
     let screen = native.get(native.Apple.cls(c"UIScreen"), c"mainScreen")
     native.get(native.get(screen, c"traitCollection"), c"userInterfaceStyle").bits() == 2
 }
@@ -138,7 +139,12 @@ priv fn app_palette(db:native.Obj) -> native.Palette needs { native.Apple } {
 
 pub fn home_palette(db:native.Obj) -> native.Palette needs { native.Apple } {
     let p = app_palette(db)
-    if native.phone() && value(db,"reader.match")==1.0 { control_palette(db,reader_palette(db,p)) } else { p }
+    // On the Mac the list and the page beside it are one sheet.
+    if !native.phone() { return mac_paper(db,p) }
+    if value(db,"reader.match")==1.0 { control_palette(db,reader_palette(db,p)) } else { p }
+}
+priv fn mac_paper(db:native.Obj,p:native.Palette) -> native.Palette needs { native.Apple } {
+    if value(db,"tab")==2.0 { paper_palette(value(db,"writer.tone").to_u64(),p) } else { reader_palette(db,p) }
 }
 
 /// The page under a list's own controls: his theme on the iPhone, light or dark on the Mac.
@@ -167,8 +173,12 @@ pub fn surfaces(root: native.Obj) -> Surfaces needs { native.Apple } {
         paper.ink = value(db, "paperText").to_u64()
     }
     let writing = value(db,"tab")==2.0
-    if !writing || (native.phone() && active_theme(db)!=native.nil()) { paper = reader_palette(db,paper) }
-    else if native.phone() { paper = paper_palette(value(db,"writer.tone").to_u64(),paper) }
+    if !native.phone() {
+        let sheet = mac_paper(db,paper)
+        return Surfaces { home:sheet.clone(),paper:sheet.clone(),chrome:sheet,reading:false }
+    }
+    if !writing || active_theme(db)!=native.nil() { paper = reader_palette(db,paper) }
+    else { paper = paper_palette(value(db,"writer.tone").to_u64(),paper) }
     let page = native.phone() && value(db,"pin")==0.0 && bar_page(db)
     let chrome = if native.phone() && reader_pinned(db) { reader_palette(db,base) } else if page || (native.phone() && browsing(db)) { paper.clone() } else { home.clone() }
     Surfaces { home, paper, chrome:control_palette(db,chrome), reading: page && !writing }
