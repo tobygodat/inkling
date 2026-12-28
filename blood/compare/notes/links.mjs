@@ -60,26 +60,33 @@ async function run() {
     assert.equal(a.tree()["New.md"], "Late [[Poem]].\n");
     step("a link written before the other device heard of the new name");
 
-    await start({ "Essay.md": "Words, [o](Other.md).\n", "Other.md": "One [[Essay]] two, [e](Essay.md).\n" });
-    await did(a, "rename", "Essay.md", "Poem");
-    await did(b, "rename", "Essay.md", "Song");
+    // Names no note had before: one that a deleted note had too could be for either.
+    await start({ "Rain.md": "Words, [o](Other.md).\n", "Other.md": "One [[Rain]] two, [e](Rain.md).\n" });
+    await did(a, "rename", "Rain.md", "Mist");
+    await did(b, "rename", "Rain.md", "Fog");
     await meet();
     const name = Object.keys(a.tree()).find((p) => a.tree()[p].startsWith("Words"));
     assert.deepEqual(a.tree(), { [name]: "Words, [o](Other.md).\n", "Other.md": `One [[${name.slice(0, -3)}]] two, [e](${name}).\n` });
     step("renamed on both, and the links follow the name that stays");
 
-    await start({ "Essay.md": "Words, [o](Other.md).\n", "Other.md": "One [e](Essay.md).\n" });
-    await did(a, "page", "Essay.md", "First");
-    await did(b, "rename", "Other.md", "Else");
+    await start({ "Pond.md": "Words, [o](Reed.md).\n", "Reed.md": "One [e](Pond.md).\n" });
+    await did(a, "page", "Pond.md", "First");
+    await did(b, "rename", "Reed.md", "Rush");
     await meet();
-    assert.deepEqual(a.tree(), { "Else.md": "One [e](Essay/Essay.md).\n", Essay: null, "Essay/Essay.md": "Words, [o](../Else.md).\n", "Essay/First.md": "" });
+    assert.deepEqual(a.tree(), { "Rush.md": "One [e](Pond/Pond.md).\n", Pond: null, "Pond/Pond.md": "Words, [o](../Rush.md).\n", "Pond/First.md": "" });
     step("a first page here while the note it links to was renamed there");
 
     // Where the links can't be for one note, nobody chooses for him: both texts stay, on both devices.
-    const both = async (what, files, move, line, mine, theirs) => {
-      for (const [one, two] of [[mine, theirs], [theirs, mine]]) {
-        await start({ ...files, "Other.md": `${line}\n` });
-        if (move) await did(a, "rename", ...move);
+    // The names are new each time, so that no deleted note is the reason.
+    let turn = 0;
+    const both = async (what, move, ...lines) => {
+      for (const flip of [false, true]) {
+        turn += 1;
+        const own = (text) => text.replace(/Essay|Poem|Ode/gu, (word) => `${word} ${turn}`);
+        const [line, mine, theirs] = lines.map(own);
+        const [one, two] = flip ? [theirs, mine] : [mine, theirs];
+        await start({ [own("Essay.md")]: "Words.\n", [own("Home/Poem.md")]: "Of home.\n", [own("Work/Poem.md")]: "Of work.\n", "Other.md": `${line}\n` });
+        if (move) await did(a, "rename", ...move.map(own));
         fs.writeFileSync(a.at("Other.md"), `${one}\n`);
         fs.writeFileSync(b.at("Other.md"), `${two}\n`);
         await meet();
@@ -88,12 +95,11 @@ async function run() {
       }
       step(`both kept: ${what}`);
     };
-    const poems = { "Essay.md": "Words.\n", "Home/Poem.md": "Of home.\n", "Work/Poem.md": "Of work.\n" };
-    await both("one link pointed at two notes of one name", poems, null, "One [[Essay]] two.", "One [[Home/Poem]] two.", "One [[Work/Poem]] two.");
-    await both("the same after the note it was for was renamed", poems, ["Essay.md", "Ode"], "One [[Essay]] two.", "One [[Home/Poem]] two.", "One [[Work/Poem]] two.");
-    await both("links to notes there are none of", poems, null, "One [[Essay]] two.", "One [[A/Gone]] two.", "One [[B/Gone]] two.");
-    await both("a link to two pages of the web", poems, null, "[r](https://example.org/docs) a", "[r](https://a.example/docs) a", "[r](https://b.example/docs) a");
-    await both("a link pointed elsewhere where the other wrote", poems, null, "One [[Essay]] two.", "One [[Work/Poem]] two.", "One [[Essay]] and two.");
+    await both("one link pointed at two notes of one name", null, "One [[Essay]] two.", "One [[Home/Poem]] two.", "One [[Work/Poem]] two.");
+    await both("the same after the note it was for was renamed", ["Essay.md", "Ode"], "One [[Essay]] two.", "One [[Home/Poem]] two.", "One [[Work/Poem]] two.");
+    await both("links to notes there are none of", null, "One [[Essay]] two.", "One [[A/Gone]] two.", "One [[B/Gone]] two.");
+    await both("a link to two pages of the web", null, "[r](https://example.org/docs) a", "[r](https://a.example/docs) a", "[r](https://b.example/docs) a");
+    await both("a link pointed elsewhere where the other wrote", null, "One [[Essay]] two.", "One [[Work/Poem]] two.", "One [[Essay]] and two.");
     fs.rmSync(tmp, { recursive: true });
   } finally {
     await w.stop();

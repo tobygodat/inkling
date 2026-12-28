@@ -226,8 +226,11 @@ test "a link he pointed elsewhere, or that may be for either of two notes, is ne
         assert page_move(r,page_id(r,"Old/Tide.md"),"Ebb.md") && joined(r,"A [[Tide]] b","A [[Ebb]] b","A [[Tide]] c") == "A [[Ebb]] c"
         let conn = note_open(r.index)?
         note_exec(conn,"INSERT INTO remote VALUES('f','','Far',1,1,'',0,'','','','',0,0),('n','f','Tide.md',0,1,'',0,'','','','',0,0)")?
-        let _ = native.Apple.sql_close(conn)
         assert joined(r,"A [[Tide]] b","A [[Ebb]] b","A [[Tide]] c") == "both kept"
+        // One of another name that isn't here yet is no reason.
+        note_exec(conn,"UPDATE remote SET name='Wave.md' WHERE id='n'")?
+        let _ = native.Apple.sql_close(conn)
+        assert joined(r,"A [[Tide]] b","A [[Ebb]] b","A [[Tide]] c") == "A [[Ebb]] c"
     }
 }
 
@@ -348,5 +351,18 @@ test "an index from before links keeps every version, id and mark of the sync wh
         assert agent_scalar(r.index,"SELECT group_concat(target) FROM links") == .Some("Essay") && held(r.index)? == before
         assert agent_scalar(r.index,"PRAGMA integrity_check") == .Some("ok") && held(r.index)? == before
         assert note_versions(r.index,other).len() == 4 && page_id(r,"Other.md") == other && note_read(r.folder,"Other.md") == .Some("[[Essay]] and ü's")
+    }
+}
+
+test "a link that went two ways when both ends moved apart is the same link" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-links")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Pond.md","Words, [o](Reed.md)."),("Reed.md","r")])?
+        assert page_move(r,page_id(r,"Reed.md"),"Rush.md") && note_new_inside(r.index,r.folder,page_id(r,"Pond.md"),"First").0.is_some()
+        for ours in ["Rush.md","../Rush.md"] {
+            assert note_merge(r.index,"Pond/Pond.md","W, [o](Reed.md).\n","W, [o]($ours).\n","W, [o](../Reed.md).\n").is_some()
+            assert note_merge(r.index,"Pond/Pond.md","W, [o](Reed.md).\n","W, [o](../Reed.md).\n","W, [o]($ours).\n").is_some()
+        }
     }
 }
