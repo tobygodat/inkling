@@ -38,7 +38,7 @@ Run `blood guide`, then the topics you need, before writing. `app/README.md` exp
 - `pkg/ui` has no iPhone text editor and one font per editor, which is why the UI is AppKit and UIKit.
 - A slice of a `str` becomes an owned `str` with `.clone()`. `dbg` prints only with `--dev`.
 - WebAssembly needs `BLOOD_WASM_LD` set to `~/.rustup/toolchains/1.99.1-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld`, target `wasm32-unknown-unknown`, `--emit cdylib`.
-- Linux builds the same three bundles, unsigned, with the Darwin SDK from omarchy-apple-dev (`linux.sh`). If `swift sdk list` shows nothing, an empty `~/.swiftpm` is hiding `~/.config/swiftpm`.
+- Linux builds the same three bundles, unsigned, with the Darwin SDK from omarchy-apple-dev and librsvg (`linux.sh`). If `swift sdk list` shows nothing, an empty `~/.swiftpm` is hiding `~/.config/swiftpm`.
 - `ci/mac-run.sh LANE 'COMMAND'` runs the last commit on a GitHub-hosted Mac. Everything sent there is public.
 
 Add what you learn here only if it would have saved you ten minutes.

@@ -6,6 +6,8 @@ What is true of every screen today, on the iPhone first and then on the Mac. Cha
 
 **The name** is inkling, all lowercase, wherever a person sees or hears it, at the start of a sentence too. Its test version is inkling blood. If a sentence reads badly that way, reword it. The capital stays only in names a machine reads: bundle and file names, folders, settings and code. `build.sh` gives each app its shown name in `InfoPlist.strings`.
 
+**The icon** is an open book in one shape, and the space down its middle is a pencil, point down. Indigo `#233E66` on white, pale blue `#9DBBE8` on near-black in the dark. Both sides mirror each other exactly and nothing hangs below the book or is drawn on it. inkling and inkling blood share it. The drawing, the wordmark and how the files are made are in `icon/`.
+
 | | |
 |---|---|
 | Your words and theirs | Source Serif 4: titles, excerpts, pages. A page follows the chosen face |
