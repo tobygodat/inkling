@@ -42,7 +42,7 @@ pub fn find_proof(root: native.Obj,win: native.Obj,frame: native.Obj,dir: str) -
         if value(db,"tab") != 1.0 || native.text(node(node(db,"loaded"),"title")) != "Pride and Prejudice" { return 8 }
         if value(node(db,"reader.model"),"reader.cited") == 0.0 { return 9 }
         // The bar says where he is looking, not the place he left.
-        if value(node(db,"loaded"),"chapter") == value(node(db,"reader.model"),"reader.peekChapter") || !native.text(native.get(node(db,"reader.place"),c"stringValue")).contains("XLIII") { return 18 }
+        if value(node(db,"loaded"),"chapter") == value(node(db,"reader.model"),"reader.peekChapter") || reader_here(db).0 != value(node(db,"reader.model"),"reader.peekChapter").to_u64() || !native.text(native.get(node(db,"reader.place"),c"stringValue")).contains("XLIII") { return 18 }
         if !native.render(frame,tone == 2,"$dir/find-$name-open.png") { return 6 }
         if find_top(db) != "Pride and Prejudice" { return 10 }
         find_type(root,"honeycomb")
@@ -63,5 +63,42 @@ pub fn find_proof(root: native.Obj,win: native.Obj,frame: native.Obj,dir: str) -
         dispatch(root,41)
         if node(db,"find.items") != native.nil() || native.get(node(db,"visible"),c"count").bits() == 0 { return 14 }
     }
+    0
+}
+
+/// Times the index and search on a made-up library, for `INKLING_FIND_BENCH=<a folder of notes>`.
+pub fn find_bench(root: native.Obj,dir: str,folder: str) -> u8 needs { native.Apple,Library,std.sys.Fs } {
+    let db = store(root)
+    let notes = "$dir/find-notes.sqlite"
+    let place = NoteRoot { path: folder.clone(),identity: note_root(folder) ?? return 40 }
+    if !(std.sys.Fs.exists(notes) ?? false) {
+        let walk = note_list(notes,place) ?? return 41
+        let _ = note_catch_up(notes,place,walk.files.len()) ?? return 42
+    }
+    let out = std.text.Builder.new()
+    let clock = native.Apple.media_time()
+    let file = find_file(dir)
+    for end in ["","-wal","-shm"] { std.sys.Fs.remove("$file$end") ?? {} }
+    clock = native.Apple.media_time()
+    if !(find_pass(file,dir,notes) ?? return 43) { return 44 }
+    out.push_str("fill: ${((native.Apple.media_time()-clock)*1000.0).to_u64()} ms\n")
+    clock = native.Apple.media_time()
+    if find_pass(file,dir,notes) ?? return 43 { return 45 }
+    out.push_str("nothing new: ${((native.Apple.media_time()-clock)*1000.0).to_u64()} ms\n")
+    clock = native.Apple.media_time()
+    for query in ["kingfisher","kingfihser","the","t","th","tha","thank","because of the","well good world","\"of the\"","people time year","zuqe","ann writer","page 777","world make very year still see own work"] {
+        let (best,worst,hits) = (std.f64.MAX,0.0f64,0u64)
+        for _ in 0u64..7 {
+            let pool = native.pool()
+            defer native.Apple.pop(pool)
+            let at = native.Apple.media_time()
+            hits = (find_answer(file,query) ?? return 46).hits.len()
+            let took = (native.Apple.media_time()-at)*1000.0
+            best = std.f64.min(best,took)
+            worst = std.f64.max(worst,took)
+        }
+        out.push_str("$query: best ${(best*10.0).to_u64().to_f64()/10.0} worst ${(worst*10.0).to_u64().to_f64()/10.0} ms, $hits found\n")
+    }
+    std.sys.write_text("$dir/timings.txt",out.finish()) ?? return 47
     0
 }

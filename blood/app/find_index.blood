@@ -212,8 +212,39 @@ priv fn find_has(rows: Vec<FindRow>,piece: u64) -> Option<u64> {
 /// Gives back the words as they were understood, which is what to mark.
 pub fn find_look(conn: u64,typed: str,limit: u64) -> (Vec<FindHit>,Vec<FindTerm>) needs { native.Apple } fails { NoteError } {
     let terms = find_mend(conn,find_read(typed))?
-    let hits: Vec<FindHit> = []
+    let hits = find_seek(conn,terms,limit)?
     if terms.is_empty() { return (hits,terms) }
+    let last = terms[terms.len()-1].clone()
+    if last.start.is_empty() || last.start.len() > 2 || hits.len() >= limit { return (hits,terms) }
+    // One or two letters of a word begin too many to look for. By themselves they find names, which are
+    // few, and after other words they wait for the rest.
+    if terms.len() == 1 {
+        for h in find_begun(conn,last.start,limit)? { 
+            let had = for k in hits { if k.key == h.key { break true } } else { false }
+            if !had && hits.len() < limit { hits.push(h.clone()) }
+         }
+    } else {
+        for h in find_seek(conn,terms.slice(0,terms.len()-1),limit)? {
+            let had = for k in hits { if k.key == h.key { break true } } else { false }
+            if !had && hits.len() < limit { hits.push(h.clone()) }
+        }
+    }
+    (hits,terms)
+}
+/// The pieces with a word in their name or their author's that begins this way.
+priv fn find_begun(conn: u64,start: str,limit: u64) -> Vec<FindHit> needs { native.Apple } fails { NoteError } {
+    let out: Vec<FindHit> = []
+    let stmt = agent_query(conn,"SELECT pk FROM piece WHERE ' '||title LIKE '% '||?1||'%' OR ' '||byline LIKE '% '||?1||'%' ORDER BY ' '||title LIKE '% '||?1||'%' DESC,at DESC,pk LIMIT $limit",[start.clone()])?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    while note_step(stmt)? {
+        let piece = note_number(note_column(stmt,0)?)
+        if find_hit(conn,FindRow { piece,row: piece*FIND_ROOM,score: 0.0 })? is .Some(hit) { out.push(hit) }
+    }
+    out
+}
+priv fn find_seek(conn: u64,terms: Vec<FindTerm>,limit: u64) -> Vec<FindHit> needs { native.Apple } fails { NoteError } {
+    let hits: Vec<FindHit> = []
+    if terms.is_empty() { return hits }
     let all = find_all(terms," AND ")
     let rows = find_rows(conn,"words : ($all)",limit*2)?
     if terms.len() > 1 {
@@ -256,7 +287,7 @@ pub fn find_look(conn: u64,typed: str,limit: u64) -> (Vec<FindHit>,Vec<FindTerm>
         if !h.named { h.score -= 500.0 }
     }
     hits.sort_by { a,b => if a.score == b.score { b.at.cmp(a.at) } else if a.score > b.score { .Less } else { .Greater } }
-    (hits,terms)
+    hits
 }
 fn find_covers(text: str,terms: Vec<FindTerm>) -> bool {
     let seen: Vec<u64> = []
@@ -301,6 +332,9 @@ test "the index finds a passage by its words, mended or apart, and names come fi
         assert apart.len() == 1 && apart[0].key == "note:3"
         let (marked,_) = find_look(conn,"pequod",20)?
         assert marked.len() == 1 && marked[0].marked
+        // The first letters of a word find names, and don't take away what the words before them found.
+        assert find_look(conn,"g",20)?.0[0].key == "note:2" && find_look(conn,"mo",20)?.0[0].key == "read:moby"
+        assert find_look(conn,"white w",20)?.0.len() == 2 && find_look(conn,"white wz",20)?.0.len() == 2 && find_look(conn,"white wzk",20)?.0.is_empty()
         let (author,_) = find_look(conn,"someone else",20)?
         assert author.len() == 4 && !author[0].named
         for odd in ["\"","'","') --","a","NEAR(","*","zzzzqqqq","𝔘 🌊","white \"","-"] { let _ = find_look(conn,odd,20)? }
