@@ -1680,6 +1680,10 @@ final class FoundationJourney: XCTestCase {
             capture("folds-menu-\(tone)")
             kettle.tap()
             sleep(1)
+            // The heading comes to the top, which puts the one over it out of sight.
+            capture("folds-jump-\(tone)")
+            editor.swipeDown()
+            sleep(1)
             XCTAssertEqual(marginArrows(app).count, 3)
 
             // Find reaches words that are folded away, and opens the section they are in.
@@ -1872,6 +1876,7 @@ final class FoundationJourney: XCTestCase {
             sleep(1)
             let open = head.frame.minY
             XCTAssertGreaterThan(open, app.frame.height)
+            XCTAssertFalse(app.buttons["retry-draft"].exists, "VoiceOver finds only what shows")
             choose("Fold All Sections")
             let arrows = marginArrows(app)
             XCTAssertEqual(arrows.count, 2)
@@ -1919,6 +1924,7 @@ final class FoundationJourney: XCTestCase {
             XCTAssertTrue(head.waitForExistence(timeout: 5))
             sleep(1)
             XCTAssertEqual(head.frame.minY, before, accuracy: 2)
+            XCTAssertFalse(app.buttons["restore-version"].exists, "VoiceOver finds only what shows")
             app.terminate()
         }
     }
