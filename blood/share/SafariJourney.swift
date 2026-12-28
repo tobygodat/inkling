@@ -2,7 +2,9 @@ import XCTest
 
 extension FoundationJourney {
     /// Opens inkling with an empty library that reads what the share sheet leaves.
-    @MainActor private func shareReader(_ dir: URL, _ tone: String = "light") -> XCUIApplication {
+    @MainActor private func shareReader(_ dir: URL) -> XCUIApplication {
+        let tone = ProcessInfo.processInfo.environment["INKLING_SHARE_TONE"] ?? "light"
+        XCUIDevice.shared.appearance = tone == "dark" ? .dark : .light
         let app = XCUIApplication()
         app.launchEnvironment = ["INKLING_DATA_DIR": dir.path, "INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": tone,
                                  "INKLING_TEST_SHARE": "1", "INKLING_SNAPSHOTS": "YES"]
@@ -27,6 +29,7 @@ extension FoundationJourney {
     @MainActor private func saved(_ host: XCUIApplication, _ words: String, _ picture: String, undo: Bool = false) {
         let card = host.staticTexts[words]
         XCTAssertTrue(card.waitForExistence(timeout: 25), host.debugDescription)
+        usleep(300_000)
         capture(picture)
         if undo { host.buttons["share-undo"].tap() }
         XCTAssertTrue(card.waitForNonExistence(timeout: 8))
