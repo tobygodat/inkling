@@ -1130,6 +1130,9 @@ final class FoundationJourney: XCTestCase {
             XCTAssertTrue(find.waitForNonExistence(timeout: 5))
             if app.buttons["done-typing"].exists { app.buttons["done-typing"].tap() }
             sleep(1)
+            // It scrolled to the words, which can put the first heading out of sight.
+            editor.swipeDown()
+            sleep(1)
             XCTAssertEqual(marginArrows(app).count, 3, "the section found in is open")
             XCTAssertEqual(editor.value as? String, body)
 
