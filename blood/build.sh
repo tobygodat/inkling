@@ -41,10 +41,12 @@ name=${INKLING_DISPLAY_NAME:-Inkling}
 key() { plutil -insert "$1" "-$2" "$3" "$plist"; }
 key CFBundleIdentifier string "$id"
 # People see the name in lowercase. Info.plist keeps the plain one, because Finder and the Dock show a
-# localized name only while the plain one matches the file's, and ship/phone.py checks it.
+# localized name only while the plain one matches the file's, and ship/phone.py checks it. On the iPhone
+# Blood is the app, so there "Inkling Blood" shows as inkling.
+shown=$(tr '[:upper:]' '[:lower:]' <<< "$name")
+if [[ $1 != mac ]]; then shown=${shown% blood}; fi
 localize() {
   mkdir -p "$1/en.lproj"
-  local shown; shown=$(tr '[:upper:]' '[:lower:]' <<< "$name")
   printf 'CFBundleName = "%s";\nCFBundleDisplayName = "%s";\n' "$shown" "$shown" > "$1/en.lproj/InfoPlist.strings"
 }
 localize "$res"
