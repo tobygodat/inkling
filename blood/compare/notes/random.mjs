@@ -213,7 +213,8 @@ async function run(seed) {
         for (const m of text?.matchAll(/(\[\[[^\]]+\]\]|\[words\]\((?:<[^>]*>|[^)]*)\))→(\d+)n/gu) ?? []) {
           const at = where.get(m[2]);
           // Deleted, or kept twice after two edits of one line.
-          if (at?.length !== 1 || twice.get(m[2])?.size !== 1 || p.includes(", edited on")) continue;
+          // One that was moved and saved as another file at once is a new note, and nothing says where it was.
+          if (at?.length !== 1 || twice.get(m[2])?.size !== 1 || twice.get(own(text))?.size !== 1 || p.includes(", edited on")) continue;
           const from = [...(seen.get(own(text)) ?? [])];
           const worked = [...(seen.get(m[2]) ?? [])].some((t) => from.some((q) => goal({ [q]: "", [t]: "" }, q, m[1]) === t));
           const now = goal(trees[0], p, m[1]) === at[0];

@@ -170,7 +170,7 @@ priv fn link_names(conn: u64,at: LinkTime) -> LinkNames { LinkNames { conn,at,kn
 priv fn link_named(mut names: LinkNames,key: str) -> Vec<(str,str)> needs { native.Apple } fails { NoteError } {
     if names.known.get_cloned(key) is .Some(rows) { return rows }
     let get = agent_query(names.conn,if names.at != .Now { r#"
-        SELECT m.pk AS pk,m.path AS path,m.back*2 AS late FROM moves m JOIN notes n ON n.pk=m.pk WHERE m.name=?1 AND m.planned<=?2 AND n.gone=0 AND n.folder=0
+        SELECT m.pk AS pk,m.path AS path,m.back*2+n.gone*4 AS late FROM moves m JOIN notes n ON n.pk=m.pk WHERE m.name=?1 AND m.planned<=?2 AND n.folder=0
         UNION ALL SELECT pk,path,1 FROM notes WHERE name=?1 AND gone=0 AND folder=0 AND pk NOT IN (SELECT pk FROM moves WHERE planned<=?2) ORDER BY late,pk"# }
         else { "SELECT pk,path FROM notes WHERE name=?1 AND gone=0 AND folder=0 AND ?2=?2 ORDER BY pk" },[key.clone(),if names.at == .Before { "0" } else { "1" }])?
     defer { let _ = native.Apple.sql_finalize(get) }
@@ -485,7 +485,8 @@ priv fn link_mend(index: str,folder: NoteRoot,id: str) -> bool needs { native.Ap
         }
         let conn = note_open(index)?
         defer { let _ = native.Apple.sql_close(conn) }
-        agent_exec(conn,"DELETE FROM fixes WHERE pk=(SELECT pk FROM notes WHERE id=?)",[id.clone()])?
+        // One for a note that was deleted waits, in case that note comes back.
+        agent_exec(conn,"DELETE FROM fixes WHERE pk=(SELECT pk FROM notes WHERE id=?) AND NOT EXISTS(SELECT 1 FROM notes t WHERE t.pk=fixes.note AND t.gone=1)",[id.clone()])?
         return changed
     }
     false
@@ -511,7 +512,7 @@ priv fn note_mend_all(index: str,folder: NoteRoot,busy: str) -> u64 needs { nati
         link_plan(conn)?
         note_exec(conn,"DELETE FROM fixes WHERE pk IN (SELECT pk FROM notes WHERE gone=1);
             DELETE FROM moves WHERE NOT EXISTS(SELECT 1 FROM notes WHERE gone=0 AND pending=1); COMMIT")?
-        let get = note_prepare(conn,"SELECT DISTINCT n.id FROM fixes f JOIN notes n ON n.pk=f.pk")?
+        let get = note_prepare(conn,"SELECT DISTINCT n.id FROM fixes f JOIN notes n ON n.pk=f.pk WHERE NOT EXISTS(SELECT 1 FROM notes t WHERE t.pk=f.note AND t.gone=1)")?
         defer { let _ = native.Apple.sql_finalize(get) }
         while note_step(get)? { ids.push(note_column(get,0)?) }
     }
