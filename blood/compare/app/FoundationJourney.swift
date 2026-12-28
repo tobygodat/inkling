@@ -1343,7 +1343,7 @@ final class FoundationJourney: XCTestCase {
         XCTAssertEqual(writing.value as? String, "1")
         for _ in 0..<2 { app.buttons["BackButton"].firstMatch.tap(); sleep(1) }
         ask("What does the vermilion trellis want?")
-        let draft = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'citation-' AND label CONTAINS 'Your draft'")).firstMatch
+        let draft = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'citation-' AND label CONTAINS 'Beds · Your note'")).firstMatch
         XCTAssertTrue(draft.wait(for: \.isHittable, toEqual: true, timeout: 20))
         sleep(2)
         draft.tap()
