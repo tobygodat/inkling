@@ -365,6 +365,13 @@ priv fn quick_settled(page: native.Obj,job: native.Obj,why: str) needs { native.
     quick_foot(page)
 }
 
+/// Whether the page holds words its file doesn't, whatever the dirty mark says.
+priv fn quick_unsaved(page: native.Obj,gate: native.Obj) -> bool needs { native.Apple } {
+    if node(gate,"id") == native.nil() { return !quick_blank(page) }
+    let disk = node(gate,"disk")
+    disk == native.nil() || !native.yes_to(writer_snapshot(store(page)),c"isEqualToString:",disk)
+}
+
 /// Saves what is on the page now, before anything takes it away. False keeps it where it is.
 pub fn quick_flush(root: native.Obj) -> bool needs { native.Apple,std.sys.Fs,std.sys.Clock } {
     let page = node(store(root),"quick.page")
@@ -376,6 +383,14 @@ pub fn quick_flush(root: native.Obj) -> bool needs { native.Apple,std.sys.Fs,std
         save(own,"writer.dirty",1.0)
         let _ = native.get(editor,c"unmarkText")
     }
+    // An edit nothing marked still counts. Its number has to pass the last save's, or the save is skipped.
+    let gate = node(own,"quick.gate")
+    lock_index()
+    if quick_unsaved(page,gate) {
+        save(own,"writer.rev",std.f64.max(value(own,"writer.rev"),value(gate,"rev"))+1.0)
+        save(own,"writer.dirty",1.0)
+    }
+    unlock_index()
     if value(own,"writer.dirty") == 0.0 { return true }
     let job = quick_job(page)
     let why = quick_commit(job)
@@ -389,8 +404,12 @@ priv fn quick_leave(root: native.Obj) -> bool needs { Library,native.Apple,std.s
     if !quick_flush(root) { return false }
     let page = node(db,"quick.page")
     let gate = node(store(page),"quick.gate")
-    // Nothing but spaces was typed. They don't wait there for the next note to start under.
-    if node(gate,"id") == native.nil() { quick_clear(page); return true }
+    if node(gate,"id") == native.nil() {
+        // Words without a file stay up. Nothing but spaces doesn't wait there for the next note to start under.
+        if !quick_blank(page) { return false }
+        quick_clear(page)
+        return true
+    }
     if quick_blank(page) { quick_drop(root,page,gate) } else { quick_name(gate) }
     if value(gate,"note") == 1.0 { note_schedule(root,true); note_schedule_sweep(db); return true }
     // The new draft is first in the list. The one he has open keeps its place.
@@ -405,17 +424,19 @@ priv fn quick_leave(root: native.Obj) -> bool needs { Library,native.Apple,std.s
 priv fn quick_goes(index: str,id: str) -> bool needs { native.Apple } { note_holder(index,id).is_none() }
 /// He took every word out again, so there is no note.
 priv fn quick_drop(root: native.Obj,page: native.Obj,gate: native.Obj) needs { native.Apple,std.sys.Fs } {
+    if !quick_blank(page) { return }
     let dir = directory(store(root))
-    if quick_disk(gate,dir) != nsstring_utf8(node(gate,"disk")) { return }
+    lock_index()
+    defer unlock_index()
+    let .Some(kept) = quick_disk(gate,dir) else { return }
+    if nsstring_utf8(node(gate,"disk")) != .Some(kept) { return }
     let id = native.text(node(gate,"id"))
     if value(gate,"note") == 1.0 && !quick_goes(note_database(gate),id) { return }
-    lock_index()
     let gone = if value(gate,"note") == 1.0 {
         let row = note_lookup(note_database(gate),id)
         let file: Option<NoteFile> = if row is .Some(r) { note_stat(note_local(gate),r.file.path) } else { .None }
         if file is .Some(f) { !isolated() && note_trash(note_local(gate),f) } else { false }
     } else { (try core.documents.Documents.new(dir).remove(id)) is .Ok(_) }
-    unlock_index()
     if gone { quick_clear(page) }
 }
 
