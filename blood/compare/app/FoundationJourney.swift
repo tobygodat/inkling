@@ -1503,23 +1503,32 @@ final class FoundationJourney: XCTestCase {
     /// One theme colors every part of the app. Each part is looked at where only the ground shows, in papers carried
     /// over from an earlier build, in themes he made, and as the system turns dark and light with the app open.
     @MainActor func testOneTheme() throws {
-        continueAfterFailure = true
-        defer { XCUIDevice.shared.appearance = .light }
+        let turn = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["INKLING_SNAP_DATA"])).appending(path: "turn")
+        // app/snap.sh turns the system. Setting it from inside a journey does nothing.
+        @MainActor func ask(_ what: String) throws {
+            try what.write(to: turn, atomically: true, encoding: .utf8)
+            for _ in 0..<50 where FileManager.default.fileExists(atPath: turn.path) { usleep(100_000) }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: turn.path), "app/snap.sh didn't hear \(what)")
+            sleep(1)
+        }
+        @MainActor func system(dark: Bool) throws { try ask(dark ? "dark" : "light") }
+        defer { try? system(dark: false) }
         let own = #"{"light":6,"dark":6,"day":[{"name":"Peach","background":16770256,"text":3810328,"accent":10502160}],"night":[{"name":"Pine","background":1057820,"text":14543842,"accent":8376488}]}"#
-        let starts: [(name: String, paper: String, tone: String, saved: [String], light: Int, dark: Int)] = [
-            ("sepia", "sepia", "system", [], 0xF4ECD8, 0x1A1A1D),
-            ("dusk", "dusk", "dark", [], 0xFDFDFC, 0x2B2D33),
-            ("own", "sepia", "system", ["-inkling.themes", own, "-inkling.themePair", "1"], 0xFFE4D0, 0x10241C),
+        // An argument is read as a property list, so the braces need quotes around them.
+        let starts: [(name: String, paper: String, tone: String, saved: [String], light: Int, dark: Int, names: (String, String))] = [
+            ("sepia", "sepia", "system", [], 0xF4ECD8, 0x1A1A1D, ("Sepia", "Ink")),
+            ("dusk", "dusk", "dark", [], 0xFDFDFC, 0x2B2D33, ("Cloud", "Dusk")),
+            ("own", "sepia", "system", ["-inkling.themes", "\"\(own.replacingOccurrences(of: "\"", with: "\\\""))\"", "-inkling.themePair", "1"], 0xFFE4D0, 0x10241C, ("Peach", "Pine")),
         ]
         for start in starts {
-            XCUIDevice.shared.appearance = .light
+            try system(dark: false)
+            try ask("new")
             let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
             try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
             try #"{"provider":"Claude","reading":{"synced":false,"look":{"mode":"\#(start.paper)"}}}"#
                 .write(to: data.appending(path: "settings.json"), atomically: true, encoding: .utf8)
             let app = XCUIApplication()
-            // An empty theme here is one that was never saved, whatever another journey left on this phone.
-            app.launchArguments = ["-inkling.theme", ""] + start.saved
+            app.launchArguments = start.saved
             app.launchEnvironment = ["INKLING_SNAPSHOTS": "YES", "INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": start.tone,
                 "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
             app.launch()
@@ -1544,20 +1553,22 @@ final class FoundationJourney: XCTestCase {
                 look("list", dark, [("the bar", 0.5, 0.075), ("the edge of the list", 0.01, 0.3), ("below the list", 0.5, 0.7), ("the foot", 0.01, 0.99)])
                 tabs.buttons["Library"].tap()
                 look("library", dark, [("the bar", 0.5, 0.075), ("below the list", 0.5, 0.7)])
-                walking.exists ? () : tabs.buttons["Inbox"].tap()
-                walking.tap()
+                tabs.buttons["Inbox"].tap()
+                (dark ? app.buttons["item-Self-Reliance"] : walking).tap()
                 XCTAssertTrue(app.textViews["reader"].waitForExistence(timeout: 10))
                 // With the page still open, the system turns and turns back.
                 look("reading", dark, [("the page", 0.01, 0.5), ("the head of the page", 0.01, 0.08), ("the foot of the page", 0.01, 0.99)])
                 if start.tone == "system" {
-                    XCUIDevice.shared.appearance = dark ? .light : .dark
+                    try system(dark: !dark)
                     look("turned", !dark, [("the page", 0.01, 0.5), ("the head of the page", 0.01, 0.08)])
-                    XCUIDevice.shared.appearance = dark ? .dark : .light
+                    try system(dark: dark)
                 }
                 app.buttons["appearance"].tap()
                 XCTAssertTrue(app.buttons["light-theme"].waitForExistence(timeout: 5))
+                XCTAssertEqual(app.buttons[dark ? "dark-theme" : "light-theme"].value as? String, dark ? start.names.1 : start.names.0)
                 look("sheet", dark, [("the page behind the sheet", 0.01, 0.3)])
                 app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap()
+                app.buttons["BackButton"].tap()
                 tabs.buttons["Writing"].tap()
                 look("notes", dark, [("the bar", 0.5, 0.075), ("below the list", 0.5, 0.75)])
                 app.buttons["new-document"].tap()
@@ -1566,7 +1577,7 @@ final class FoundationJourney: XCTestCase {
                 app.buttons["BackButton"].tap()
                 tabs.buttons["Appearance"].tap()
                 look("appearance", dark, [("the edge of the page", 0.01, 0.5), ("the head of the page", 0.01, 0.08)])
-                if start.tone == "system", !dark { XCUIDevice.shared.appearance = .dark }
+                if start.tone == "system", !dark { try system(dark: true) }
             }
         }
     }
