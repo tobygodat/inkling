@@ -164,7 +164,9 @@ library, a note or a draft changes, reading only what changed.
 which leaves the saved reading place alone until he scrolls on.
 `find_open.blood` opens anything that isn't in the reader: `find_open_place`
 takes a `FindPlace` and brings its words into view in a draft, a note or
-imported highlights, or gives back false if the piece is gone. A passage of
+imported highlights, or gives back false if the piece is gone. Back is to
+the same results as far down as they were, in the list the piece is in; a
+note's stay over the Mac's folder until the search is closed. A passage of
 the index holds many short highlights, so `find_mark` works out which
 highlight or comment a match is in from the notebook as it is now. The Mac
 proof is `INKLING_FIND_PROOF=1`, the iPhone's is
