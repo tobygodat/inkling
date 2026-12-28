@@ -377,6 +377,122 @@ final class FoundationJourney: XCTestCase {
         XCTAssertFalse(text("The harbour in winter.md").contains("dusk"))
     }
 
+    /// Three notes of one name: told apart, scrolled to, linked, and still the right one after a rename and a new launch.
+    @MainActor func testLinksToNotesOfOneName() throws {
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let writing = data.appending(path: "Writing")
+        for (path, body) in [("Home/Drafts/Poem", "The kettle sings at home."), ("Work/Drafts/Poem", "The lift hums at work."), ("Workshop/Poem", "The plane curls the oak."), ("Reading list", "First")] {
+            let file = writing.appending(path: "\(path).md")
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try body.write(to: file, atomically: true, encoding: .utf8)
+        }
+        func text(_ path: String) -> String { (try? String(contentsOf: writing.appending(path: path), encoding: .utf8)) ?? "" }
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        app.buttons["tab-writing"].tap()
+        let editor = app.textViews["editor"], list = app.buttons["doc-Reading list"], back = app.buttons["BackButton"]
+        XCTAssertTrue(list.waitForExistence(timeout: 10))
+        list.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        func words() -> String { editor.value as? String ?? "" }
+        /// The labels VoiceOver reads, for as many names as are offered.
+        func offered() -> [String] {
+            (0..<8).compactMap { let b = app.buttons["link-note-\($0)"]; return b.exists ? b.label : nil }
+        }
+        func offer(_ query: String) {
+            editor.typeText(query)
+            XCTAssertTrue(app.buttons["link-note-0"].waitForExistence(timeout: 5))
+            sleep(1)
+        }
+        func chip(_ label: String) -> XCUIElement { app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'link-note-' AND label == %@", label)).firstMatch }
+        let screen = app.windows.firstMatch.frame
+
+        editor.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        offer(" [[Poem")
+        XCTAssertEqual(offered().sorted(), ["Poem, in Home/Drafts", "Poem, in Work/Drafts", "Poem, in Workshop"])
+        capture("twins-offered")
+        let last = app.buttons["link-note-2"], first = app.buttons["link-note-0"]
+        XCTAssertGreaterThan(last.frame.maxX, screen.maxX, "they don't fit side by side")
+        first.swipeLeft()
+        sleep(1)
+        XCTAssertTrue(last.isHittable)
+        XCTAssertLessThanOrEqual(last.frame.maxX, screen.maxX)
+        capture("twins-scrolled")
+        last.swipeRight()
+        sleep(1)
+        XCTAssertGreaterThanOrEqual(first.frame.minX, 0, "and back again")
+        XCTAssertEqual(words(), "First [[Poem", "a swipe picks nothing")
+        let work = chip("Poem, in Work/Drafts")
+        work.tap()
+        XCTAssertTrue(first.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(words(), "First [[Work/Drafts/Poem]]")
+
+        // "Work" is a folder, and "Workshop" only begins like it.
+        editor.typeText(" [[")
+        offer("Work/")
+        XCTAssertEqual(offered(), ["Poem, in Work/Drafts"], "and no new note without a name")
+        capture("twins-folder")
+        for _ in 0..<5 { editor.typeText(XCUIKeyboardKey.delete.rawValue) }
+        offer("Works/")
+        XCTAssertEqual(offered(), ["Poem, in Workshop"])
+        for _ in 0..<9 { editor.typeText(XCUIKeyboardKey.delete.rawValue) }
+        app.buttons["done-typing"].tap()
+        sleep(1)
+        XCTAssertEqual(words(), "First [[Work/Drafts/Poem]]")
+
+        func open(_ body: String, _ shot: String) {
+            editor.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 150, dy: 36)).tap()
+            sleep(1)
+            XCTAssertEqual(words(), body)
+            XCTAssertEqual(back.label, "Reading list")
+            capture(shot)
+            back.tap()
+            sleep(1)
+        }
+        open("The lift hums at work.", "twins-opened")
+
+        back.tap()
+        app.buttons["doc-Work"].tap()
+        app.buttons["doc-Drafts"].tap()
+        let poem = app.buttons["doc-Poem"]
+        XCTAssertTrue(poem.waitForExistence(timeout: 5))
+        poem.press(forDuration: 1)
+        app.buttons["Rename…"].tap()
+        let field = app.alerts.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.buttons.firstMatch.tap()
+        field.typeText("Lift")
+        app.alerts.buttons["Rename"].tap()
+        XCTAssertTrue(app.buttons["doc-Lift"].waitForExistence(timeout: 5))
+        for _ in 0..<20 where text("Reading list.md").contains("Poem") { usleep(250_000) }
+        XCTAssertEqual(text("Reading list.md"), "First [[Work/Drafts/Lift]]")
+        XCTAssertEqual(text("Work/Drafts/Lift.md"), "The lift hums at work.")
+
+        app.terminate()
+        app.launch()
+        app.buttons["tab-writing"].tap()
+        XCTAssertTrue(list.waitForExistence(timeout: 10))
+        list.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        XCTAssertEqual(words(), "First [[Work/Drafts/Lift]]")
+        open("The lift hums at work.", "twins-reopened")
+
+        editor.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        offer(" [[Poem")
+        XCTAssertEqual(offered().sorted(), ["Poem, in Home/Drafts", "Poem, in Workshop"])
+        chip("Poem, in Home/Drafts").tap()
+        sleep(1)
+        XCTAssertEqual(words(), "First [[Work/Drafts/Lift]] [[Home/Drafts/Poem]]")
+        XCTAssertEqual(text("Home/Drafts/Poem.md"), "The kettle sings at home.")
+        XCTAssertEqual(text("Workshop/Poem.md"), "The plane curls the oak.")
+    }
+
     /// Run by compare/notes/phone.mjs, which has the server and the Mac's side.
     /// Driven by compare/fresh/fresh.mjs.
     @MainActor func testNewPhone() async throws {
