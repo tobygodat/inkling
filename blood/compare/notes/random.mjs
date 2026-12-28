@@ -69,7 +69,7 @@ async function run(seed) {
       say(`delete ${p} and its pages: ${code}`);
     }
   };
-  const words = (p) => p.includes("/") && path.basename(p) === `${path.basename(path.dirname(p))}.md`;
+  const words = (p) => p.includes("/") && path.basename(p).toLowerCase() === `${path.basename(path.dirname(p))}.md`.toLowerCase();
 
   const change = (d, who) => {
     const tree = d.tree();

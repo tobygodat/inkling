@@ -74,11 +74,13 @@ priv fn note_trim(index: str,folder: NoteRoot,id: str) needs { native.Apple } {
 priv fn note_reopen(index: str,folder: NoteRoot,intent: NoteIntent) -> bool needs { native.Apple } {
     if !note_preserve(index,intent.id,intent.body) { return false }
     if !intent.stage.is_empty() && note_displaced(intent.stage) is .Some(staged) {
-        if staged != intent.base && staged != intent.body {
-            if !note_preserve(index,intent.id,staged) ||
-                note_write(index,folder,intent.id,intent.path,intent.base,staged,false) != .Saved { return false }
-        }
-        if !note_discard_stage(intent.stage,staged) { return false }
+        // What was only half written there is the start of our own text.
+        if staged != intent.base && !intent.body.starts_with(staged) {
+            // Another app wrote to the file as it was replaced. That goes in on its own, once this save is done.
+            if !note_preserve(index,intent.id,staged) { return false }
+            let known = for other in note_intents(index) { if other.id != intent.id && other.stage == intent.stage { break true } } else { false }
+            if !known && !note_begin(index,NoteIntent { id: "retired:${intent.id}:${note_uuid()}",body: "",..intent.clone() }) { return false }
+        } else if !note_discard_stage(intent.stage,staged) { return false }
     }
     // It was stopped while it delivered a text that still waits, so that one goes again.
     if note_intent(index,"kept:${intent.id}") is .Some(waiting) { return note_finish(index,intent.id) && note_deliver(index,folder,waiting) }
