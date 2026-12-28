@@ -194,7 +194,9 @@ without being cited, whole, as `Turn.citations` does for the rest: at most
 that went from the page itself (`reader_ask_body`, cut at the end of its
 chapter) are not kept there. `Citation.mark` is the id of the imported
 highlight to open at. Without it, or once that highlight has gone, the
-first one that says the same is opened. Earlier turns are never part of
+first one that says the same is opened. A card carries
+its own question (`AskCard`), so the same passage under two questions opens
+at the words of each. Earlier turns are never part of
 a request. The Mac proof is `INKLING_ASK_PROOF=1` with `INKLING_FAKE_AI=1`: it writes each
 request to `asked.json` in the data folder instead of sending it, and
 rebuilds the whole body from the kept turn, which has to match byte for

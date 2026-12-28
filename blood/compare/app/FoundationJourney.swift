@@ -1482,10 +1482,74 @@ final class FoundationJourney: XCTestCase {
         sleep(3)
         capture("ask-draft")
         // The passage is taller than the screen. The line he asked about is the one that shows.
+        XCTAssertTrue(try onScreen().contains("trellis"))
+    }
+
+    /// The words that can be read on the page, above the tab bar.
+    @MainActor func onScreen() throws -> String {
         let request = VNRecognizeTextRequest()
         try VNImageRequestHandler(cgImage: XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)).perform([request])
-        let lines = (request.results ?? []).filter { $0.boundingBox.minY > 0.12 }.compactMap { $0.topCandidates(1).first?.string }
-        XCTAssertTrue(lines.contains { $0.contains("trellis") }, lines.joined(separator: "\n"))
+        return (request.results ?? []).filter { $0.boundingBox.minY > 0.12 }.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+    }
+
+    /// Two questions bring the same passage of a note, for words at its two ends. Each card opens at its own, also after a relaunch.
+    @MainActor func testTheSamePassageForTwoQuestions() throws {
+        continueAfterFailure = false
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        try FileManager.default.createDirectory(at: data.appending(path: "documents"), withIntermediateDirectories: true)
+        let rows = String(repeating: String(repeating: "Rows of beans and a line for each bed, turned twice before the frost. ", count: 12) + "\n\n", count: 12)
+        let ends = "Cinnabar pots stand by the door. " + String(repeating: "They are filled in spring and emptied when the leaves have gone. ", count: 12) + "Heliotrope closes the row."
+        try "Pots\n\n\(rows)\(ends)\n\n\(rows)".write(to: data.appending(path: "documents/pots.md"), atomically: true, encoding: .utf8)
+        try #"{"provider":"Claude","ask_writing":true}"#.write(to: data.appending(path: "settings.json"), atomically: true, encoding: .utf8)
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light",
+                                 "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+        let inbox = app.buttons["tab-inbox"]
+        let turns = app.descendants(matching: .any).matching(identifier: "ask-turn")
+        @MainActor func open() {
+            XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 20))
+            inbox.press(forDuration: 1.5)
+            app.buttons["Ask"].tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+        @MainActor func check(_ turn: Int, _ word: String, not other: String, _ shot: String) throws {
+            open()
+            let card = turns.element(boundBy: turn).buttons["citation-1"]
+            XCTAssertTrue(card.waitForExistence(timeout: 5))
+            for _ in 0..<4 where !card.isHittable { turns.firstMatch.swipeDown() }
+            card.tap()
+            sleep(3)
+            capture(shot)
+            let seen = try onScreen()
+            XCTAssertTrue(seen.contains(word), seen)
+            XCTAssertFalse(seen.contains(other), seen)
+            app.buttons["BackButton"].firstMatch.tap()
+            sleep(1)
+            inbox.tap()
+            sleep(1)
+        }
+        XCTAssertTrue(app.buttons["item-Walking"].waitForExistence(timeout: 20))
+        sleep(8)
+        for (n, word) in ["cinnabar", "heliotrope"].enumerated() {
+            open()
+            field.tap()
+            field.typeText("Where is the \(word)?")
+            app.buttons["ask-send"].tap()
+            XCTAssertTrue(turns.element(boundBy: n).buttons["citation-1"].waitForExistence(timeout: 20))
+            sleep(2)
+            app.buttons["ask-close"].tap()
+        }
+        try check(0, "Cinnabar", not: "Heliotrope", "ask-first-card")
+        try check(1, "Heliotrope", not: "Cinnabar", "ask-second-card")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["item-Walking"].waitForExistence(timeout: 20))
+        sleep(2)
+        try check(0, "Cinnabar", not: "Heliotrope", "ask-first-card-again")
+        try check(1, "Heliotrope", not: "Cinnabar", "ask-second-card-again")
     }
 
     @MainActor func capture(_ name: String) {

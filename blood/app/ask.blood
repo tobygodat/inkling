@@ -116,8 +116,9 @@ pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,na
     if tag == 520 {
         // Ask comes down with the keyboard as a question goes. A second tap on Send would open a source.
         if native.phone() && value(db,"motion.sent") > native.Apple.media_time() { return }
-        let .Ok(c) = (try std.json.decode<core.conversation.Citation>(native.text(node(db,"ask.chosen")))) else { return }
-        if c.item.contains(":") && find_cited(root,c,ask_asked(db,c)) { return }
+        let .Ok(card) = (try std.json.decode<AskCard>(native.text(node(db,"ask.chosen")))) else { return }
+        let c = card.cite
+        if c.item.contains(":") && find_cited(root,c,card.asked) { return }
         for t in 0u64..2 {
             for i in 0u64..native.get(node(db,"items$t"),c"count").bits() {
                 let item = entry(db,t,i)
@@ -125,7 +126,7 @@ pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,na
                 if !writer_leave(db) { return }
                 ask_close(db)
                 if value(db,"tab") != t.to_f64() || value(db,"pin") != 0.0 { switch_tab(root,t+1) }
-                native.put(item,"ask.passage",node(db,"ask.chosen"))
+                native.put(item,"ask.passage",native.string(std.json.encode(c)))
                 reader_drop(db,"reader.key")
                 dispatch(root,1000+i)
                 return
@@ -138,7 +139,7 @@ pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,na
             if native.text(node(item,"id")) != c.item { continue }
             if !writer_leave(db) { return }
             ask_close(db)
-            native.put(item,"ask.passage",node(db,"ask.chosen"))
+            native.put(item,"ask.passage",native.string(std.json.encode(c)))
             reader_drop(db,"reader.key")
             open_saved(root,c.item)
             return
@@ -170,13 +171,11 @@ pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,na
     }
 }
 
-/// The question a passage went with, the last of them if there are more.
-priv fn ask_asked(db: native.Obj,c: core.conversation.Citation) -> str needs { native.Apple } {
-    let history = std.json.decode<core.conversation.Conversation>(native.text(node(db,"ask.history"))) ?? return ""
-    let asked = ""
-    for t in history.turns { if t.citations.contains(c) || t.sent.contains(c) { asked = t.asked.clone() } }
-    asked
-}
+/// What a card holds: its passage and the question that one went with. Two questions can bring the same passage,
+/// each for words of its own.
+@derive(std.Json)
+priv struct AskCard { cite: core.conversation.Citation, asked: str }
+pub fn ask_choice(cite: core.conversation.Citation,asked: str) -> native.Obj needs { native.Apple } { native.string(std.json.encode(AskCard { cite: cite.clone(),asked: asked.clone() })) }
 
 priv fn ask_mount(root: native.Obj, host: native.Obj) needs { native.Apple } {
     let db = store(root)
@@ -383,7 +382,7 @@ priv fn ask_turn(root: native.Obj, rows: native.Obj, i: u64, turn: core.conversa
         for n in 0u64..shown.len() {
             let c = shown[n].clone()
             let title = if c.place.is_empty() { c.title.clone() } else { "${c.title} · ${c.place}" }
-            ask_card(root,deck,native.frame(0.0,spots[n],w,talls[n]),c,title,i,whole.contains(c.n.to_u64()),p)
+            ask_card(root,deck,native.frame(0.0,spots[n],w,talls[n]),c,turn.asked,title,i,whole.contains(c.n.to_u64()),p)
         }
         if wait > 0.0 { native.linger(native.get(deck,c"layer"),"opacity",-1.0,wait,0.15) }
     }
@@ -429,12 +428,12 @@ priv fn ask_drop(db: native.Obj, i: u64) -> bool needs { native.Apple } {
 }
 
 /// A passage that was sent. The card opens its piece, and where it is too short for the words, a second button shows them all.
-priv fn ask_card(root: native.Obj, deck: native.Obj, at: native.Rect, c: core.conversation.Citation, title: str, turn: u64, whole: bool, p: native.Palette) needs { native.Apple } {
+priv fn ask_card(root: native.Obj, deck: native.Obj, at: native.Rect, c: core.conversation.Citation, asked: str, title: str, turn: u64, whole: bool, p: native.Palette) needs { native.Apple } {
     let v = native.button(deck,native.frame(0.0,0.0,at.w,44.0),title,p.segment,p.ink,"Inter-Medium",13.0)
     native.identify(v,"citation-${c.n}",title)
     native.action(v,root,c"act:")
     native.set(v,c"setTag:",native.num(520))
-    native.Apple.associate(v,native.Apple.sel(c"askPayload"),native.string(std.json.encode(c)),1)
+    native.Apple.associate(v,native.Apple.sel(c"askPayload"),ask_choice(c,asked),1)
     place(v,at.x,at.y,at.w,at.h)
     citation_card(v,c,title,whole,p)
     if !whole && !citation_long(c,at.w) { return }

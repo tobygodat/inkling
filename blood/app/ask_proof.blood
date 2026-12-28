@@ -156,7 +156,7 @@ pub fn ask_proof(root: native.Obj,win: native.Obj,preferences: native.Obj,frame:
         if !native.render(native.get(preferences,c"contentView"),tone == 2,"$dir/ask-$name-settings.png") { return 7 }
         let mine = ask_try(root,"Which vermilion queen?") ?? return 4
         if mine.citations.len() != 1 || mine.citations[0].item != "draft:ask-proof" || ask_went(dir,mine).is_none() { return 14 }
-        native.put(db,"ask.chosen",native.string(std.json.encode(mine.citations[0])))
+        native.put(db,"ask.chosen",ask_choice(mine.citations[0],mine.asked))
         dispatch(root,520)
         proof_wait(0.3)
         if value(db,"tab") != 2.0 || native.text(node(db,"writer.id")) != "ask-proof" || value(db,"asking") != 0.0 { return 15 }
@@ -169,7 +169,7 @@ pub fn ask_proof(root: native.Obj,win: native.Obj,preferences: native.Obj,frame:
         // Two passages say it, and each opens at its own highlight.
         for (id,seen) in [("again",[true,false]),("last",[false,true])] {
             let c = for c in ask_all(tide) { if c.mark == id { break c.clone() } } else { return 20 }
-            native.put(db,"ask.chosen",native.string(std.json.encode(c)))
+            native.put(db,"ask.chosen",ask_choice(c,tide.asked))
             dispatch(root,520)
             proof_wait(0.3)
             if native.text(node(db,"sources.book")) != "ask-kindle" || node(db,"sources.quoteAt") != native.nil() { return 20 }
@@ -177,7 +177,7 @@ pub fn ask_proof(root: native.Obj,win: native.Obj,preferences: native.Obj,frame:
             if id == "again" { dispatch(root,1) }
         }
         if !native.render(native.get(preferences,c"contentView"),tone == 2,"$dir/ask-$name-highlight.png") { return 7 }
-        native.put(db,"ask.chosen",native.string(std.json.encode(turn.citations[0])))
+        native.put(db,"ask.chosen",ask_choice(turn.citations[0],turn.asked))
         dispatch(root,520)
         proof_wait(1.0)
         if native.text(node(node(db,"loaded"),"id")) != turn.citations[0].item || value(node(db,"reader.model"),"reader.cited") == 0.0 { return 17 }
@@ -282,7 +282,7 @@ priv fn ask_pages(root: native.Obj,dir: str) -> u8 needs { native.Apple,Library,
     let c = for c in ask_all(next) { if c.words.contains("amaranth") { break c.clone() } } else { return 79 }
     if c.words.len() < 240 || c.item != "ask-beds" { return 79 }
     dispatch(root,1)
-    ask_open(root,c)
+    ask_open(root,c,next.asked)
     proof_wait(0.6)
     m = node(db,"reader.model")
     let shown = native.text(native.get(node(m,"reader.text"),c"string"))
@@ -292,8 +292,8 @@ priv fn ask_pages(root: native.Obj,dir: str) -> u8 needs { native.Apple,Library,
     dispatch(root,20)
     0
 }
-priv fn ask_open(root: native.Obj,c: core.conversation.Citation) needs { Library,Settings,Events,native.Apple,host.Secrets,std.sys.Fs,std.sys.Clock } {
-    native.put(store(root),"ask.chosen",native.string(std.json.encode(c)))
+priv fn ask_open(root: native.Obj,c: core.conversation.Citation,asked: str) needs { Library,Settings,Events,native.Apple,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    native.put(store(root),"ask.chosen",ask_choice(c,asked))
     dispatch(root,520)
     proof_wait(0.6)
 }
@@ -309,7 +309,7 @@ priv fn ask_private(root: native.Obj,win: native.Obj,frame: native.Obj,dir: str)
     let civil = ask_try(root,"What does he say of standing armies and a wooden gun?") ?? return 4
     if ask_went(dir,civil) != .Some("") || ask_all(civil).is_empty() { return 40 }
     let old = for c in ask_all(civil) { if c.title.contains("Civil Government") { break c.clone() } } else { return 41 }
-    ask_open(root,old)
+    ask_open(root,old,civil.asked)
     if native.text(node(node(db,"loaded"),"id")) != old.item || value(node(db,"reader.model"),"reader.cited") == 0.0 { return 42 }
     // A book he is partway through, named and not.
     let lib = open_library("$dir/library") ?? return 43
@@ -361,11 +361,67 @@ priv fn ask_private(root: native.Obj,win: native.Obj,frame: native.Obj,dir: str)
     let stale = ask_try(root,"Which beetle is vermilion?") ?? return 4
     for c in ask_all(stale) { if c.words.contains("beetle") { return 57 } }
     if (ask_went(dir,stale) ?? return 58).contains("nobody") { return 58 }
+    failed = ask_ends(root,dir)
+    if failed != 0 { return failed }
     if note_enabled(db) {
         failed = ask_note(root,frame,dir)
         if failed != 0 { return failed }
     }
     dispatch(root,ASK_WRITING)
+    0
+}
+/// Clicks a turn's own card, and says whether the draft opened with this word selected and in sight.
+priv fn ask_click(root: native.Obj,turn: u64,word: str) -> bool needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    dispatch(root,1)
+    dispatch(root,4)
+    let cards = native.get(node(db,"ask.turn$turn.cards"),c"subviews")
+    for i in 0u64..native.get(cards,c"count").bits() {
+        let v = native.send(cards,c"objectAtIndex:",native.num(i))
+        if native.get(v,c"tag").bits() != 520 { continue }
+        native.set(root,c"act:",v)
+        proof_wait(0.6)
+        let editor = node(db,"writer.editor")
+        let body = native.text(native.get(editor,c"string"))
+        let at = body.find(word) ?? return false
+        let r = native.text_range(editor,c"selectedRange")
+        let line = page_line(node(db,"writer.scroll"),at) ?? return false
+        return native.text(node(db,"writer.id")) == "ask-ends" && r.location == at && r.length == word.len() && line >= 0.0 && line <= bounds(node(db,"writer.scroll")).h-84.0
+    }
+    false
+}
+/// Two questions bring the very same passage, for words at its two ends. Each card opens at its own, whichever was asked last.
+priv fn ask_ends(root: native.Obj,dir: str) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let rows = "${"Rows of beans and a line for each bed, turned twice before the frost. ".repeat(12)}\n\n".repeat(12)
+    let ends = "Cinnabar pots stand by the door. ${"They are filled in spring and emptied when the leaves have gone. ".repeat(12)}Heliotrope closes the row."
+    core.documents.Documents.new(dir).write("ask-ends","Pots\n\n$rows$ends\n\n$rows") ?? return 2
+    draft_items(db,dir)
+    if !find_fill_now(root) { return 90 }
+    dispatch(root,20)
+    dispatch(root,507)
+    let first = ask_try(root,"Where is the cinnabar?") ?? return 4
+    let second = ask_try(root,"Where is the heliotrope?") ?? return 4
+    if first.citations.len() != 1 || first.citations != second.citations || first.citations[0].words.len() < 800 { return 91 }
+    if ask_went(dir,second).is_none() { return 92 }
+    for (turn,word) in [(0u64,"Cinnabar"),(1u64,"Heliotrope"),(0u64,"Cinnabar")] { if !ask_click(root,turn,word) { return 93 } }
+    // The same after the conversation is read again, as it was kept before there was more to a passage.
+    let old = std.json.encode(core.conversation.Conversation { turns: [first.clone(),second.clone()] }).replace(",\"mark\":\"\"","").replace(",\"sent\":[]","")
+    if old.contains("\"mark\"") || old.contains("\"sent\"") { return 94 }
+    std.sys.write_text("$dir/conversation.json",old) ?? return 94
+    if !Library.writer(db,.History) { return 94 }
+    for (turn,word) in [(1u64,"Heliotrope"),(0u64,"Cinnabar")] { if !ask_click(root,turn,word) { return 95 } }
+    // And for a passage that was sent and not cited.
+    let quiet: Vec<core.conversation.Turn> = []
+    for t in [first,second] { let q = t.clone(); q.sent = t.citations.clone(); q.citations = []; quiet.push(q) }
+    core.conversation.Conversation { turns: quiet }.save(dir) ?? return 96
+    if !Library.writer(db,.History) { return 96 }
+    dispatch(root,1)
+    dispatch(root,4)
+    for i in ["0","1"] { native.put(db,"ask.chosen",native.string(i)); dispatch(root,ASK_SENT) }
+    for (turn,word) in [(0u64,"Cinnabar"),(1u64,"Heliotrope"),(0u64,"Cinnabar")] { if !ask_click(root,turn,word) { return 97 } }
+    dispatch(root,1)
+    dispatch(root,507)
     0
 }
 /// A note is cited from his folder, opens at the words, and stays behind once it has moved out.
@@ -381,7 +437,7 @@ priv fn ask_note(root: native.Obj,frame: native.Obj,dir: str) -> u8 needs { nati
     let turn = ask_try(root,"What does the trellis want?") ?? return 4
     let c = for c in ask_all(turn) { if c.item.starts_with("note:") { break c.clone() } } else { return 62 }
     if c.title != "Beds" || c.place != "Your note" || ask_went(dir,turn).is_none() { return 63 }
-    ask_open(root,c)
+    ask_open(root,c,turn.asked)
     let editor = node(db,"writer.editor")
     if native.text(node(node(db,"writer.item"),"path")) != "Garden/Beds.md" { return 64 }
     let at = native.text_range(editor,c"selectedRange").location
