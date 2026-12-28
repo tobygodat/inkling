@@ -143,6 +143,19 @@ pub fn note_scanned(move job: native.Obj) {
     }
 }
 
+/// Where the caret goes in a text that changed elsewhere, so that it stays by the words it was by.
+priv fn note_caret(old: str,body: str,at: u64) -> u64 {
+    let (start,old_end,end) = changed(old,body)
+    let place = markup.utf16_to_utf8(old,at)
+    if place <= start { return at }
+    if place < old_end { return markup.utf16_len(body[..body.floor_char_boundary(std.num.min(place,end))].clone()) }
+    markup.utf16_len(body[..place-old_end+end].clone())
+}
+test "the caret stays by its words when a link before it is put right" {
+    let (old,body) = ("é [[Ideas]] and here","é [[Better ideas]] and here")
+    assert note_caret(old,body,17) == 24 && note_caret(old,body,2) == 2 && note_caret(old,old,5) == 5 && note_caret(old,body,20) == 27
+}
+
 /// Shows what the open note says now, once nothing typed here is waiting to be saved: saving merges the two.
 pub fn note_refresh(root: native.Obj) needs { native.Apple,Library } {
     let db = store(root)
@@ -169,6 +182,7 @@ pub fn note_refresh(root: native.Obj) needs { native.Apple,Library } {
     let body = note_read(folder,native.text(node(item,"path"))) ?? return
     if body == native.text(node(db,"writer.disk")) { return }
     if !note_preserve(index,id,body) { unsaved(db,"Couldn’t keep a copy of this version first, so nothing was changed."); return }
+    let before = native.text(node(db,"writer.disk"))
     if native.phone() {
         let offset = native.Apple.dimensions(editor,native.Apple.sel(c"contentOffset"))
         let caret = native.Apple.range(editor,native.Apple.sel(c"selectedRange"))
@@ -177,7 +191,7 @@ pub fn note_refresh(root: native.Obj) needs { native.Apple,Library } {
         writer_replace(db,body,false)
         hidden(node(db,"writer.placeholder"),!body.is_empty())
         let length = native.get(node(db,"writer.disk"),c"length").bits()
-        let start = std.num.min(length,caret.location)
+        let start = std.num.min(length,note_caret(before,body,caret.location))
         native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: start,length: std.num.min(caret.length,length-start) })
         let _ = native.get(editor,c"layoutIfNeeded")
         native.Apple.size(editor,native.Apple.sel(c"setContentOffset:"),offset)
@@ -192,7 +206,7 @@ pub fn note_refresh(root: native.Obj) needs { native.Apple,Library } {
     writer_replace(db,body,false)
     hidden(node(db,"writer.placeholder"),!body.is_empty())
     let length = native.get(node(db,"writer.disk"),c"length").bits()
-    let start = std.num.min(length,caret.location)
+    let start = std.num.min(length,note_caret(before,body,caret.location))
     native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: start,length: std.num.min(caret.length,length-start) })
     let last = std.f64.max(0.0,bounds(editor).h-bounds(clip).h)
     native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.min(offset,last) })

@@ -353,14 +353,16 @@ priv fn link_plain(path: str) -> str {
     if path.starts_with(" ") || path.ends_with(" ") { "" } else { path.clone() }
 }
 
-/// How a link in the note at `from` is written so that it finds the note `to` at `path`.
-priv fn link_spell(mut names: LinkNames,way: LinkWay,from: str,to: str,path: str) -> str needs { native.Apple } fails { NoteError } {
-    if way == .Relative { return link_relative(note_above(from),path) }
+/// How a link in the note at `from` is written so that it finds the note `to` at `path`. A Markdown link always
+/// says the way there: only some apps would look for its name.
+priv fn link_spell(mut names: LinkNames,way: LinkWay,wiki: bool,from: str,to: str,path: str) -> str needs { native.Apple } fails { NoteError } {
+    if way == .Relative || !wiki { return link_relative(note_above(from),path) }
     let name = std.path.file_name(path) ?? path.clone()
     if way == .Name && link_find(mut names,name,true,from)? is .Some(found) && found.pk == to { name } else { path.clone() }
 }
 
-priv struct LinkFix { target: str, wiki: bool, way: LinkWay, note: str, path: str }
+/// One that is `late` is only for a link that finds nothing.
+priv struct LinkFix { target: str, wiki: bool, way: LinkWay, note: str, path: str, late: bool }
 priv struct LinkEdit { at: markup.ByteRange, text: str }
 
 priv fn link_edited(text: str,edits: [LinkEdit]) -> str {
@@ -407,12 +409,12 @@ priv fn link_there(folder: NoteRoot,path: str) -> bool needs { native.Apple } {
 }
 
 priv fn link_fixes(conn: u64,id: str) -> Vec<LinkFix> needs { native.Apple } fails { NoteError } {
-    let get = agent_query(conn,r#"SELECT f.target,f.wiki,f.way,f.note,CASE WHEN f.note=0 THEN f.path ELSE t.path END
+    let get = agent_query(conn,r#"SELECT f.target,f.wiki,f.way,f.note,CASE WHEN f.note=0 THEN f.path ELSE t.path END,f.note<>0 AND f.path='late'
         FROM fixes f JOIN notes s ON s.pk=f.pk LEFT JOIN notes t ON t.pk=f.note WHERE s.id=? AND (f.note=0 OR t.gone=0)"#,[id.clone()])?
     defer { let _ = native.Apple.sql_finalize(get) }
     let out: Vec<LinkFix> = []
     while note_step(get)? {
-        out.push(LinkFix { target: note_column(get,0)?,wiki: note_column(get,1)? == "1",way: way_of(note_column(get,2)?),note: note_column(get,3)?,path: note_column(get,4)? })
+        out.push(LinkFix { target: note_column(get,0)?,wiki: note_column(get,1)? == "1",way: way_of(note_column(get,2)?),note: note_column(get,3)?,path: note_column(get,4)?,late: note_column(get,5)? == "1" })
     }
     out
 }
@@ -445,9 +447,9 @@ priv fn link_mended(conn: u64,folder: NoteRoot,from: str,text: str,fixes: [LinkF
                 edits.push(link_rewrite(text,link,target,if near { link_relative(note_above(from),fix.path) } else { fix.path.clone() },from,fix.path))
                 break
             }
-            if link_find(mut names,target,wiki,from)? is .Some(found) && (link_holds(found,fix.note,fix.way) ||
+            if link_find(mut names,target,wiki,from)? is .Some(found) && (fix.late || link_holds(found,fix.note,fix.way) ||
                 (fix.way == .Relative && found.way == .Relative && link_has(mut names,text,from,fix.note)?)) { break }
-            edits.push(link_rewrite(text,link,target,link_spell(mut names,fix.way,from,fix.note,fix.path)?,from,fix.path))
+            edits.push(link_rewrite(text,link,target,link_spell(mut names,fix.way,wiki,from,fix.note,fix.path)?,from,fix.path))
             break
         }
     }
@@ -598,6 +600,35 @@ priv fn link_swaps(base: str,side: str) -> Vec<LinkSwap> {
     out
 }
 
+/// The note a link would have found by the names and places notes had before.
+priv fn link_once(conn: u64,from: str,target: str,wiki: bool) -> Option<LinkFound> needs { native.Apple } fails { NoteError } {
+    let names = link_names(conn,.Now)
+    let get = agent_query(conn,"SELECT e.pk,e.path FROM earlier e JOIN notes n ON n.pk=e.pk WHERE e.name=? AND n.gone=0 ORDER BY n.place_at DESC",[link_key(target,false)])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    let rows: Vec<(str,str)> = []
+    while note_step(get)? { rows.push((note_column(get,0)?,note_column(get,1)?)) }
+    let _ = names.known.insert(link_key(target,false),rows)
+    link_find(mut names,target,wiki,from)?
+}
+/// Text that came from another device can have a link by a name the note no longer has: it was sent before that
+/// device put it right, or was the other side of two edits of one line. If it still finds nothing when all is
+/// here, it is written anew. What he types here himself stays as he typed it.
+priv fn link_came(index: str,id: str,path: str,text: str) needs { native.Apple } fails { NoteError } {
+    if !text.contains("[") { return }
+    let found = markup.note_links(text)
+    if found.is_empty() { return }
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let names = link_names(conn,.Now)
+    for link in found {
+        let target = link_target(text,link)
+        let wiki = link.kind == .Wiki
+        if target.is_empty() || target.len() > 1024 || target.contains("\0") || link_file(target,wiki) || link_find(mut names,target,wiki,path)?.is_some() { continue }
+        let meant = link_once(conn,path,target,wiki)? ?? continue
+        agent_exec(conn,"INSERT OR IGNORE INTO fixes SELECT pk,?2,?3,?4,?5,'late' FROM notes WHERE id=?1",[id.clone(),target.clone(),if wiki { "1" } else { "0" },way_word(meant.way),meant.pk.clone()])?
+    }
+}
+
 /// The note a link in the note at `from` opens. One that finds nothing is tried by the names notes had before:
 /// a link written on a device that didn't know yet. "" if there is no such note.
 pub fn note_link_goal(index: str,from: str,target: str,wiki: bool) -> str needs { native.Apple } {
@@ -607,14 +638,7 @@ priv fn link_goal(index: str,from: str,target: str,wiki: bool) -> str needs { na
     let conn = note_open(index)?
     defer { let _ = native.Apple.sql_close(conn) }
     let names = link_names(conn,.Now)
-    let pk = if link_find(mut names,target,wiki,from)? is .Some(found) { found.pk.clone() } else {
-        let get = agent_query(conn,"SELECT e.pk,e.path FROM earlier e JOIN notes n ON n.pk=e.pk WHERE e.name=? AND n.gone=0 ORDER BY n.place_at DESC",[link_key(target,false)])?
-        defer { let _ = native.Apple.sql_finalize(get) }
-        let rows: Vec<(str,str)> = []
-        while note_step(get)? { rows.push((note_column(get,0)?,note_column(get,1)?)) }
-        let _ = names.known.insert(link_key(target,false),rows)
-        (link_find(mut names,target,wiki,from)? ?? return "").pk.clone()
-    }
+    let pk = if link_find(mut names,target,wiki,from)? is .Some(found) { found.pk.clone() } else { (link_once(conn,from,target,wiki)? ?? return "").pk.clone() }
     let get = agent_query(conn,"SELECT id FROM notes WHERE pk=?",[pk])?
     defer { let _ = native.Apple.sql_finalize(get) }
     if note_step(get)? { note_column(get,0)? } else { "" }
