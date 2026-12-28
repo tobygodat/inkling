@@ -135,6 +135,15 @@ def run(work):
         assert write("move_note", read(moving), path=moving, destination="Essays/Dawn.md") == "Saved."
         assert write("edit_note", note, path=path, body="By an agent") == "Saved."
         assert read(path)["body"] == "By an agent"
+        # A first page inside a note: the note goes into a folder of its name, and only its words stay put.
+        assert call("create_note", path="Essays/Dawn/Tide.md", policy=note["policy"], body="High at six") == "Saved."
+        assert not (essays / "Dawn.md").exists() and read("Essays/Dawn/Dawn.md")["body"] == "6:00"
+        held = {i["path"]: i.get("note") for i in json.loads(call("list_notes"))["items"]}
+        assert held["Essays/Dawn"] == "Essays/Dawn/Dawn.md" and held["Essays"] is None and "Essays/Dawn/Tide.md" in held
+        assert "pages" in write("move_note", read("Essays/Dawn/Dawn.md"), error=True, path="Essays/Dawn/Dawn.md", destination="Essays/Dusk.md")
+        assert write("edit_note", read("Essays/Dawn/Tide.md"), path="Essays/Dawn/Tide.md", body="High at seven") == "Saved."
+        call("create_note", error=True, path="Journal/Tuesday/Page.md", policy=note["policy"], body="No")
+        assert not (vault / "Journal" / "Tuesday").exists()
         proceed("direct", None)
         assert app.wait(timeout=30) == 0, app.returncode
         call("list_notes", error=True)
@@ -143,11 +152,11 @@ def run(work):
     assert (vault / path).read_text() == original + "朝" and (vault / private).read_text() == "Private heron"
     assert [*docs.iterdir()] == [draft] and draft.read_text() == "Private draft"
     assert {p.relative_to(vault).as_posix() for p in vault.rglob("*")} == {
-        "Essays", "Essays/Ideas", path, "Essays/Times.md", "Essays/Dawn.md", "Essays/New.md",
+        "Essays", "Essays/Ideas", path, "Essays/Times.md", "Essays/Dawn", "Essays/Dawn/Dawn.md", "Essays/Dawn/Tide.md", "Essays/New.md",
         "Essays/Link.md", "Essays/Alias", "Journal", private}
     with sqlite3.connect(next((data / "Folders").glob("*.sqlite"))) as db:
         actors = [r[0] for r in db.execute("SELECT actor FROM history WHERE actor<>''")]
-        assert len(actors) == 6 and all("Agent" in a for a in actors), actors
+        assert len(actors) == 8 and all("Agent" in a for a in actors), actors
     for image in data.glob("*.png"):
         shutil.copyfile(image, out / image.name)
     if settings.get("INKLING_NOTE_FILM"):

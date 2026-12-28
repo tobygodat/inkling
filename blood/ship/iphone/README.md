@@ -1,6 +1,9 @@
 # Plan an iPhone upgrade and return
 
-**Keep Swift installed.** The Inkling Blood page serves a separate app, not an update for Swift.
+The install page serves a separate app, not an update for Swift. Toby uses that one, so nothing below is
+needed for it: it signs in and gets the library from the server, which `compare/fresh/fresh.mjs` proves.
+This is for replacing Swift under its own identity.
+
 Neither command here installs on a device, signs a release, contacts an account, or replaces user files.
 
 ## Rehearse with a test identity
