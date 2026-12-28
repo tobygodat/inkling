@@ -1120,9 +1120,11 @@ final class FoundationJourney: XCTestCase {
             XCTAssertEqual(marginArrows(app).count, 2)
             at(200, marginArrows(app)[1]).tap()
             XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
-            sleep(1)
-            app.typeKey("f", modifierFlags: .command)
             let find = app.searchFields.firstMatch
+            app.typeKey("f", modifierFlags: .command)
+            // Once the app has been opened a second time, the simulator spends the first hardware key on
+            // putting the on-screen keyboard away. It does so with or without folds, and the next key arrives.
+            if !find.waitForExistence(timeout: 5) { app.typeKey("f", modifierFlags: .command) }
             XCTAssertTrue(find.waitForExistence(timeout: 5))
             find.typeText("boils while\n")
             sleep(1)
