@@ -18,11 +18,77 @@ test "what leads to a note, with the words around it, and a name made a link in 
         said.sort()
         assert all.named == 3 && std.text.join(said,"; ") == "D.md: [Low TIDE] again; F.md: [low tide] |; Work/C.md: Work/Low tide and a [low tide]"
         assert note_leads(r.index,id,1).links.len() == 1 && note_leads(r.index,id,1).linked == 2
-        assert note_name_link(r.index,r.folder,page_id(r,"D.md"),id) && note_read(r.folder,"D.md") == .Some("# [[Low tide|Low TIDE]] again\n")
-        assert note_name_link(r.index,r.folder,page_id(r,"F.md"),id) && note_read(r.folder,"F.md") == .Some("| [[Low tide\\|low tide]] |")
-        assert !note_name_link(r.index,r.folder,page_id(r,"D.md"),id) && !note_name_link(r.index,r.folder,page_id(r,"E.md"),id)
+        let (d,f) = (lead_shown(r,id,"D.md"),lead_shown(r,id,"F.md"))
+        assert note_name_link(r.index,r.folder,id,d) && note_read(r.folder,"D.md") == .Some("# [[Low tide|Low TIDE]] again\n")
+        assert note_name_link(r.index,r.folder,id,f) && note_read(r.folder,"F.md") == .Some("| [[Low tide\\|low tide]] |")
+        assert !note_name_link(r.index,r.folder,id,d)
         assert note_leads(r.index,id,10).linked == 4 && note_leads(r.index,id,10).named == 1
         assert note_leads(r.index,"none",10).linked == 0
+    }
+}
+
+/// The mention of the note `to` in the note at `path`, as the foot of the page has it.
+priv fn lead_shown(r: PageRig,to: str,path: str) -> NoteLead needs { native.Apple } {
+    for lead in note_leads(r.index,to,100).names { if lead.path == path { return lead.clone() } }
+    NoteLead { id: "",path: "",before: "",words: "",after: "" }
+}
+priv fn lead_put(r: PageRig,path: str,body: str) -> bool needs { native.Apple } {
+    note_put(r.index,r.folder,page_id(r,path),path,note_read(r.folder,path) ?? "",body) == .Saved
+}
+priv fn lead_paths(leads: [NoteLead]) -> str {
+    let out: Vec<str> = []
+    for lead in leads { out.push(lead.path.clone()) }
+    out.sort()
+    std.text.join(out," ")
+}
+
+test "a link made from a name goes only where the note still says what was shown, and is taken back whole" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-leads")?
+        defer { let _ = try temp.close() }
+        let first = "One low tide here.\n\nThen a LOW tide there."
+        let r = page_rig(temp.path(),[("Low tide.md",""),("A.md",first.clone())])?
+        let id = page_id(r,"Low tide.md")
+        let seen = lead_shown(r,id,"A.md")
+        // Another app puts a new first place over it. The one that was shown is the one linked and opened.
+        let moved = "A low tide, new.\n\n$first"
+        assert lead_put(r,"A.md",moved)
+        assert note_lead_at(r.index,moved,id,seen) == .Some(moved.find("low tide here")?)
+        assert note_name_link(r.index,r.folder,id,seen) && note_read(r.folder,"A.md") == .Some(moved.replace("One low tide","One [[Low tide|low tide]]"))
+        assert note_lead_at(r.index,note_read(r.folder,"A.md") ?? "",id,seen) == .Some(moved.find("low tide here")?)
+        assert note_name_unlink(r.index,r.folder,id,seen) && note_read(r.folder,"A.md") == .Some(moved.clone())
+        assert !note_name_unlink(r.index,r.folder,id,seen)
+        // The words around it are others now: nothing is written, and it opens at the first place there is.
+        let other = "x\n\nNo low tide here."
+        assert lead_put(r,"A.md",other) && !note_name_link(r.index,r.folder,id,seen) && note_read(r.folder,"A.md") == .Some(other.clone())
+        assert note_lead_at(r.index,other,id,seen) == .Some(other.find("low tide")?) && note_lead_at(r.index,"none",id,seen) is .None
+        // Renamed in between, the note is linked by its new name or not at all, and Undo still finds the link.
+        assert lead_put(r,"A.md",first) && note_name_link(r.index,r.folder,id,seen) && page_move(r,id,"High water.md")
+        let _ = note_mend_links(r.index,r.folder,"")
+        assert (note_read(r.folder,"A.md") ?? "").starts_with("One [[High water|low tide]] here.")
+        assert note_leads(r.index,id,9).linked == 1 && note_leads(r.index,id,9).named == 0
+        assert note_name_unlink(r.index,r.folder,id,seen) && note_read(r.folder,"A.md") == .Some(first.clone())
+        assert !note_name_link(r.index,r.folder,id,seen)
+    }
+}
+
+test "of two notes with one name, each has its own links, and a name is linked to the one he was in" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-leads")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Low tide.md","top"),("Work","/"),("Work/Low tide.md","work"),("A.md","[[Low tide]]"),("B.md","[[Work/Low tide]]"),
+            ("Work/C.md","[x](Low%20tide.md)"),("D.md","At low tide."),("E [draft].md",""),("F.md","See e [Draft] now")])?
+        let (top,work) = (page_id(r,"Low tide.md"),page_id(r,"Work/Low tide.md"))
+        assert lead_paths(note_leads(r.index,top,9).links) == "A.md" && lead_paths(note_leads(r.index,work,9).links) == "B.md Work/C.md"
+        assert lead_paths(note_leads(r.index,top,9).names) == "D.md" && lead_paths(note_leads(r.index,work,9).names) == "D.md"
+        let seen = lead_shown(r,work,"D.md")
+        assert note_name_link(r.index,r.folder,work,seen) && note_read(r.folder,"D.md") == .Some("At [[Work/Low tide|low tide]].")
+        assert lead_paths(note_leads(r.index,work,9).links) == "B.md D.md Work/C.md" && note_leads(r.index,top,9).named == 0 && note_leads(r.index,top,9).linked == 1
+        // A name a wiki link can't have goes in Markdown, and still comes back as he wrote it.
+        let odd = page_id(r,"E [draft].md")
+        let bracketed = lead_shown(r,odd,"F.md")
+        assert note_name_link(r.index,r.folder,odd,bracketed) && note_leads(r.index,odd,9).linked == 1
+        assert note_name_unlink(r.index,r.folder,odd,bracketed) && note_read(r.folder,"F.md") == .Some("See e [Draft] now")
     }
 }
 

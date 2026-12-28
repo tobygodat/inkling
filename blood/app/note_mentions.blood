@@ -4,9 +4,8 @@
 /// that "essays", a name in code or one that is a link already is never offered.
 namespace app
 
-/// One note that leads here, with the words around the place. `words` is what the link or the name says there, and `at` is
-/// where it is in the note, in bytes.
-pub struct NoteLead { id: str, path: str, before: str, words: str, after: str, at: u64 }
+/// One note that leads here, with the words around the place. `words` is what the link or the name says there.
+pub struct NoteLead { id: str, path: str, before: str, words: str, after: str }
 /// How many there are, with the last changed of them first.
 pub struct NoteLeads { links: Vec<NoteLead>, linked: u64, names: Vec<NoteLead>, named: u64 }
 
@@ -45,13 +44,8 @@ priv fn leads(index: str,id: str,limit: u64) -> NoteLeads needs { native.Apple }
             out.linked += 1
             if out.links.len() >= limit { continue }
             let body = lead_body(conn,from)?
-            for link in markup.note_links(body) {
-                if link_find(mut names,link_target(body,link),link.kind == .Wiki,at)? is .Some(goal) && goal.pk == pk {
-                    let (before,after) = lead_around(body,link.whole)
-                    out.links.push(NoteLead { id: note_column(get,1)?,path: at.clone(),before,words: lead_prose(body[link.label.start..link.label.end].clone()),after,at: link.whole.start })
-                    break
-                }
-            }
+            let places = lead_links(mut names,body,at,pk,1)?
+            if !places.is_empty() { out.links.push(lead_linked(note_column(get,1)?,at,body,places[0])) }
         }
     }
     let low = note_lower(note_stem(path))
@@ -62,14 +56,36 @@ priv fn leads(index: str,id: str,limit: u64) -> NoteLeads needs { native.Apple }
         let from = note_column(get,0)?
         if linking.contains(from) { continue }
         let body = lead_body(conn,from)?
-        let .Some(at) = markup.name_in(body,low,books.narration.unicode.to_lowercase) else { continue }
+        let places = lead_names(body,low,1)
+        if places.is_empty() { continue }
         out.named += 1
-        if out.names.len() >= limit { continue }
-        let (before,after) = lead_around(body,at)
-        out.names.push(NoteLead { id: note_column(get,1)?,path: note_column(get,2)?,before,words: body[at.start..at.end].clone(),after,at: at.start })
+        if out.names.len() < limit { out.names.push(lead_named(note_column(get,1)?,note_column(get,2)?,body,places[0])) }
     }
     out
 }
+/// The first links, at most `most`, in the text of the note at `path` that lead to the note `pk`.
+priv fn lead_links(mut names: LinkNames,body: str,path: str,pk: str,most: u64) -> Vec<markup.NoteLink> needs { native.Apple } fails { NoteError } {
+    let out: Vec<markup.NoteLink> = []
+    for link in markup.note_links(body) {
+        if out.len() >= most { break }
+        if link_find(mut names,link_target(body,link),link.kind == .Wiki,path)? is .Some(goal) && goal.pk == pk { out.push(link) }
+    }
+    out
+}
+priv fn lead_names(body: str,low: str,most: u64) -> Vec<markup.ByteRange> { markup.names_in(body,low,books.narration.unicode.to_lowercase,most) }
+priv fn lead_linked(id: str,path: str,body: str,link: markup.NoteLink) -> NoteLead {
+    let (before,after) = lead_around(body,link.whole)
+    NoteLead { id: id.clone(),path: path.clone(),before,words: lead_prose(body[link.label.start..link.label.end].clone()),after }
+}
+priv fn lead_named(id: str,path: str,body: str,at: markup.ByteRange) -> NoteLead {
+    let (before,after) = lead_around(body,at)
+    NoteLead { id: id.clone(),path: path.clone(),before,words: body[at.start..at.end].clone(),after }
+}
+/// Whether two say the same words in the same place, however the place is written.
+priv fn lead_same(a: NoteLead,b: NoteLead) -> bool {
+    a.before == b.before && a.after == b.after && lead_plain(a.words) == lead_plain(b.words)
+}
+priv fn lead_plain(words: str) -> str { lead_prose(words.replace("\\[","[").replace("\\]","]")) }
 priv fn note_lower(text: str) -> str { books.narration.unicode.to_lowercase(text) }
 /// Whether a name says enough to look for. "It" and "1" are in everything.
 priv fn lead_name(low: str) -> bool {
@@ -132,23 +148,64 @@ priv fn lead_around(body: str,at: markup.ByteRange) -> (str,str) {
     (before,after)
 }
 
-/// Makes the first place where the note `from` says the name of the note `to` a link to it. His words stay as they
-/// are. Returns whether it did: the note may have changed since.
-pub fn note_name_link(index: str,folder: NoteRoot,from: str,to: str) -> bool needs { native.Apple } {
-    let row = note_lookup(index,from) ?? return false
+/// Where `body`, the text now of the note `seen.id`, has the place shown as `seen`, in bytes. Where those words have
+/// changed since, the first place that still leads to the note `to`.
+pub fn note_lead_at(index: str,body: str,to: str,seen: NoteLead) -> Option<u64> needs { native.Apple } { lead_at(index,body,to,seen) ?? .None }
+priv fn lead_at(index: str,body: str,to: str,seen: NoteLead) -> Option<u64> needs { native.Apple } fails { NoteError } {
+    let row = note_lookup(index,seen.id) ?? return .None
+    let goal = note_lookup(index,to) ?? return .None
+    let first: Option<u64> = .None
+    for link in lead_links_to(index,body,row.file.path,to)? {
+        if lead_same(lead_linked("","",body,link),seen) { return .Some(link.whole.start) }
+        if first.is_none() { first = .Some(link.whole.start) }
+    }
+    for at in lead_names(body,note_lower(note_stem(goal.file.path)),NAMES_READ) {
+        if lead_same(lead_named("","",body,at),seen) { return .Some(at.start) }
+        if first.is_none() { first = .Some(at.start) }
+    }
+    first
+}
+priv fn lead_links_to(index: str,body: str,path: str,to: str) -> Vec<markup.NoteLink> needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let get = agent_query(conn,"SELECT pk FROM notes WHERE id=? AND gone=0 AND folder=0",[to.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    if !note_step(get)? { return [] }
+    let names = link_names(conn,.Now)
+    lead_links(mut names,body,path,note_column(get,0)?,NAMES_READ)?
+}
+
+/// Makes the name shown as `seen` a link to the note `to`. His words stay as they are. Returns whether it did: only
+/// where the note still says just what was shown.
+pub fn note_name_link(index: str,folder: NoteRoot,to: str,seen: NoteLead) -> bool needs { native.Apple } {
+    let row = note_lookup(index,seen.id) ?? return false
     let goal = note_lookup(index,to) ?? return false
     let text = note_read(folder,row.file.path) ?? return false
-    let at = markup.name_in(text,note_lower(note_stem(goal.file.path)),books.narration.unicode.to_lowercase) ?? return false
     let link = note_link_words(index,row.file.path,to)
-    let said = text[at.start..at.end].clone()
     if link.is_empty() { return false }
-    if link.starts_with("[[") {
-        let inner = link[2..link.len()-2].clone()
-        // In a table a bare "|" would end the cell.
-        let start = if (try text[..at.start].rfind("\n")) is .Ok(i) { i+1 } else { 0 }
-        let bar = if text[start..at.start].trim().starts_with("|") { "\\|" } else { "|" }
-        if inner != said { link = "[[$inner$bar$said]]" }
-    } else if (try link.find("](")) is .Ok(i) { link = "[$said${link[i..link.len()]}" }
-    let next = "${text[..at.start]}$link${text[at.end..text.len()]}"
-    next.len() <= NOTE_LIMIT && note_put(index,folder,from,row.file.path,text,next) == .Saved
+    for at in lead_names(text,note_lower(note_stem(goal.file.path)),NAMES_READ) {
+        if !lead_same(lead_named("","",text,at),seen) { continue }
+        let said = text[at.start..at.end].clone()
+        if link.starts_with("[[") {
+            let inner = link[2..link.len()-2].clone()
+            // In a table a bare "|" would end the cell.
+            let start = if (try text[..at.start].rfind("\n")) is .Ok(i) { i+1 } else { 0 }
+            let bar = if text[start..at.start].trim().starts_with("|") { "\\|" } else { "|" }
+            if inner != said { link = "[[$inner$bar$said]]" }
+        } else if (try link.find("](")) is .Ok(i) { link = "[${said.replace("[","\\[").replace("]","\\]")}${link[i..link.len()]}" }
+        return lead_write(index,folder,row,text,at,link)
+    }
+    false
+}
+/// Takes that link away again and leaves the words, wherever the note to it has gone since.
+pub fn note_name_unlink(index: str,folder: NoteRoot,to: str,seen: NoteLead) -> bool needs { native.Apple } {
+    let row = note_lookup(index,seen.id) ?? return false
+    let text = note_read(folder,row.file.path) ?? return false
+    let links = lead_links_to(index,text,row.file.path,to) ?? return false
+    for link in links { if lead_same(lead_linked("","",text,link),seen) { return lead_write(index,folder,row,text,link.whole,seen.words) } }
+    false
+}
+priv fn lead_write(index: str,folder: NoteRoot,row: NoteRow,text: str,at: markup.ByteRange,words: str) -> bool needs { native.Apple } {
+    let next = "${text[..at.start]}$words${text[at.end..text.len()]}"
+    next.len() <= NOTE_LIMIT && note_put(index,folder,row.id,row.file.path,text,next) == .Saved
 }

@@ -113,33 +113,34 @@ pub fn note_links(text: str) -> Vec<NoteLink> {
     links_and_code(text,mut code)
 }
 
-/// The first place where a text says `name` as plain words, in any case: not in a link, in code, in a web address
-/// or inside a longer word. `low` is `name` in lowercase.
-pub fn name_in(text: str, low: str, lower: fn(str) -> str) -> Option<ByteRange> {
-    if low.is_empty() { return .None }
+/// The first places, at most `most`, where a text says `name` as plain words, in any case: not in a link, in code,
+/// in a web address or inside a longer word. `low` is `name` in lowercase.
+pub fn names_in(text: str, low: str, lower: fn(str) -> str, most: u64) -> Vec<ByteRange> {
+    let out: Vec<ByteRange> = []
+    if low.is_empty() { return out }
     let whole = lower(text)
     // A few letters take more or fewer bytes in lowercase, and then the places would be wrong.
     if whole.len() != text.len() { whole = std.text.lower(text) }
-    if !whole.contains(low) { return .None }
+    if !whole.contains(low) { return out }
     let code: Vec<ByteRange> = []
     for link in links_and_code(text,mut code) { code.push(link.whole) }
     let owned = std.bytes.of_str(text)
     let bytes = owned.view_of()
     let at = 0u64
-    while at < whole.len() {
-        let i = whole.find_from(low,at) ?? return .None
+    while at < whole.len() && out.len() < most {
+        let i = whole.find_from(low,at) ?? return out
         let end = i+low.len()
         at = end
-        if !text.is_char_boundary(i) || !text.is_char_boundary(end) || joined(text[..i].clone(),true) || joined(text[end..text.len()].clone(),false) { continue }
+        if !text.is_char_boundary(i) || !text.is_char_boundary(end) || joined(text[text.floor_char_boundary(i-std.num.min(i,4))..i].clone(),true) || joined(text[end..text.floor_char_boundary(std.num.min(text.len(),end+4))].clone(),false) { continue }
         let taken = for r in code { if i < r.end && end > r.start { break true } } else { false }
         if taken { continue }
         let start = i
         while start > 0 && bytes[start-1] > ' ' { start -= 1 }
         let web = false
         while start <= i { if web_address(bytes,start,bytes.len()) is .Some(stop) && stop > i { web = true; break }; start += 1 }
-        if !web { return .Some(ByteRange.new(i,end)) }
+        if !web { out.push(ByteRange.new(i,end)) }
     }
-    .None
+    out
 }
 /// Whether the letter beside a name makes it part of a longer word. Words in Chinese and Japanese have nothing
 /// between them, so there it never does.
@@ -315,10 +316,14 @@ test "links are found as Obsidian and Markdown write them, and code is passed ov
 }
 
 test "a name is found where a text says it, and not in links, code, addresses and longer words" {
-    let find: fn(str) -> str = { text => if name_in(text,"essay",{ t => std.text.lower(t) }) is .Some(r) { "${r.start}" } else { "" } }
+    let find: fn(str) -> str = { text => {
+        let said: Vec<str> = []
+        for r in names_in(text,"essay",{ t => std.text.lower(t) },2) { said.push("${r.start}") }
+        std.text.join(said," ")
+    } }
     assert find("The Essay's end") == "4" && find("“essay”") == "3" && find("essays essay") == "7" && find("我essay") == "3"
     for no in ["[[Essay]] [Essay](a.md) `essay` essays my_essay éessay https://a.b/essay","```\nessay\n```",""] { assert find(no).is_empty() }
-    assert find("[[Essay]] and essay") == "14"
+    assert find("[[Essay]] and essay") == "14" && find("essay, Essay and essay") == "0 7"
 }
 
 test "no text makes the link reader stop, and every place it gives is in the text" (seed: u64) {

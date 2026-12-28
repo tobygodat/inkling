@@ -20,13 +20,41 @@ priv fn leads_foot(db: native.Obj) needs { native.Apple } {
     native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.max(0.0,bounds(editor).h-bounds(clip).h) })
     native.set(node(db,"writer.scroll"),c"reflectScrolledClipView:",clip)
 }
-/// Presses a control on the foot where it is, through the window.
+/// Presses a control on the foot with a real click in the middle of it, wherever that is on the page.
 priv fn leads_press(root: native.Obj,id: str) -> bool needs { native.Apple } {
     let db = store(root)
+    let editor = node(db,"writer.editor")
     let views = native.get(node(db,"foot.view"),c"subviews")
     for i in 0u64..native.get(views,c"count").bits() {
         let v = native.send(views,c"objectAtIndex:",native.num(i))
-        if native.text(native.get(v,c"accessibilityIdentifier")) == id { let _ = native.set(v,c"performClick:",native.nil()); proof_wait(0.05); return true }
+        if native.text(native.get(v,c"accessibilityIdentifier")) != id { continue }
+        let _ = native.Apple.rect(v,native.Apple.sel(c"scrollRectToVisible:"),bounds(v))
+        proof_wait(0.05)
+        save(db,"proof.top",leads_top(db))
+        let r = native.Apple.convert(editor,native.Apple.sel(c"convertRect:fromView:"),bounds(v),v)
+        return proof_press(root,native.Size { w: r.x+r.w/2.0,h: r.y+r.h/2.0 },1)
+    }
+    false
+}
+priv fn leads_top(db: native.Obj) -> f64 needs { native.Apple } { bounds(native.get(node(db,"writer.scroll"),c"contentView")).y }
+/// Whether the words at `word` are in sight.
+priv fn leads_seen(db: native.Obj,word: str) -> bool needs { native.Apple } {
+    let body = writer_body(db) ?? return false
+    let at = native.convert_range(body,native.Range { location: body.find(word) ?? return false,length: 2 },false) ?? return false
+    let line = link_box(node(db,"writer.editor"),at)
+    let clip = bounds(native.get(node(db,"writer.scroll"),c"contentView"))
+    line.y >= clip.y && line.y+line.h <= clip.y+clip.h
+}
+/// Waits until one of the first rows of a kind has these words in it.
+priv fn leads_until(db: native.Obj,key: str,words: str) -> bool needs { native.Apple } {
+    for _ in 0u64..200 { if leads_says(db,key,words) { return true }; proof_wait(0.05) }
+    false
+}
+/// Waits until so many of the notes that link here are open, or with 0 until there is no foot.
+priv fn leads_open(db: native.Obj,n: u64) -> bool needs { native.Apple } {
+    for _ in 0u64..200 {
+        if if n == 0 { value(db,"foot.on") == 0.0 && foot_room(db) == 0.0 } else { value(db,"foot.on") == 1.0 && native.get(node(db,"foot.links"),c"count").bits() == n } { return true }
+        proof_wait(0.05)
     }
     false
 }
@@ -62,16 +90,42 @@ priv fn note_leads_proof(root: native.Obj,frame: native.Obj) -> u8 needs { nativ
     if !leads_press(root,"link-Letters") || !leads_shown(root,3,1) { return 176 }
     if note_read(folder,"Letters.md") != .Some("You asked about [[A walk at dusk|a walk at DUSK]], and I never answered.") { return 177 }
     if !native.render(frame,false,"$dir/leads-linked.png") { return 178 }
+    // Undo takes that link back and leaves this page as it was, Redo makes it again, and typing is undone after it.
+    let page = writer_body(db)
+    let manager = native.get(editor,c"undoManager")
+    let _ = native.get(manager,c"undo")
+    if !leads_shown(root,2,2) || note_read(folder,"Letters.md") != .Some("You asked about a walk at DUSK, and I never answered.") { return 200 }
+    if writer_body(db) != page || value(db,"writer.dirty") != 0.0 { return 201 }
+    let _ = native.get(manager,c"redo")
+    if !leads_shown(root,3,1) || !(note_read(folder,"Letters.md") ?? "").contains("[[A walk at dusk|a walk at DUSK]]") || writer_body(db) != page { return 202 }
+    // The note it was made in shows it when it is opened, and one he then changes there is shown as it is now.
+    note_show(root,(note_at(index,"Letters.md") ?? return 203).id)
+    if !(writer_body(db) ?? "").contains("[[A walk at dusk|a walk at DUSK]]") { return 203 }
+    proof_type(editor," Until now.",false)
+    if !writer_leave(db) || !note_await(db) { return 204 }
+    note_show(root,dusk)
+    if !leads_shown(root,3,1) || !leads_says(db,"foot.links","and I never answered. Until now.") { return 204 }
+    // A name whose line another app has just changed isn't linked from what was shown before.
+    let plans = "${folder.path}/Plans for spring.md"
+    native.put(db,"foot.chosen",native.get(node(db,"foot.names"),c"firstObject"))
+    std.sys.write_text(plans,"Do not finish A walk at dusk yet.") ?? return 205
+    dispatch(root,822)
+    if note_read(folder,"Plans for spring.md") != .Some("Do not finish A walk at dusk yet.") || !native.text(node(db,"issue")).contains("has changed since") { return 205 }
+    forget(db,"issue")
+    if !leads_until(db,"foot.names","Do not finish ") { return 206 }
     // One opens at the place, far down a long note, and Back returns.
     if !leads_press(root,"linked-The harbour in winter") || native.text(node(node(db,"writer.item"),"path")) != "The harbour in winter.md" { return 179 }
-    let clip = bounds(native.get(node(db,"writer.scroll"),c"contentView"))
-    let body = writer_body(db) ?? return 180
-    let at = native.convert_range(body,native.Range { location: body.find("[[A walk") ?? return 180,length: 2 },false) ?? return 180
-    let line = link_box(editor,at)
-    if line.y < clip.y || line.y+line.h > clip.y+clip.h { return 181 }
+    let left = value(db,"proof.top")
+    if !leads_seen(db,"[[A walk") { return 181 }
     if !leads_shown(root,0,0) || value(db,"foot.on") != 0.0 { return 182 }
     dispatch(root,810)
-    if link_from(db) != dusk || !leads_shown(root,3,1) { return 183 }
+    // Back is where he was on the page, before the rows are there and after.
+    if link_from(db) != dusk || std.f64.abs(leads_top(db)-left) > 1.0 { return 183 }
+    if !leads_shown(root,3,1) || std.f64.abs(leads_top(db)-left) > 1.0 { return 207 }
+    // One near the top of its note opens without the page moving.
+    if !leads_press(root,"linked-Birds I have seen") || leads_top(db) != 0.0 || !leads_seen(db,"[[A walk") { return 208 }
+    dispatch(root,810)
+    if !leads_shown(root,3,1) { return 208 }
     // Another app writes one more.
     std.sys.write_text("${folder.path}/New.md","[[A walk at dusk]]") ?? return 184
     note_schedule(root,true)
@@ -86,5 +140,27 @@ priv fn note_leads_proof(root: native.Obj,frame: native.Obj) -> u8 needs { nativ
     if !leads_press(root,"foot.more") { return 189 }
     for _ in 0u64..100 { if native.get(node(db,"foot.links"),c"count").bits() == 30 { break }; proof_wait(0.05) }
     if native.get(node(db,"foot.links"),c"count").bits() != 30 || !leads_placed(db) { return 190 }
+    // From the last of them and back: all are still open, and the page is where it was.
+    let last = native.get(node(db,"foot.links"),c"lastObject")
+    if !leads_press(root,"linked-${native.text(node(last,"name"))}") || link_from(db) == tides { return 209 }
+    left = value(db,"proof.top")
+    dispatch(root,810)
+    if link_from(db) != tides || std.f64.abs(leads_top(db)-left) > 1.0 { return 210 }
+    if !leads_open(db,30) || std.f64.abs(leads_top(db)-left) > 1.0 { return 211 }
+    // Renamed, it has the same notes under it, and they say its new name.
+    note_command(root,"rename",tides,"High water.md")
+    if !note_await(db) || !leads_until(db,"foot.links","High water") || value(db,"foot.linked") != 30.0 { return 212 }
+    // A draft that isn't one of the notes has nothing under it.
+    dispatch(root,400)
+    if note_selected(db) || !leads_open(db,0) { return 213 }
     0
+}
+/// Whether the first few rows of one kind have these words in them.
+priv fn leads_says(db: native.Obj,key: str,words: str) -> bool needs { native.Apple } {
+    let rows = node(db,key)
+    for i in 0u64..native.get(rows,c"count").bits() {
+        let row = native.send(rows,c"objectAtIndex:",native.num(i))
+        if "${native.text(node(row,"before"))}${native.text(node(row,"words"))}${native.text(node(row,"after"))}".contains(words) { return true }
+    }
+    false
 }
