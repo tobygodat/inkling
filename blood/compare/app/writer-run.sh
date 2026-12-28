@@ -15,7 +15,7 @@ mac() {
   }
   timeout 125 python3 blood/compare/app/writer-exits.py || status=$?
   mkdir -p "$OUT/mac"
-  for f in "$INKLING_DATA_DIR"/*.png "$INKLING_DATA_DIR"/{trace,mac-typing,context,exits}.txt; do
+  for f in "$INKLING_DATA_DIR"/*.png "$INKLING_DATA_DIR"/{trace,undo,mac-typing,context,exits}.txt; do
     if [[ -e $f ]]; then cp "$f" "$OUT/mac/"; fi
   done
   if [[ -e "$OUT/mac/mac-typing.txt" ]]; then sort -n "$OUT/mac/mac-typing.txt" | awk '{t[NR]=$1} END {print "Mac typing samples",NR,"median",t[26],"worst",t[NR],"us"}'; fi
