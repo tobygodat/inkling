@@ -1767,7 +1767,7 @@ final class FoundationJourney: XCTestCase {
             }
             /// The switch as it was, pressed or left alone.
             func choose(press: Bool, _ name: String) -> String? {
-                app.buttons["appearance"].tap()
+                app.buttons["writing-appearance"].tap()
                 XCTAssertTrue(app.buttons["typography"].waitForExistence(timeout: 5))
                 for _ in 0..<5 where !check.exists || !check.isHittable { app.swipeUp() }
                 XCTAssertTrue(check.isHittable)

@@ -8,6 +8,8 @@ namespace app
 pub const CHECK: u64 = 469
 priv const DASH: f64 = 4.0
 priv const DASH_GAP: f64 = 3.0
+/// Paragraphs whose marks are remembered: some screens' worth.
+priv const KNOWN: u64 = 400
 
 /// Whether the page shows them. While it is read aloud, the voice's own marks are the only ones.
 priv fn check_shows(db: native.Obj) -> bool needs { native.Apple } {
@@ -19,7 +21,7 @@ pub fn check_tend(db: native.Obj) needs { native.Apple } {
     let now = if check_shows(db) { 1.0 } else { 0.0 }
     if value(db,"writer.checked") == now { return }
     save(db,"writer.checked",now)
-    if now == 0.0 { forget(db,"writer.hold") }
+    if now == 0.0 { forget(db,"writer.hold"); forget(db,"writer.marks") }
     redraw_words(db,node(db,"writer.editor"),.None)
 }
 
@@ -62,23 +64,38 @@ priv fn check_ranges(body: str) -> Vec<native.Range> {
     out
 }
 
-/// The same, kept with the paragraph's fragment, of which TextKit makes a new one when the text changes.
-/// So a letter has only its own paragraph read again, and a page is read as far as it has been seen.
-priv fn check_kept(part: native.Obj) -> native.Obj needs { native.Apple } {
+/// The same, kept with the paragraph's fragment and by its words. TextKit makes new fragments for every
+/// paragraph on screen when one is added or taken away, so a key has only its own paragraph read again,
+/// and a page is read as far as it has been seen.
+priv fn check_kept(db: native.Obj, part: native.Obj) -> native.Obj needs { native.Apple } {
     let key = native.Apple.sel(c"styleMarks")
     let known = native.Apple.associated(part,key)
     if known != native.nil() { return known }
-    let out = native.make(c"NSMutableArray")
     let words = native.get(native.get(part,c"textElement"),c"attributedString")
     let block = if native.get(words,c"length").bits() == 0 { native.nil() } else {
         native.msg_three(words,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("com.tobygodat.inkling.block"),native.nil(),native.nil())
     }
-    if block == native.nil() || native.text(block) != "code" {
-        for r in check_ranges(native.text(native.get(words,c"string"))) {
-            native.set(out,c"addObject:",native.Apple.substring(native.Apple.cls(c"NSValue"),native.Apple.sel(c"valueWithRange:"),r))
-        }
-    }
+    let out = if block != native.nil() && native.text(block) == "code" { native.make(c"NSMutableArray") } else { check_known(db,native.get(words,c"string")) }
     native.Apple.associate(part,key,out,1)
+    out
+}
+
+priv fn check_known(db: native.Obj, body: native.Obj) -> native.Obj needs { native.Apple } {
+    let cache = node(db,"writer.marks")
+    if cache == native.nil() {
+        cache = native.make(c"NSCache")
+        native.set(cache,c"setCountLimit:",native.num(KNOWN))
+        native.put(db,"writer.marks",cache)
+    }
+    let known = native.send(cache,c"objectForKey:",body)
+    if known != native.nil() { return known }
+    let out = native.make(c"NSMutableArray")
+    let own = native.text(body)
+    for r in check_ranges(own) {
+        native.set(out,c"addObject:",native.Apple.substring(native.Apple.cls(c"NSValue"),native.Apple.sel(c"valueWithRange:"),r))
+    }
+    // A copy, as the paragraph's own string changes with the page.
+    let _ = native.msg_two(cache,native.Apple.sel(c"setObject:forKey:"),out,native.string(own))
     out
 }
 
@@ -90,7 +107,7 @@ pub fn draw_checks(part: native.Obj, at: native.Size, ctx: native.Obj) needs { n
     if db == native.nil() || value(db,"writer.check") == 0.0 { return }
     let editor = node(db,"writer.editor")
     if editor == native.nil() || native.get(editor,c"textLayoutManager") != lm || !check_shows(db) { return }
-    let kept = check_kept(part)
+    let kept = check_kept(db,part)
     let count = native.get(kept,c"count").bits()
     if count == 0 { return }
     let gap = native.Apple.sel(c"offsetFromLocation:toLocation:")
