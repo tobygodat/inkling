@@ -9,6 +9,9 @@ pub extern service ReaderMacEvents {
     @c_symbol("ink_mac_text_keys") fn text_keys() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj) -> ()>;
     @c_symbol("ink_mac_follow") fn follow() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj) -> ()>;
     @c_symbol("ink_mac_find") fn find() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj) -> ()>;
+    @c_symbol("ink_side_edge") fn side_edge() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj) -> ()>;
+    @c_symbol("ink_side_cursor") fn side_cursor() -> std.ffi.CFn<fn(move native.Obj, move native.Obj) -> ()>;
+    @c_symbol("ink_side_step") fn side_step() -> std.ffi.CFn<fn(move native.Obj, move native.Obj) -> bool>;
     @c_symbol("ink_reader_mac_cancel") fn cancel() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj) -> ()>;
     @c_symbol("ink_reader_mac_context") fn context() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj, move native.Obj, move native.Obj, u64) -> native.Obj>;
     @c_symbol("ink_reader_mac_click") fn click() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj, move native.Obj, u64) -> bool>;
@@ -232,6 +235,11 @@ pub fn reader_mac_register(cls: native.Obj) -> bool needs { native.Apple, Reader
         if !native.method(pass, c"hitTest:", ReaderMacEvents.pass(), c"@@:{CGPoint=dd}") { return false }
         if !native.covers(pass) { return false }
         native.Apple.register(pass)
+        let edge = native.subclass(c"NSView", c"InkSideEdge")
+        for name in [c"mouseDown:",c"mouseDragged:",c"mouseUp:"] { if !native.method(edge,name,ReaderMacEvents.side_edge(),c"v@:@") { return false } }
+        if !native.method(edge,c"resetCursorRects",ReaderMacEvents.side_cursor(),c"v@:") { return false }
+        for name in [c"accessibilityPerformIncrement",c"accessibilityPerformDecrement"] { if !native.method(edge,name,ReaderMacEvents.side_step(),c"B@:") { return false } }
+        native.Apple.register(edge)
         let group = native.subclass(c"NSView", c"InkGroup")
         if !native.covers(group) { return false }
         native.Apple.register(group)
@@ -288,6 +296,9 @@ pub fn reader_mac_validate(move root: native.Obj, move cmd: native.Obj, move ite
         if tag==304 || native.get(item,c"action")==native.Apple.sel(c"performTextFinderAction:") { return reader_mac_showing(db) }
         // The panel is parked off the left edge while it is hidden.
         if tag==70 { native.set(item,c"setTitle:",native.string(if frame_of(node(db,"panel")).x < 0.0 { "Show Sidebar" } else { "Hide Sidebar" })) }
+        // Nothing behind Save Link can be reached while it is open.
+        if tag == SEARCH_OPEN { return value(db,"adding") == 0.0 }
+        if tag >= TREE_MENU && tag < TREE_MENU+TREE_ACTIONS.len() { return tree_can(db,TREE_ACTIONS[tag-TREE_MENU].0) }
         reader_menu_enabled(tag, reader_mac_menu_state(db))
     }
 }

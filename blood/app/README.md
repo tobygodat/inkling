@@ -53,7 +53,8 @@ text or a reading list row. Reading progress is independent of tab selection.
 | --- | --- |
 | main.blood | AppKit entry point, common root, native callbacks and dispatch |
 | ios/phone.blood | UIKit scenes and the system navigation controller |
-| registry.blood, sidebar.blood | Screen order, phone dock and Mac sidebar |
+| registry.blood, sidebar.blood | Screen order, phone dock, and the Mac's sidebar: its rail, top row and the edge that is dragged. Its width is `inkling.sidebarWidth` in the preferences, which a snapshot build never reads or writes |
+| note_tree.blood, note_tree_edit.blood, agent_panel.blood | Writing's folder in the Mac sidebar, what it asks before a change, and what agents may do in it |
 | state.blood, layout.blood | Page transition, scroll intent and geometry |
 | header.blood, narrowing.blood | Root navigation item, search, filters and removable chips |
 | shortcuts.blood, profile.blood, customize.blood | Pinned destinations, tab state and native pushes |
@@ -208,6 +209,20 @@ picture's record, stays as it was made.
 - `compare/app/races.sh APP` opens pages while their jobs are being filled
   and fails if two threads use one at once. It takes a Mac snapshot build,
   or a simulator build with `RACES_UDID`.
+- `compare/app/film.sh MOVE` films the Mac app off screen, following
+  `moves.txt`. A step can also drag or double-click the sidebar's edge, press
+  a command in the menu bar or a right-click menu, drop one row of Writing on
+  another, and show the window as it looks in front. The verbs are in `film.m`.
+- `compare/app/notes.py`, `note_pages.py` and `agents.py` prove Writing's
+  folder, with the `com.tobygodat.inkling.noteproof` bundle ID and made-up
+  notes under `/private/tmp`.
+- `compare/app/side.py` proves the Mac's sidebar at 234 pt and in windows down
+  to 420 by 420, with Agents and a new note open, a search, the strip of
+  what is playing, and sync stopped, for which it only sets what a stopped
+  account leaves. It walks the settings for agents both ways with Tab, through
+  `access.m`, then proves Search Sidebar and the width kept between launches.
+  The width goes in a preferences domain the script makes and deletes. Its
+  pictures land in `out/notes/side`.
 - `compare/app/compare.sh` runs Swift/Blood travel, dock and folding
   comparisons, checks the demo against Swift and exercises missing artwork
   offline. The portable driver uses a test hash. The app uses CommonCrypto.
@@ -232,8 +247,8 @@ picture's record, stays as it was made.
 For the Mac list comparison, run with `INKLING_MAC_LISTS=1` and compare
 the resulting directory with
 `uv run --no-project --with pillow python compare/app/pixels.py --mac-lists out/mac-run/RUN_ID --pairs out/mac-pairs`.
-This reports the 578 pt sidebar and list area separately from each full
-frame and checks the settings window sizes.
+This reports the left 578 pt, where the Swift app has its sidebar and list,
+separately from each full frame and checks the settings window sizes.
 
 After collecting a paired run, use
 `uv run --no-project --with pillow python compare/app/pixels.py --run out/mac-run/RUN_ID --pairs out/pairs`.
