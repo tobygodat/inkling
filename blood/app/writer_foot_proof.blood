@@ -1,0 +1,318 @@
+/// What leads to a note, at the foot of its page in the Mac app: compare/app/note_leads.py.
+namespace app
+
+/// Waits until the foot shows so many of each kind.
+priv fn leads_shown(root: native.Obj,links: u64,names: u64) -> bool needs { native.Apple } {
+    let db = store(root)
+    for _ in 0u64..200 {
+        if value(db,"foot.linked") == links.to_f64() && value(db,"foot.named") == names.to_f64() && (links+names == 0 || value(db,"foot.on") == 1.0) { return true }
+        proof_wait(0.05)
+    }
+    false
+}
+priv fn leads_foot(db: native.Obj) needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let end = native.Range { location: native.get(native.get(editor,c"textStorage"),c"length").bits(),length: 0 }
+    native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),end)
+    let _ = native.get(editor,c"layoutSubtreeIfNeeded")
+    native.set(node(db,"foot.view"),c"scrollRectToVisible:",native.nil())
+    let clip = native.get(node(db,"writer.scroll"),c"contentView")
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.max(0.0,bounds(editor).h-bounds(clip).h) })
+    native.set(node(db,"writer.scroll"),c"reflectScrolledClipView:",clip)
+}
+/// Presses a control on the foot if it is what a click in the middle of it would reach.
+priv fn leads_press(root: native.Obj,id: str) -> bool needs { native.Apple } {
+    let db = store(root)
+    let editor = node(db,"writer.editor")
+    let views = native.get(node(db,"foot.view"),c"subviews")
+    for i in 0u64..native.get(views,c"count").bits() {
+        let v = native.send(views,c"objectAtIndex:",native.num(i))
+        if native.text(native.get(v,c"accessibilityIdentifier")) != id { continue }
+        let _ = native.Apple.rect(v,native.Apple.sel(c"scrollRectToVisible:"),bounds(v))
+        proof_wait(0.05)
+        save(db,"proof.top",leads_top(db))
+        let r = native.Apple.convert(editor,native.Apple.sel(c"convertRect:fromView:"),bounds(v),v)
+        let win = native.Apple.convert_point(editor,native.Apple.sel(c"convertPoint:toView:"),native.Size { w: r.x+r.w/2.0,h: r.y+r.h/2.0 },native.nil())
+        let hit = native.Apple.at(native.get(root,c"superview"),native.Apple.sel(c"hitTest:"),win)
+        native.put(db,"proof.hit",native.string("$id at ${r.x} ${r.y} ${r.w} ${r.h}, on ${native.text(native.get(hit,c"description"))} ${native.text(native.get(hit,c"accessibilityIdentifier"))}"))
+        // A button never hears the end of a click in a window that isn't on screen. So it is asked what is under
+        // the pointer there, and that is pressed.
+        if hit != v { return false }
+        let _ = native.set(hit,c"performClick:",native.nil())
+        proof_wait(0.05)
+        return true
+    }
+    false
+}
+priv fn leads_top(db: native.Obj) -> f64 needs { native.Apple } { bounds(native.get(node(db,"writer.scroll"),c"contentView")).y }
+/// Whether the words at `word` are in sight.
+priv fn leads_seen(db: native.Obj,word: str) -> bool needs { native.Apple } {
+    let body = writer_body(db) ?? return false
+    let at = native.convert_range(body,native.Range { location: body.find(word) ?? return false,length: 2 },false) ?? return false
+    let line = link_box(node(db,"writer.editor"),at)
+    let clip = bounds(native.get(node(db,"writer.scroll"),c"contentView"))
+    line.y >= clip.y && line.y+line.h <= clip.y+clip.h
+}
+/// Waits until one of the first rows of a kind has these words in it.
+priv fn leads_until(db: native.Obj,key: str,words: str) -> bool needs { native.Apple } {
+    for _ in 0u64..200 { if leads_says(db,key,words) { return true }; proof_wait(0.05) }
+    false
+}
+/// Waits until so many of the notes that link here are open, or with 0 until there is no foot.
+priv fn leads_open(db: native.Obj,n: u64) -> bool needs { native.Apple } {
+    for _ in 0u64..200 {
+        if if n == 0 { value(db,"foot.on") == 0.0 && foot_room(db) == 0.0 } else { value(db,"foot.on") == 1.0 && native.get(node(db,"foot.links"),c"count").bits() == n } { return true }
+        proof_wait(0.05)
+    }
+    false
+}
+/// Whether the foot is under the last line and inside the page.
+priv fn leads_placed(db: native.Obj) -> bool needs { native.Apple } {
+    let (first,said) = leads_measured(db)
+    if first { return true }
+    proof_wait(0.5)
+    native.put(db,"proof.place",native.string("$said, and half a second later ${leads_measured(db).1}"))
+    false
+}
+priv fn leads_measured(db: native.Obj) -> (bool,str) needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let length = native.get(native.get(editor,c"textStorage"),c"length").bits()
+    let end = link_box(editor,native.Range { location: length,length: 0 })
+    let foot = frame_of(node(db,"foot.view"))
+    let ok = std.f64.abs(foot.y-FOOT_GAP-(end.y+end.h)) < 24.0 && foot.y+foot.h <= bounds(editor).h+1.0
+    (ok,"foot ${foot.y} ${foot.h}, last line ${end.y} ${end.h}, page ${bounds(editor).h}, words end ${foot_words_end(editor)}")
+}
+
+/// Says what was in the way when a step fails.
+priv fn note_leads_proof(root: native.Obj,frame: native.Obj) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let code = leads_proof(root,frame)
+    let db = store(root)
+    if code != 0 {
+        let said = "${native.text(node(db,"proof.hit"))}\nlinked ${value(db,"foot.linked")} named ${value(db,"foot.named")} on ${value(db,"foot.on")} top ${leads_top(db)} was ${value(db,"proof.top")}\nplace ${native.text(node(db,"proof.place"))}\nissue ${native.text(node(db,"issue"))}\n--\n${writer_body(db) ?? ""}\n"
+        let _ = native.msg_two(native.data(said),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/leads-stop.txt"),native.num(1))
+        let _ = native.render(frame,false,"${directory(db)}/leads-stop.png")
+    }
+    code
+}
+priv fn leads_proof(root: native.Obj,frame: native.Obj) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    let dir = directory(db)
+    let index = note_database(db)
+    let folder = note_local(db)
+    let editor = node(db,"writer.editor")
+    let dusk = (note_at(index,"Essays/A walk at dusk.md") ?? return 170).id.clone()
+    note_show(root,dusk)
+    if !leads_shown(root,2,2) || !leads_placed(db) { return 171 }
+    if !native.render(frame,false,"$dir/leads.png") { return 172 }
+    dispatch(root,32)
+    if !leads_shown(root,2,2) || !leads_placed(db) || !native.render(frame,true,"$dir/leads-dark.png") { return 173 }
+    dispatch(root,31)
+    // Its first line stays where it was, and a line typed at the end moves it down.
+    let top = link_box(editor,native.Range { location: 0,length: 1 }).y
+    let was = frame_of(node(db,"foot.view")).y
+    proof_type(editor,"\n\nOne more line.",false)
+    proof_wait(0.1)
+    if !leads_placed(db) { return 174 }
+    if frame_of(node(db,"foot.view")).y < was+20.0 { return 214 }
+    if std.f64.abs(link_box(editor,native.Range { location: 0,length: 1 }).y-top) > 0.5 { return 215 }
+    if !writer_leave(db) || !note_await(db) || !leads_shown(root,2,2) { return 175 }
+    // It fades with the page while he writes, and scrolling brings it back.
+    let (fade,focus) = (value(db,"writer.fade"),value(db,"writer.focus"))
+    save(db,"writer.fade",1.0)
+    save(db,"writer.focus",1.0)
+    writer_spot(db,.Typed)
+    let dimmed = native.Apple.d(node(db,"foot.view"),native.Apple.sel(c"alphaValue"))
+    writer_spot(db,.Scrolled)
+    if dimmed > 0.5 || native.Apple.d(node(db,"foot.view"),native.Apple.sel(c"alphaValue")) != 1.0 { return 227 }
+    save(db,"writer.fade",fade)
+    save(db,"writer.focus",focus)
+    // A name is made a link with one press, in his own words, and joins the others.
+    if !leads_press(root,"link-Letters") { return 216 }
+    if !leads_shown(root,3,1) { return 176 }
+    if note_read(folder,"Letters.md") != .Some("You asked about [[A walk at dusk|a walk at DUSK]], and I never answered.") { return 177 }
+    if !native.render(frame,false,"$dir/leads-linked.png") { return 178 }
+    // Undo takes that link back and leaves this page as it was, Redo makes it again, and typing is undone after it.
+    let page = writer_body(db)
+    let manager = native.get(editor,c"undoManager")
+    let _ = native.get(manager,c"undo")
+    if !leads_shown(root,2,2) || note_read(folder,"Letters.md") != .Some("You asked about a walk at DUSK, and I never answered.") { return 200 }
+    if writer_body(db) != page || value(db,"writer.dirty") != 0.0 { return 201 }
+    let _ = native.get(manager,c"redo")
+    if !leads_shown(root,3,1) || !(note_read(folder,"Letters.md") ?? "").contains("[[A walk at dusk|a walk at DUSK]]") || writer_body(db) != page { return 202 }
+    // One he has pointed at a heading since is his: Undo says so and leaves it.
+    let letters = "${folder.path}/Letters.md"
+    let linked = note_read(folder,"Letters.md") ?? return 224
+    let pointed = linked.replace("dusk|","dusk#Dock|")
+    std.sys.write_text(letters,pointed) ?? return 224
+    note_schedule(root,true)
+    let _ = native.get(manager,c"undo")
+    if pointed == linked || note_read(folder,"Letters.md") != .Some(pointed) || !native.text(node(db,"issue")).contains("so its link stays") || writer_body(db) != page { return 225 }
+    forget(db,"issue")
+    std.sys.write_text(letters,linked) ?? return 224
+    note_schedule(root,true)
+    proof_wait(1.0)
+    if !leads_shown(root,3,1) { return 226 }
+    // The note it was made in shows it when it is opened, and one he then changes there is shown as it is now.
+    note_show(root,(note_at(index,"Letters.md") ?? return 203).id)
+    if !(writer_body(db) ?? "").contains("[[A walk at dusk|a walk at DUSK]]") { return 203 }
+    proof_type(editor," Until now.",false)
+    if !writer_leave(db) || !note_await(db) { return 204 }
+    note_show(root,dusk)
+    if !leads_shown(root,3,1) || !leads_says(db,"foot.links","and I never answered. Until now.") { return 204 }
+    // A name whose line another app has just changed isn't linked from what was shown before.
+    let plans = "${folder.path}/Plans for spring.md"
+    native.put(db,"foot.chosen",native.get(node(db,"foot.names"),c"firstObject"))
+    std.sys.write_text(plans,"Do not finish A walk at dusk yet.") ?? return 205
+    dispatch(root,822)
+    if note_read(folder,"Plans for spring.md") != .Some("Do not finish A walk at dusk yet.") || !native.text(node(db,"issue")).contains("has changed since") { return 205 }
+    forget(db,"issue")
+    if !leads_until(db,"foot.names","Do not finish ") { return 206 }
+    // One opens at the place, far down a long note, and Back returns.
+    if !leads_press(root,"linked-The harbour in winter") || native.text(node(node(db,"writer.item"),"path")) != "The harbour in winter.md" { return 179 }
+    let left = value(db,"proof.top")
+    if !leads_seen(db,"[[A walk") { return 181 }
+    if !leads_shown(root,0,0) || value(db,"foot.on") != 0.0 { return 182 }
+    dispatch(root,810)
+    // Back is where he was on the page, before the rows are there and after.
+    if link_from(db) != dusk || std.f64.abs(leads_top(db)-left) > 1.0 { return 183 }
+    if !leads_shown(root,3,1) || std.f64.abs(leads_top(db)-left) > 1.0 { return 207 }
+    // One near the top of its note opens without the page moving.
+    if !leads_press(root,"linked-Birds I have seen") || leads_top(db) != 0.0 || !leads_seen(db,"[[A walk") { return 208 }
+    dispatch(root,810)
+    if !leads_shown(root,3,1) { return 208 }
+    // Another app writes one more.
+    std.sys.write_text("${folder.path}/New.md","[[A walk at dusk]]") ?? return 184
+    note_schedule(root,true)
+    if !leads_shown(root,4,1) { return 185 }
+    // Many of them, and a long page: what is left is behind one button.
+    let tides = (note_at(index,"Tides.md") ?? return 186).id.clone()
+    note_show(root,tides)
+    if !leads_shown(root,50,0) || native.get(node(db,"foot.links"),c"count").bits() != 4 { return 187 }
+    leads_foot(db)
+    proof_wait(0.1)
+    if !leads_placed(db) { return 188 }
+    if !native.render(frame,false,"$dir/leads-many.png") { return 218 }
+    if !leads_press(root,"foot.more") { return 189 }
+    for _ in 0u64..100 { if native.get(node(db,"foot.links"),c"count").bits() == 44 { break }; proof_wait(0.05) }
+    if native.get(node(db,"foot.links"),c"count").bits() != 44 { return 190 }
+    if !leads_placed(db) { return 217 }
+    // Its end is the page's end. The last line is too far up by then to be asked where it is.
+    let foot = frame_of(node(db,"foot.view"))
+    leads_foot(db)
+    proof_wait(0.1)
+    let now = frame_of(node(db,"foot.view"))
+    if now.y != foot.y || now.h != foot.h || std.f64.abs(now.y+now.h+MAC_PAGE_TOP-bounds(editor).h) > 1.0 || !native.render(frame,false,"$dir/leads-more.png") { return 228 }
+    // From the last of them and back: all are still open, and the page is where it was.
+    let last = native.get(node(db,"foot.links"),c"lastObject")
+    if !leads_press(root,"linked-${native.text(node(last,"name"))}") || link_from(db) == tides { return 209 }
+    left = value(db,"proof.top")
+    dispatch(root,810)
+    if link_from(db) != tides { return 223 }
+    if std.f64.abs(leads_top(db)-left) > 1.0 { native.put(db,"proof.place",native.string("${leads_measured(db).1}, hold ${value(db,"foot.hold")}")); return 210 }
+    if !leads_open(db,44) || std.f64.abs(leads_top(db)-left) > 1.0 { return 211 }
+    // A note far longer than is set at once, from its top, from its foot and after a line more.
+    let long = (note_at(index,"Long.md") ?? return 219).id.clone()
+    note_show(root,long)
+    if !leads_shown(root,1,0) { return 219 }
+    for _ in 0u64..4 { leads_foot(db); proof_wait(0.1) }
+    if !leads_placed(db) || !native.render(frame,false,"$dir/leads-long.png") { return 220 }
+    proof_type(editor,"\n\nAnd one more.",false)
+    proof_wait(0.1)
+    leads_foot(db)
+    proof_wait(0.1)
+    if !leads_placed(db) || !writer_leave(db) || !note_await(db) { return 221 }
+    note_show(root,tides)
+    if !leads_open(db,4) { return 222 }
+    // Renamed, it has the same notes under it, and they say its new name.
+    note_command(root,"rename",tides,"High water.md")
+    if !note_await(db) || !leads_until(db,"foot.links","High water") || value(db,"foot.linked") != 50.0 { return 212 }
+    // A draft that isn't one of the notes has nothing under it.
+    dispatch(root,400)
+    if note_selected(db) || !leads_open(db,0) { return 213 }
+    0
+}
+/// Whether the first few rows of one kind have these words in them.
+priv fn leads_says(db: native.Obj,key: str,words: str) -> bool needs { native.Apple } {
+    let rows = node(db,key)
+    for i in 0u64..native.get(rows,c"count").bits() {
+        let row = native.send(rows,c"objectAtIndex:",native.num(i))
+        if "${native.text(node(row,"before"))}${native.text(node(row,"words"))}${native.text(node(row,"after"))}".contains(words) { return true }
+    }
+    false
+}
+
+/// How long it takes among many notes, in milliseconds: compare/app/note_leads_speed.py. Finding is off the main
+/// thread. Asking, drawing, putting it in place and making a link are on it.
+priv fn leads_measure(root: native.Obj) -> u8 needs { native.Apple,Library } {
+    let db = store(root)
+    let index = note_database(db)
+    let folder = note_local(db)
+    if !note_await(db) { return 170 }
+    let out = ""
+    for path in ["Tides.md","Water.md","Quiet page.md","Shelf 7/Page 700.md"] {
+        let id = (note_at(index,path) ?? return 171).id.clone()
+        for few in [FOOT_FEW,FOOT_FEW+FOOT_MORE] {
+            for _ in 0u64..9 {
+                let start = native.Apple.media_time()
+                let all = note_leads(index,id,few)
+                out.push("find|$path|$few|${all.linked}|${all.named}|${(native.Apple.media_time()-start)*1000.0}\n")
+            }
+        }
+        note_show(root,id)
+        for _ in 0u64..400 { if node(db,"foot.links") != native.nil() { break }; proof_wait(0.01) }
+        if node(db,"foot.links") == native.nil() { return 172 }
+        for more in [false,true] {
+            if more { foot_action(root,823); foot_action(root,824); proof_wait(1.5) }
+            let rows = native.get(node(db,"foot.links"),c"count").bits()+native.get(node(db,"foot.names"),c"count").bits()
+            for _ in 0u64..9 {
+                let start = native.Apple.media_time()
+                foot_ask(root,true)
+                let asked = native.Apple.media_time()
+                forget(db,"foot.sign")
+                foot_draw(root)
+                let drawn = native.Apple.media_time()
+                foot_draw(root)
+                let same = native.Apple.media_time()
+                foot_place(db)
+                let placed = native.Apple.media_time()
+                for (what,took) in [("ask",asked-start),("draw",drawn-asked),("same",same-drawn),("place",placed-same)] { out.push("$what|$path|$rows|0|0|${took*1000.0}\n") }
+                proof_wait(0.02)
+            }
+        }
+    }
+    let water = (note_at(index,"Water.md") ?? return 173).id.clone()
+    for lead in note_leads(index,water,9).names {
+        let start = native.Apple.media_time()
+        let did = note_name_link(index,folder,water,lead)
+        let made = native.Apple.media_time()
+        if !note_name_unlink(index,folder,water,did ?? return 174) { return 174 }
+        out.push("link|Water.md|1|0|0|${(made-start)*1000.0}\nunlink|Water.md|1|0|0|${(native.Apple.media_time()-made)*1000.0}\n")
+    }
+    // Undo in a text that has changed since, which looks through all of it.
+    for lead in note_leads(index,water,9).names {
+        let made = note_name_link(index,folder,water,lead) ?? return 174
+        let row = note_lookup(index,lead.id) ?? return 174
+        let text = note_read(folder,row.file.path) ?? return 174
+        if note_put(index,folder,row.id,row.file.path,text,"New.\n\n$text") != .Saved { return 174 }
+        let start = native.Apple.media_time()
+        if !note_name_unlink(index,folder,water,made) { return 174 }
+        out.push("changed|Water.md|1|0|0|${(native.Apple.media_time()-start)*1000.0}\n")
+    }
+    // A very long note: 5,000 names in sentences much like the one linked, and 2,000 links.
+    let big = ""
+    for i in 0u64..5000 { big.push("Day $i at low tide here.\n\n") }
+    big.push("${"Then [[Boats|the boats]] went out.\n\n".repeat(2000)}One low tide here.")
+    let at = markup.ByteRange { start: big.len()-14,end: big.len()-6 }
+    for _ in 0u64..5 {
+        let start = native.Apple.media_time()
+        let found = lead_twins(big,lead_named("","",big,at),["low tide.md"],[]) ?? return 174
+        let searched = native.Apple.media_time()
+        if found.names.len() != 1 || found.near.len() != 5000 { return 174 }
+        let known = std.text.join(found.near,"\n")
+        let written = native.Apple.media_time()
+        if lead_more(found.near,known) { return 174 }
+        out.push("search|Big.md|7000|0|0|${(searched-start)*1000.0}\ncount|Big.md|5000|0|0|${(native.Apple.media_time()-written)*1000.0}\n")
+    }
+    if native.msg_two(native.data(out),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/leads-times"),native.num(1)).bits() & 255 == 0 { return 175 }
+    0
+}

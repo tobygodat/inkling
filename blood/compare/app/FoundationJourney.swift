@@ -378,6 +378,131 @@ final class FoundationJourney: XCTestCase {
         XCTAssertFalse(text("The harbour in winter.md").contains("dusk"))
     }
 
+    /// What leads to a note, at the foot of its page: found by VoiceOver, opened without the keyboard, gone while he
+    /// writes, and a name made a link and taken back.
+    @MainActor func testNoteLeads() throws {
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let writing = data.appending(path: "Writing")
+        try FileManager.default.createDirectory(at: writing.appending(path: "Days"), withIntermediateDirectories: true)
+        func write(_ path: String, _ words: String) throws { try words.write(to: writing.appending(path: path), atomically: true, encoding: .utf8) }
+        func text(_ path: String) -> String { (try? String(contentsOf: writing.appending(path: path), encoding: .utf8)) ?? "" }
+        let letters = "You asked about a walk at DUSK, and I never answered."
+        try write("A walk at dusk.md", "# A walk at dusk\n\nA kingfisher dips below the bridge, and the river takes the last of the light with it.")
+        try write("The harbour in winter.md", "# The harbour in winter\n\n" + String(repeating: "It freezes in January, and the ferries stop.\n\n", count: 40)
+            + "I wrote about the light here in [[A walk at dusk]], the year before the bridge was closed.\n\n" + String(repeating: "Nobody crosses now.\n\n", count: 20))
+        try write("Letters.md", letters)
+        for n in 1...7 { try write("Days/Day \(n).md", "High water at \(n), after [[A walk at dusk|the walk]].") }
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        continueAfterFailure = false
+        app.launch()
+        defer { app.terminate() }
+        app.buttons["tab-writing"].tap()
+        let editor = app.textViews["editor"], row = app.buttons["doc-A walk at dusk"], back = app.buttons["BackButton"], keys = app.keyboards.firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        func words() -> String { editor.value as? String ?? "" }
+        let mention = app.buttons["mention-Letters"], link = app.buttons["link-Letters"], linked = app.buttons["linked-Letters"]
+        XCTAssertTrue(app.staticTexts["Linked from"].waitForExistence(timeout: 10), app.debugDescription)
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'linked-'"))
+        XCTAssertEqual(rows.count, 4, "four, and the rest behind a button")
+        sleep(1)
+        capture("leads-top")
+
+        // Every row says its note and the words around the place, and is as big as a finger.
+        for i in 0..<4 {
+            XCTAssertTrue(rows.element(boundBy: i).label.contains("walk"), rows.element(boundBy: i).label)
+            XCTAssertGreaterThanOrEqual(rows.element(boundBy: i).frame.height, 44)
+        }
+        let more = app.buttons["Show 4 more"]
+        XCTAssertTrue(more.exists)
+        XCTAssertGreaterThanOrEqual(more.frame.height, 44)
+        func reach(_ button: XCUIElement) { for _ in 0..<8 where !button.isHittable || button.frame.maxY > app.frame.height - 110 { editor.swipeUp(velocity: .slow) } }
+        reach(more)
+        more.tap()
+        XCTAssertTrue(app.buttons["linked-The harbour in winter"].waitForExistence(timeout: 5))
+        XCTAssertEqual(rows.count, 8)
+        XCTAssertFalse(more.exists)
+        XCTAssertFalse(keys.exists, "showing more leaves the keyboard down")
+        reach(link)
+        sleep(1)
+        capture("leads-foot")
+        XCTAssertTrue(app.staticTexts["Mentioned in"].exists)
+        XCTAssertEqual(mention.label, "Letters. \(letters)")
+        XCTAssertEqual(link.label, "Link the name in Letters")
+        XCTAssertGreaterThanOrEqual(min(link.frame.width, link.frame.height), 44)
+
+        // One tap makes the link and keeps his words, and the notice takes it back.
+        link.tap()
+        XCTAssertTrue(linked.waitForExistence(timeout: 5))
+        XCTAssertFalse(mention.exists)
+        XCTAssertEqual(text("Letters.md"), "You asked about [[A walk at dusk|a walk at DUSK]], and I never answered.")
+        XCTAssertFalse(keys.exists)
+        let undo = app.buttons["undo-archive"]
+        XCTAssertTrue(undo.exists)
+        capture("leads-linked")
+        undo.tap()
+        XCTAssertTrue(mention.waitForExistence(timeout: 5))
+        XCTAssertEqual(text("Letters.md"), letters)
+        XCTAssertFalse(undo.exists)
+
+        // A tap on a row opens its note at the place, with no caret and no keyboard, and Back is where he was.
+        let harbour = app.buttons["linked-The harbour in winter"]
+        for _ in 0..<8 where !harbour.isHittable { editor.swipeDown(velocity: .slow) }
+        sleep(1)
+        let place = harbour.frame
+        harbour.tap()
+        sleep(1)
+        XCTAssertTrue(words().contains("Nobody crosses now."), words())
+        XCTAssertFalse(keys.exists, "opening a row leaves the keyboard down")
+        XCTAssertEqual(back.label, "A walk at dusk")
+        capture("leads-opened")
+        back.tap()
+        XCTAssertTrue(harbour.waitForExistence(timeout: 5))
+        sleep(1)
+        XCTAssertTrue(words().contains("kingfisher"))
+        XCTAssertFalse(keys.exists)
+        XCTAssertEqual(harbour.frame.minY, place.minY, accuracy: 2, "the page is where it was")
+        capture("leads-back")
+
+        // While he writes there is only the writing, and nothing on the page moves.
+        for _ in 0..<4 { editor.swipeDown() }
+        sleep(1)
+        let before = editor.screenshot().image
+        // Between his last line and the foot, where a tap goes on writing.
+        editor.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 330, dy: 150)).tap()
+        XCTAssertTrue(keys.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Linked from"].waitForNonExistence(timeout: 3), "gone while he writes")
+        XCTAssertEqual(rows.count, 0)
+        XCTAssertFalse(mention.exists)
+        editor.typeText(" Quietly.")
+        sleep(1)
+        capture("leads-writing")
+        XCTAssertEqual(rows.count, 0)
+        app.buttons["done-typing"].tap()
+        XCTAssertTrue(keys.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Linked from"].waitForExistence(timeout: 5))
+        XCTAssertTrue(words().hasSuffix("with it. Quietly."), words())
+        sleep(1)
+        let first = XCTAttachment(image: before)
+        first.name = "leads-before-writing"
+        first.lifetime = .keepAlways
+        add(first)
+        capture("leads-written")
+        XCTAssertTrue(text("A walk at dusk.md").contains("Quietly."))
+
+        // The note changed elsewhere since: no link, and its words are as they are there.
+        reach(link)
+        try write("Letters.md", "Never mind a walk at dusk.")
+        link.tap()
+        XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 5))
+        capture("leads-changed")
+        app.alerts.buttons.firstMatch.tap()
+        XCTAssertEqual(text("Letters.md"), "Never mind a walk at dusk.")
+        XCTAssertFalse(keys.exists)
+    }
+
     /// Three notes of one name: told apart, scrolled to, linked, and still the right one after a rename and a new launch.
     @MainActor func testLinksToNotesOfOneName() throws {
         let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
