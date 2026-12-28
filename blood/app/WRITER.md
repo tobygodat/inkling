@@ -60,8 +60,8 @@ booting the Simulator.
 ## The quick note and opened files
 
 `loose.blood` is a page in a window of its own. It keeps the writer's store
-names, so the writer's code styles it and answers the Format menu. Actions
-843 to 848 are the quick note's.
+names, so the writer's code styles it and answers the Format menu. It has no
+outline, folds or versions. Actions 843 to 848 are the quick note's.
 
 - `quick.blood` is a panel that takes the keyboard without bringing inkling
   forward. Each note has a gate, a dictionary read and changed only under
