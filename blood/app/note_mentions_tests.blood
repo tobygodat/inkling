@@ -30,7 +30,7 @@ test "what leads to a note, with the words around it, and a name made a link in 
 /// The mention of the note `to` in the note at `path`, as the foot of the page has it.
 priv fn lead_shown(r: PageRig,to: str,path: str) -> NoteLead needs { native.Apple } {
     for lead in note_leads(r.index,to,100).names { if lead.path == path { return lead.clone() } }
-    NoteLead { id: "",path: "",before: "",words: "",after: "",at: 0,sum: "" }
+    NoteLead { id: "",path: "",before: "",words: "",after: "",at: 0,sum: "",near: "" }
 }
 priv fn lead_put(r: PageRig,path: str,body: str) -> bool needs { native.Apple } {
     note_put(r.index,r.folder,page_id(r,path),path,note_read(r.folder,path) ?? "",body) == .Saved
@@ -111,7 +111,7 @@ test "the words around a place are cut at a word, whatever letters they have" {
 
 /// Makes the link, which has to be possible.
 priv fn lead_link(r: PageRig,to: str,seen: NoteLead) -> NoteMade needs { native.Apple } {
-    let made = note_name_link(r.index,r.folder,to,seen) ?? NoteMade { id: "",link: "",said: "",before: "",after: "",at: 0,sum: "" }
+    let made = note_name_link(r.index,r.folder,to,seen) ?? NoteMade { id: "",link: "",said: "",before: "",after: "",at: 0,sum: "",near: "" }
     assert !made.link.is_empty()
     made
 }
@@ -131,7 +131,7 @@ test "Undo takes back only the link that was made, and leaves one he changed sin
         let cases: Vec<(str,str)> = [
             (link.clone(),was.clone()),
             ("New.\n\n$link","New.\n\n$was"),("$link\n\nNew.","$was\n\nNew."),("New.\n\n$link\n\nNew [[Low tide]].","New.\n\n$was\n\nNew [[Low tide]]."),
-            ("Another [[Low tide|low tide]] here.\n\n$link","Another [[Low tide|low tide]] here.\n\n$was"),
+            ("Another [[Low tide|low tide]] there.\n\n$link","Another [[Low tide|low tide]] there.\n\n$was"),
         ]
         for kept in ["One [[Low tide|**low tide**]] here.","One [[Low tide#Dock|low tide]] here.","One [low tide](Low%20tide.md#Dock) here.","One [low tide](Low%20tide.md) here.",
             "One [[./Low tide|low tide]] here.","One [[Low tide.md|low tide]] here.","One [[Low tide|Low tide]] here.","One [[Low tide]] here.","One [[Low tide|the tide]] here.","One [[Other|low tide]] here.",
@@ -140,6 +140,13 @@ test "Undo takes back only the link that was made, and leaves one he changed sin
             // A copy of the link above or below, with the one that was made changed: the copy isn't it.
             for both in ["$link\n\n$kept","$kept\n\n$link"] { if !kept.contains("there.") && kept != "Nothing." { cases.push((both.clone(),both.clone())) } }
         }
+        // The one that was made may be the one with other words around it, and the one that looks like it a copy.
+        for edit in ["Revised [[Low tide#Dock|low tide]] here.","Revised [[Low tide|low tide]] here.","Revised [[Low tide|low tide]] here now.","One [[Low tide|low tide]] now.","Revised [[Low tide#Dock|low tide]] now.",
+            "Revised [low tide](Low%20tide.md#Dock) now.","Revised [[Low tide|the ebb]] here.","Revised [[Other|low tide]] here.","Revised low tide here.","> **Revised** [[Low tide#Dock|low tide]] now."] {
+            for both in ["$edit\n\n$link","$link\n\n$edit"] { cases.push((both.clone(),both.clone())) }
+        }
+        // Only a link on the same words, or to the same note, may be it.
+        cases.push(("Revised [[Other|boats]] here.\n\n$link","Revised [[Other|boats]] here.\n\n$was"))
         for both in ["$link\n\n$link","New.\n\n$link\n\n$link","$was\n\n$link"] { cases.push((both.clone(),both.clone())) }
         let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-leads")?
         defer { let _ = try temp.close() }
@@ -186,7 +193,7 @@ test "Undo knows a link the app put right for a note that moved, and not one he 
         // Where the note goes, what the link is put right to, and what he makes of that.
         for (dest,mended) in [("High water.md","[[High water|low tide]]"),("Work/High water.md","[[High water|low tide]]"),("Work/Low tide.md","[[Low tide|low tide]]"),
             ("High [draft].md","[low tide](High%20[draft].md)")] {
-            for change in ["","above","anchor","label"] {
+            for change in ["","above","anchor","label","copied"] {
                 let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-leads")?
                 defer { let _ = try temp.close() }
                 let r = page_rig(temp.path(),[("Low tide.md","## Dock"),("Work","/"),("A.md","One low tide here.")])?
@@ -198,9 +205,11 @@ test "Undo knows a link the app put right for a note that moved, and not one he 
                 let now = "One $mended here."
                 if note_read(r.folder,"A.md") != .Some(now.clone()) { dbg(note_read(r.folder,"A.md") ?? "") }
                 assert note_read(r.folder,"A.md") == .Some(now.clone())
+                let anchored = if mended.contains("](") { mended.replace(".md)",".md#Dock)") } else { mended.replace("|low","#Dock|low") }
                 let next = match change {
+                    "copied" => "Revised $anchored here.\n\n$now",
                     "above" => "New.\n\n$now",
-                    "anchor" => if mended.contains("](") { now.replace(".md)",".md#Dock)") } else { now.replace("|low","#Dock|low") },
+                    "anchor" => "One $anchored here.",
                     "label" => now.replace("low tide]","*low tide*]"),
                     _ => now.clone(),
                 }
@@ -299,5 +308,73 @@ test "review undo of a link after another editor changed it" {
             if !correct { wrong += 1 }
         }
         assert wrong == 0
+    }
+}
+
+test "sentences much like the one linked don't stand in the way of Undo and Redo if they were there before" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-leads")?
+        defer { let _ = try temp.close() }
+        let was = "One low tide here.\n\nAnother low tide here."
+        let linked = was.replace("One low tide","One [[Low tide|low tide]]")
+        let r = page_rig(temp.path(),[("Low tide.md",""),("A.md",was.clone())])?
+        let id = page_id(r,"Low tide.md")
+        let (seen,made) = lead_made(r,id,was)
+        assert lead_put(r,"A.md","New.\n\n$linked") && note_name_unlink(r.index,r.folder,id,made) && note_read(r.folder,"A.md") == .Some("New.\n\n$was")
+        // Redo is asked with what was there when the link was made. A row shown before the change isn't, and is asked again.
+        assert note_name_link(r.index,r.folder,id,seen).is_none()
+        let again = lead_link(r,id,NoteLead { near: made.near.clone(),..seen.clone() })
+        assert note_read(r.folder,"A.md") == .Some("New.\n\n$linked") && again.near == made.near
+        // One more since then may be the one that was made.
+        let more = "New.\n\nRevised low tide here.\n\n$linked"
+        assert lead_put(r,"A.md",more) && !note_name_unlink(r.index,r.folder,id,again) && note_read(r.folder,"A.md") == .Some(more)
+        // A name shown is changed and a copy of its line put beside it: neither is linked, now or by Redo.
+        for near in ["","\nfirst\tone\n"] {
+            for edit in ["Revised low tide here.","One low tide now.","Revised [[Low tide#Dock|low tide]] now."] {
+                for now in ["$edit\n\nOne low tide here.","One low tide here.\n\n$edit"] {
+                    assert lead_put(r,"A.md",now) && note_name_link(r.index,r.folder,id,NoteLead { near: near.clone(),..seen.clone() }).is_none() && note_read(r.folder,"A.md") == .Some(now.clone())
+                }
+            }
+        }
+        // Another sentence altogether doesn't matter.
+        assert lead_put(r,"A.md","Two low tides, then low tide there.\n\nOne low tide here.") && note_name_link(r.index,r.folder,id,seen).is_some()
+    }
+}
+
+test "review stale undo and an edited original next to another copy" {
+    provide { native.Apple, std.sys.Host } {
+        let temp=std.r#test.TempDir.new_in("/private/tmp","inkling-leads-undo")?
+        defer { let _ = try temp.close() }
+        let was = "One low tide here."
+        let made = "One [[Low tide|low tide]] here."
+        let r = page_rig(temp.path(),[("Low tide.md","## Dock"),("A.md",was.clone())])?
+        let id = page_id(r,"Low tide.md")
+        let wrong=0u64
+        for change in ["unrelated", "sameText", "otherContext", "copyBelow", "copyAbove", "editedOnly", "format"] {
+            let (_,link) = lead_made(r,id,was)
+            let edit = "Revised [[Low tide#Dock|low tide]] here."
+            let current = match change {
+                "unrelated" => "A new paragraph.\n\n$made",
+                "sameText" => "One [[Low tide#Dock|low tide]] here.\n\n$made",
+                "otherContext" => "Two [[Low tide|low tide]] there.\n\n$made",
+                "copyBelow" => "$edit\n\n$made",
+                "copyAbove" => "$made\n\n$edit",
+                "format" => "One **[[Low tide|low tide]]** here.",
+                _ => edit.clone()
+            }
+            assert lead_put(r,"A.md",current)
+            let did = note_name_unlink(r.index,r.folder,id,link)
+            let after = note_read(r.folder,"A.md") ?? ""
+            let expected = match change {
+                "format" => "One **low tide** here.",
+                "unrelated" => "A new paragraph.\n\n$was",
+                "otherContext" => "Two [[Low tide|low tide]] there.\n\n$was",
+                _ => current.clone()
+            }
+            let ok=after==expected
+            dbg("case=$change didUndo=$did expected=$ok after=${std.json.encode(after)}")
+            if !ok { wrong+=1 }
+        }
+        assert wrong==0
     }
 }

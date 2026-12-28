@@ -55,8 +55,10 @@ keyboard down. A tap between the last line and the foot goes on writing.
 sum of the text. While the sum holds, Undo goes to that place. Otherwise the
 words around it must be found once in the note, and the link there must be
 the one written, or what `link_rewrite` makes of it for a note that moved. A
-new heading, label or form is his, and is left with a message. *Link* and Redo
-ask the same of the name. Neither writes over a file that differs from what
+new heading, label or form is his, and is left with a message. So is the link
+when another place since may be the one that was made and this a copy: one on
+the same words or to the same note, with the nearest words on one side as they
+were or the link written otherwise. *Link* and Redo ask the same of the name. Neither writes over a file that differs from what
 was just read.
 
 `python3 compare/app/note_leads.py` proves it on the Mac, `note_leads_speed.py`
