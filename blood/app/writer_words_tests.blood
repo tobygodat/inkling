@@ -1,0 +1,130 @@
+namespace app
+
+/// A draft in a real editor that hears its own edits, with this word and letter spacing.
+priv fn spaced_page(body: str, words: u64, letters: u64) -> native.Obj needs { native.Apple, Events } {
+    let cls = native.Apple.cls(c"InkWordsTest")
+    if cls == native.nil() {
+        cls = native.subclass(c"NSObject",c"InkWordsTest")
+        assert native.method(cls,c"writerEdit:",Events.event(),c"v@:@")
+        native.Apple.register(cls)
+    }
+    let root = native.make(c"InkWordsTest")
+    let db = voice_dict()
+    native.Apple.associate(root,native.Apple.sel(c"inkStore"),db,1)
+    let editor = native.send(native.Apple.cls(c"NSTextView"),c"textViewUsingTextLayoutManager:",native.num(1))
+    native.set(editor,c"setAllowsUndo:",native.num(1))
+    native.set(editor,c"setString:",native.string(body))
+    native.put(db,"writer.editor",editor)
+    // A font every Mac has, as a test has none of the app's.
+    native.put(db,"writer.face",native.string("Helvetica Neue"))
+    native.put(db,"writer.typography",native.string(std.json.encode(ReadingDetail { words,letters })))
+    save(db,"writer.size",21.0)
+    save(db,"writer.leading",1.75)
+    save(db,"writer.focus",1.0)
+    native.observe(root,c"writerEdit:","NSTextStorageDidProcessEditingNotification",native.get(editor,c"textStorage"))
+    restyle(db,body)
+    root
+}
+
+priv fn spaced_kerns(storage: native.Obj) -> str needs { native.Apple } {
+    let out = ""
+    for i in 0u64..native.get(storage,c"length").bits() {
+        out.push(" ${value(native.msg_two(storage,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),native.num(i),native.nil()),"NSKern")}")
+    }
+    out
+}
+
+/// What is wrong with the page beside one just opened with the same words, or nothing.
+priv fn spaced_wrong(db: native.Obj, step: str) -> str needs { native.Apple, Events } {
+    let editor = node(db,"writer.editor")
+    let storage = native.get(editor,c"textStorage")
+    let body = native.text(native.get(storage,c"string"))
+    let detail = draft_detail(db)
+    let fresh = native.get(node(store(spaced_page(body,detail.words,detail.letters)),"writer.editor"),c"textStorage")
+    if native.send(storage,c"isEqualToAttributedString:",fresh).bits() & 255 != 0 { return "" }
+    "\nwords ${detail.words} letters ${detail.letters} $step in ${std.json.encode(body)}\n  now  ${spaced_kerns(storage)}\n  fresh${spaced_kerns(fresh)}"
+}
+
+priv fn spaced_typing(body: str, at: u64, words: u64, letters: u64) -> str needs { native.Apple, Events } {
+    let root = spaced_page(body,words,letters)
+    let db = store(root)
+    let editor = node(db,"writer.editor")
+    let window = native.make(c"NSWindow")
+    native.add(native.get(window,c"contentView"),editor)
+    let manager = native.get(editor,c"undoManager")
+    native.set(manager,c"setGroupsByEvent:",native.nil())
+    let _ = native.get(manager,c"removeAllActions")
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: at,length: 0 })
+    style_changes(db)
+    let wrong = spaced_wrong(db,"before typing")
+    for key in [" ","n","e","w"," ","t"] {
+        let _ = native.get(editor,c"breakUndoCoalescing")
+        let _ = native.get(manager,c"beginUndoGrouping")
+        let caret = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+        native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string(key),caret)
+        let _ = native.get(manager,c"endUndoGrouping")
+        style_changes(db)
+        wrong.push(spaced_wrong(db,"typed ${std.json.encode(key)}"))
+    }
+    for i in 0u64..6 {
+        let _ = native.get(manager,c"undo")
+        style_changes(db)
+        wrong.push(spaced_wrong(db,"undo ${i+1}"))
+    }
+    if native.text(native.get(native.get(editor,c"textStorage"),c"string")) != body { wrong.push("\nundo left other words") }
+    for i in 0u64..6 {
+        let _ = native.get(manager,c"redo")
+        style_changes(db)
+        wrong.push(spaced_wrong(db,"redo ${i+1}"))
+    }
+    native.set(native.get(native.Apple.cls(c"NSNotificationCenter"),c"defaultCenter"),c"removeObserver:",root)
+    wrong
+}
+
+test "a space typed between words is as wide as one on a page just opened" {
+    provide { Services, native.Apple, Events } {
+        let wrong = ""
+        for words in [0u64,3] {
+            for letters in [0u64,2] {
+                let pool = native.pool()
+                defer native.Apple.pop(pool)
+                wrong.push(spaced_typing("some alphabeta words",10,words,letters))
+                wrong.push(spaced_typing("some words",10,words,letters))
+                wrong.push(spaced_typing("```\nlet alphabeta words\n```\n",13,words,letters))
+            }
+        }
+        assert wrong == ""
+    }
+}
+
+/// Types `key` at the caret. True when its line was styled again, which takes the test's own mark off "far".
+priv fn spaced_again(db: native.Obj, key: str) -> bool needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let storage = native.get(editor,c"textStorage")
+    let string = native.get(storage,c"string")
+    let mark = voice_dict()
+    native.put(mark,"test.mark",native.number(1.0))
+    let find = native.Apple.sel(c"rangeOfString:")
+    native.Apple.attributes(storage,native.Apple.sel(c"addAttributes:range:"),mark,native.Apple.range_of(string,find,native.string("far")))
+    let caret = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+    native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string(key),caret)
+    style_changes(db)
+    let at = native.Apple.range_of(string,find,native.string("far")).location
+    node(native.msg_two(storage,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),native.num(at),native.nil()),"test.mark") == native.nil()
+}
+
+test "only a space, and only with word spacing, has its line styled again" {
+    provide { Services, native.Apple, Events } {
+        for words in [0u64,3] {
+            let pool = native.pool()
+            defer native.Apple.pop(pool)
+            let root = spaced_page("some alphabeta words, far away",words,2)
+            let db = store(root)
+            native.Apple.set_range(node(db,"writer.editor"),native.Apple.sel(c"setSelectedRange:"),native.Range { location: 10,length: 0 })
+            style_changes(db)
+            assert !spaced_again(db,"n") && spaced_again(db," ") == (words == 3)
+            assert !spaced_again(db,"e") && !spaced_again(db,"w")
+            native.set(native.get(native.Apple.cls(c"NSNotificationCenter"),c"defaultCenter"),c"removeObserver:",root)
+        }
+    }
+}
