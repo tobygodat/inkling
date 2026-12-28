@@ -1114,6 +1114,25 @@ final class FoundationJourney: XCTestCase {
             sleep(1)
             XCTAssertEqual(marginArrows(app).count, 3)
 
+            // Find reaches words that are folded away, and opens the section they are in.
+            at(8, marginArrows(app)[0]).tap()
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 2)
+            at(200, marginArrows(app)[1]).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            app.typeKey("f", modifierFlags: .command)
+            let find = app.searchFields.firstMatch
+            XCTAssertTrue(find.waitForExistence(timeout: 5))
+            find.typeText("boils while\n")
+            sleep(1)
+            capture("folds-find-\(tone)")
+            app.buttons["find.doneButton"].tap()
+            XCTAssertTrue(find.waitForNonExistence(timeout: 5))
+            if app.buttons["done-typing"].exists { app.buttons["done-typing"].tap() }
+            sleep(1)
+            XCTAssertEqual(marginArrows(app).count, 3, "the section found in is open")
+            XCTAssertEqual(editor.value as? String, body)
+
             // Delete at the start of the heading under a fold opens it. Only the next one deletes.
             at(8, marginArrows(app)[0]).tap()
             sleep(1)
