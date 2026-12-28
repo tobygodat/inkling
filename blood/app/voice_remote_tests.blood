@@ -1,0 +1,151 @@
+namespace app
+
+/// Sixty sentences that start 29 letters apart, two seconds at the usual pace.
+priv fn long_words() -> str {
+    let out: Vec<str> = []
+    for i in 0u64..60 { out.push("Bird number ${i + 10} sang all day.") }
+    std.text.join(out, " ")
+}
+/// The take for the sentence in hand comes back from the worker.
+priv fn made(root: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    let job = node(db, "voice.rendering")
+    if job != native.nil() { hand_over(root, native.Apple.auto(native.Apple.retain(job))) }
+}
+
+test "a skip goes about as far as he chose, to the start of a sentence, and always moves" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let root = listening_root(long_words())
+        let db = store(root)
+        let step = 29.0
+        voice_start_at(root, 0, false)
+        made(root)
+        voice_skip(root, 30.0, .Ahead)
+        let there = value(db, "reader.segment")
+        assert std.f64.abs(there - 30.0 * LETTERS) <= step / 2.0 && value(db, "reader.speech") == 1.0
+        // Before the next words are ready, another press goes on from there.
+        voice_skip(root, 30.0, .Ahead)
+        assert std.f64.abs(value(db, "reader.segment") - there - 30.0 * LETTERS) <= step / 2.0
+        let far = value(db, "reader.segment")
+        voice_skip(root, 15.0, .Back)
+        assert std.f64.abs(far - value(db, "reader.segment") - 15.0 * LETTERS) <= step / 2.0
+        // A length shorter than a sentence still goes somewhere.
+        let was = value(db, "reader.segment")
+        voice_skip(root, 0.5, .Ahead)
+        assert value(db, "reader.segment") > was
+        voice_skip(root, 0.5, .Back)
+        voice_skip(root, 0.5, .Back)
+        assert value(db, "reader.segment") < was
+        // Paused, it moves and stays quiet.
+        voice_pause(root)
+        voice_skip(root, 15.0, .Back)
+        assert value(db, "reader.speech") == 2.0 && value(db, "reader.segment") < was && node(db, "voice.rendering") == native.nil()
+        voice_skip(root, 600.0, .Back)
+        assert value(db, "reader.segment") == 0.0
+        voice_carry_on(root)
+        made(root)
+        assert value(db, "reader.speech") == 1.0 && node(db, "voice.player") != native.nil()
+        // Past the last words the piece is over.
+        voice_skip(root, 600.0, .Ahead)
+        assert value(db, "reader.speech") == 0.0
+    }
+}
+
+test "a sentence made ahead plays at once when a skip lands on it" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let root = listening_root(long_words())
+        let db = store(root)
+        voice_start_at(root, 0, false)
+        for _ in 0u64..5 { made(root) }
+        assert voice_count(node(db, "voice.ahead")) == 4
+        voice_skip(root, 4.0, .Ahead)
+        assert value(db, "reader.segment") == 58.0 && node(db, "voice.player") != native.nil() && value(db, "voice.preparing") == 0.0
+    }
+}
+
+test "the lock screen counts the chapter, and scrubbing stays in it" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-queue")?
+        defer { let _ = try temp.close() }
+        let root = queue_root(temp.path())?
+        let db = store(root)
+        assert voice_now(db).total == 0.0
+        voice_start_entry(root, piece("book"), false)
+        assert voice_now(db).title == "Piece book" && voice_now(db).total == 0.0
+        for _ in 0u64..5 { if says(root).contains("Five") { break } }
+        hears(root)
+        let now = voice_now(db)
+        assert now.chapter == 1 && now.under == "Second" && now.total > 0.5 && now.total < 3.0 && now.at < now.total
+        voice_scrub(root, 3600.0)
+        assert voice_now(db).chapter == 1 && native.text(node(node(db, "voice.curSeg"), "spoken")).contains("Six")
+        voice_scrub(root, 0.0)
+        assert voice_now(db).chapter == 1 && voice_now(db).at == 0.0
+        // Only the chapter asked for plays, so a skip never leaves it backward.
+        voice_queue_action(root, 370)
+        voice_start_entry(root, chapter("book", 1), false)
+        hears(root)
+        voice_skip(root, 60.0, .Back)
+        assert voice_now(db).chapter == 1
+    }
+}
+
+test "a piece without a picture has its title on cloth" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        for title in ["Walden", ""] {
+            let item = voice_dict()
+            native.put(item, "title", native.string(title))
+            native.put(item, "art", native.string("/nowhere.jpg"))
+            assert voice_picture(item) != native.nil()
+        }
+    }
+}
+
+test "headphone, car and lock screen buttons go as far as he chose" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let root = listening_root(long_words())
+        let db = store(root)
+        let _ = voice_session_register()
+        voice_framework("MediaPlayer")
+        let target = native.make(c"InkVoiceSession")
+        native.Apple.associate(target, native.Apple.sel(c"voiceRoot"), root, 0)
+        native.put(db, "voice.session", target)
+        voice_start_at(root, 0, false)
+        made(root)
+        let kept: [native.Obj; 2] = [node(native.preferences(), SKIP_KEYS[0]), node(native.preferences(), SKIP_KEYS[1])]
+        for key in SKIP_KEYS { reader_drop(native.preferences(), key) }
+        let press = c"MPSkipIntervalCommandEvent"
+        for cmd in [c"remoteNext:", c"remoteAhead:"] {
+            let was = value(db, "reader.segment")
+            assert voice_remote_cb(target, native.Apple.sel(cmd), native.make(press)) == 0
+            assert std.f64.abs(value(db, "reader.segment") - was - 30.0 * LETTERS) <= 15.0
+        }
+        for cmd in [c"remotePrev:", c"remoteBack:"] {
+            let was = value(db, "reader.segment")
+            let _ = voice_remote_cb(target, native.Apple.sel(cmd), native.make(press))
+            assert std.f64.abs(was - value(db, "reader.segment") - 15.0 * LETTERS) <= 15.0
+        }
+        // A sentence at a time, as it was.
+        for key in SKIP_KEYS { save(native.preferences(), key, -1.0) }
+        let was = value(db, "reader.segment")
+        let _ = voice_remote_cb(target, native.Apple.sel(c"remoteNext:"), native.nil())
+        assert value(db, "reader.segment") == was + 29.0
+        let _ = voice_remote_cb(target, native.Apple.sel(c"remotePrev:"), native.nil())
+        assert value(db, "reader.segment") == was
+        let _ = voice_remote_cb(target, native.Apple.sel(c"remoteScrub:"), native.make(c"MPChangePlaybackPositionCommandEvent"))
+        assert value(db, "reader.segment") == 0.0
+        let _ = voice_remote_cb(target, native.Apple.sel(c"remoteToggle:"), native.nil())
+        assert value(db, "reader.speech") == 2.0
+        for i in 0u64..2 { if kept[i] == native.nil() { reader_drop(native.preferences(), SKIP_KEYS[i]) } else { native.put(native.preferences(), SKIP_KEYS[i], kept[i]) } }
+        reader_drop(db, "voice.session")
+    }
+}
