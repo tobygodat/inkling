@@ -23,7 +23,7 @@ priv fn caret_to(db: native.Obj, at: u64) needs { native.Apple } {
 
 /// Whether the first mark of that phrase is out of sight. Its size says so too, but only where the
 /// app's own font is installed.
-priv fn gone(db: native.Obj, phrase: str) -> bool needs { native.Apple } {
+priv fn mark_gone(db: native.Obj, phrase: str) -> bool needs { native.Apple } {
     let storage = native.get(node(db,"writer.editor"),c"textStorage")
     let at = native.Apple.range_of(native.get(storage,c"string"),native.Apple.sel(c"rangeOfString:"),native.string(phrase))
     let ink = native.msg_three(storage,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("NSColor"),native.num(at.location),native.nil())
@@ -55,28 +55,28 @@ test "with marks hidden, a plain letter leaves its line alone and nothing else d
         let body = "a plain start, then **bold** words and *leaning* ones, far away"
         let root = page_of(body,0,true)
         let db = store(root)
-        assert gone(db,"**bold") && gone(db,"*leaning")
+        assert mark_gone(db,"**bold") && mark_gone(db,"*leaning")
         // Settle the caret in the prose, then type there.
         caret_to(db,4)
         style_changes(db)
         assert !styled_again(root,native.Range { location: 4,length: 0 },"n")
         assert !styled_again(root,native.Range { location: 5,length: 0 },"o")
-        assert gone(db,"**bold") && gone(db,"*leaning")
+        assert mark_gone(db,"**bold") && mark_gone(db,"*leaning")
         // Going from phrase to phrase on the line shows one and hides the other.
         let text = body.replace("a pl","a plno")
         let bold = (text.find("bold") ?? 0u64)
         caret_to(db,bold+1)
         style_changes(db)
-        assert !gone(db,"**bold") && gone(db,"*leaning")
+        assert !mark_gone(db,"**bold") && mark_gone(db,"*leaning")
         caret_to(db,(text.find("leaning") ?? 0u64)+1)
         style_changes(db)
-        assert gone(db,"**bold") && !gone(db,"*leaning")
+        assert mark_gone(db,"**bold") && !mark_gone(db,"*leaning")
         // A letter in a phrase, and a mark, are styled.
         assert styled_again(root,native.Range { location: (text.find("leaning") ?? 0u64)+1,length: 0 },"x")
-        assert !gone(db,"*lxeaning")
+        assert !mark_gone(db,"*lxeaning")
         // A letter put in the prose while that phrase still shows hides it.
         assert styled_again(root,native.Range { location: 4,length: 0 },"n")
-        assert gone(db,"*lxeaning")
+        assert mark_gone(db,"*lxeaning")
         assert !styled_again(root,native.Range { location: 5,length: 0 },"n")
         assert styled_again(root,native.Range { location: 6,length: 0 },"*")
     }
@@ -128,12 +128,12 @@ test "a phrase left behind hides its marks, though edits have moved it" {
             defer native.Apple.pop(pool)
             let root = page_of("first line\n**bold**\nlast line",case.0,true)
             let db = store(root)
-            assert !gone(db,"**")
+            assert !mark_gone(db,"**")
             for edit in case.1 { put_words(root,native.Range { location: edit.0,length: edit.1 },edit.2) }
             caret_to(db,0)
             style_changes(db)
             assert stale(db,true) == ""
-            assert gone(db,"**")
+            assert mark_gone(db,"**")
         }
     }
 }
@@ -244,22 +244,22 @@ test "a caret placed before anything is typed shows its phrase, and is not writi
             let editor = node(db,"writer.editor")
             // Without the keyboard nothing shows.
             placed_at(db,15,0)
-            assert gone(db,"**bold") && gone(db,"*leaning")
+            assert mark_gone(db,"**bold") && mark_gone(db,"*leaning")
             // Nor for the keyboard alone, or for words selected.
             placed_at(db,0,0)
             native.set(window,c"makeFirstResponder:",editor)
             assert native.get(window,c"firstResponder") == editor
             placed_at(db,13,4)
-            assert gone(db,"**bold") && gone(db,"*leaning")
+            assert mark_gone(db,"**bold") && mark_gone(db,"*leaning")
             // The caret shows its own phrase, takes it along, and leaves it behind.
             placed_at(db,15,0)
-            assert !gone(db,"**bold") && gone(db,"*leaning")
+            assert !mark_gone(db,"**bold") && mark_gone(db,"*leaning")
             restyle(db,body)
-            assert !gone(db,"**bold") && gone(db,"*leaning")
+            assert !mark_gone(db,"**bold") && mark_gone(db,"*leaning")
             placed_at(db,28,0)
-            assert gone(db,"**bold") && !gone(db,"*leaning")
+            assert mark_gone(db,"**bold") && !mark_gone(db,"*leaning")
             placed_at(db,3,0)
-            assert gone(db,"**bold") && gone(db,"*leaning")
+            assert mark_gone(db,"**bold") && mark_gone(db,"*leaning")
             placed_at(db,15,0)
             // None of it is writing.
             assert value(db,"writer.focus") == 0.0 && value(db,"writer.dim") == 0.0 && node(db,"writer.lit") == native.nil()
@@ -269,17 +269,17 @@ test "a caret placed before anything is typed shows its phrase, and is not writi
             // A review borrows the keyboard, and the marks stay.
             save(db,"review.focus",1.0)
             native.set(window,c"makeFirstResponder:",native.nil())
-            assert !gone(db,"**bold")
+            assert !mark_gone(db,"**bold")
             save(db,"review.focus",0.0)
             native.set(window,c"makeFirstResponder:",editor)
             // Going elsewhere hides them, with the caret there or words selected.
             for length in [0u64,2] {
                 placed_at(db,15,0)
-                assert !gone(db,"**bold")
+                assert !mark_gone(db,"**bold")
                 placed_at(db,15,length)
                 native.set(window,c"makeFirstResponder:",native.nil())
                 writer_reveal(db)
-                assert gone(db,"**bold") && value(db,"writer.placed") == 0.0
+                assert mark_gone(db,"**bold") && value(db,"writer.placed") == 0.0
                 native.set(window,c"makeFirstResponder:",editor)
             }
             // With every mark faint, only writing brings its line's marks up.
@@ -291,7 +291,7 @@ test "a caret placed before anything is typed shows its phrase, and is not writi
             native.set(window,c"makeFirstResponder:",native.nil())
             save(db,"writer.hide",1.0)
             restyle(db,body)
-            assert gone(db,"**bold") && value(db,"writer.placed") == 0.0
+            assert mark_gone(db,"**bold") && value(db,"writer.placed") == 0.0
         }
     }
 }
