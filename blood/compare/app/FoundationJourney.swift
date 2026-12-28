@@ -1680,6 +1680,10 @@ final class FoundationJourney: XCTestCase {
             capture("folds-menu-\(tone)")
             kettle.tap()
             sleep(1)
+            // The heading comes to the top, which puts the one over it out of sight.
+            capture("folds-jump-\(tone)")
+            editor.swipeDown()
+            sleep(1)
             XCTAssertEqual(marginArrows(app).count, 3)
 
             // Find reaches words that are folded away, and opens the section they are in.
