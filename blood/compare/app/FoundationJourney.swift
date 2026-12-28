@@ -638,6 +638,8 @@ final class FoundationJourney: XCTestCase {
         // What he is reading fills the screen at this size, and the rest is under it.
         XCTAssertTrue(idlers.wait(for: \.isHittable, toEqual: true, timeout: 20))
         tap(filter)
+        // The menu itself scrolls at this size.
+        app.buttons["Newsletters"].swipeUp()
         tap(app.buttons["Collections"])
         XCTAssertFalse(app.buttons["Essays"].exists)
         tap(app.buttons["Woods"])

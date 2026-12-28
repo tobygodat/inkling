@@ -55,6 +55,8 @@ The Mac shares the colors, the accent, the faces and what a row says. What follo
 
 **Filters.** Behind one button beside Search, and under Show in the View menu. The filter in use stands beside the title in the accent, and a click on it brings the whole list back.
 
+**Collections.** Behind the same button, on both devices. An open one is the list itself, with everything in it wherever each piece lives, so search, swipes and menus work as they do elsewhere. Adding several puts a mark at the end of each row. Deleting or merging one never asks first, as it can be put back.
+
 **Search.** The field takes the title's place, and its button becomes Close.
 
 **Nothing here.** As on the iPhone: a serif title on the rows' margin, a line or two, and at most one accent button. Say Right-click where the phone says Swipe.
