@@ -45,9 +45,9 @@ What is true of every screen today, on the iPhone first and then on the Mac. Cha
 
 ## The Mac
 
-The Mac shares the colors, the accent, the faces and what a row says. What follows is its own. Writing and Settings have not been redrawn yet.
+The Mac shares the colors, the accent, the faces and what a row says. What follows is its own. Writing has not been redrawn yet.
 
-**Window** (`app/sidebar.blood`). The list is the same paper as the page beside it, from the top of the window to the foot, with one hairline between them. The theme of that page colors both, and Ask over it. Writing brings its own when its look is kept apart from reading. Settings stays light or dark. The list has a shadow only while it lies over a draft. The chosen section is a filled symbol in the accent on the wash, and so is the open row while the window is in front; in a window behind others the row turns gray.
+**Window** (`app/sidebar.blood`). The list is the same paper as the page beside it, from the top of the window to the foot, with one hairline between them. The theme of that page colors both, and Ask over it. Writing brings its own when its look is kept apart from reading. The list has a shadow only while it lies over a draft. The chosen section is a filled symbol in the accent on the wash, and so is the open row while the window is in front; in a window behind others the row turns gray.
 
 **The page you left** (`app/mac_page.blood`). With no page open, the big page shows the last one you began and have not finished: its title, seven lines from where you stopped, and Continue reading in the accent. They are set in the reader's own column, so opening it leaves those lines where they are and brings the rest in around them. Without one, a single line says what to do, where a page would begin.
 
@@ -60,6 +60,10 @@ The Mac shares the colors, the accent, the faces and what a row says. What follo
 **Filters.** Behind one button beside Search, and under Show in the View menu. The filter in use stands beside the title in the accent, and a click on it brings the whole list back.
 
 **Collections.** Behind the same button, on both devices. An open one is the list itself, with everything in it wherever each piece lives, so search, swipes and menus work as they do elsewhere. Adding several puts a mark at the end of each row. Deleting or merging one never asks first, as it can be put back. They fill by themselves, quietly: a piece sorting added says which words it went by, in the menu that takes it out again.
+
+**Settings** (`app/mac_settings.blood`, rows in `app/mac_form.blood`). One window of one size, with its pages down the side on the paper of the main window. It stays light or dark, and the accent says which page is open. A page is a serif title and plain rows: the name on the left, the control on the right margin, no cards and no lines. Two or three choices stand side by side, more drop from a menu. Reading and Writing open on a sample of the page itself, set as the rows below it say. A page has at most one accent button, for what it is there to do.
+
+To add a row, call one of the `Form.mac_…` functions in the page's own function: each takes the height it starts at and returns the height it ends at. To add a page, put a line in `settings_pages` and its function under the same key in `render_form`.
 
 **Search.** The field takes the title's place, and its button becomes Close.
 

@@ -121,7 +121,7 @@ pub fn newsletter_action(root: native.Obj, tag: u64) needs { native.Apple, Event
             push_form(root,"newsletters","Newsletters")
             account_job(root,"senders","")
         } else {
-            push_form(root,"profile","Profile")
+            push_form(root,"newsletters","Newsletters")
             account_job(root,"senders","")
             if !isolated() { native.set(node(db,"settings"),c"makeKeyAndOrderFront:",native.nil()) }
         }
@@ -148,7 +148,7 @@ priv fn fit_height(v: native.Obj, width: f64, fallback: f64) -> f64 needs { nati
 priv fn newsletter_pill(f: Form, title: str, id: str, spoken_label: str, tag: u64, payload: str, primary: bool, busy: bool, x: f64, y: f64, w: f64, h: f64) -> native.Obj needs { native.Apple } {
     let bg = if primary { f.p.ink } else { f.p.segment }
     let fg = if primary { f.p.ground } else { f.p.ink }
-    let b = native.button(f.doc,native.frame(0.0,0.0,1.0,1.0),title,bg,fg,if primary { "Inter-SemiBold" } else { "Inter-Medium" },if native.phone() { 15.0 } else { 13.0 })
+    let b = native.button(f.doc,native.frame(0.0,0.0,1.0,1.0),title,bg,fg,if primary { "Inter-SemiBold" } else { "Inter-Medium" },15.0)
     press_events(f.root,b)
     native.wire(b,native.Target { receiver: f.root,selector: native.Apple.sel(c"act:") },tag)
     native.identify(b,id,spoken_label)
@@ -156,10 +156,6 @@ priv fn newsletter_pill(f: Form, title: str, id: str, spoken_label: str, tag: u6
     native.set(b,c"setEnabled:",native.num(if busy { 0 } else { 1 }))
     place(b,x,y,w,h)
     native.fill(b,bg,h/2.0)
-    if !native.phone() {
-        mac_caption(b,title,if primary { "Inter-SemiBold" } else { "Inter-Medium" },13.0,fg)
-        if !primary { outline(b,f.p.hairline,0.5) }
-    }
     b
 }
 
@@ -171,6 +167,7 @@ priv fn waiting_footer_text(db: native.Obj) -> str needs { native.Apple } {
 /// iPhone Newsletters screen (`NewslettersView` + `NewsletterSections`).
 pub fn newsletters_form(f: Form) -> f64 needs { native.Apple } {
     let db = f.db
+    if !native.phone() { return mac_newsletters(f,MAC_TOP) }
     let y = 16.0f64
     let addr = f.words(sync.NEWSLETTER_ADDRESS,y,44.0,false)
     style(addr,"Menlo-Regular",native.scaled_size(16.0),f.p.ink)
@@ -289,152 +286,59 @@ priv fn phone_sender_group(f: Form, heading: str, state: str, footer: str, start
     f.caption(footer,"",y)
 }
 
-priv fn mac_ns_heading(f: Form, title: str, y: f64) needs { native.Apple } {
-    let v = f.words(title,y,24.0,true)
-    style(v,"Inter-SemiBold",12.5,f.p.muted)
-    baseline(v,38.0,y,f.w-76.0,24.0)
-}
-
-priv fn mac_ns_note(f: Form, title: str, y: f64) -> f64 needs { native.Apple } {
-    let v = f.words(title,y,40.0,true)
-    style(v,"Inter-Regular",11.5,f.p.muted)
-    let h = fit_height(v,f.w-76.0,28.0)
-    place(v,38.0,y,f.w-76.0,h)
-    y+h+14.0
-}
-
-/// Mac Profile settings tab Newsletters sections (`NewsletterSections`).
-pub fn mac_newsletter_sections(f: Form) -> f64 needs { native.Apple } {
+/// The same page on the Mac, in Settings.
+priv fn mac_newsletters(f: Form,start: f64) -> f64 needs { native.Apple } {
     let db = f.db
-    let y = 26.0f64
-    mac_ns_heading(f,"Newsletters",y)
-    y += 12.0
-    let problem = native.text(node(db,"account.senderProblem"))
-    let card_h = if problem.is_empty() { 42.0 } else { 70.0 }
-    let bg = box(db,f.doc,"newsletters.addrCard")
-    native.fill(bg,f.p.surface,12.0)
-    place(bg,30.0,y,f.w-60.0,card_h)
-    let addr = f.words(sync.NEWSLETTER_ADDRESS,y,24.0,false)
-    style(addr,"Menlo-Regular",13.0,f.p.ink)
-    baseline(addr,42.0,y+25.0,f.w-160.0,24.0)
-    let copied = value(db,"account.copied") > 0.0
-    let copy_title = if copied { "Copied" } else { "Copy" }
-    let copy_btn = f.action(copy_title,"copy-newsletter-address",618,y+7.0)
-    let _ = native.get(copy_btn,c"sizeToFit")
-    let cw = std.f64.max(60.0,bounds(copy_btn).w+20.0)
-    place(copy_btn,f.w-cw-40.0,y+7.0,cw,27.0)
-    native.fill(copy_btn,f.p.segment,13.5)
-    outline(copy_btn,f.p.hairline,1.0)
-    if !problem.is_empty() {
-        let p_lbl = f.words(problem,y+40.0,24.0,true)
-        style(p_lbl,"Inter-Regular",12.0,f.p.muted)
-        native.identify(p_lbl,"sender-problem",problem)
-        place(p_lbl,42.0,y+40.0,f.w-84.0,24.0)
-    }
-    y += card_h+10.0
-    if waiting_sender_count(db) == 0 {
-        y = mac_ns_note(f,"Someone new waits here until you approve them. After that, their letters go straight to your Inbox.",y)
-    } else {
-        y += 14.0
-    }
-    y = mac_sender_group(f,"Waiting for you","waiting",waiting_footer_text(db),y)
-    y = mac_sender_group(f,"Approved","approved","Unless it says otherwise, mail that claims one of these addresses without proof waits for you separately.",y)
-    y = mac_sender_group(f,"Blocked","blocked","",y)
-    y+8.0
+    if !signed_in(db) { return f.mac_sign_in("Subscribe with an address of your own, and letters arrive in your Inbox instead of your mail.",start) }
+    let name = f.mac_name(sync.NEWSLETTER_ADDRESS,start)
+    native.set(name,c"setSelectable:",native.num(1))
+    let _ = f.mac_pill(if value(db,"account.copied") > 0.0 { "Copied" } else { "Copy" },"copy-newsletter-address",618,f.w-MAC_EDGE,start,true)
+    let y = start+MAC_ROW
+    if waiting_sender_count(db) == 0 { y = f.mac_note("Someone new waits here until you approve them. After that, their letters go straight to your Inbox.","",y) }
+    y = f.mac_note(native.text(node(db,"account.senderProblem")),"sender-problem",y)
+    y = mac_senders(f,"Waiting for you","waiting",waiting_footer_text(db),y)
+    y = mac_senders(f,"Approved","approved","Unless it says otherwise, mail that claims one of these addresses without proof waits for you separately.",y)
+    mac_senders(f,"Blocked","blocked","",y)
 }
 
-priv fn mac_sender_group(f: Form, heading: str, state: str, footer: str, start: f64) -> f64 needs { native.Apple } {
+priv fn mac_senders(f: Form,heading: str,state: str,footer: str,start: f64) -> f64 needs { native.Apple } {
     let db = f.db
     let senders = node(db,"account.senders")
-    let total = native.get(senders,c"count").bits()
-    let indices: Vec<u64> = []
-    for i in 0u64..total {
-        let item = native.send(senders,c"objectAtIndex:",native.num(i))
-        if native.text(node(item,"state")) == state { indices.push(i) }
-    }
-    if indices.is_empty() { return start }
-    let y = start
-    mac_ns_heading(f,heading,y)
-    y += 12.0
-    let card_top = y
-    let bg = box(db,f.doc,"newsletters.card-$state")
-    native.fill(bg,f.p.surface,12.0)
     let busy = value(db,"account.senderBusy") > 0.0
     let waiting = state == "waiting"
-    let btn_area = if waiting { 166.0 } else { 90.0 }
-    let text_w = f.w-60.0-24.0-btn_area
-    for row_i in 0u64..indices.len() {
-        let item = native.send(senders,c"objectAtIndex:",native.num(indices[row_i]))
-        let name = native.text(node(item,"name"))
+    let y = start
+    let any = false
+    for i in 0u64..native.get(senders,c"count").bits() {
+        let item = native.send(senders,c"objectAtIndex:",native.num(i))
+        if native.text(node(item,"state")) != state { continue }
+        if !any { y = f.mac_group(heading,y); any = true }
         let address = native.text(node(item,"address"))
+        let name = native.text(node(item,"name"))
+        let id = native.text(node(item,"id"))
         let verified = value(item,"verified") > 0.0
         let letters = value(item,"letters").to_u64()
-        let has_subject = value(item,"hasSubject") > 0.0
-        let subject = native.text(node(item,"subject"))
-        let id = native.text(node(item,"id"))
         let spoken = sender_spoken(name,address,verified)
-        let payload = encode_decide_input(address,verified)
-        if row_i > 0 {
-            let line = box(db,f.doc,"newsletters.div")
-            native.fill(line,f.p.hairline,0.0)
-            place(line,40.0,y,f.w-80.0,1.0)
+        let payload = native.string(encode_decide_input(address,verified))
+        let end = f.w-MAC_EDGE
+        for deed in ["block","approve"] {
+            if (deed == "block" && state == "blocked") || (deed == "approve" && state == "approved") { continue }
+            let title = if deed == "block" { "Block" } else { "Approve" }
+            let b = f.mac_pill(title,"$deed-$id",if deed == "block" { 623 } else { 622 },end,y+6.0,deed == "approve" && waiting && verified)
+            native.identify(b,"$deed-$id","$title $spoken")
+            native.Apple.associate(b,native.Apple.sel(c"inkValue"),payload,1)
+            native.set(b,c"setEnabled:",native.num(if busy { 0 } else { 1 }))
+            alpha(b,if busy { 0.45 } else { 1.0 })
+            end = frame_of(b).x-8.0
         }
-        let row_top = y
-        y += 12.0
-        let name_lbl = f.words(name,y,20.0,false)
-        style(name_lbl,"Inter-Medium",14.0,f.p.ink)
-        native.set(name_lbl,c"setMaximumNumberOfLines:",native.num(1))
-        place(name_lbl,42.0,y,text_w,19.0)
-        y += 20.0
-        let addr_lbl = f.words(address,y,17.0,true)
-        style(addr_lbl,"Inter-Regular",12.0,f.p.muted)
-        native.set(addr_lbl,c"setMaximumNumberOfLines:",native.num(1))
-        place(addr_lbl,42.0,y,text_w,17.0)
-        y += 18.0
-        if has_subject {
-            let line = if letters <= 1 { subject } else { "$letters letters · $subject" }
-            let subj_lbl = f.words(line,y,17.0,true)
-            style(subj_lbl,"Inter-Regular",12.0,f.p.muted)
-            native.set(subj_lbl,c"setMaximumNumberOfLines:",native.num(1))
-            place(subj_lbl,42.0,y,text_w,17.0)
-            y += 18.0
+        y = f.mac_two(name,address,end-8.0,y)
+        if value(item,"hasSubject") > 0.0 {
+            let subject = native.text(node(item,"subject"))
+            y = f.mac_note(if letters <= 1 { subject } else { "$letters letters · $subject" },"",y-6.0)
         }
-        if waiting && letters == 0 {
-            let big_lbl = f.words("Too large to keep until you approve them, so it only arrives if it’s sent again.",y,34.0,false)
-            style(big_lbl,"Inter-Regular",12.0,f.p.ink)
-            let bh = fit_height(big_lbl,text_w,32.0)
-            place(big_lbl,42.0,y,text_w,bh)
-            y += bh+4.0
-        }
-        if !verified {
-            let warn = unconfirmed_note(state)
-            let warn_lbl = f.words(warn,y,34.0,false)
-            style(warn_lbl,"Inter-Regular",12.0,f.p.ink)
-            let wh = fit_height(warn_lbl,text_w,32.0)
-            place(warn_lbl,42.0,y,text_w,wh)
-            y += wh+4.0
-        }
-        y += 10.0
-        let row_h = std.f64.max(54.0,y-row_top)
-        let by = row_top+(row_h-30.0)/2.0
-        if waiting {
-            let _ = newsletter_pill(f,"Approve","approve-$id","Approve $spoken",622,payload,verified,busy,f.w-42.0-62.0-8.0-86.0,by,86.0,30.0)
-            let _ = newsletter_pill(f,"Block","block-$id","Block $spoken",623,payload,false,busy,f.w-42.0-62.0,by,62.0,30.0)
-        } else if state == "approved" {
-            let _ = newsletter_pill(f,"Block","block-$id","Block $spoken",623,payload,false,busy,f.w-42.0-62.0,by,62.0,30.0)
-        } else {
-            let _ = newsletter_pill(f,"Approve","approve-$id","Approve $spoken",622,payload,false,busy,f.w-42.0-86.0,by,86.0,30.0)
-        }
-        y = row_top+row_h
+        if waiting && letters == 0 { y = f.mac_note("Too large to keep until you approve them, so it only arrives if it’s sent again.","",y-6.0) }
+        if !verified { y = f.mac_note(unconfirmed_note(state),"",y-6.0) }
     }
-    place(bg,30.0,card_top,f.w-60.0,y-card_top)
-    y += 10.0
-    if !footer.is_empty() {
-        y = mac_ns_note(f,footer,y)
-    } else {
-        y += 12.0
-    }
-    y
+    if any { f.mac_note(footer,"",y+4.0) } else { y }
 }
 
 test "newsletter sender ids, labels and payloads match Swift" {
