@@ -16,6 +16,14 @@ priv fn listen_row_menu(db: native.Obj, i: u64) -> native.Obj needs { native.App
 /// The rows of the open page of Settings, built again with every change.
 priv fn listen_settings(db: native.Obj) -> native.Obj needs { native.Apple } { native.get(native.Apple.associated(node(db, "settings.body"), native.Apple.sel(c"inkScroll")), c"documentView") }
 
+/// The listening proofs set speed, skips, pauses and voice, which macOS keeps by the ID the app was built
+/// with, wherever its data is. Only an ID that no app of his has may run them.
+pub fn listen_proof_build(id: str) -> bool { id.starts_with("com.tobygodat.inkling.") && id.ends_with("proof") }
+test "a listening proof never runs under the ID of an app he uses" {
+    for id in ["com.tobygodat.inkling.bloodproof", "com.tobygodat.inkling.tob999proof"] { assert listen_proof_build(id) }
+    for id in ["", "com.tobygodat.inkling", "com.tobygodat.inkling.dev", "com.tobygodat.inkling.native", "com.tobygodat.inkling.blood", "com.tobygodat.inkling.macos.trial", "com.tobygodat.inkling.proof.native", "com.example.proof", "proof"] { assert !listen_proof_build(id) }
+}
+
 /// Fills Up Next from the menus, listens with the page closed, and answers where to listen from.
 pub fn listen_proof(root: native.Obj, frame: native.Obj, dir: str) -> u8 needs { native.Apple, native.Graphics, Library, Settings, Events, host.Secrets, std.sys.Clock, std.sys.Fs } {
     let db = store(root)
@@ -101,6 +109,8 @@ pub fn listen_proof(root: native.Obj, frame: native.Obj, dir: str) -> u8 needs {
         dispatch(root, 207)
         let bad = draft_listen_proof(root, frame, dark, name)
         if bad != 0 { return bad }
+        let told_bad = draft_safe_proof(root, frame, dark, name)
+        if told_bad != 0 { return told_bad }
         let wrong = settings_listen_proof(root, dark, name)
         if wrong != 0 { return wrong }
         for e in listening(db).queue { let _ = voice_listening(db, .Remove(e.clone())) }
@@ -223,6 +233,195 @@ pub fn note_listen_proof(root: native.Obj, frame: native.Obj, dir: str) -> u8 ne
     if !listen_press(node(db, "notes.history")) || value(db, "reader.speech") != 0.0 || voice_drafting(db) { return 105 }
     if node(db, "notes.preview") != native.nil() { dispatch(root, 967) }
     if writer_body(db) != .Some(before) || value(db, "writer.dirty") != 0.0 { return 106 }
+    0
+}
+
+/// What the system would be told now, asked of the code that tells it. Nothing leaves the app.
+priv fn told(db: native.Obj) -> native.Obj needs { native.Apple } {
+    reader_drop(db, "voice.shownKey")
+    voice_session_says(db)
+}
+priv fn told_picture(info: native.Obj) -> native.Obj needs { native.Apple } {
+    let art = node(info, "artwork")
+    if art == native.nil() { return native.nil() }
+    native.get(native.Apple.at(art, native.Apple.sel(c"imageWithSize:"), native.Size { w: 600.0, h: 600.0 }), c"TIFFRepresentation")
+}
+priv fn same_bytes(a: native.Obj, b: native.Obj) -> bool needs { native.Apple } { a != native.nil() && b != native.nil() && native.send(a, c"isEqualToData:", b).bits() & 255 != 0 }
+/// The words the system is told of a draft: none of his, anywhere in it.
+priv fn told_draft(db: native.Obj, cloth: native.Obj, secret: str) -> bool needs { native.Apple } {
+    let info = told(db)
+    let all = native.text(native.get(info, c"description"))
+    if native.text(node(info, "title")) != "Draft" || native.text(node(info, "artist")) != "inkling" || node(info, "albumTitle") != native.nil() { return false }
+    for word in secret.split(" ") { if all.contains(word) { return false } }
+    same_bytes(told_picture(info), cloth)
+}
+priv fn draft_is(root: native.Obj, words: str) needs { native.Apple, Library } {
+    let db = store(root)
+    writer_replace(db, words, true)
+    refresh(root, false)
+}
+/// Changes a part of the draft as typing does.
+priv fn draft_types(db: native.Obj, part: str, words: str) -> bool needs { native.Apple } {
+    let body = writer_body(db) ?? return false
+    let at = body.find(part) ?? return false
+    let start = markup.utf16_len(body[..at])
+    let r = native.Range { location: start, length: markup.utf16_len(part) }
+    let editor = node(db, "writer.editor")
+    native.Apple.set_range(editor, native.Apple.sel(c"setSelectedRange:"), r)
+    native.Apple.attributes(editor, native.Apple.sel(c"insertText:replacementRange:"), native.string(words), r)
+    writer_body(db) != .Some(body)
+}
+/// Everything the voice stands on is inside the draft as it is now, and is said from its words.
+priv fn draft_current(db: native.Obj) -> bool needs { native.Apple } {
+    let body = writer_body(db) ?? return false
+    let len = markup.utf16_len(body)
+    native.text(native.get(node(db, "voice.planText"), c"string")) == body &&
+        value(db, "reader.segment") + value(db, "reader.segLen") <= len.to_f64() && value(db, "reader.word") + value(db, "reader.wordLen") <= len.to_f64()
+}
+const BIRDS: str = "One 🦉 sang early.\n\nTwo 漢字 birds sang é late.\n\nThree 👩🏽‍💻 birds sang.\n\nFour birds sang.\n\nFive birds sang."
+
+/// Nothing he writes is told to the system, and nothing of a draft's old copy is said, marked or moved
+/// through once he has changed it. The controls are pressed on the page and from outside.
+priv fn draft_safe_proof(root: native.Obj, frame: native.Obj, dark: bool, name: str) -> u8 needs { native.Apple, native.Graphics, Library, Settings, Events, host.Secrets, std.sys.Clock, std.sys.Fs } {
+    let db = store(root)
+    // The class of the picture, which only a voice that is heard would load. Nothing is published.
+    if !voice_silent() { return 140 }
+    voice_framework("MediaPlayer")
+    voice_framework("AVFAudio")
+    let (queue, before) = (listening(db).queue, native.text(node(db, "writer.id")))
+    let cloth = voice_board("inkling")
+    let plain = native.get(cloth, c"TIFFRepresentation")
+    // A book, two drafts, and the book again. Each is told as what it is.
+    let book = native.nil()
+    for i in 0u64..voice_count(node(db, "sources.all")) { let one = voice_at(node(db, "sources.all"), i); if native.text(node(one, "title")) == "Walden" { book = one } }
+    if book == native.nil() { return 141 }
+    let secrets = ["Zanzibar quokka resigns", "Umbrella vermouth confession"]
+    let shown = native.nil()
+    for turn in 0u64..2 {
+        voice_start_entry(root, books.listening.Entry { item: native.text(node(book, "id")) }, false)
+        for _ in 0u64..300 { if node(db, "voice.piece") != native.nil() { break }; proof_wait(0.02) }
+        let info = told(db)
+        if native.text(node(info, "title")) != "Walden" || native.text(node(info, "artist")) != voice_under(db) || value(info, "playbackDuration") <= 0.0 { return 142 }
+        let picture = told_picture(info)
+        if picture == native.nil() || same_bytes(picture, plain) || (turn == 1 && !same_bytes(picture, shown)) { return 143 }
+        if node(db, "voice.art") != node(info, "artwork") { return 144 }
+        shown = picture
+        dispatch(root, 3)
+        dispatch(root, 400)
+        draft_is(root, secrets[turn])
+        if !listen_press(node(db, "listen")) || !voice_draft_here(db) || !draft_says(db).contains(secrets[turn]) { return 145 }
+        if !told_draft(db, plain, secrets[turn]) { return 146 }
+        // In the app it keeps its name, whose cloth would have shown it.
+        if native.text(node(node(db, "voice.item"), "title")) != secrets[turn] || same_bytes(plain, native.get(voice_board(secrets[turn]), c"TIFFRepresentation")) { return 147 }
+        // Paused, changed and gone on in, it says no more.
+        let _ = draft_types(db, secrets[turn].split(" ")[0], "Marmalade")
+        if !told_draft(db, plain, "Marmalade ${secrets[turn]}") { return 148 }
+        proof_wait(0.05)
+        if value(db, "reader.speech") != 2.0 || !told_draft(db, plain, "Marmalade ${secrets[turn]}") { return 149 }
+        dispatch(root, 203)
+        if !draft_says(db).contains("Marmalade") || !told_draft(db, plain, "Marmalade ${secrets[turn]}") { return 150 }
+    }
+    // The controls, right after a change and once the voice has paused for it.
+    let target = native.make(c"InkVoiceSession")
+    native.Apple.associate(target, native.Apple.sel(c"voiceRoot"), root, 0)
+    let outside = [c"remotePrev:", c"remoteNext:", c"remoteBack:", c"remoteAhead:", c"remoteScrub:"]
+    for late in [false, true] {
+        for i in 0u64..8 {
+            draft_is(root, BIRDS)
+            dispatch(root, 207)
+            dispatch(root, 203)
+            for _ in 0u64..2 { dispatch(root, 302) }
+            if value(db, "reader.speech") != 1.0 || !draft_says(db).contains("Three") { return 151 }
+            native.put(db, "voice.session", target)
+            // The one before it goes too, so every place in the old copy is wrong.
+            if !draft_types(db, "Two 漢字 birds sang é late.\n\nThree 👩🏽‍💻 birds", "Tern 🐦‍⬛") { return 152 }
+            if late { proof_wait(0.05); if value(db, "reader.speech") != 2.0 { return 153 } }
+            if i == 0 { dispatch(root, 301) } else if i == 1 { dispatch(root, 302) } else if i == 2 { voice_scrub(root, 1e6) }
+            else {
+                let sentence = i < 5
+                for k in ["inkling.narration.back", "inkling.narration.ahead"] { save(native.preferences(), k, if sentence { -1.0 } else { 60.0 }) }
+                let _ = native.send(target, outside[i - 3], native.nil())
+            }
+            let wanted = ["One", "Four", "Five", "One", "Four", "One", "", "One"][i]
+            reader_drop(db, "voice.session")
+            listen_choices([15.0, 30.0, 0.0])
+            // A minute ahead is past the end, which ends it as it does anywhere.
+            if i == 6 { if value(db, "reader.speech") != 0.0 || voice_drafting(db) { return 154 }; continue }
+            if value(db, "reader.speech") != 2.0 || !draft_says(db).contains(wanted) { return (160 + i).to_u8() }
+            if !draft_current(db) || voice_draft_stale(db) || node(db, "reader.utterance") != native.nil() || node(db, "voice.player") != native.nil() || node(db, "voice.rendering") != native.nil() { return 155 }
+            // What it had asked to pause doesn't undo it, and Play goes on from there.
+            proof_wait(0.03)
+            if !draft_says(db).contains(wanted) || node(db, "reader.cue") == native.nil() { return 156 }
+            if i == 1 && late && !native.render(frame, dark, "$name-draft-next.png") { return 157 }
+            dispatch(root, 203)
+            if value(db, "reader.speech") != 1.0 || !draft_says(db).contains(wanted) { return 158 }
+        }
+    }
+    // What the old copy asked for comes back after most of the draft is gone, before the voice has paused.
+    for kind in 0u64..6 {
+        draft_is(root, BIRDS)
+        dispatch(root, 207)
+        dispatch(root, 203)
+        for _ in 0u64..4 { dispatch(root, 302) }
+        if !draft_says(db).contains("Five") { return 170 }
+        // A made take, or the system's voice, whichever isn't in hand.
+        let made = native.make(if kind == 3 || kind == 4 { c"AVAudioPlayer" } else { c"NSObject" })
+        native.put(db, if kind == 3 || kind == 4 { "voice.player" } else { "reader.utterance" }, made)
+        if kind == 5 { native.put(db, "voice.gapTimer", voice_timer(root, 600.0, c"voiceGap:", false)) }
+        if !draft_types(db, BIRDS[(BIRDS.find("sang early") ?? 0)..], "hoots 🦉.") { return 171 }
+        if kind == 5 { voice_gap_fired(root) } else {
+            let late = voice_dict()
+            native.put(late, "reader.utterance", made)
+            save(late, "reader.kind", kind.to_f64())
+            save(late, "reader.length", 4.0)
+            reader_voice_delivery(root, late)
+        }
+        if value(db, "reader.speech") != 2.0 || !voice_drafting(db) || node(db, "reader.cue") != native.nil() || node(db, "voice.gapTimer") != native.nil() { return (172 + kind).to_u8() }
+        refresh(root, false)
+        dispatch(root, 303)
+        if !draft_current(db) || node(db, "reader.cue") == native.nil() { return 178 }
+        dispatch(root, 203)
+        if value(db, "reader.speech") != 1.0 || !draft_says(db).contains("hoots") || !draft_current(db) { return 179 }
+    }
+    // The silence after the last sentence is not the end when he types in it.
+    draft_is(root, BIRDS)
+    dispatch(root, 207)
+    dispatch(root, 203)
+    for _ in 0u64..4 { dispatch(root, 302) }
+    if value(db, "reader.speech") != 1.0 || !draft_says(db).contains("Five") { return 189 }
+    native.put(db, "voice.gapTimer", voice_timer(root, 600.0, c"voiceGap:", false))
+    if !draft_types(db, "Five", "Six") { return 180 }
+    proof_wait(0.05)
+    if value(db, "reader.speech") != 2.0 || !voice_drafting(db) { return 181 }
+    dispatch(root, 203)
+    if !draft_says(db).contains("Six") { return 182 }
+    // Play with words selected reads those, as they are now.
+    if !draft_types(db, "Two 漢字", "Ten 漢") { return 183 }
+    proof_wait(0.05)
+    let body = writer_body(db) ?? return 183
+    native.Apple.set_range(node(db, "writer.editor"), native.Apple.sel(c"setSelectedRange:"), native.Range { location: markup.utf16_len(body[..(body.find("Four") ?? 0)]), length: 4 })
+    dispatch(root, 203)
+    if !draft_says(db).contains("Four") || !draft_current(db) || value(db, "reader.speech") != 1.0 { return 184 }
+    // With every word gone nothing moves, speaks or ends. The next words he types are read.
+    native.Apple.attributes(node(db, "writer.editor"), native.Apple.sel(c"insertText:replacementRange:"), native.string(""), native.Range { location: 0, length: markup.utf16_len(body) })
+    if writer_body(db) != .Some("") { return 185 }
+    for tag in [301u64, 302, 303, 310, 0, 1, 2, 3, 4] {
+        if tag > 4 { dispatch(root, tag) } else {
+            native.put(db, "voice.session", target)
+            let _ = native.send(target, outside[tag], native.nil())
+            reader_drop(db, "voice.session")
+        }
+        if value(db, "reader.speech") != 2.0 || !voice_draft_here(db) || node(db, "reader.cue") != native.nil() || node(db, "voice.player") != native.nil() || node(db, "reader.utterance") != native.nil() { return 186 }
+    }
+    proof_type(node(db, "writer.editor"), "New 🐦 words.", false)
+    proof_wait(0.05)
+    dispatch(root, 203)
+    if value(db, "reader.speech") != 1.0 || !draft_says(db).contains("New") || !draft_current(db) { return 187 }
+    dispatch(root, 207)
+    draft_is(root, "")
+    select_draft(db, before)
+    dispatch(root, 1)
+    if listening(db).queue != queue { return 188 }
     0
 }
 

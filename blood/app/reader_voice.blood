@@ -419,7 +419,7 @@ priv fn voice_speak_system(root: native.Obj, seg: VoiceSegment) needs { native.A
 
 priv fn voice_play_current(root: native.Obj) needs { native.Apple, Library } {
     let db = store(root)
-    if value(db, "reader.speech") != 1.0 || value(db, "voice.preparing") == 1.0 { return }
+    if value(db, "reader.speech") != 1.0 || value(db, "voice.preparing") == 1.0 || voice_draft_stale(db) { return }
     let .Some(seg) = voice_unpack_segment(node(db, "voice.curSeg")) else { return }
     let player = node(db, "voice.player")
     if player != native.nil() {
@@ -591,7 +591,10 @@ pub fn voice_pause(root: native.Obj) needs { native.Apple, Library } {
     voice_may_sleep(db)
     voice_book_set_listening(false)
     voice_keep(db)
-    if node(db, "voice.gapTimer") != native.nil() {
+    if voice_draft_stale(db) {
+        // The next sentence, or the end, was the old copy's.
+        voice_reset(db, false)
+    } else if node(db, "voice.gapTimer") != native.nil() {
         voice_advance(root)
     } else if node(db, "reader.utterance") != native.nil() {
         reader_drop(db, "reader.utterance")
@@ -662,7 +665,7 @@ pub fn voice_set_rate(root: native.Obj, new_rate: f64) needs { native.Apple, Lib
 
 pub fn voice_changed(root: native.Obj) needs { native.Apple, Library } {
     let db = store(root)
-    if value(db, "reader.speech") == 0.0 { return }
+    if value(db, "reader.speech") == 0.0 || voice_draft_stale(db) { return }
     let .Some(cur) = voice_unpack_segment(node(db, "voice.curSeg")) else { return }
     let text = node(db, "voice.planText")
     if text == native.nil() { return }
@@ -722,6 +725,7 @@ pub fn reader_voice_action(root: native.Obj, tag: u64) needs { native.Apple, Lib
         }
         return
     }
+    if (tag == 301 || tag == 302 || tag == 303) && !voice_draft_fresh(root) { return }
     if tag == 303 {
         save(db, "reader.follow", 1.0)
         voice_mark(db, true)
@@ -1161,6 +1165,7 @@ pub fn voice_player_err(move root: native.Obj, move cmd: native.Obj, move player
 pub fn voice_gap_fired(root: native.Obj) needs { native.Apple, Library } {
     let db = store(root)
     reader_drop(db, "voice.gapTimer")
+    if voice_draft_stale(db) { voice_draft_settles(root); return }
     if value(db, "reader.speech") != 1.0 { return }
     voice_advance(root)
     refresh(root, false)
@@ -1168,6 +1173,7 @@ pub fn voice_gap_fired(root: native.Obj) needs { native.Apple, Library } {
 
 pub fn reader_voice_delivery(root: native.Obj, data: native.Obj) needs { native.Apple, Library } {
     let db = store(root)
+    if voice_draft_stale(db) { voice_draft_settles(root); return }
     let kind = value(data, "reader.kind").to_u64()
     if kind == 3 || kind == 4 {
         if node(db, "voice.player") != node(data, "reader.utterance") { return }

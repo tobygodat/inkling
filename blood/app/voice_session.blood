@@ -214,13 +214,21 @@ pub fn voice_session_update(root: native.Obj) needs { native.Apple } {
     if node(db, "voice.session") == native.nil() { return }
     let center = native.get(native.Apple.cls(c"MPNowPlayingInfoCenter"), c"defaultCenter")
     if center == native.nil() { return }
+    let info = voice_session_says(db)
+    if info == native.nil() { return }
+    native.set(center, c"setNowPlayingInfo:", info)
+    // MPNowPlayingPlaybackStatePlaying, MPNowPlayingPlaybackStatePaused. An iPhone knows from the sound.
+    if !native.phone() { native.set(center, c"setPlaybackState:", native.num(if value(db, "reader.speech") == 1.0 { 1 } else { 2 })) }
+}
+/// Everything the system is told, or nil when it knows already. It leaves the app only above.
+pub fn voice_session_says(db: native.Obj) -> native.Obj needs { native.Apple } {
     let now = voice_now(db)
     let rate = voice_speed(db)
     let playing = value(db, "reader.speech") == 1.0
     let key = "${voice_item_id(db)}|${now.title}|${now.under}|${now.chapter}|${now.total > 0.0}|$rate|$playing"
     let clock = reader_clock()
     let expected = value(db, "voice.shownTime") + (if playing { (clock - value(db, "voice.shownAt")) * rate } else { 0.0 })
-    if native.text(node(db, "voice.shownKey")) == key && std.f64.abs(now.at - expected) < 2.0 { return }
+    if native.text(node(db, "voice.shownKey")) == key && std.f64.abs(now.at - expected) < 2.0 { return native.nil() }
     native.put(db, "voice.shownKey", native.string(key))
     save(db, "voice.shownTime", now.at)
     save(db, "voice.shownAt", clock)
@@ -237,13 +245,11 @@ pub fn voice_session_update(root: native.Obj) needs { native.Apple } {
     save(info, "MPNowPlayingInfoPropertyPlaybackRate", if playing { rate } else { 0.0 })
     let art = voice_session_art(db)
     if art != native.nil() { native.put(info, "artwork", art) }
-    native.set(center, c"setNowPlayingInfo:", info)
-    // MPNowPlayingPlaybackStatePlaying, MPNowPlayingPlaybackStatePaused. An iPhone knows from the sound.
-    if !native.phone() { native.set(center, c"setPlaybackState:", native.num(if playing { 1 } else { 2 })) }
+    info
 }
-/// Made once for each piece.
+/// Made once for each piece, and once for all drafts.
 priv fn voice_session_art(db: native.Obj) -> native.Obj needs { native.Apple } {
-    let id = voice_item_id(db)
+    let id = if value(node(db, "voice.item"), "private") == 1.0 { "draft\n" } else { voice_item_id(db) }
     if node(db, "voice.artFor") != native.nil() && native.text(node(db, "voice.artFor")) == id { return node(db, "voice.art") }
     native.put(db, "voice.artFor", native.string(id))
     reader_drop(db, "voice.art")
@@ -277,6 +283,11 @@ pub fn voice_session_close(root: native.Obj) needs { native.Apple } {
     let db = store(root)
     let target = node(db, "voice.session")
     if target == native.nil() { return }
+    // The window's store held the only reference.
+    target = native.Apple.auto(native.Apple.retain(target))
+    for key in ["voice.session", "voice.shownKey", "voice.art", "voice.artFor"] { reader_drop(db, key) }
+    // It was never told anything.
+    if voice_silent() { return }
     native.set(native.notifications(), c"removeObserver:", target)
     let center = native.get(native.Apple.cls(c"MPRemoteCommandCenter"), c"sharedCommandCenter")
     if center != native.nil() {
@@ -292,5 +303,4 @@ pub fn voice_session_close(root: native.Obj) needs { native.Apple } {
         if !native.phone() { native.set(np, c"setPlaybackState:", native.num(3)) }
     }
     voice_session_deactivate(db)
-    for key in ["voice.session", "voice.shownKey", "voice.art", "voice.artFor"] { reader_drop(db, key) }
 }

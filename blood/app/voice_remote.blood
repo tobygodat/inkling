@@ -83,11 +83,13 @@ priv fn voice_stretch(db: native.Obj) -> (u64, u64) needs { native.Apple } {
     let chapter = piece_chapter(piece, value(db, "reader.segment").to_u64())
     (value(piece, "reader.start$chapter").to_u64(), piece_chapter_end(piece, chapter))
 }
-/// What to show for the piece. The times are at normal speed, and 0 until its text is there.
+/// What the system may show for the piece, on the Lock Screen and in Control Center. A draft gives its
+/// words to neither. The times are at normal speed, and 0 until its text is there.
 pub fn voice_now(db: native.Obj) -> VoiceNow needs { native.Apple } {
     let item = node(db, "voice.item")
     let title = native.text(node(item, "title"))
-    let now = VoiceNow { title: if title.is_empty() { "inkling" } else { title }, under: voice_under(db), author: native.text(node(item, "author")), chapter: 0, at: 0.0, total: 0.0 }
+    let now = if value(item, "private") == 1.0 { VoiceNow { title: "Draft", under: "inkling", author: "", chapter: 0, at: 0.0, total: 0.0 } }
+        else { VoiceNow { title: if title.is_empty() { "inkling" } else { title }, under: voice_under(db), author: native.text(node(item, "author")), chapter: 0, at: 0.0, total: 0.0 } }
     if node(node(db, "voice.piece"), "reader.text") == native.nil() { return now }
     let .Some(at) = voice_reached(db) else { return now }
     let (start, end) = voice_stretch(db)
@@ -108,6 +110,7 @@ pub enum VoiceWay { Back, Ahead, To }
 
 pub fn voice_skip(root: native.Obj, seconds: f64, way: VoiceWay) needs { native.Apple, Library } {
     let db = store(root)
+    if !voice_draft_fresh(root) { return }
     let .Some(at) = voice_reached(db) else { return }
     let far = seconds * voice_pace(db)
     voice_seek(root, at.to_f64() + (if way == .Back { -far } else { far }), way)
@@ -115,7 +118,7 @@ pub fn voice_skip(root: native.Obj, seconds: f64, way: VoiceWay) needs { native.
 /// A time in the chapter, as the lock screen counts it.
 pub fn voice_scrub(root: native.Obj, seconds: f64) needs { native.Apple, Library } {
     let db = store(root)
-    if voice_reached(db) is .None || node(node(db, "voice.piece"), "reader.text") == native.nil() { return }
+    if !voice_draft_fresh(root) || voice_reached(db) is .None || node(node(db, "voice.piece"), "reader.text") == native.nil() { return }
     let (start, end) = voice_stretch(db)
     if end <= start { return }
     voice_seek(root, std.f64.min((end - 1).to_f64(), start.to_f64() + std.f64.max(0.0, seconds) * voice_pace(db)), .To)
@@ -187,8 +190,9 @@ priv fn voice_jump_ahead(root: native.Obj, at: u64) -> bool needs { native.Apple
 // The picture
 // ---------------------------------------------------------------------------
 
-/// The piece's own picture. One without is its title on cloth, as on the shelf.
+/// The piece's own picture. One without is its title on cloth, as on the shelf, and a draft the app's name.
 pub fn voice_picture(item: native.Obj) -> native.Obj needs { native.Apple } {
+    if value(item, "private") == 1.0 { return voice_board("inkling") }
     let path = native.text(row_art(item))
     let own = if path.is_empty() { native.nil() } else { native.artwork(path, 900) }
     if own != native.nil() { own } else { voice_board(native.text(node(item, "title"))) }
