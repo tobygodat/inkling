@@ -37,7 +37,13 @@ Section on the iPhone, and the Mac has it in the View menu.
 compared with the text now or with the one before it through `core.review`.
 Restoring one keeps the text it replaces as a version.
 A version that can’t be read is said so, and the page stays as it is. The one shown is held by its number in the history,
-not its place, because another app can add one meanwhile. `version_proof.blood` checks that and the narrow windows.
+not its place, because another app can add one meanwhile. `version_proof.blood` checks that and the narrow windows. Restore
+puts back the words shown, even if that version has gone from the list since, and `own_proof.blood` checks it.
+
+Read and save a note through `note_own`, never by its path alone. A file can
+be renamed and another take its name before the folder is listed. `note_own`
+follows the note's own file by its identity, and takes a new file for the note
+only if its own is no longer in the folder.
 
 Actions 400–406 are documents, 410–499 review (430–453 are the format tools,
 455–458 the page's own choices, 459–463 the outline and 464–468 versions) and 500–523 Ask. Only matching
