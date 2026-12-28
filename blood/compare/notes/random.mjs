@@ -1,6 +1,6 @@
 // Devices that make changes apart, lose requests and get killed, end up the same with nothing lost.
 //   node random.mjs [SEED] [ROUNDS] [SEEDS]
-// With MAC=1 the first is the Mac app, as compare/app/notes.py builds it.
+// With MAC=1 the first is the Mac app, as compare/app/notes.py builds it. With PAGES=0 no note gets pages.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -40,6 +40,36 @@ async function run(seed) {
     for (const m of text.match(/m\d+m/gu) ?? []) alive.delete(m);
   };
   const log = [];
+
+  // As the app does it: a page in a note, and notes with pages renamed, moved and deleted as one.
+  const nest = async (d, say) => {
+    const tree = d.tree();
+    const notes = Object.keys(tree).filter((p) => tree[p] !== null);
+    if (!notes.length) return;
+    const p = r.pick(notes);
+    const kind = r.below(10);
+    const dies = r.below(6) === 0 ? 3 + r.below(25) : 0;
+    const name = `${r.pick(NAMES)}${r.below(3) || ""}`;
+    const inside = (q) => q === p || (words(p) && q.startsWith(`${path.dirname(p)}/`));
+    if (kind < 5) {
+      if (p.split("/").length > 7) return;
+      const { code, signal } = await d.change("page", p, name, dies);
+      say(`page ${name} in ${p}: ${code ?? signal}`);
+    } else if (kind < 7) {
+      const { code, signal } = await d.change("rename", p, name, dies);
+      say(`rename ${p} to ${name}: ${code ?? signal}`);
+    } else if (kind < 9) {
+      const to = r.pick(notes);
+      if (inside(to) || to.split("/").length > 7) return;
+      const { code, signal } = await d.change("move", p, to, dies);
+      say(`move ${p} into ${to}: ${code ?? signal}`);
+    } else {
+      const { code } = await d.change("delete", p);
+      if (code === 0) gone(notes.filter(inside).map((q) => tree[q]).join("\n"));
+      say(`delete ${p} and its pages: ${code}`);
+    }
+  };
+  const words = (p) => p.includes("/") && path.basename(p) === `${path.basename(path.dirname(p))}.md`;
 
   const change = (d, who) => {
     const tree = d.tree();
@@ -109,7 +139,10 @@ async function run(seed) {
     for (let i = 0; i < rounds; i += 1) {
       const d = r.pick(devices);
       const who = path.basename(d.home);
-      for (let k = r.below(7); k > 0; k -= 1) change(d, who);
+      for (let k = r.below(7); k > 0; k -= 1) {
+        if (process.env.PAGES !== "0" && !(d instanceof MacApp) && r.below(4) === 0) await nest(d, (s) => log.push(`${who}: ${s}`));
+        else change(d, who);
+      }
       if (r.below(3) === 0) continue;
       w.faults = () => (r.below(12) === 0 ? r.pick(["request", "answer"]) : null);
       const dies = r.below(5) === 0 ? 5 + r.below(120) : 0;

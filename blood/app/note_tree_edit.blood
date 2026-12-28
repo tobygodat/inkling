@@ -12,10 +12,9 @@ priv fn tree_edit_mount(db: native.Obj,parent: native.Obj,outline: native.Obj) n
     let _ = native.msg_two(outline,native.Apple.sel(c"setDraggingSourceOperationMask:forLocal:"),native.num(16),native.num(1))
     let _ = native.msg_two(outline,native.Apple.sel(c"setDraggingSourceOperationMask:forLocal:"),native.nil(),native.nil())
     let bar = box(db,parent,"tree.bar")
-    for (key,name) in [("new","New note"),("folder","New folder"),("rename","Rename"),("move","Move"),("trash","Trash")] {
+    for (key,name) in [("new","New note"),("page","Page inside"),("folder","New folder"),("rename","Rename"),("trash","Trash")] {
         tree_button(db,bar,"tree.$key",name)
     }
-    native.set(node(db,"tree.move"),c"setToolTip:",native.string("Move to a folder (⇧⌘M)"))
     let form = box(db,parent,"tree.form")
     for key in ["tree.title","tree.hint"] {
         let field = label(db,form,key,"")
@@ -37,7 +36,7 @@ priv fn tree_edit_layout(db: native.Obj,parent: native.Obj,p: native.Palette) ne
     let r = bounds(parent)
     place(node(db,"tree.bar"),8.0,r.h-84.0,r.w-16.0,27.0)
     let start = 0.0
-    for (key,w) in [("new",68.0f64),("folder",77.0),("rename",67.0),("move",53.0),("trash",53.0)] {
+    for (key,w) in [("new",66.0f64),("page",78.0),("folder",74.0),("rename",56.0),("trash",44.0)] {
         let b = node(db,"tree.$key")
         tint(b,p,false)
         place(b,start,0.0,w,26.0)
@@ -89,7 +88,7 @@ test "tree moves reject cycles and no-ops, not sibling paths with the same prefi
 }
 
 priv fn tree_destination(source: native.Obj,target: native.Obj) -> bool needs { native.Apple } {
-    node(target,"folder") != native.nil() && native.text(node(target,"id")) != "recent" &&
+    target != native.nil() && native.text(node(target,"id")) != "recent" &&
         tree_move_allowed(native.text(node(source,"path")),native.text(node(target,"path")))
 }
 
@@ -99,15 +98,22 @@ priv fn tree_prompt(db: native.Obj,title: str,hint: str) needs { native.Apple } 
     text(node(db,"tree.hint"),native.string(hint))
 }
 
+/// Where an item is, as the tree names it.
+priv fn tree_name(item: native.Obj) -> str needs { native.Apple } {
+    let path = native.text(node(item,"path"))
+    if tree_page(item) { "$path.md" } else { path }
+}
+
 priv fn tree_edit_selection(db: native.Obj,item: native.Obj) needs { native.Apple } {
     let can_edit = tree_real_item(item)
-    for key in ["tree.rename","tree.move","tree.trash"] { tree_enable(db,key,can_edit) }
+    for key in ["tree.rename","tree.trash"] { tree_enable(db,key,can_edit) }
+    tree_enable(db,"tree.page",can_edit && !native.text(node(item,"note")).is_empty())
     if native.text(node(db,"tree.mode")) != "move" { return }
     let source = node(db,"tree.source")
-    let name = native.text(node(source,"path"))
+    let name = tree_name(source)
     let valid = tree_destination(source,item)
-    let dest = if native.text(node(item,"id")).is_empty() { native.text(node(db,"notes.name")) } else { native.text(node(item,"path")) }
-    let title = if valid { "Move “$name” to “$dest”?" } else { "Choose a folder for “$name”" }
+    let dest = if native.text(node(item,"id")).is_empty() { native.text(node(db,"notes.name")) } else { tree_name(item) }
+    let title = if !valid { "Choose a folder or note for “$name”" } else if native.text(node(item,"note")).is_empty() { "Move “$name” to “$dest”?" } else { "Move “$name” inside “$dest”?" }
     tree_prompt(db,title,"Relative links may break, and inkling won’t update them.")
     tree_enable(db,"tree.confirm",valid)
 }
@@ -125,7 +131,8 @@ priv fn tree_cancel(db: native.Obj) needs { native.Apple } {
 
 priv fn tree_parent(db: native.Obj,item: native.Obj) -> Option<native.Obj> needs { native.Apple } {
     if item == native.nil() || native.text(node(item,"id")) == "recent" { return .Some(native.nil()) }
-    if node(item,"folder") != native.nil() { return .Some(item) }
+    // Beside a page, as beside any note. "Page inside" goes into it.
+    if node(item,"folder") != native.nil() && !tree_page(item) { return .Some(item) }
     let path = std.path.parent(native.text(node(item,"path"))) ?? ""
     if path.is_empty() { return .Some(native.nil()) }
     let folder = node(node(db,"tree.items"),native.text(node(item,"parent")))
@@ -145,17 +152,19 @@ priv fn tree_parent(db: native.Obj,item: native.Obj) -> Option<native.Obj> needs
 
 priv fn tree_begin(db: native.Obj,action: str,item: native.Obj) needs { native.Apple } {
     if !tree_writable(db) || node(db,"tree.mode") != native.nil() || value(db,"agent.panelOpen") == 1.0 { return }
-    let create = action == "new" || action == "folder"
-    if !create && !tree_real_item(item) { return }
+    let inside = action == "page"
+    let create = action == "new" || action == "folder" || inside
+    if (!create || inside) && !tree_real_item(item) { return }
     let source = item
-    if create {
+    if create && !inside {
         let .Some(parent) = tree_parent(db,item) else { note_tree_reload(tree_root(node(db,"tree.outline"))); return }
         source = parent
     }
     if source != native.nil() { native.put(db,"tree.source",source) }
     native.put(db,"tree.mode",native.string(action))
-    let path = native.text(node(source,"path"))
+    let path = tree_name(source)
     let folder = node(source,"folder") != native.nil()
+    let page = tree_page(source)
     let name = node(db,"tree.name")
     let typing = create || action == "rename"
     hidden(name,!typing)
@@ -166,17 +175,15 @@ priv fn tree_begin(db: native.Obj,action: str,item: native.Obj) needs { native.A
     tree_enable(db,"tree.confirm",true)
     if create {
         let dest = if path.is_empty() { native.text(node(db,"notes.name")) } else { path.clone() }
-        let kind = if action == "new" { "New note" } else { "New folder" }
-        tree_prompt(db,"$kind in “$dest”",if action == "new" { "The filename gets .md at the end." } else { "Enter a folder name." })
+        let kind = if inside { "New page" } else if action == "new" { "New note" } else { "New folder" }
+        tree_prompt(db,"$kind in “$dest”",if action != "folder" { "The filename gets .md at the end." } else { "Enter a folder name." })
     } else if action == "rename" {
         tree_prompt(db,"Rename “$path”","Relative links may break, and inkling won’t update them.")
     } else if action == "trash" {
-        if folder && !note_rows(native.text(node(db,"notes.db")),path,"").is_empty() {
-            tree_prompt(db,"“$path” isn’t empty.","Only empty folders can go to the Trash.")
-            tree_enable(db,"tree.confirm",false)
-        } else {
-            tree_prompt(db,"Move “$path” to the Trash?",if folder { "Only empty folders can go to the Trash." } else { "Links to this note will stop working." })
-        }
+        let index = native.text(node(db,"notes.db"))
+        let count = if folder && note_lookup(index,native.text(node(source,"id"))) is .Some(row) { note_inside_count(index,row) } else { 0 }
+        let along = if count == 0 { "" } else if page { " and its ${note_pages(count)}" } else if count == 1 { " and the item in it" } else { " and the $count items in it" }
+        tree_prompt(db,"Move “$path”$along to the Trash?",if count > 0 { "All of it goes together. Links to it will stop working." } else if folder && !page { "The folder is empty." } else { "Links to this note will stop working." })
     }
     let outline = node(db,"tree.outline")
     tree_edit_selection(db,tree_selection(outline))
@@ -211,19 +218,14 @@ priv fn tree_commit(root: native.Obj) needs { native.Apple, Library, Events, std
             text(node(db,"tree.hint"),native.string("Enter one name without a slash."))
             return
         }
-        if (action == "new" || (action == "rename" && node(source,"folder") == native.nil())) && !arg.lower().ends_with(".md") { arg.push(".md") }
+        if (action == "new" || action == "page" || (action == "rename" && !native.text(node(source,"note")).is_empty())) && !arg.lower().ends_with(".md") { arg.push(".md") }
     }
     if !tree_current(path,source) || !tree_current(path,dest) {
         tree_prompt(db,"The folder changed.","Cancel and select the item again.")
         tree_enable(db,"tree.confirm",false)
         return
     }
-    if action == "trash" && node(source,"folder") != native.nil() && !note_rows(path,native.text(node(source,"path")),"").is_empty() {
-        tree_prompt(db,"The folder isn’t empty.","Only empty folders can go to the Trash.")
-        tree_enable(db,"tree.confirm",false)
-        return
-    }
-    if action == "move" || action == "new" || action == "folder" {
+    if action == "move" || action == "new" || action == "folder" || action == "page" {
         native.set(node(db,"tree.expanded"),c"addObject:",native.string(if action == "move" { arg } else { id }))
     }
     tree_cancel(db)

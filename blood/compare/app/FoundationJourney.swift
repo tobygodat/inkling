@@ -198,6 +198,98 @@ final class FoundationJourney: XCTestCase {
         XCTAssertLessThan(renamed.frame.minY, apples.frame.minY)
     }
 
+    /// Notes that hold notes: a first page, one in it, moving a note in, the line of pages, and deleting them together.
+    @MainActor func testPagesInNotes() throws {
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let writing = data.appending(path: "Writing")
+        try FileManager.default.createDirectory(at: writing, withIntermediateDirectories: true)
+        try "# The harbour in winter\n\nIt freezes in January, and the ferries stop.".write(to: writing.appending(path: "The harbour in winter.md"), atomically: true, encoding: .utf8)
+        try "Four by the tide table.".write(to: writing.appending(path: "Tides.md"), atomically: true, encoding: .utf8)
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        app.buttons["tab-writing"].tap()
+        let harbour = app.buttons["doc-The harbour in winter"], tides = app.buttons["doc-Tides"], editor = app.textViews["editor"]
+        XCTAssertTrue(harbour.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["doc-New Folder"].exists, "the first folder is offered")
+        sleep(1)
+        capture("pages-first")
+
+        harbour.press(forDuration: 1)
+        XCTAssertTrue(app.buttons["New Page Inside"].waitForExistence(timeout: 4))
+        capture("pages-held")
+        app.buttons["New Page Inside"].tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        editor.tap()
+        editor.typeText("Ice reports\nThree centimetres by the pier.")
+        sleep(1)
+        app.buttons["BackButton"].tap()
+        let ice = app.buttons["doc-Ice reports"]
+        XCTAssertTrue(ice.waitForExistence(timeout: 5), "back is the list of the pages")
+        XCTAssertTrue(harbour.exists, "with the note's own words first")
+        XCTAssertLessThan(harbour.frame.minY, ice.frame.minY)
+        sleep(1)
+        capture("pages-inside")
+
+        // The open note shows its pages over its words, and goes to one of them.
+        harbour.tap()
+        let strip = app.buttons["note-pages"]
+        XCTAssertTrue(strip.waitForExistence(timeout: 5))
+        sleep(1)
+        capture("pages-open")
+        strip.tap()
+        let entry = app.buttons["Ice reports"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 4))
+        capture("pages-listed")
+        entry.tap()
+        sleep(1)
+        XCTAssertTrue((editor.value as? String ?? "").contains("Three centimetres"))
+        app.buttons["new-page-inside"].tap()
+        sleep(1)
+        editor.tap()
+        editor.typeText("Thursday\nThinner.")
+        sleep(1)
+        app.buttons["BackButton"].tap()
+        XCTAssertTrue(app.buttons["doc-Thursday"].waitForExistence(timeout: 5))
+        app.buttons["folder-back"].tap()
+        XCTAssertTrue(ice.waitForExistence(timeout: 5))
+        app.buttons["folder-back"].tap()
+        XCTAssertTrue(tides.waitForExistence(timeout: 5))
+
+        tides.press(forDuration: 1)
+        XCTAssertTrue(app.buttons["Move to"].waitForExistence(timeout: 4))
+        app.buttons["Move to"].tap()
+        sleep(1)
+        capture("pages-move")
+        app.buttons["The harbour in winter"].firstMatch.tap()
+        XCTAssertTrue(tides.waitForNonExistence(timeout: 5))
+        sleep(1)
+        capture("pages-top")
+        XCTAssertTrue(harbour.label.contains("2 pages"), harbour.label)
+        XCTAssertEqual(app.buttons["pages-The harbour in winter"].label, "2 pages inside The harbour in winter")
+        app.buttons["pages-The harbour in winter"].tap()
+        XCTAssertTrue(tides.waitForExistence(timeout: 5))
+        app.buttons["folder-back"].tap()
+        XCTAssertTrue(tides.waitForNonExistence(timeout: 5))
+
+        harbour.press(forDuration: 1)
+        let delete = app.buttons["Delete with 3 pages"]
+        XCTAssertTrue(delete.waitForExistence(timeout: 4))
+        delete.tap()
+        XCTAssertTrue(harbour.waitForNonExistence(timeout: 5))
+        app.buttons["folder-menu"].tap()
+        app.buttons["Recently Deleted"].tap()
+        XCTAssertTrue(harbour.waitForExistence(timeout: 5))
+        harbour.tap()
+        app.alerts.buttons["Put Back"].tap()
+        app.buttons["folder-back"].tap()
+        app.buttons["pages-The harbour in winter"].tap()
+        XCTAssertTrue(ice.waitForExistence(timeout: 5))
+        XCTAssertTrue(tides.exists)
+    }
+
     /// Run by compare/notes/phone.mjs, which has the server and the Mac's side.
     @MainActor func testWritingSync() async throws {
         let server = try XCTUnwrap(ProcessInfo.processInfo.environment["INKLING_PROOF_SERVER"])

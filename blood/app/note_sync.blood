@@ -36,9 +36,15 @@ pub fn note_sync(s: NoteSyncing) -> bool needs { native.Apple,sync.Transport } f
         let _ = note_catch_up(s.index,s.folder,walk.files.len()) ?? fail NoteError {}
         let took = notes_take(s,round)?
         let sent = notes_send(s)?
-        if !took && !sent { break }
+        if !took && !sent && !note_heal_locked(s)? { break }
     }
     true
+}
+
+priv fn note_heal_locked(s: NoteSyncing) -> bool needs { native.Apple } fails { NoteError } {
+    lock_index()
+    defer unlock_index()
+    note_heal(s.index,s.folder)?
 }
 
 priv fn notes_decode<T: std.Json>(answer: sync.Response) -> T fails { sync.Error } {
@@ -111,6 +117,11 @@ priv fn notes_settled(s: NoteSyncing) -> Vec<SyncItem> needs { native.Apple } fa
                 a.version = r.version
                 a.sent = ""
             }
+        } else if item.here && item.there && item.known && !item.folder && !item.unread && item.local.hash == r.hash {
+            // Deleted there with the very words that are here, however they got here, so it goes here too.
+            a.hash = r.hash.clone()
+            a.version = r.version
+            a.sent = ""
         } else if !item.here && !note_live(item) && item.known { a = r.clone() }
         let next = item.clone()
         if a != item.agreed || (item.here && note_live(item) && !item.known) {
@@ -141,6 +152,9 @@ priv fn notes_match(s: NoteSyncing,items: [SyncItem]) -> bool needs { native.App
     for item in items {
         if !item.here || item.known || item.there || item.unread || item.id.is_empty() || item.id == s.open { continue }
         let key = notes_key(parents.get(item.local.parent) ?? item.local.parent.clone(),item.local,item.folder)
+        let .Some(other) = there.get_cloned(key) else { continue }
+        // Two notes that each got pages are two, whatever their names.
+        if item.folder && note_page_known(item.id) && note_page_known(other) { continue }
         let .Some(id) = there.remove(key) else { continue }
         for table in ["history","agent_rules"] { agent_exec(conn,"UPDATE $table SET id=?2 WHERE id=?1",[item.id.clone(),id.clone()])? }
         agent_exec(conn,"UPDATE notes SET id=?2 WHERE id=?1",[item.id.clone(),id.clone()])?
@@ -293,7 +307,7 @@ priv fn notes_place(s: NoteSyncing,item: SyncItem,to: NoteState,round: u64) -> b
     if file.identity != row.file.identity || note_intent(s.index,item.id).is_some() { return false }
     let _ = note_finish(s.index,"move:${item.id}")
     let dest = note_child(parent,to.name)
-    if dest == row.file.path || dest.starts_with("${row.file.path}/") { return false }
+    if dest == row.file.path || dest.starts_with("${row.file.path}/") || !note_fits(s.index,s.folder,row.file.path,dest) { return false }
     if note_move_saved(s.index,s.folder,item.id,file,dest) { return true }
     let _ = note_finish(s.index,"move:${item.id}")
     if note_stat(s.folder,row.file.path) != .Some(file.clone()) || note_absent(s.folder,dest) { return false }
