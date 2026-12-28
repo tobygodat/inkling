@@ -15,6 +15,7 @@ export function goal(tree, from, link) {
     return notes.find((n) => n === p);
   }
   const want = `${link.slice(2, -2).split("|")[0].split("#")[0]}.md`.toLowerCase();
+  if (/^\.\.?\//u.test(want)) return notes.find((n) => n.toLowerCase() === path.join(path.dirname(from).toLowerCase(), want));
   const all = notes.filter((n) => n.toLowerCase() === want || n.toLowerCase().endsWith(`/${want}`));
   return all.find((n) => n.toLowerCase() === want) ?? all.sort((a, b) => a.length - b.length)[0];
 }
@@ -75,6 +76,28 @@ async function run() {
     await meet();
     assert.deepEqual(a.tree(), { "Rush.md": "One [e](Pond/Pond.md).\n", Pond: null, "Pond/Pond.md": "Words, [o](../Rush.md).\n", "Pond/First.md": "" });
     step("a first page here while the note it links to was renamed there");
+
+    // A link that says the way, where the top folder has another note of the new name.
+    for (const [mover, writer, near, far] of [[a, b, "Heron", "Dusk"], [b, a, "Plover", "Dawn"]]) {
+      await start({ [`${far}.md`]: "Different.\n", [`Work/${near}.md`]: "Near.\n", "Work/Plan.md": `One [[./${near}#Main|it]] two.\n` });
+      await did(mover, "rename", `Work/${near}.md`, far);
+      fs.writeFileSync(writer.at("Work/Plan.md"), `One [[./${near}#Main|it]] and two.\n`);
+      fs.writeFileSync(writer.at("Work/Late.md"), `Late [[./${near}]].\n`);
+      await meet();
+      const settled = { Work: null, [`${far}.md`]: "Different.\n", [`Work/${far}.md`]: "Near.\n", "Work/Late.md": `Late [[./${far}]].\n`, "Work/Plan.md": `One [[./${far}#Main|it]] and two.\n` };
+      assert.deepEqual(a.tree(), settled);
+      await meet();
+      assert.deepEqual(a.tree(), settled);
+    }
+    step("a link that says the way still does, with a note of the new name at the top");
+
+    await start({ "Teal.md": "Different.\n", "Home/In.md": "", "Work/Snipe.md": "Near.\n", "Work/Deep/Log.md": "One [[../Snipe]] two.\n" });
+    await did(a, "rename", "Work/Snipe.md", "Teal");
+    await did(b, "move", "Work/Deep/Log.md", "Home");
+    await meet();
+    assert.equal(a.tree()["Home/Log.md"], "One [[../Work/Teal]] two.\n");
+    assert.equal(a.tree()["Work/Teal.md"], "Near.\n");
+    step("a link that says the way, whose note was renamed here while its own note moved there");
 
     // Where the links can't be for one note, nobody chooses for him: both texts stay, on both devices.
     // The names are new each time, so that no deleted note is the reason.

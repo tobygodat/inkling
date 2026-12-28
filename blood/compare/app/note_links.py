@@ -37,5 +37,5 @@ with tempfile.TemporaryDirectory(prefix="inkling-notes.", dir="/private/tmp") as
         print((data / "link-stop.txt").read_text())
         raise SystemExit(f"stopped at {code}")
     assert sorted(p.relative_to(vault).as_posix() for p in vault.rglob("*.md")) == [
-        "Essays/A walk at dawn.md", "Essays/Rivers/Nearby.md", "Essays/Rivers/Rivers.md", "Essays/Tides.md", "Essays/Upstream.md", "Ice reports.md", "Low water.md", "Packing.md", "The harbour in winter.md", "Walls by the water.md"]
-    print("Mac links: clicks, the way back, names offered, a new note, a rename under his typing, a move, boxes ticked and notes made beside a note passed")
+        "Essays/A walk at dawn.md", "Essays/Rivers/Packing.md", "Essays/Rivers/Rivers.md", "Essays/Rivers/Upstream.md", "Essays/Tides.md", "Ice reports.md", "Low water.md", "Packing.md", "The harbour in winter.md", "Walls by the water.md"]
+    print("Mac links: clicks, the way back, names offered, a new note, a rename under his typing, a move, boxes ticked and notes made beside a note, renamed and moved passed")

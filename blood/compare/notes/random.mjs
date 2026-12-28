@@ -53,7 +53,7 @@ async function run(seed) {
     if (!to) return "";
     const bare = to.slice(0, -3);
     const near = path.relative(path.dirname(from), to);
-    const at = r.pick([`[[${path.basename(bare)}]]`, `[[${bare}]]`, `[[${path.basename(bare)}#Part|words]]`, `[words](${encodeURI(near)})`, `[words](<${near}>)`]);
+    const at = r.pick([`[[${path.basename(bare)}]]`, `[[${bare}]]`, `[[${near.startsWith("../") ? "" : "./"}${near.slice(0, -3)}]]`, `[[${path.basename(bare)}#Part|words]]`, `[words](${encodeURI(near)})`, `[words](<${near}>)`]);
     return ` ${at}→${own(tree[to])}n`;
   };
 

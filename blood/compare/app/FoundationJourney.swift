@@ -1451,6 +1451,138 @@ final class FoundationJourney: XCTestCase {
         capture("writing-titled")
     }
 
+    /// Fills Up Next from the menus, listens with every page closed, and answers where to listen from.
+    @MainActor func testListening() {
+        for tone in ["light", "dark"] {
+            continueAfterFailure = false
+            let app = XCUIApplication()
+            app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": tone, "INKLING_DEMO": "bundled",
+                                     "INKLING_FIXTURES": ProcessInfo.processInfo.environment["INKLING_FIXTURES"] ?? "", "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
+            app.launch()
+            @MainActor func tap(_ button: XCUIElement, line: UInt = #line) {
+                XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 10), "\(button)", line: line)
+                button.tap()
+            }
+            @MainActor func shoot(_ name: String) { sleep(1); capture("listen-\(tone)-\(name)") }
+            let walking = app.buttons["item-Walking"], emerson = app.buttons["item-Self-Reliance"], walden = app.buttons["item-Walden"]
+            let strip = app.buttons["strip-open"], list = app.buttons["strip-queue"], back = app.buttons["BackButton"], close = app.buttons["close-voice-settings"]
+            for row in [walking, emerson] {
+                XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 20))
+                row.press(forDuration: 0.9)
+                if row == walking { shoot("menu") }
+                tap(app.buttons["Add to Up Next"])
+                sleep(1)
+            }
+            // A chapter, from the book's contents.
+            tap(app.buttons["tab-library"])
+            tap(walden)
+            XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            sleep(1)
+            tap(app.buttons["contents"])
+            let chapter = app.buttons["Economy"]
+            XCTAssertTrue(chapter.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            sleep(1)
+            chapter.press(forDuration: 0.9)
+            shoot("chapter")
+            tap(app.buttons["Add to Up Next"])
+            sleep(1)
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap()
+            sleep(1)
+            tap(back)
+            tap(app.buttons["tab-inbox"])
+            tap(app.buttons["filter"])
+            tap(app.buttons["Up Next"])
+            XCTAssertTrue(app.buttons["up-next-1"].waitForExistence(timeout: 5))
+            shoot("queue")
+            tap(app.buttons["up-next-more-1"])
+            shoot("queue-menu")
+            tap(app.buttons["Move to Top"])
+            XCTAssertTrue(app.buttons["up-next-0"].wait(for: \.label, toEqual: "Self-Reliance", timeout: 5))
+            // The strip shows what plays, and stays through the tabs and over another page.
+            tap(app.buttons["up-next-0"])
+            XCTAssertTrue(strip.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            shoot("strip")
+            tap(app.buttons["tab-library"])
+            tap(walden)
+            XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            shoot("other-page")
+            XCTAssertTrue(strip.isHittable)
+            tap(list)
+            tap(app.buttons["sleep-timer"])
+            shoot("sleep")
+            tap(app.buttons["30 minutes"])
+            shoot("playing")
+            XCTAssertEqual(app.buttons["sleep-timer"].value as? String, "30 min left")
+            tap(close)
+            // Its own page has the page's controls instead.
+            tap(strip)
+            XCTAssertTrue(app.buttons["stop-listening"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+            shoot("page")
+            XCTAssertFalse(strip.exists && strip.isHittable)
+            // He stops here, reads on, and is asked when he listens again.
+            tap(app.buttons["stop-listening"])
+            for _ in 0..<8 { app.swipeUp(velocity: .fast) }
+            sleep(1)
+            let listen = app.buttons["listen"].firstMatch
+            if !listen.isHittable { app.swipeDown() }
+            tap(listen)
+            XCTAssertTrue(app.buttons["listen-there"].waitForExistence(timeout: 5))
+            shoot("where")
+            tap(app.buttons["listen-there"])
+            XCTAssertTrue(app.buttons["stop-listening"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+            shoot("there")
+            app.terminate()
+        }
+    }
+
+    /// Settings for listening, then a book played in full at no volume. A simulator never draws the
+    /// player on its Lock Screen, for any app; its log shows what the system was told.
+    @MainActor func testListeningOutside() {
+        for tone in ["light", "dark"] {
+            continueAfterFailure = false
+            let app = XCUIApplication()
+            app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_SILENT_SPEECH": "muted", "INKLING_APPEARANCE": tone, "INKLING_DEMO": "bundled",
+                                     "INKLING_FIXTURES": ProcessInfo.processInfo.environment["INKLING_FIXTURES"] ?? "", "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
+            app.launch()
+            @MainActor func tap(_ button: XCUIElement, line: UInt = #line) {
+                XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 10), "\(button)", line: line)
+                button.tap()
+            }
+            @MainActor func shoot(_ name: String) { sleep(1); capture("outside-\(tone)-\(name)") }
+            tap(app.buttons["open-profile"].firstMatch)
+            let row = app.buttons["profile-listening"]
+            XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            shoot("settings")
+            row.tap()
+            XCTAssertTrue(app.buttons["voice-skips"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            shoot("voice")
+            tap(app.buttons["voice-skips"])
+            shoot("skips")
+            tap(app.buttons["skip-back"])
+            shoot("lengths")
+            tap(app.buttons["10 seconds"])
+            tap(app.buttons["voice-pauses"])
+            tap(app.buttons["Shorter"])
+            sleep(1)
+            XCTAssertEqual(app.buttons["voice-pauses"].value as? String, "Shorter")
+            XCTAssertEqual(app.buttons["skip-back"].value as? String, "10 seconds")
+            shoot("chosen")
+            tap(app.buttons["skip-back"])
+            tap(app.buttons["15 seconds"])
+            tap(app.buttons["voice-pauses"])
+            tap(app.buttons["Natural"])
+            tap(app.buttons["voice-back"])
+            tap(app.buttons["close-voice-settings"])
+            tap(app.buttons["BackButton"].firstMatch)
+            tap(app.buttons["tab-library"])
+            tap(app.buttons["item-Walden"])
+            tap(app.buttons["listen"].firstMatch)
+            XCTAssertTrue(app.buttons["stop-listening"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+            shoot("playing")
+            app.terminate()
+        }
+    }
+
     @MainActor func testPassageOpensAndReturns() {
         let app = demo()
         defer { app.terminate() }
