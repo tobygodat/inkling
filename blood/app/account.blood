@@ -16,13 +16,14 @@ pub fn isolated() -> bool needs { native.Apple } {
 }
 
 /// A Worker on this Mac for the test builds to sync with, in place of the made-up server.
-priv fn proof_server() -> str needs { native.Apple } {
+pub fn proof_server() -> str needs { native.Apple } {
     if !native.snapshots() { return "" }
     let at = native.text(node(native.get(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),c"environment"),"INKLING_PROOF_SERVER"))
     if at.starts_with("http://127.0.0.1:") { at } else { "" }
 }
 priv fn proof_sign_in(db: native.Obj) needs { native.Apple } {
-    if proof_server().is_empty() { return }
+    // One test signs in through the sheet, as he does.
+    if proof_server().is_empty() || node(native.get(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),c"environment"),"INKLING_PROOF_SIGN_IN") != native.nil() { return }
     provide { DemoKeys(node(db,"account.keys")) } {
         sync.SignIn { server: proof_server(),client_id: "proof",refresh_token: "proof" }.save() ?? return
     }
@@ -106,7 +107,7 @@ priv fn work(job: native.Obj,mut client: sync.SyncClient) -> Option<sync.Pending
         } else {
             let session = client.begin_sign_in("inkling://callback","inkling for iPhone")?
             defer session.close()
-            let callback = client.fake_callback_url(session.url()) ?? authenticate(job,session.url())?
+            let callback = (if proof_server().is_empty() { client.fake_callback_url(session.url()) } else { Option<str>.None }) ?? authenticate(job,session.url())?
             client.finish_sign_in(session,callback)?
         }
     }
@@ -170,6 +171,7 @@ pub fn account_worker(move job: native.Obj) {
         if result is .Err(e) {
             native.put(job,"account.error",native.string(problem(e)))
             if e is .SignedOut { save(job,"account.expired",1.0) }
+            if e == sync.map_sync_error(sync.Error.Offline) { save(job,"account.offline",1.0) }
         }
         let signed = if isolated() { provide { DemoKeys(node(job,"account.keys")) } { core.store.Secret.ServerSignIn.has() } }
             else { core.store.Secret.ServerSignIn.has() }
@@ -213,6 +215,8 @@ priv fn apply_delivery(db: native.Obj, mut d: Delivery) needs { native.Apple, ho
     native.put(db,"account.settled",settled)
     save(db,"account.connected",if report.readwise_connected { 1.0 } else { 0.0 })
     if report.imported_count > 0 { sync_soon(db) }
+    save(db,"account.left",report.left.to_f64())
+    if report.more { save(db,"account.again",1.0) }
 }
 
 @c_fn("ink_account_landed")
@@ -250,7 +254,15 @@ pub fn landed(move job: native.Obj) {
             }
         }
         let error = node(job,"account.error")
-        if error == native.nil() && (op == "sync" || op == "in") { save(db,"account.synced",wall()) }
+        if op == "sync" || op == "in" {
+            if error == native.nil() { save(db,"account.synced",wall()); save(db,"account.pause",0.0) }
+            else if value(job,"account.offline") > 0.0 && signed_in(db) {
+                // The connection may be back at any moment.
+                let pause = std.f64.min(60.0,std.f64.max(5.0,value(db,"account.pause")*2.0))
+                save(db,"account.pause",pause)
+                save(db,"account.due",wall()+pause)
+            }
+        }
         let deciding = op == "approve" || op == "block"
         if deciding { save(db,"account.senderBusy",0.0) }
         if expired || op == "sync" || op == "in" || op == "out" {
@@ -261,7 +273,7 @@ pub fn landed(move job: native.Obj) {
         if !signed_in(db) {
             forget(db,"account.access")
             if !isolated() { let _ = native.get(node(db,"sources.repairTask"),c"cancel") }
-            for key in ["account.connected","account.token","account.copied","account.agents","account.due","account.placeDue","account.synced","account.sendersFull","account.senderBusy","account.feedsLoading"] { save(db,key,0.0) }
+            for key in ["account.connected","account.token","account.copied","account.agents","account.due","account.pause","account.left","account.placeDue","account.synced","account.sendersFull","account.senderBusy","account.feedsLoading"] { save(db,key,0.0) }
             text(node(db,"settings.readwise-token-field"),native.string(""))
             native.put(db,"account.feeds",native.make(c"NSArray"))
             native.put(db,"account.senders",native.make(c"NSArray"))
