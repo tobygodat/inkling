@@ -200,7 +200,7 @@ extension FoundationJourney {
 
     /// Remove takes the share he was asked about, and not one that came while he was asked.
     @MainActor func testShareRemove() throws {
-        try sharing { dir, _, server, app, send in
+        try sharing { dir, _, _, app, send in
             let retry = app.buttons["share-retry"], remove = app.buttons["share-remove"]
             let alert = app.alerts["Remove this link from the queue?"]
             func ask() {
@@ -216,26 +216,27 @@ extension FoundationJourney {
             alert.buttons["Cancel"].tap()
             XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
             XCTAssertTrue(retry.exists)
+            // Away and back, inkling tries it again, and it is still the same share.
             ask()
-            send("send-article", "Saved to Inbox", "share-remove-again", false)
-            XCTAssertTrue(alert.waitForExistence(timeout: 10), app.debugDescription)
-            sleep(3)
-            alert.buttons["Remove from queue"].tap()
-            sleep(3)
-            ask()
-            // Away and back, it is still the same share.
             XCUIApplication(bundleIdentifier: "com.tobygodat.inkling.share-source").activate()
             sleep(1)
             app.activate()
             sleep(3)
             alert.buttons["Remove from queue"].tap()
             XCTAssertTrue(retry.waitForNonExistence(timeout: 10), app.debugDescription)
-            server.restore()
             app.terminate()
             app.launch()
             sleep(4)
             XCTAssertFalse(retry.exists)
             holds(dir, notes: [], titles: [])
+            // Shared again with its page while he is asked, that one stays. The site is still down.
+            send("send-article", "Saved to Inbox", "share-remove-second", false)
+            ask()
+            send("send-page", "Saved to Inbox and Writing", "share-remove-page", false)
+            XCTAssertTrue(alert.waitForExistence(timeout: 10), app.debugDescription)
+            alert.buttons["Remove from queue"].tap()
+            holds(dir, notes: ["Call Mi\n"], titles: ["Notes from the tidal pools"])
+            XCTAssertTrue(retry.waitForNonExistence(timeout: 10), app.debugDescription)
         }
     }
 
