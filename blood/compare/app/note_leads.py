@@ -24,7 +24,9 @@ with tempfile.TemporaryDirectory(prefix="inkling-notes.", dir="/private/tmp") as
     (vault / "Letters.md").write_text("You asked about a walk at DUSK, and I never answered.")
     (vault / "Plans for spring.md").write_text("Finish **A walk at dusk** and send it to Maya before the clocks change.")
     (vault / "Tides.md").write_text("# Tides\n\n" + "The water comes back twice a day, whatever else happens.\n\n" * 80)
+    (vault / "Long.md").write_text("# Long\n\n" + "".join(f"{n}. " + "The path goes on along the bank, past the lock. " * (n % 7 + 1) + "\n\n" for n in range(600)))
     (vault / "Days").mkdir()
+    (vault / "Way.md").write_text("All of it is in [[Long]].")
     for n in range(30):
         (vault / "Days" / f"Day {n + 1}.md").write_text(f"High water at {n % 12 + 1} by the [[Tides]].")
     if "NOTES_BUILT" not in os.environ:
