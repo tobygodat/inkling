@@ -13,13 +13,17 @@ pub fn voice_sheet_height_mac(db: native.Obj) -> f64 needs { native.Apple } {
     if page == 2 { return 374.0 }
     if page == 3 { return 396.0 }
     if page == 4 { return 418.0 }
+    if page >= 5 { return voice_queue_height(db) }
     // Removing the voices leaves the popover the height it opened at.
-    if value(db, "voice.installed") == 1.0 || value(db, "voice.tall") == 1.0 { 408.0 } else { 306.0 }
+    if value(db, "voice.installed") == 1.0 || value(db, "voice.tall") == 1.0 { 488.0 } else { 386.0 }
 }
 
 pub fn voice_sheet_detent_phone(db: native.Obj, type_size: f64) -> (f64, bool) needs { native.Apple } {
     if type_size >= 23.0 { return (0.0, true) }
-    (if value(db, "voice.installed") == 1.0 { 556.0 } else { 438.0 }, false)
+    if value(db, "voice.page") == 6.0 { return (252.0, false) }
+    // Up Next is as tall as what is in it, and scrolls once that is a lot.
+    if value(db, "voice.page") == 5.0 { return (std.f64.min(658.0, std.f64.max(300.0, value(db, "voice.headerH") + value(db, "voice.bodyH") + 24.0)), false) }
+    (if value(db, "voice.installed") == 1.0 { 658.0 } else { 540.0 }, false)
 }
 
 pub fn voice_sheet_closed(root: native.Obj) needs { native.Apple } {
@@ -30,13 +34,14 @@ pub fn voice_sheet_closed(root: native.Obj) needs { native.Apple } {
     reader_drop(db, "voice.confirmArg")
     reader_drop(db, "voice.tall")
     save(db, "voice.page", 0.0)
+    save(db, "voice.alone", 0.0)
 }
 
 // ---------------------------------------------------------------------------
 // Shared cross-platform UI building helpers for the Voice panel
 // ---------------------------------------------------------------------------
 
-priv fn vs_label(parent: native.Obj, r: native.Rect, text_str: str, font_name: str, pt: f64, color_rgb: u64, lines: u64, align: u64) -> native.Obj needs { native.Apple } {
+pub fn vs_label(parent: native.Obj, r: native.Rect, text_str: str, font_name: str, pt: f64, color_rgb: u64, lines: u64, align: u64) -> native.Obj needs { native.Apple } {
     let lbl = native.label(parent, r, text_str, font_name, pt, color_rgb)
     if native.phone() {
         native.set(lbl, c"setNumberOfLines:", native.num(lines))
@@ -67,7 +72,7 @@ priv fn vs_shrink(lbl: native.Obj) needs { native.Apple } {
 }
 
 /// The height set aside for a line, grown with the person's type size.
-priv fn vs_line(h: f64) -> f64 needs { native.Apple } { std.f64.max(h, native.scaled_size(h)) }
+pub fn vs_line(h: f64) -> f64 needs { native.Apple } { std.f64.max(h, native.scaled_size(h)) }
 
 priv fn vs_field_height() -> f64 needs { native.Apple } { if native.phone() { std.f64.max(TOUCH, vs_line(20.0) + 16.0) } else { 34.0 } }
 
@@ -77,7 +82,7 @@ priv fn vs_wrap(lbl: native.Obj) needs { native.Apple } {
     native.set(native.get(lbl, c"cell"), c"setWraps:", native.num(1))
 }
 
-priv fn vs_measure(text_str: str, font_name: str, pt: f64, max_w: f64) -> f64 needs { native.Apple } {
+pub fn vs_measure(text_str: str, font_name: str, pt: f64, max_w: f64) -> f64 needs { native.Apple } {
     if text_str.is_empty() { return 0.0 }
     let lbl = native.view(.Text, native.frame(0.0, 0.0, max_w, 20.0))
     if native.phone() {
@@ -92,7 +97,7 @@ priv fn vs_measure(text_str: str, font_name: str, pt: f64, max_w: f64) -> f64 ne
     std.f64.ceil(native.Apple.cell_size(native.get(lbl, c"cell"), native.Apple.sel(c"cellSizeForBounds:"), native.frame(0.0, 0.0, max_w, 10000.0)).h)
 }
 
-priv fn vs_rule(parent: native.Obj, x: f64, y: f64, w: f64, p: native.Palette) needs { native.Apple } {
+pub fn vs_rule(parent: native.Obj, x: f64, y: f64, w: f64, p: native.Palette) needs { native.Apple } {
     let _ = native.box(parent, native.frame(x, y, w, 0.5), p.hairline, 0.0)
 }
 
@@ -127,7 +132,30 @@ priv fn vs_circle_btn(root: native.Obj, parent: native.Obj, r: native.Rect, symb
     b
 }
 
-priv fn vs_pill(root: native.Obj, parent: native.Obj, r: native.Rect, title: str, primary: bool, enabled: bool, id: str, tag: u64, p: native.Palette) -> native.Obj needs { native.Apple } {
+/// A symbol alone, with nothing behind it.
+pub fn vs_symbol_btn(root: native.Obj, parent: native.Obj, r: native.Rect, symbol: str, id: str, label: str, tag: u64, p: native.Palette) -> native.Obj needs { native.Apple } {
+    let b = native.view(.Button, r)
+    native.add(parent, b)
+    vs_place(b, r.x, r.y, r.w, r.h)
+    native.identify(b, id, label)
+    native.set(b, c"setTag:", native.num(tag))
+    if native.phone() {
+        reader_button_symbol(b, reader_symbol(symbol, "Inter-Medium", 15.0))
+        native.set(b, c"setTintColor:", native.color(p.muted))
+        press_events(root, b)
+        return b
+    }
+    native.action(b, root, c"act:")
+    native.set(b, c"setBordered:", native.nil())
+    native.set(b, c"setTitle:", native.string(""))
+    native.set(b, c"setImagePosition:", native.num(1))
+    native.set(b, c"setImage:", reader_mac_symbol(symbol, 13.0, 0.0))
+    native.set(b, c"setContentTintColor:", native.color(p.muted))
+    native.set(b, c"setToolTip:", native.string(label))
+    b
+}
+
+pub fn vs_pill(root: native.Obj, parent: native.Obj, r: native.Rect, title: str, primary: bool, enabled: bool, id: str, tag: u64, p: native.Palette) -> native.Obj needs { native.Apple } {
     let pt = if native.phone() { 15.0 } else { 13.0 }
     let bg = if primary && enabled { p.ink } else { p.segment }
     let fg = if !enabled { p.muted } else if primary { p.ground } else { p.ink }
@@ -173,7 +201,7 @@ priv fn vs_row_words(parent: native.Obj, x: f64, y: f64, w: f64, title: str, det
 }
 
 /// A button with a line to itself grows with its words. Returns its height.
-priv fn vs_own_line(b: native.Obj, w: f64) -> f64 needs { native.Apple } {
+pub fn vs_own_line(b: native.Obj, w: f64) -> f64 needs { native.Apple } {
     let r = frame_of(b)
     if !large_type() { return r.h }
     let heard = vs_find(b, "audition-words")
@@ -304,7 +332,7 @@ priv fn vs_audition_btn(root: native.Obj, parent: native.Obj, r: native.Rect, sa
     b
 }
 
-priv fn vs_place(v: native.Obj, x: f64, y: f64, w: f64, h: f64) needs { native.Apple } {
+pub fn vs_place(v: native.Obj, x: f64, y: f64, w: f64, h: f64) needs { native.Apple } {
     let _ = native.Apple.rect(v, native.Apple.sel(c"setFrame:"), native.frame(x, y, w, h))
 }
 
@@ -356,7 +384,7 @@ priv fn vs_field(root: native.Obj, parent: native.Obj, r: native.Rect, placehold
     }
 }
 
-priv fn vs_menu_button(root: native.Obj, parent: native.Obj, r: native.Rect, title: str, current: str, options: [str], values: [str], tag: u64, key: str, id: str, p: native.Palette) -> native.Obj needs { native.Apple, Library } {
+pub fn vs_menu_button(root: native.Obj, parent: native.Obj, r: native.Rect, title: str, current: str, options: [str], values: [str], tag: u64, key: str, id: str, p: native.Palette) -> native.Obj needs { native.Apple, Library } {
     if native.phone() {
         let b = native.view(.Button, r)
         native.add(parent, b)
@@ -425,6 +453,8 @@ priv fn voice_page_title(page: u64) -> str {
     else if page == 2 { "Character voices" }
     else if page == 3 { "Pronunciations" }
     else if page == 4 { "Book audio" }
+    else if page == 5 { "Up Next" }
+    else if page == 6 { "Where to listen from?" }
     else { "Voice and speed" }
 }
 
@@ -436,7 +466,7 @@ priv fn voice_fill_header(root: native.Obj, header: native.Obj, p: native.Palett
     let btn_sz = if phone { TOUCH } else { 30.0 }
     let top_y = if phone { 12.0 } else { 14.0 }
     let title_x = pad
-    if page != 0 {
+    if page != 0 && page != 6 && value(db, "voice.alone") == 0.0 {
         let _ = vs_circle_btn(root, header, native.frame(pad - (if phone { 9.0 } else { 0.0 }), top_y, btn_sz, btn_sz),
             "chevron.left", "voice-back", "Back", 320, p)
         title_x = pad + (if phone { 42.0 } else { 38.0 })
@@ -534,7 +564,8 @@ priv fn voice_fill_overview(root: native.Obj, page: native.Obj, p: native.Palett
         if !phone { native.set(b, c"setAccessibilityValue:", native.string(voice_speed_text(db))) }
     }
     let _ = native.box(page, native.frame(step_x + half - 0.5, y + (row_h - step_h) / 2.0 + 6.0, 1.0, step_h - 12.0), p.hairline, 0.0)
-    y += row_h + 12.0
+    y += row_h + 6.0
+    y += voice_sleep_row(root, page, p, w, y) + 12.0
 
     vs_rule(page, pad, y, inner_w, p)
     y += 12.0
@@ -554,6 +585,8 @@ priv fn voice_fill_overview(root: native.Obj, page: native.Obj, p: native.Palett
     let rows_val: Vec<str> = []
     let rows_id: Vec<str> = []
     let rows_tag: Vec<u64> = []
+    let waiting = value(db, "listening.count").to_u64()
+    rows_sym.push("list.bullet"); rows_title.push("Up Next"); rows_val.push(if waiting == 0 { "" } else { "$waiting" }); rows_id.push("voice-queue"); rows_tag.push(312)
     if cur_v != .System {
         let narr = voice_narrator(db)
         let matched = voice_preset_match(prefs, narr)
@@ -1219,6 +1252,8 @@ priv fn voice_fill_body(root: native.Obj, page: native.Obj, p: native.Palette, w
     else if pg == 2 { voice_fill_cast(root, page, p, w, y) }
     else if pg == 3 { voice_fill_pronunciations(root, page, p, w, y) }
     else if pg == 4 { voice_fill_book(root, page, p, w, y) }
+    else if pg == 5 { voice_fill_queue(root, page, p, w, y) }
+    else if pg == 6 { voice_fill_where(root, page, p, w, y) }
     else { voice_fill_overview(root, page, p, w, y) }
 }
 
@@ -1234,6 +1269,9 @@ priv fn voice_sheet_key(root: native.Obj, body: native.Obj, p: native.Palette, w
     for name in ["voice.installed", "voice.draft.warmth", "voice.draft.brightness", "voice.draft.character"] {
         key = "$key|${value(db, name)}"
     }
+    key = "$key|${voice_sleep_text(db)}|${value(db, "listening.count")}|${value(db, "voice.alone")}"
+    if page == 5 { return "$key|${value(db, "reader.speech")}|${native.text(node(db, "voice.entry"))}|${native.text(node(db, "listening"))}|${node(db, "sources.all").bits()}" }
+    if page == 6 { return "$key|${voice_where_words(db)}" }
     if page == 0 { return "$key|${voice_book_label(voice_book_status(db, voice_book(db)))}" }
     if page == 4 {
         for id in voice_book_ids(db).view_of() {
@@ -1251,7 +1289,9 @@ pub fn voice_fill(root: native.Obj, header: native.Obj, body: native.Obj, p: nat
     let db = store(root)
     let page = value(db, "voice.page")
     let key = voice_sheet_key(root, body, p, w)
-    if native.text(node(db, "voice.sheetKey")) == key { return (value(db, "voice.headerH"), value(db, "voice.bodyH"), false, false) }
+    // A sheet opened again can be given the last one's address, and has nothing in it yet.
+    let blank = voice_count(native.get(header, c"subviews")) == 0
+    if !blank && native.text(node(db, "voice.sheetKey")) == key { return (value(db, "voice.headerH"), value(db, "voice.bodyH"), false, false) }
     let turned = value(db, "voice.shownPage") != page || node(db, "voice.sheetBody") != body
     // Only a page turned in an open sheet moves. The Mac's changes at once.
     let turning = native.phone() && turned && node(db, "voice.sheetBody") == body
@@ -1260,7 +1300,7 @@ pub fn voice_fill(root: native.Obj, header: native.Obj, body: native.Obj, p: nat
     if turning { voice_page_leaves(db, header, body, on, w) }
     // The iPhone's title may still be on its way in when the page under it is redrawn.
     let head = "${page}|$w|${p.ground}|${p.ink}|${header.bits()}"
-    let kept = native.phone() && native.text(node(db, "voice.headKey")) == head
+    let kept = native.phone() && !blank && native.text(node(db, "voice.headKey")) == head
     if !kept { voice_clear(db, header, false) }
     voice_clear(db, body, !turned)
     let hh = if kept { value(db, "voice.headerH") } else { voice_fill_header(root, header, p, w) }

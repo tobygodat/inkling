@@ -1,0 +1,94 @@
+namespace app
+
+priv fn listen_choose(menu: native.Obj, title: str) -> bool needs { native.Apple } {
+    let i = native.send(menu, c"indexOfItemWithTitle:", native.string(title)).bits()
+    if menu == native.nil() || i >= native.get(menu, c"numberOfItems").bits() { return false }
+    native.set(menu, c"performActionForItemAtIndex:", native.num(i))
+    true
+}
+priv fn listen_press(b: native.Obj) -> bool needs { native.Apple } {
+    if b == native.nil() || native.get(b, c"isHiddenOrHasHiddenAncestor").bits() & 255 != 0 { return false }
+    native.msg_two(b, native.Apple.sel(c"sendAction:to:"), native.get(b, c"action"), native.get(b, c"target")).bits() != 0
+}
+/// A row's own menu, as a right click opens it.
+priv fn listen_row_menu(db: native.Obj, i: u64) -> native.Obj needs { native.Apple } { native.get(node(db, "row$i"), c"menu") }
+
+/// Fills Up Next from the menus, listens with the page closed, and answers where to listen from.
+pub fn listen_proof(root: native.Obj, frame: native.Obj, dir: str) -> u8 needs { native.Apple, native.Graphics, Library, Settings, Events, host.Secrets, std.sys.Clock, std.sys.Fs } {
+    let db = store(root)
+    let win = native.get(root, c"window")
+    for tone in 1u64..3 {
+        let dark = tone == 2
+        let name = if dark { "$dir/dark-listen" } else { "$dir/light-listen" }
+        native.appearance(win, dark)
+        dispatch(root, 30 + tone)
+        if value(db, "sidebarHidden") != 0.0 { dispatch(root, 70) }
+        dispatch(root, 1)
+        proof_wait(0.1)
+        // Nothing waits yet.
+        mac_filter(root)
+        if !listen_choose(node(db, "panel.filterMenu"), "Up Next") || value(db, "reader.panel") != 300.0 { return 1 }
+        if !native.render(node(db, "reader.popoverView"), dark, "$name-empty.png") { return 2 }
+        dispatch(root, 321)
+        for i in 0u64..3 { if !listen_choose(listen_row_menu(db, i), "Add to Up Next") { return 3 } }
+        if value(db, "listening.count") != 3.0 || native.send(listen_row_menu(db, 0), c"itemWithTitle:", native.string("Remove from Up Next")) == native.nil() { return 4 }
+        // A chapter, from the open book's contents.
+        dispatch(root, 2)
+        dispatch(root, 1000)
+        for _ in 0u64..100 { if reader_mac_showing(db) && voice_book(db) == native.text(node(entry(db, 1, 0), "id")) && !voice_book(db).is_empty() { break }; proof_wait(0.02) }
+        voice_offer_chapter(root, native.make(c"NSMenu"), 1)
+        let e = books.listening.Entry { item: voice_book(db), chapter: .Some(1), name: native.text(node(node(db, "reader.model"), "reader.title1")) }
+        if value(node(db, "reader.model"), "reader.count") > 1.0 && !voice_listening(db, .Add(e)) { return 5 }
+        if !reader_mac_showing(db) { return 22 }
+        dispatch(root, 300)
+        if value(db, "reader.panel") != 300.0 { return 23 }
+        if !native.render(node(db, "reader.popoverView"), dark, "$name-voice.png") { return 6 }
+        dispatch(root, 312)
+        if value(db, "voice.page") != 5.0 || !native.render(node(db, "reader.popoverView"), dark, "$name-queue.png") { return 7 }
+        dispatch(root, 321)
+        // It plays without its page. The book stays open.
+        let first = listening(db).queue[0].item.clone()
+        mac_filter(root)
+        if !listen_choose(node(db, "panel.filterMenu"), "Up Next") { return 8 }
+        if !listen_press(vs_find(node(db, "voice.sheetBody"), "up-next-0")) { return 9 }
+        for _ in 0u64..200 { if node(db, "voice.piece") != native.nil() { break }; proof_wait(0.02) }
+        proof_wait(0.1)
+        if voice_item_id(db) != first || value(db, "reader.speech") != 1.0 || voice_here(db) { return 10 }
+        if !voice_strip_on(db) || !native.render(frame, dark, "$name-strip.png") { return 11 }
+        if !listen_press(node(db, "voice.stripQueue")) || value(db, "voice.alone") != 1.0 { return 12 }
+        voice_sleep_set(root, 15.0)
+        refresh(root, false)
+        if !native.render(node(db, "reader.popoverView"), dark, "$name-playing.png") { return 13 }
+        voice_sleep_set(root, 0.0)
+        dispatch(root, 321)
+        // The strip stays in the corner once the list is away, and over a draft.
+        dispatch(root, 70)
+        proof_wait(0.1)
+        if !native.render(frame, dark, "$name-corner.png") { return 14 }
+        dispatch(root, 70)
+        dispatch(root, 3)
+        proof_wait(0.1)
+        if !native.render(frame, dark, "$name-writing.png") { return 15 }
+        // Its page opens from the strip, which then has nothing more to show.
+        if !listen_press(node(db, "voice.stripOpen")) { return 16 }
+        for _ in 0u64..100 { if voice_here(db) { break }; proof_wait(0.02) }
+        proof_wait(0.2)
+        refresh(root, false)
+        if !voice_here(db) || voice_strip_on(db) || node(db, "reader.cue") == native.nil() { return 17 }
+        if !native.render(frame, dark, "$name-page.png") { return 18 }
+        dispatch(root, 207)
+        // He stopped listening further on than he is reading.
+        let m = node(db, "reader.model")
+        let len = native.get(node(m, "reader.text"), c"length").bits()
+        let _ = voice_listening(db, .Keep(books.listening.Place { item: voice_book(db), chapter: 0, at: len - 40, text: native.text(node(m, "reader.narrationID")) }))
+        dispatch(root, 203)
+        if value(db, "voice.page") != 6.0 || value(db, "reader.speech") != 0.0 { return 19 }
+        if !native.render(node(db, "reader.popoverView"), dark, "$name-where.png") { return 20 }
+        if !listen_press(vs_find(node(db, "voice.sheetBody"), "listen-there")) || value(db, "reader.speech") != 1.0 || value(db, "reader.segment") + 400.0 < (len - 40).to_f64() { return 21 }
+        dispatch(root, 207)
+        for e in listening(db).queue { let _ = voice_listening(db, .Remove(e.clone())) }
+        for p in listening(db).places { let _ = voice_listening(db, .Forget(p.item.clone())) }
+        refresh(root, false)
+    }
+    0
+}

@@ -1,0 +1,49 @@
+namespace books.listening
+
+priv fn whole(item: str) -> Entry { Entry { item: item.clone() } }
+priv fn order(l: Listening) -> str {
+    let out: Vec<str> = []
+    for e in l.queue { out.push(if e.chapter is .Some(c) { "${e.item}#$c" } else { e.item.clone() }) }
+    std.text.join(out, " ")
+}
+
+test "the queue keeps the order he gave it, and a chapter is apart from its book" {
+    let l = Listening {}
+    assert l.add(whole("a")) && l.add(Entry { item: "b", chapter: .Some(3) }) && l.add(whole("b")) && l.add(whole("c"))
+    assert !l.add(whole("a")) && !l.add(whole(""))
+    assert order(l) == "a b#3 b c"
+    assert l.shift(whole("c"), 0) && order(l) == "c a b#3 b"
+    assert l.shift(whole("c"), 2) && order(l) == "a b#3 c b"
+    assert l.shift(whole("a"), 99) && order(l) == "b#3 c b a"
+    assert !l.shift(whole("a"), 3) && !l.shift(whole("z"), 0)
+    assert l.remove(whole("b")) && !l.remove(whole("b")) && order(l) == "b#3 c a"
+}
+
+test "what comes next skips the one that is over and those no longer in the library" {
+    let l = Listening { queue: [whole("a"), whole("gone"), Entry { item: "a", chapter: .Some(1) }, whole("c")] }
+    assert l.after(.None, ["a", "c"]) == .Some(whole("a"))
+    assert l.after(.Some(whole("a")), ["a", "c"]) == .Some(Entry { item: "a", chapter: .Some(1) })
+    assert l.after(.Some(whole("a")), ["c"]) == .Some(whole("c"))
+    assert l.after(.None, []) is .None
+}
+
+test "each piece keeps one place, and all of it comes back from disk" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("library")?
+        assert load("library")? == Listening {}
+        let l = Listening {}
+        let _ = l.add(Entry { item: "b", chapter: .Some(0) })
+        l.keep(Place { item: "a", chapter: 2, at: 40 })
+        l.keep(Place { item: "b", chapter: 0, at: 7, words: "“Näher,” she said\n", text: "x=", slept: true, when: 12 })
+        l.keep(Place { item: "a", chapter: 3, at: 1 })
+        save("library", l)?
+        assert load("library")? == l && l.places.len() == 2
+        assert l.place("a") is .Some(p) && p.chapter == 3 && p.at == 1
+        l.forget("a")
+        assert l.place("a") is .None && l.place("b").is_some()
+        for broken in ["", "{", "[]", "{\"version\":1}", "{\"queue\":[{}]}", "{\"queue\":[]} x"] {
+            std.sys.write_text("library/listening.json", broken)?
+            assert (try load("library")) is .Err(_)
+        }
+    }
+}

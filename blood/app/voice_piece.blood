@@ -1,0 +1,567 @@
+/// What is playing, apart from the page on screen: the piece, its own text, where he is in it, what
+/// comes after it, and the sleep timer. A page he opens or leaves changes none of this. It only shows
+/// the marks when it is the page of the piece being read.
+///
+/// In the window's store:
+///   voice.item    the library's item for the piece
+///   voice.entry   what of it plays: all of it, or one chapter
+///   voice.piece   its typeset text, a reader's model. Nil while it is on its way
+///   voice.loading the job that makes it
+///   voice.readied the next piece, made ahead of time
+namespace app
+
+pub enum ListeningChange {
+    Load
+    Add(books.listening.Entry)
+    Remove(books.listening.Entry)
+    Shift(books.listening.Entry, u64)
+    Keep(books.listening.Place)
+    Forget(str)
+}
+
+/// Makes one change to the queue and the places, on disk and in the window. False when it couldn't be
+/// kept, or changed nothing. A file that can't be read is never written over.
+pub fn voice_listening(db: native.Obj, move change: ListeningChange) -> bool needs { native.Apple, std.sys.Fs } {
+    let dir = directory(db)
+    let shelf = "$dir/library"
+    if change is .Load {
+        reader_drop(db, "listening.broken")
+        let read = if dir.is_empty() { books.listening.Listening {} } else {
+            books.listening.load(shelf) ?? { save(db, "listening.broken", 1.0); books.listening.Listening {} }
+        }
+        listening_show(db, read)
+        return value(db, "listening.broken") == 0.0
+    }
+    if value(db, "listening.broken") == 1.0 { return false }
+    let l = listening(db)
+    let done = match change {
+        .Load => false
+        .Add(e) => l.add(e)
+        .Remove(e) => l.remove(e)
+        .Shift(e, to) => l.shift(e, to)
+        .Keep(p) => { l.keep(p); true }
+        .Forget(id) => { l.forget(id); true }
+    }
+    if !done { return false }
+    if !dir.is_empty() {
+        let kept = try { books.listening.save(shelf, l)?; true } catch { std.sys.IoError { .. } => false }
+        if !kept { return false }
+    }
+    listening_show(db, l)
+    true
+}
+pub fn listening(db: native.Obj) -> books.listening.Listening needs { native.Apple } {
+    let raw = native.text(node(db, "listening"))
+    if raw.is_empty() { return books.listening.Listening {} }
+    books.listening.decode(std.bytes.of_str(raw)) ?? books.listening.Listening {}
+}
+priv fn listening_show(db: native.Obj, l: books.listening.Listening) needs { native.Apple } {
+    native.put(db, "listening", native.string(books.listening.encode(l)))
+    save(db, "listening.count", l.queue.len().to_f64())
+    let keys = native.make(c"NSMutableSet")
+    for e in l.queue { native.set(keys, c"addObject:", native.string(queue_key(e))) }
+    native.put(db, "listening.keys", keys)
+}
+
+pub fn entry_key(e: books.listening.Entry) -> str {
+    if e.chapter is .Some(c) { "${e.item}\n$c\n${e.name}" } else { e.item.clone() }
+}
+/// The same without the name, to look one up by.
+pub fn queue_key(e: books.listening.Entry) -> str { if e.chapter is .Some(c) { "${e.item}\n$c" } else { e.item.clone() } }
+pub fn entry_from(key: str) -> books.listening.Entry {
+    let parts = key.split("\n")
+    let e = books.listening.Entry { item: "" }
+    for i in 0u64..parts.len() {
+        if i == 0 { e.item = parts[i].clone() }
+        if i == 1 { e.chapter = try { .Some(std.num.parse_u64(parts[i])?) } catch { std.Overflow { .. } => .None, std.Malformed { .. } => .None } }
+        if i == 2 { e.name = parts[i].clone() }
+    }
+    e
+}
+test "an entry travels with a button and comes back the same" {
+    for e in [books.listening.Entry { item: "a b" }, books.listening.Entry { item: "x", chapter: .Some(12) }, books.listening.Entry { item: "x", chapter: .Some(0), name: "I. The Sea" }] { assert entry_from(entry_key(e)) == e }
+}
+
+// ---------------------------------------------------------------------------
+// The piece
+// ---------------------------------------------------------------------------
+
+pub fn voice_item_id(db: native.Obj) -> str needs { native.Apple } { native.text(node(node(db, "voice.item"), "id")) }
+
+/// The page open in the reader is the page of what is playing.
+pub fn voice_here(db: native.Obj) -> bool needs { native.Apple } {
+    if value(db, "reader.speech") == 0.0 || node(db, "reader.model") == native.nil() { return false }
+    if voice_item_id(db) != voice_book(db) { return false }
+    let piece = node(db, "voice.piece")
+    piece == native.nil() || native.text(node(piece, "reader.narrationID")) == native.text(node(node(db, "reader.model"), "reader.narrationID"))
+}
+/// How the page's own controls stand: idle while something else is playing.
+pub fn voice_page_state(db: native.Obj) -> f64 needs { native.Apple } { if voice_here(db) { value(db, "reader.speech") } else { 0.0 } }
+priv fn voice_in_view(db: native.Obj) -> bool needs { native.Apple } { voice_here(db) && value(db, "page") > 0.5 && value(db, "tab") != 2.0 }
+
+/// Everything about how the piece being read sounds. The open page has a profile of its own.
+pub fn voice_piece_profile(db: native.Obj) -> native.Obj needs { native.Apple } {
+    voice_profile_for(node(db, "voice.prefs"), native.text(node(db, "voice.id")), voice_item_id(db))
+}
+pub fn voice_piece_fingerprint(db: native.Obj) -> str needs { native.Apple } {
+    let id = native.text(node(node(db, "voice.piece"), "reader.narrationID"))
+    if id.is_empty() { "" } else { voice_fingerprint(node(db, "voice.planProfile"), id) }
+}
+
+pub fn voice_find(db: native.Obj, id: str) -> native.Obj needs { native.Apple } {
+    let all = node(db, "sources.all")
+    for i in 0u64..voice_count(all) { if native.text(node(voice_at(all, i), "id")) == id { return voice_at(all, i) } }
+    native.nil()
+}
+priv fn voice_ids(db: native.Obj) -> Vec<str> needs { native.Apple } {
+    let out: Vec<str> = []
+    let all = node(db, "sources.all")
+    for i in 0u64..voice_count(all) { out.push(native.text(node(voice_at(all, i), "id"))) }
+    out
+}
+
+pub fn piece_chapters(piece: native.Obj) -> u64 needs { native.Apple } { std.num.max(1u64, value(piece, "reader.count").to_u64()) }
+/// The chapter a letter of the text is in. A text without chapters is one.
+pub fn piece_chapter(piece: native.Obj, at: u64) -> u64 needs { native.Apple } {
+    let lo = 0u64
+    let hi = piece_chapters(piece)
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if value(piece, "reader.start$mid") <= at.to_f64() { lo = mid } else { hi = mid }
+    }
+    lo
+}
+priv fn piece_length(piece: native.Obj) -> u64 needs { native.Apple } { native.get(node(piece, "reader.text"), c"length").bits() }
+/// Where the chapter after this one starts, or the end of the text.
+pub fn piece_chapter_end(piece: native.Obj, chapter: u64) -> u64 needs { native.Apple } {
+    if chapter + 1 < piece_chapters(piece) { value(piece, "reader.start${chapter + 1}").to_u64() } else { piece_length(piece) }
+}
+
+/// The library's item, its text and how much of it plays.
+pub fn voice_take_piece(db: native.Obj, item: native.Obj, piece: native.Obj, e: books.listening.Entry) needs { native.Apple } {
+    if item == native.nil() { reader_drop(db, "voice.item") } else { native.put(db, "voice.item", item) }
+    if piece == native.nil() { reader_drop(db, "voice.piece") } else { native.put(db, "voice.piece", piece) }
+    native.put(db, "voice.entry", native.string(entry_key(e)))
+    save(db, "voice.endAt", if e.chapter is .Some(c) { if piece == native.nil() { 0.0 } else { piece_chapter_end(piece, c).to_f64() } } else { 0.0 })
+}
+pub fn voice_entry(db: native.Obj) -> books.listening.Entry needs { native.Apple } { entry_from(native.text(node(db, "voice.entry"))) }
+
+// ---------------------------------------------------------------------------
+// The place
+// ---------------------------------------------------------------------------
+
+/// The letter the voice has reached. A made take knows its time, and its words are spread over it.
+pub fn voice_reached(db: native.Obj) -> Option<u64> needs { native.Apple } {
+    if value(db, "reader.speech") == 0.0 || value(db, "reader.segLen") == 0.0 { return .None }
+    let (start, length) = (value(db, "reader.segment"), value(db, "reader.segLen"))
+    if node(db, "voice.gapTimer") != native.nil() { return .Some((start + length).to_u64()) }
+    let player = node(db, "voice.player")
+    if player != native.nil() {
+        let whole = native.Apple.d(player, native.Apple.sel(c"duration"))
+        let share = if whole > 0.0 { clamp(native.Apple.d(player, native.Apple.sel(c"currentTime")) / whole) } else { 0.0 }
+        return .Some((start + std.f64.min(length - 1.0, share * length)).to_u64())
+    }
+    .Some(if value(db, "reader.wordLen") > 0.0 { value(db, "reader.word").to_u64() } else { start.to_u64() })
+}
+
+priv fn piece_words(piece: native.Obj, at: u64) -> str needs { native.Apple } {
+    let words = native.get(node(piece, "reader.text"), c"string")
+    let len = native.get(words, c"length").bits()
+    if at >= len { return "" }
+    let start = native.Apple.composed(words, native.Apple.sel(c"rangeOfComposedCharacterSequenceAtIndex:"), at).location
+    let last = native.Apple.composed(words, native.Apple.sel(c"rangeOfComposedCharacterSequenceAtIndex:"), std.num.min(len - 1, start + 79))
+    native.text(native.msg_two(words, native.Apple.sel(c"substringWithRange:"), native.num(start), native.num(last.location + last.length - start)))
+}
+
+/// Where a kept place is in this text. The same text has it to the letter. In another, its words say
+/// where, the nearest to where it was when they come more than once. None when they are gone.
+pub fn piece_find(piece: native.Obj, p: books.listening.Place) -> Option<u64> needs { native.Apple } {
+    let len = piece_length(piece)
+    if len == 0 { return .None }
+    let start = if p.chapter < piece_chapters(piece) { value(piece, "reader.start${p.chapter}").to_u64() } else { 0 }
+    let was = std.num.min(len - 1, start + p.at)
+    if p.text == native.text(node(piece, "reader.narrationID")) { return .Some(was) }
+    if p.words.is_empty() { return .None }
+    let words = native.get(node(piece, "reader.text"), c"string")
+    let wanted = native.string(p.words)
+    let best: Option<u64> = .None
+    let from = 0u64
+    for _ in 0u64..10000 {
+        if from >= len { break }
+        let hit = native.Apple.search_range(words, native.Apple.sel(c"rangeOfString:options:range:"), wanted, 0, native.Range { location: from, length: len - from })
+        if hit.length == 0 || hit.location >= len { break }
+        let nearer = if best is .Some(b) { std.f64.abs(hit.location.to_f64() - was.to_f64()) < std.f64.abs(b.to_f64() - was.to_f64()) } else { true }
+        if !nearer { break }
+        best = .Some(hit.location)
+        from = hit.location + 1
+    }
+    best
+}
+
+/// Where he stopped listening to the open page's piece.
+pub fn voice_kept(db: native.Obj, piece: native.Obj, id: str) -> Option<(u64, bool)> needs { native.Apple } {
+    let .Some(p) = listening(db).place(id) else { return .None }
+    let .Some(at) = piece_find(piece, p) else { return .None }
+    .Some((at, p.slept))
+}
+
+/// Keeps the place, and takes his reading place along when its page isn't there to do that itself.
+pub fn voice_keep(db: native.Obj) needs { native.Apple, Library } {
+    let piece = node(db, "voice.piece")
+    let id = voice_item_id(db)
+    let .Some(at) = voice_reached(db) else { return }
+    if piece == native.nil() || id.is_empty() { return }
+    save(db, "voice.keptAt", reader_clock())
+    let chapter = piece_chapter(piece, at)
+    let start = value(piece, "reader.start$chapter")
+    let kept = Library.listening(db, .Keep(books.listening.Place {
+        item: id,
+        chapter,
+        at: at - start.to_u64(),
+        words: piece_words(piece, at),
+        text: native.text(node(piece, "reader.narrationID")),
+        slept: value(db, "voice.slept") == 1.0,
+        when: (wall() * 1000.0).to_u64(),
+    }))
+    if !kept && value(db, "voice.unsaid") == 0.0 {
+        save(db, "voice.unsaid", 1.0)
+        native.put(db, "voice.notice", native.string("Couldn’t save where you stopped listening. Your place in the text is safe."))
+    }
+    voice_carry(db, chapter, clamp((at.to_f64() - start) / std.f64.max(1.0, value(piece, "reader.span$chapter"))))
+}
+
+/// Off the page, listening takes the reading place on with it, and never back.
+priv fn voice_carry(db: native.Obj, chapter: u64, fraction: f64) needs { native.Apple, Library } {
+    let item = node(db, "voice.item")
+    if voice_in_view(db) || item == native.nil() || value(node(db, "voice.piece"), "reader.count") == 0.0 { return }
+    if chapter.to_f64() + fraction <= value(item, "chapter") + value(item, "fraction") { return }
+    if item == node(db, "reader.item") {
+        // Its page may be open under another. It goes there when it comes back.
+        if value(db, "movedReader") != 0.0 { Library.remember(db) ?? return }
+        save(db, "reader.synced", 1.0)
+    }
+    save(item, "chapter", chapter.to_f64())
+    save(item, "fraction", fraction)
+    Library.carry(db, item, value(node(db, "voice.piece"), "reader.count").to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// Starting, going on, and what comes next
+// ---------------------------------------------------------------------------
+
+/// About how long the voice needs for this many letters, before the speed he chose.
+pub const LETTERS: f64 = 14.5
+/// How far the voice steps back after the sleep timer: enough to find the thread again.
+const SLEPT: f64 = 20.0
+
+/// The start of the sentence that many seconds before a place, never before what plays began.
+pub fn voice_before(db: native.Obj, at: u64, seconds: f64) -> u64 needs { native.Apple } {
+    let piece = node(db, "voice.piece")
+    let first = if voice_entry(db).chapter is .Some(c) { value(piece, "reader.start$c").to_u64() } else { 0 }
+    let left = seconds * LETTERS
+    let from = at
+    let best = at
+    for _ in 0u64..200 {
+        let .Some(seg) = voice_plan_lookup_prev(db, from) else { break }
+        if seg.range.location < first { break }
+        best = seg.range.location
+        left -= (from - seg.range.location).to_f64()
+        from = seg.range.location
+        if left <= 0.0 { break }
+    }
+    best
+}
+
+/// Listen, pressed on a page that isn't playing. A selection says where. Otherwise it goes on from
+/// where he stopped listening, when that is on or near what he sees, and asks when it isn't.
+pub fn voice_listen(root: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    let model = node(db, "reader.model")
+    let picked = native.text_range(node(db, "reader"), c"selectedRange")
+    if picked.length > 0 { voice_start_at(root, picked.location, true); return }
+    let seen = value(model, "reader.anchor").to_u64()
+    if voice_kept(db, model, voice_book(db)) is .Some((at, _)) {
+        if at + 400 >= seen && at <= seen + 2000 { voice_go_back(root); return }
+        voice_ask_where(root, at)
+        return
+    }
+    voice_start_at(root, seen, false)
+}
+
+/// From where he stopped listening to the open page, at the start of its sentence.
+pub fn voice_go_back(root: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    let .Some((at, slept)) = voice_kept(db, node(db, "reader.model"), voice_book(db)) else { voice_start_at(root, value(node(db, "reader.model"), "reader.anchor").to_u64(), false); return }
+    save(db, "voice.wants", if slept { SLEPT } else { 0.0001 })
+    voice_start_at(root, at, false)
+}
+
+/// Where to begin, once the text can be cut into sentences: in the middle of one, at its start.
+pub fn voice_settled_start(db: native.Obj, at: u64) -> u64 needs { native.Apple } {
+    let back = value(db, "voice.wants")
+    reader_drop(db, "voice.wants")
+    if back == 0.0 { at } else { voice_before(db, at + 1, if back < 1.0 { 0.0 } else { back }) }
+}
+
+/// Plays an entry of the queue, whatever page is open. `held` when it should wait to be asked.
+pub fn voice_start_entry(root: native.Obj, e: books.listening.Entry, held: bool) needs { native.Apple, Library } {
+    let db = store(root)
+    let item = voice_find(db, e.item)
+    if item == native.nil() { return }
+    voice_keep(db)
+    voice_halt(db)
+    voice_audition_stop(root)
+    let open = node(db, "reader.model")
+    let there = open != native.nil() && node(open, "reader.text") != native.nil() && voice_book(db) == e.item
+    voice_take_piece(db, item, native.nil(), e)
+    native.put(db, "voice.root", root)
+    save(db, "reader.speech", if held { 2.0 } else { 1.0 })
+    voice_session_open(root, native.text(node(item, "title")))
+    if held { voice_may_sleep(db) } else { voice_stay_awake(root) }
+    if there { voice_piece_ready(root, open); return }
+    save(db, "voice.preparing", 1.0)
+    let ready = node(db, "voice.readied")
+    if ready != native.nil() && native.text(node(ready, "voice.for")) == e.item {
+        ready = native.Apple.auto(native.Apple.retain(ready))
+        reader_drop(db, "voice.readied")
+        if value(ready, "reader.ready") == 1.0 { voice_piece_ready(root, ready); return }
+        native.put(db, "voice.loading", ready)
+        return
+    }
+    native.put(db, "voice.loading", voice_typeset(root, item))
+}
+
+/// Typesets a piece off main, for the voice alone. The words come out the same at any size.
+priv fn voice_typeset(root: native.Obj, item: native.Obj) -> native.Obj needs { native.Apple, Library } {
+    let db = store(root)
+    let look = node(db, "reader.look")
+    if look == native.nil() { look = reader_look_for(db, 600.0, native.LIGHT) }
+    let job = reader_job(db, look, item)
+    native.put(job, "voice.for", node(item, "id"))
+    native.put(job, "reader.root", root)
+    Library.typeset(job, false)
+    job
+}
+
+/// A piece's text has come back from the worker. True when it was the voice that asked.
+pub fn voice_piece_landed(root: native.Obj, job: native.Obj) -> bool needs { native.Apple, Library } {
+    let db = store(root)
+    if node(job, "voice.for") == native.nil() { return false }
+    if node(db, "voice.loading") != job { return true }
+    let landed = native.Apple.auto(native.Apple.retain(job))
+    reader_drop(db, "voice.loading")
+    voice_piece_ready(root, landed)
+    refresh(root, false)
+    true
+}
+
+priv fn voice_piece_ready(root: native.Obj, piece: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    let e = voice_entry(db)
+    let item = node(db, "voice.item")
+    let held = value(db, "reader.speech") == 2.0
+    if node(piece, "reader.text") == native.nil() || piece_length(piece) == 0 {
+        native.put(db, "voice.notice", native.string("Couldn’t open “${native.text(node(item, "title"))}”. It stays in Up Next."))
+        voice_next(root, held)
+        return
+    }
+    voice_take_piece(db, item, piece, e)
+    let kept = voice_kept(db, piece, e.item)
+    let (first, last) = if e.chapter is .Some(c) { (value(piece, "reader.start$c").to_u64(), piece_chapter_end(piece, c)) } else { (0u64, piece_length(piece)) }
+    let at = first
+    if kept is .Some((was, slept)) && was >= first && was < last {
+        at = was
+        save(db, "voice.wants", if slept { SLEPT } else { 0.0001 })
+    } else if e.chapter is .None {
+        // Never listened to, so on from where he is reading.
+        let progress = value(item, "progress")
+        let i = value(item, "chapter").to_u64()
+        if progress > 0.005 && progress < 0.98 && i < piece_chapters(piece) {
+            at = std.num.min(last - 1, value(piece, "reader.start$i").to_u64() + (value(item, "fraction") * value(piece, "reader.span$i")).to_u64())
+            save(db, "voice.wants", 0.0001)
+        }
+    }
+    voice_open_at(root, at, false, held)
+}
+
+/// The one after `voice.entry`, or silence.
+pub fn voice_next(root: native.Obj, held: bool) needs { native.Apple, Library } {
+    let db = store(root)
+    let now = voice_entry(db)
+    let ids = voice_ids(db)
+    let l = listening(db)
+    // Past the one that is over, and never round again to one that couldn't be opened.
+    let from = if l.has(now) is .Some(i) { i + 1 } else { 0 }
+    for i in from..l.queue.len() {
+        for id in ids { if id == l.queue[i].item { voice_start_entry(root, l.queue[i].clone(), held); return } }
+    }
+    voice_drop(db)
+}
+
+/// The last words of what was playing are over.
+pub fn voice_over(root: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    let e = voice_entry(db)
+    let piece = node(db, "voice.piece")
+    let held = value(db, "reader.speech") == 2.0 || value(db, "voice.sleepEnd") == 1.0
+    if value(db, "voice.sleepEnd") == 1.0 { voice_sleep_set(root, 0.0) }
+    let chapter = e.chapter ?? (piece_chapters(piece) - 1)
+    voice_carry(db, chapter, 1.0)
+    if chapter + 1 < piece_chapters(piece) {
+        let _ = Library.listening(db, .Keep(books.listening.Place { item: e.item.clone(), chapter: chapter + 1, at: 0, words: piece_words(piece, piece_chapter_end(piece, chapter)),
+            text: native.text(node(piece, "reader.narrationID")), when: (wall() * 1000.0).to_u64() }))
+    } else if !e.item.is_empty() { let _ = Library.listening(db, .Forget(e.item.clone())) }
+    let l = listening(db)
+    let after = if l.has(e) is .Some(i) { i } else { 0 }
+    let _ = Library.listening(db, .Remove(e))
+    reader_drop(db, "voice.entry")
+    // It is over, so halting mustn't keep a place in it.
+    voice_halt(db)
+    let ids = voice_ids(db)
+    let queue = listening(db).queue
+    // The next in line, or the first of those before it.
+    for i in 0u64..queue.len() {
+        let next = queue[(after + i) % queue.len()].clone()
+        for id in ids { if id == next.item { voice_start_entry(root, next, held); refresh(root, false); return } }
+    }
+    voice_drop(db)
+    refresh(root, false)
+}
+
+/// A sentence is over and the next one starts in another chapter. True when the sleep timer ends there.
+pub fn voice_crosses(root: native.Obj, was: u64, next: VoiceSegment) -> bool needs { native.Apple, Library } {
+    let db = store(root)
+    let piece = node(db, "voice.piece")
+    let left = piece_chapter(piece, was)
+    if left == piece_chapter(piece, next.range.location) { return false }
+    let _ = Library.listening(db, .Remove(books.listening.Entry { item: voice_item_id(db), chapter: .Some(left) }))
+    if value(db, "voice.sleepEnd") != 1.0 { save(db, "voice.stripStale", 1.0); return false }
+    voice_sleep_set(root, 0.0)
+    voice_hold_at(root, next)
+    refresh(root, false)
+    true
+}
+
+/// Has the next piece ready before this one ends, so a locked iPhone never falls silent for long.
+pub fn voice_look_ahead(root: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    let piece = node(db, "voice.piece")
+    if piece == native.nil() || value(db, "listening.count") == 0.0 { return }
+    let end = if value(db, "voice.endAt") > 0.0 { value(db, "voice.endAt") } else { piece_length(piece).to_f64() }
+    if end - value(db, "reader.segment") > 3000.0 { return }
+    let ids = voice_ids(db)
+    let .Some(next) = listening(db).after(.Some(voice_entry(db)), ids) else { return }
+    if next.item == voice_item_id(db) || native.text(node(node(db, "voice.readied"), "voice.for")) == next.item { return }
+    native.put(db, "voice.readied", voice_typeset(root, voice_find(db, next.item)))
+}
+
+/// Between two pieces an iPhone in a pocket has no sound to stay awake for. It asks for time only while
+/// a voice is on its way, and gives it back at the first word, or as soon as nothing is.
+pub fn voice_stay_awake(root: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    if value(db, "voice.awake") != 0.0 { return }
+    if !native.phone() || voice_silent() { save(db, "voice.awake", 1.0); return }
+    let app = native.get(native.Apple.cls(c"UIApplication"), c"sharedApplication")
+    save(db, "voice.awake", native.msg_two(app, native.Apple.sel(c"beginBackgroundTaskWithName:expirationHandler:"), native.string("Next piece"), Library.voice_time_up(root)).bits().to_f64())
+}
+pub fn voice_may_sleep(db: native.Obj) needs { native.Apple } {
+    let task = value(db, "voice.awake").to_u64()
+    if task == 0 { return }
+    save(db, "voice.awake", 0.0)
+    if !native.phone() || voice_silent() { return }
+    native.set(native.get(native.Apple.cls(c"UIApplication"), c"sharedApplication"), c"endBackgroundTask:", native.num(task))
+}
+/// The voice didn't come in the time iOS gave. It waits, paused at its place, for him to press Play.
+pub fn voice_out_of_time(root: native.Obj) needs { native.Apple, Library } {
+    voice_pause(root)
+    voice_may_sleep(store(root))
+}
+@c_fn("ink_voice_time_up")
+pub fn voice_time_up_cb(move root: native.Obj) {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        voice_out_of_time(root)
+        refresh(root, false)
+    }
+}
+
+/// The library was read again. A piece taken out of it stops.
+pub fn voice_shelf_changed(db: native.Obj) needs { native.Apple } {
+    let id = voice_item_id(db)
+    if value(db, "reader.speech") != 0.0 && !id.is_empty() && voice_find(db, id) == native.nil() { voice_drop(db) }
+}
+
+// ---------------------------------------------------------------------------
+// The sleep timer
+// ---------------------------------------------------------------------------
+
+/// The last seconds, in which the voice fades.
+const FADE: f64 = 8.0
+
+/// Minutes to go, 0 for none, or less than 0 for the end of the chapter or piece.
+pub fn voice_sleep_set(root: native.Obj, minutes: f64) needs { native.Apple } {
+    let db = store(root)
+    save(db, "voice.sleepLeft", std.f64.max(0.0, minutes * 60.0))
+    save(db, "voice.sleepOf", std.f64.max(0.0, minutes))
+    save(db, "voice.sleepEnd", if minutes < 0.0 { 1.0 } else { 0.0 })
+    voice_loudness(db, 1.0)
+    voice_sleep_watch(root)
+}
+/// The timer counts only while the voice is heard.
+pub fn voice_sleep_watch(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let t = node(db, "voice.sleepTimer")
+    if t != native.nil() { let _ = native.get(t, c"invalidate"); reader_drop(db, "voice.sleepTimer") }
+    let left = value(db, "voice.sleepLeft")
+    if left <= 0.0 || value(db, "reader.speech") != 1.0 { return }
+    save(db, "voice.sleepSeen", reader_clock())
+    save(db, "voice.sleepFast", if left <= FADE + 1.0 { 1.0 } else { 0.0 })
+    if voice_silent() { return }
+    native.put(db, "voice.sleepTimer", voice_timer(root, if left <= FADE + 1.0 { 0.1 } else { 1.0 }, c"voiceSleep:", true))
+}
+pub fn voice_sleep_fired(root: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    let now = reader_clock()
+    let passed = std.f64.max(0.0, now - value(db, "voice.sleepSeen"))
+    save(db, "voice.sleepSeen", now)
+    voice_sleep_tick(root, passed)
+}
+pub fn voice_sleep_tick(root: native.Obj, passed: f64) needs { native.Apple, Library } {
+    let db = store(root)
+    if value(db, "voice.sleepLeft") <= 0.0 || value(db, "reader.speech") != 1.0 { return }
+    // Waiting for a voice isn't listening.
+    if value(db, "voice.preparing") == 1.0 { return }
+    let was = voice_sleep_text(db)
+    let left = value(db, "voice.sleepLeft") - passed
+    save(db, "voice.sleepLeft", std.f64.max(0.0, left))
+    if left <= 0.0 {
+        save(db, "voice.slept", 1.0)
+        voice_pause(root)
+        voice_sleep_set(root, 0.0)
+        refresh(root, false)
+        return
+    }
+    if left <= FADE { voice_loudness(db, std.f64.pow(left / FADE, 1.5)) }
+    if left <= FADE + 1.0 && value(db, "voice.sleepFast") == 0.0 { voice_sleep_watch(root) }
+    if voice_sleep_text(db) != was && value(db, "reader.panel") == 300.0 { refresh(root, false) }
+}
+priv fn voice_loudness(db: native.Obj, much: f64) needs { native.Apple } {
+    save(db, "voice.loudness", much)
+    let player = node(db, "voice.player")
+    if player != native.nil() { native.Apple.float_value(player, native.Apple.sel(c"setVolume:"), much.to_f32()) }
+}
+pub fn voice_volume(db: native.Obj) -> f64 needs { native.Apple } { if node(db, "voice.loudness") == native.nil() { 1.0 } else { value(db, "voice.loudness") } }
+
+/// What the timer's row says.
+pub fn voice_sleep_text(db: native.Obj) -> str needs { native.Apple } {
+    if value(db, "voice.sleepEnd") == 1.0 { return voice_end_name(db) }
+    let left = value(db, "voice.sleepLeft")
+    if left <= 0.0 { return "Off" }
+    "${std.f64.ceil(left / 60.0).to_u64()} min left"
+}
+/// A book's sleep ends with its chapter.
+pub fn voice_end_name(db: native.Obj) -> str needs { native.Apple } {
+    let m = if value(db, "reader.speech") != 0.0 { node(db, "voice.piece") } else { node(db, "reader.model") }
+    if value(m, "reader.count") > 1.0 { "End of chapter" } else { "End of article" }
+}

@@ -6,6 +6,7 @@ namespace app
 pub extern service VoiceSessionEvents {
     @c_symbol("ink_voice_remote") fn remote() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj) -> i64>;
     @c_symbol("ink_voice_session_note") fn note() -> std.ffi.CFn<fn(move native.Obj, move native.Obj, move native.Obj) -> ()>;
+    @c_symbol("ink_voice_time_up") fn time_up() -> std.ffi.CFn<fn(move native.Obj) -> ()>;
 }
 
 priv fn voice_session_class() -> native.Obj needs { native.Apple, VoiceSessionEvents } {
@@ -82,7 +83,7 @@ pub fn voice_session_handle(root: native.Obj, event: VoiceSessionEvent) needs { 
         .Reset => {
             reader_voice_stop(db)
             native.put(db, "voice.notice", native.string("Audio was reset. Start listening again to continue."))
-            save(db, "reader.panel", 300.0)
+            voice_tell(db)
         }
         .Interrupted => {
             // The player can hear of it first, and pause.
@@ -126,6 +127,12 @@ pub fn voice_session_register() -> bool needs { native.Apple, VoiceSessionEvents
 pub fn voice_session_open(root: native.Obj, title: str) needs { native.Apple } {
     if !native.phone() || voice_silent() { return }
     let db = store(root)
+    // From one piece to the next the controls stay, and the sound is still the app's.
+    if node(db, "voice.session") != native.nil() {
+        native.put(db, "voice.sessionTitle", native.string(if title.is_empty() { "inkling" } else { title }))
+        voice_session_update(root)
+        return
+    }
     voice_session_close(root)
     voice_framework("AVFAudio")
     voice_framework("MediaPlayer")
@@ -160,7 +167,7 @@ pub fn voice_session_open(root: native.Obj, title: str) needs { native.Apple } {
     }
 }
 
-pub fn voice_session_activate(root: native.Obj) -> bool needs { native.Apple } {
+pub fn voice_session_activate(root: native.Obj) -> bool needs { native.Apple, Library } {
     if !native.phone() || voice_silent() { return true }
     let db = store(root)
     if node(db, "voice.session") == native.nil() { return true }
@@ -174,7 +181,7 @@ pub fn voice_session_activate(root: native.Obj) -> bool needs { native.Apple } {
     if !native.Apple.attempt(audio, native.Apple.sel(c"setActive:error:"), 1, mut why) {
         reader_voice_stop(db)
         native.put(db, "voice.notice", native.string("Couldn’t start audio. ${native.text(native.get(why, c"localizedDescription"))}"))
-        save(db, "reader.panel", 300.0)
+        voice_tell(db)
         return false
     }
     save(db, "voice.sessionActive", 1.0)
