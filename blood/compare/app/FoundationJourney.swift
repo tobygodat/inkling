@@ -1198,6 +1198,51 @@ final class FoundationJourney: XCTestCase {
         }
     }
 
+    /// A draft is read back, a tap into it pauses, and Play beside Done goes on from the words he typed.
+    @MainActor func testListeningDraft() {
+        for tone in ["light", "dark"] {
+            let app = demo(tone)
+            @MainActor func tap(_ button: XCUIElement, line: UInt = #line) {
+                XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 10), "\(button)", line: line)
+                button.tap()
+            }
+            @MainActor func shoot(_ name: String) { sleep(1); capture("draft-\(tone)-\(name)") }
+            tap(app.buttons["tab-writing"])
+            tap(app.buttons["doc-On Keeping a Quiet Desk"])
+            let listen = app.buttons["listen"].firstMatch
+            XCTAssertTrue(listen.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            shoot("page")
+            listen.tap()
+            tap(app.buttons["next-sentence"])
+            tap(app.buttons["next-sentence"])
+            shoot("playing")
+            tap(app.buttons["voice-settings"].firstMatch)
+            XCTAssertTrue(app.buttons["voice-skips"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            shoot("voice")
+            tap(app.buttons["close-voice-settings"])
+            let editor = app.textViews["editor"]
+            editor.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap()
+            XCTAssertTrue(app.buttons["done-typing"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["pause-listening"].exists)
+            XCTAssertTrue(app.buttons["resume-listening"].firstMatch.isHittable)
+            editor.typeText("zz")
+            shoot("typed")
+            tap(app.buttons["resume-listening"].firstMatch)
+            XCTAssertTrue(app.buttons["pause-listening"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            shoot("again")
+            tap(app.buttons["pause-listening"])
+            shoot("paused")
+            tap(app.buttons["stop-listening"])
+            XCTAssertTrue(app.buttons["listen"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            tap(app.buttons["listen"].firstMatch)
+            tap(app.buttons["BackButton"].firstMatch)
+            sleep(1)
+            XCTAssertFalse(app.buttons["strip-pause"].exists)
+            shoot("left")
+            app.terminate()
+        }
+    }
+
     @MainActor func testPassageOpensAndReturns() {
         let app = demo()
         defer { app.terminate() }

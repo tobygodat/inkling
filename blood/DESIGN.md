@@ -35,6 +35,8 @@ What is true of every screen today, on the iPhone first and then on the Mac. Cha
 
 **The words you are on.** Read aloud or asked about, words take the same mark: a wash and a fine line under each (`mark_lines`). While Ask is open the page lifts only as far as it must to keep them above the answer, and closing puts it back, unless you have read on. The selection's handles are the accent.
 
+**A draft read back** (`app/voice_draft.blood`). The controls of an article, in the draft's own bar, over a copy of his words exactly as typed. Typing pauses it; Play goes on from the sentence he changed, and leaving the draft ends it. Once he has typed, every other control moves from that sentence too, in the new words, and stays paused. The Lock Screen and Control Center only say “Draft”. In a small window on the Mac, History and the pages button give way to the controls while it plays, then the title does.
+
 **Pages.** The title comes into the bar, over the small line, once it has scrolled under it. This holds for reading and writing alike. A page you read folds its bars away as you go down; the writing page keeps them, for Back, the save state and Done.
 
 **Movement.** Things already on screen stay where they are, or travel to their new place. A page that is not the passage slides in from the right with the list a third behind it, and so do a folder of notes, Browse and Discover. A swipe to the right goes back from any of them. A pressed row dips and takes the wash; the passage takes only the wash. Under Reduce Motion all of it becomes a short crossfade. The springs are the `INKLINGMOTION_` constants in `native/design.blood`.
