@@ -47,7 +47,7 @@ def run(work, mode):
                 git("checkout", "--", ".")
                 assert app.wait(20) == 0, (mode, app.returncode)
                 assert paper.read_text() == "original朝"
-                assert (vault / "Paper, edited outside Inkling.md").read_bytes() == b"edited"
+                assert (vault / "Paper, edited in another app.md").read_bytes() == b"edited"
                 for i in range(1000):
                     assert (vault / f"P{i}.md").read_text() == f"checkedout {i}\n"
             elif mode == "late":

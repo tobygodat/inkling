@@ -167,7 +167,10 @@ static void answer(Class c, SEL s, BOOL yes) {
             act([NSButton new],1000+i);
         } else if ([verb isEqual:@"menus"]) {
             fprintf(out,"\n== menus\n");
-            for (NSMenuItem *m in NSApp.mainMenu.itemArray) for (NSMenuItem *i in m.submenu.itemArray) if (!i.separatorItem) fprintf(out,"%s > %s  %lx %s\n",m.submenu.title.UTF8String,i.title.UTF8String,(unsigned long)i.keyEquivalentModifierMask>>16,i.keyEquivalent.UTF8String);
+            for (NSMenuItem *m in NSApp.mainMenu.itemArray) for (NSMenuItem *i in m.submenu.itemArray) if (!i.separatorItem) {
+                fprintf(out,"%s > %s  %lx %s\n",m.submenu.title.UTF8String,i.title.UTF8String,(unsigned long)i.keyEquivalentModifierMask>>16,i.keyEquivalent.UTF8String);
+                if ([m.submenu.title isEqual:@"View"]) for (NSMenuItem *j in i.submenu.itemArray) fprintf(out,"View > %s > %s%s\n",i.title.UTF8String,j.title.UTF8String,j.state ? " (on)" : "");
+            }
         } else if ([step hasPrefix:@"#"]) act([NSButton new],[step substringFromIndex:1].integerValue);
         else if ([step hasPrefix:@"="]) act([NSMenuItem new],[step substringFromIndex:1].integerValue);
         else {

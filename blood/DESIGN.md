@@ -1,8 +1,10 @@
-# How the iPhone app looks and moves
+# How Inkling looks and moves
 
-What is true of every screen today. Change it when you find something better, and change it everywhere.
+What is true of every screen today, on the iPhone first and then on the Mac. Change it when you find something better, and change it everywhere.
 
 **The idea.** You open the app where you stopped reading. The first thing on a list is your page: its title and the lines you left, set exactly as the reader sets them. Opening it leaves those lines where they are and brings the page in around them; going back does the reverse. Everything else stays quiet so that this can be noticed.
+
+**The name** is inkling, all lowercase, wherever a person sees or hears it, at the start of a sentence too. Its test version is inkling blood. If a sentence reads badly that way, reword it. The capital stays only in names a machine reads: bundle and file names, folders, settings and code. `build.sh` gives each app its shown name in `InfoPlist.strings`.
 
 | | |
 |---|---|
@@ -39,4 +41,16 @@ What is true of every screen today. Change it when you find something better, an
 
 **Large text.** Above 25 pt body text, pictures leave the rows, titles wrap freely and the small line breaks in two.
 
-The Mac shares the colors but not yet the rest.
+## The Mac
+
+The Mac shares the colors, the accent, the faces and what a row says. What follows is its own. The reader, Ask, Writing and Settings have not been redrawn yet.
+
+**Window** (`app/sidebar.blood`). The list is the same paper as the page beside it, from the top of the window to the foot, with one hairline between them. A reading theme colors only the page so far, and the list stays light or dark. The list has a shadow only while it lies over a draft. The chosen section is a filled symbol in the accent on the wash, and so is the open row while the window is in front; in a window behind others the row turns gray.
+
+**Rows** (`app/mac_rows.blood`). What the iPhone's rows say, in the same places, on a margin of 20 pt: title in serif 16, the small line in Inter 12, the picture on the right, 60 by 46 for an article and 36 by 54 for a cover. Every row of a list has one height, so a long list measures only what it shows. Pointing at a row lays a gray plate behind it.
+
+**Filters.** Behind one button beside Search, and under Show in the View menu. The filter in use stands beside the title in the accent, and a click on it brings the whole list back.
+
+**Search.** The field takes the title's place, and its button becomes Close.
+
+**Nothing here.** As on the iPhone: a serif title on the rows' margin, a line or two, and at most one accent button. Say Right-click where the phone says Swipe.
