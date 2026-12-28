@@ -188,3 +188,139 @@ test "whatever is typed, the page looks as if it had just been opened" {
         }
     }
 }
+
+/// Has the page's own window, never in sight, tell its delegate what happens in the editor.
+priv fn heard(root: native.Obj, db: native.Obj) -> native.Obj needs { native.Apple,Events } {
+    let window = native.make(c"NSWindow")
+    native.set(window,c"setReleasedWhenClosed:",native.nil())
+    let editor = node(db,"writer.editor")
+    if native.get(editor,c"superview") == native.nil() { native.add(native.get(window,c"contentView"),editor) } else { native.set(window,c"setContentView:",root) }
+    native.set(editor,c"setDelegate:",root)
+    window
+}
+
+/// The app's callbacks around a test's store, as the main window's root has them.
+priv fn draft_root(db: native.Obj) -> native.Obj needs { native.Apple,Events } {
+    if native.Apple.cls(c"InkPlacedTest") == native.nil() {
+        let cls = native.subclass(c"NSObject",c"InkPlacedTest")
+        for sel in [c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidChangeSelection:",c"writerReveal:",c"writerEdit:"] { assert native.method(cls,sel,Events.event(),c"v@:@") }
+        native.Apple.register(cls)
+    }
+    let root = native.make(c"InkPlacedTest")
+    native.Apple.associate(root,native.Apple.sel(c"inkStore"),db,1)
+    native.observe(root,c"writerEdit:","NSTextStorageWillProcessEditingNotification",native.get(node(db,"writer.editor"),c"textStorage"))
+    root
+}
+
+/// Puts the caret or a selection there, then does what the timer does after a click, should a mouse
+/// button be down while this runs.
+priv fn placed_at(db: native.Obj, at: u64, length: u64) needs { native.Apple } {
+    native.Apple.set_range(node(db,"writer.editor"),native.Apple.sel(c"setSelectedRange:"),native.Range { location: at,length })
+    writer_reveal(db)
+}
+
+test "a caret placed before anything is typed shows its phrase, and is not writing" {
+    provide { Services,native.Apple,Events } {
+        let body = "first line\n**bold** and *leaning*\nlast line"
+        for kind in ["draft","quick","file"] {
+            let pool = native.pool()
+            defer native.Apple.pop(pool)
+            let main = page_of(body,0,true)
+            let page = if kind == "draft" { draft_root(store(main)) } else { loose_page(main,kind,400.0,300.0,0.0) }
+            let db = store(page)
+            if kind != "draft" {
+                for key in ["writer.face","writer.size","writer.leading","writer.hide"] { native.put(db,key,node(store(main),key)) }
+                loose_set(page,body,false)
+            }
+            native.put(db,"writer.disk",native.string(body))
+            save(db,"writer.focus",0.0)
+            save(db,"writer.fade",1.0)
+            restyle(db,body)
+            let window = heard(page,db)
+            defer {
+                native.set(native.notifications(),c"removeObserver:",page)
+                native.set(node(db,"writer.editor"),c"setDelegate:",native.nil())
+            }
+            let editor = node(db,"writer.editor")
+            // Without the keyboard nothing shows.
+            placed_at(db,15,0)
+            assert gone(db,"**bold") && gone(db,"*leaning")
+            // Nor for the keyboard alone, or for words selected.
+            placed_at(db,0,0)
+            native.set(window,c"makeFirstResponder:",editor)
+            assert native.get(window,c"firstResponder") == editor
+            placed_at(db,13,4)
+            assert gone(db,"**bold") && gone(db,"*leaning")
+            // The caret shows its own phrase, takes it along, and leaves it behind.
+            placed_at(db,15,0)
+            assert !gone(db,"**bold") && gone(db,"*leaning")
+            restyle(db,body)
+            assert !gone(db,"**bold") && gone(db,"*leaning")
+            placed_at(db,28,0)
+            assert gone(db,"**bold") && !gone(db,"*leaning")
+            placed_at(db,3,0)
+            assert gone(db,"**bold") && gone(db,"*leaning")
+            placed_at(db,15,0)
+            // None of it is writing.
+            assert value(db,"writer.focus") == 0.0 && value(db,"writer.dim") == 0.0 && node(db,"writer.lit") == native.nil()
+            assert value(db,"writer.dirty") == 0.0 && value(db,"writer.rev") == 0.0 && value(db,"writer.saveScheduled") == 0.0
+            assert writer_body(db) == .Some(body.clone()) && !native.yes(native.get(editor,c"undoManager"),c"canUndo")
+            assert !native.yes(window,c"isVisible") && !native.yes(window,c"isKeyWindow")
+            // A review borrows the keyboard, and the marks stay.
+            save(db,"review.focus",1.0)
+            native.set(window,c"makeFirstResponder:",native.nil())
+            assert !gone(db,"**bold")
+            save(db,"review.focus",0.0)
+            native.set(window,c"makeFirstResponder:",editor)
+            // Going elsewhere hides them, with the caret there or words selected.
+            for length in [0u64,2] {
+                placed_at(db,15,0)
+                assert !gone(db,"**bold")
+                placed_at(db,15,length)
+                native.set(window,c"makeFirstResponder:",native.nil())
+                writer_reveal(db)
+                assert gone(db,"**bold") && value(db,"writer.placed") == 0.0
+                native.set(window,c"makeFirstResponder:",editor)
+            }
+            // With every mark faint, only writing brings its line's marks up.
+            save(db,"writer.hide",0.0)
+            restyle(db,body)
+            placed_at(db,15,0)
+            assert node(db,"writer.revealed") == native.nil()
+            // Hidden again once he has gone elsewhere, they stay so.
+            native.set(window,c"makeFirstResponder:",native.nil())
+            save(db,"writer.hide",1.0)
+            restyle(db,body)
+            assert gone(db,"**bold") && value(db,"writer.placed") == 0.0
+        }
+    }
+}
+
+test "letters typed where the caret was just placed keep the page as it would open" {
+    provide { Services,native.Apple,Events } {
+        let body = "first line\n**bold** and *leaning*\nlast line"
+        for at in [15u64,28,3,11] {
+            let pool = native.pool()
+            defer native.Apple.pop(pool)
+            let db = store(page_of(body,0,true))
+            native.put(db,"writer.disk",native.string(body))
+            save(db,"writer.focus",0.0)
+            save(db,"writer.fade",1.0)
+            restyle(db,body)
+            let root = draft_root(db)
+            let window = heard(root,db)
+            defer {
+                native.set(native.notifications(),c"removeObserver:",root)
+                native.Apple.set_range(node(db,"writer.editor"),native.Apple.sel(c"setSelectedRange:"),native.Range { location: 0,length: 0 })
+                native.set(node(db,"writer.editor"),c"setDelegate:",native.nil())
+            }
+            let editor = node(db,"writer.editor")
+            native.set(window,c"makeFirstResponder:",editor)
+            caret_to(db,at)
+            writer_reveal(db)
+            for letter in ["x","y"] { native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string(letter),native.Range { location: at,length: 0 }) }
+            assert value(db,"writer.focus") == 1.0 && value(db,"writer.placed") == 0.0 && value(db,"writer.dim") == 1.0
+            assert stale(db,true) == ""
+        }
+    }
+}

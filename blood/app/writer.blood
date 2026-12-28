@@ -442,17 +442,22 @@ pub fn writer_event(root: native.Obj, cmd: native.Obj) needs { Library,native.Ap
             // Programmatic insertions can produce a transient begin/end
             // pair. Like WritingTextView, reveal syntax only for the caret.
             if began && native.get(native.get(editor,c"window"),c"firstResponder") != editor { return }
-            if ended && value(db,"writer.focus") == 0.0 { return }
+            if ended && value(db,"writer.focus") == 0.0 && value(db,"writer.placed") == 0.0 { return }
             // A review borrows the keyboard. The caret's marks stay, or their line would shift.
             if ended && value(db,"review.focus") != 0.0 { return }
         }
         save(db,"writer.focus",if began { 1.0 } else { 0.0 })
+        save(db,"writer.placed",0.0)
         if native.phone() { nav_items(db,bar_page(db)) }
         if began && value(db,"writer.prove") == 1.0 {
             save(db,"writer.prove",0.0)
             native.Apple.delayed(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"writerFlush:"),root,0.1)
         }
     }
+    // AppKit says editing began only at the first edit. A caret placed before it shows its phrase too.
+    if !native.phone() && cmd == native.Apple.sel(c"textViewDidChangeSelection:") && value(db,"writer.focus") == 0.0 &&
+        native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).length == 0 &&
+        native.get(native.get(editor,c"window"),c"firstResponder") == editor { save(db,"writer.placed",1.0) }
     if value(db,"writer.dirty") == 0.0 && (cmd == native.Apple.sel(c"textViewDidChange:") || cmd == native.Apple.sel(c"textDidChange:")) {
         writer_dirty(root)
     }
@@ -505,8 +510,9 @@ priv fn clicked() -> bool needs { native.Apple } {
 
 pub fn writer_reveal(db: native.Obj) needs { native.Apple } {
     let editor = node(db,"writer.editor")
-    // A selection is not shifted from under the hand that is making it.
-    if composing(editor) || native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).length > 0 { return }
+    if composing(editor) { return }
+    // A selection is not shifted from under the hand that is making it. One left behind hides its marks.
+    if (native.phone() || revealing(db)) && native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).length > 0 { return }
     let line = writer_line(db)
     style_changes(db)
     if line is .Some(was) { writer_keep(db,was.y) }
