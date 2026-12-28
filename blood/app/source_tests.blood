@@ -828,3 +828,51 @@ test "restoring notes uses the saved HTML without visiting the site or reopening
         }
     }
 }
+
+test "a page taken in from the share sheet is kept until it is read, whatever is shared after it" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let id = books.import.article_id(a.url)
+        for mode in ["ordinary","unreadable","bare","stopped","settledBare","settledStopped"] {
+            let temp = std.r#test.TempDir.with_prefix("inkling-review-members")?
+            defer { let _ = try temp.close() }
+            let dir = std.path.join(temp.path(),"data")
+            let lib = "$dir/library"
+            let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+            assert store_page(lib,a,tide_book("")) is .Some(_)
+            let _ = q.take(a,tide_book(TIDE_REST))?
+            let pass = receive_pending(dir,q)?
+            assert pass.received && pass.failures.is_empty() && q.pending()?.is_empty()
+            assert arrived(lib,id) && arrived_page(lib,id) == .Some(tide_book(TIDE_REST))
+            assert !open_library(lib)?.load(id)?.chapters[0].text.contains("engineers arrived")
+            if mode == "unreadable" {
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { misread: "/arriving/${id.value}/page.html" } }
+                let _ = provide { FaultFs(ctrl) } { reread_article(lib,id) }
+                assert std.sync.Shared.with_mutex(ctrl) { st => st.misread.is_empty() }
+            }
+            if mode.starts_with("settled") { let _ = reread_article(lib,id); assert open_library(lib)?.load(id)?.chapters[0].text.contains("engineers arrived") }
+            if mode == "bare" || mode == "settledBare" {
+                let _ = q.take(a,"")?
+                let _ = receive_pending(dir,q)?
+            }
+            if mode == "stopped" || mode == "settledStopped" {
+                let _ = q.take(a,tide_book(""))?
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { deny_path: "/arriving/${id.value}/page.html" } }
+                let stopped = provide { FaultFs(ctrl) } { receive_pending(dir,q)? }
+                assert !stopped.received && stopped.failures.len() == 1 && q.page(a) == .Some(tide_book(""))
+            }
+            let _ = reread_article(lib,id)
+            let _ = reread_article(lib,id)
+            assert open_library(lib)?.load(id)?.chapters[0].text.contains("engineers arrived")
+            assert std.sys.Fs.read_text(books.library.original_path(lib,id,.Article))? == tide_book(TIDE_REST)
+            // Only the share that couldn't be kept is still in the queue.
+            assert q.pending()?.len() == (if mode.ends_with("topped") { 1 } else { 0 })
+        }
+    }
+}
