@@ -69,7 +69,8 @@ static BOOL seen(NSView *v) {
     if (v.hiddenOrHasHiddenAncestor) return NO;
     for (NSView *p = v; p; p = p.superview) if (p.alphaValue==0) return NO;
     NSRect r = [v convertRect:v.bounds toView:nil];
-    return NSIntersectsRect(r,v.window.contentView.superview.bounds);
+    // What a scroll view has clipped away is not on screen either.
+    return !NSIsEmptyRect(v.visibleRect) && NSIntersectsRect(r,v.window.contentView.superview.bounds);
 }
 static NSString *who(NSResponder *r) {
     if ([r isKindOfClass:NSTextView.class] && [(NSTextView *)r isFieldEditor]) r = (id)[(NSTextView *)r delegate];
