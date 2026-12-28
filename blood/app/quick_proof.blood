@@ -9,6 +9,11 @@ priv fn proof_key(win: native.Obj,characters: str,code: u64,flags: u64) needs { 
     let event = native.Apple.key_event(native.Apple.cls(c"NSEvent"),native.Apple.sel(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),10,native.Size { w: 0.0,h: 0.0 },flags,0.0,0,native.nil(),native.string(characters),native.string(characters),false,code.to_u16())
     native.set(win,c"sendEvent:",event)
 }
+priv fn proof_erase(editor: native.Obj) needs { native.Apple } {
+    let all = native.Range { location: 0,length: native.get(native.get(editor,c"textStorage"),c"length").bits() }
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),all)
+    native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string(""),all)
+}
 /// How many notes there are where new ones go, and what the first with this name says.
 priv fn proof_files(dir: str) -> Vec<str> needs { native.Apple } {
     let list = native.msg_two(native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager"),native.Apple.sel(c"contentsOfDirectoryAtPath:error:"),native.string(dir),native.nil())
@@ -123,8 +128,7 @@ pub fn quick_proof(root: native.Obj,env: native.Obj) -> u8 needs { native.Apple,
     // Every word taken out again leaves nothing behind. A test can't use his Trash, so a note stays there.
     proof_type(editor,"a slip",false)
     if !proof_saved(dir,place,before+3) { return 215 }
-    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: 0,length: 6 })
-    native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string(""),native.Range { location: 0,length: 6 })
+    proof_erase(editor)
     proof_esc(page)
     if proof_files(place).len() != (if notes { before+3 } else { before+2 }) { return 216 }
 
@@ -201,6 +205,36 @@ pub fn quick_proof(root: native.Obj,env: native.Obj) -> u8 needs { native.Apple,
         let now = "${native.text(node(gate,if notes { "name" } else { "id" }))}.md"
         if value(db,"quick.shown") != 0.0 || proof_files(place).len() != count+1 || proof_read("$place/$now") != all { return 251 }
     }
+
+    // A save that was on its way when he took every word out and left makes no note, however late it lands.
+    count = proof_files(place).len()
+    dispatch(root,QUICK+1)
+    proof_type(editor,"Never mind",false)
+    let late = quick_job(page)
+    proof_erase(editor)
+    proof_esc(page)
+    if value(db,"quick.shown") != 0.0 || !quick_commit(late).is_empty() || proof_files(place).len() != count { return 252 }
+    // The next one is a note as ever, and the line under it says so once the save is done.
+    dispatch(root,QUICK)
+    let said = node(own,"quick.said")
+    if native.text(native.get(said,c"stringValue")) != "Goes to Writing" { return 253 }
+    proof_type(editor,"A new one",false)
+    if !proof_saved(dir,place,count+1) { return 253 }
+    for _ in 0u64..1000 { if value(own,"writer.saving") == 0.0 { break }; proof_wait(0.01) }
+    if native.text(native.get(said,c"stringValue")) != "Saved in Writing" { return 253 }
+    proof_esc(page)
+    gate = node(own,"quick.gate")
+    let fresh = "$place/${native.text(node(gate,if notes { "name" } else { "id" }))}.md"
+    if proof_files(place).len() != count+1 || proof_read(fresh) != "A new one" { return 253 }
+
+    // Only a blank page whose file is as it was left can take its note away.
+    quick_drop(root,page,gate)
+    if proof_read(fresh) != "A new one" { return 254 }
+    loose_set(page,"",false)
+    proof_write(fresh,"changed on the phone")
+    quick_drop(root,page,gate)
+    if proof_read(fresh) != "changed on the phone" || node(own,"quick.gate") != gate { return 255 }
+    quick_clear(page)
     file_proof(root,dir)
 }
 

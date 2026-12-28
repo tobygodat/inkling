@@ -91,10 +91,10 @@ priv fn quick_blank(page: native.Obj) -> bool needs { native.Apple } {
 }
 
 /// Whether the note this page holds is also open in the app's own window.
-priv fn quick_elsewhere(main: native.Obj,gate: native.Obj) -> bool needs { native.Apple } {
-    let id = native.text(node(gate,"id"))
+priv fn quick_elsewhere(main: native.Obj,own: native.Obj) -> bool needs { native.Apple } {
+    let id = native.text(node(own,"quick.id"))
     if id.is_empty() || value(main,"tab") != 2.0 || value(main,"page") == 0.0 { return false }
-    native.text(node(main,"writer.id")) == (if value(gate,"note") == 1.0 { "note:$id" } else { id })
+    native.text(node(main,"writer.id")) == (if value(own,"quick.note") == 1.0 { "note:$id" } else { id })
 }
 
 priv fn quick_disk(gate: native.Obj,dir: str) -> Option<str> needs { native.Apple,std.sys.Fs } {
@@ -116,7 +116,7 @@ pub fn quick_show(root: native.Obj,fresh: bool) needs { Library,native.Apple,Eve
     if value(db,"quick.shown") == 0.0 || fresh {
         if value(db,"quick.shown") == 1.0 && !quick_leave(root) { return }
         let late = native.Apple.media_time()-value(db,"quick.left") > QUICK_KEEP
-        let same = node(gate,"id") == native.nil() || (!quick_elsewhere(db,gate) && quick_disk(gate,directory(db)) == nsstring_utf8(node(gate,"disk")))
+        let same = node(gate,"id") == native.nil() || (!quick_elsewhere(db,own) && quick_disk(gate,directory(db)) == nsstring_utf8(node(gate,"disk")))
         if fresh || late || !same { quick_clear(page) }
         loose_look(page)
         if value(db,"quick.shown") == 0.0 { quick_put(root,win) }
@@ -133,7 +133,7 @@ priv fn quick_clear(page: native.Obj) needs { native.Apple } {
     let own = store(page)
     native.put(own,"quick.gate",native.make(c"NSMutableDictionary"))
     save(own,"writer.rev",0.0)
-    forget(own,"quick.failed")
+    for key in ["quick.failed","quick.id","quick.note"] { forget(own,key) }
     loose_set(page,"",false)
 }
 
@@ -201,7 +201,7 @@ pub fn quick_foot(page: native.Obj) needs { native.Apple } {
     let told = native.text(node(main,"quick.told"))
     let keys = quick_keys_name(main)
     let words = if !failed.is_empty() { failed } else if !told.is_empty() { told } else if choosing { "Press the keys to use, such as ⌃⌥Space" }
-        else if !blank && node(node(own,"quick.gate"),"id") != native.nil() { "Saved in Writing" } else { "Goes to Writing" }
+        else if !blank && node(own,"quick.id") != native.nil() { "Saved in Writing" } else { "Goes to Writing" }
     text(said,native.string(words))
     native.identify(said,"quick-status",words)
     style(said,"Inter-Regular",12.0,p.muted)
@@ -239,20 +239,29 @@ priv fn quick_job(page: native.Obj) -> native.Obj needs { native.Apple } {
 }
 
 /// Saves a snapshot, unless a later one is saved already. The gate is only read and changed under the lock,
-/// so a save still under way in the background can't undo one made on the way out. Says why when it can't.
+/// so a save still under way in the background can't undo one made on the way out. The job takes away which
+/// note it is, for the main thread to read without the lock. Says why when it can't.
 pub fn quick_commit(job: native.Obj) -> str needs { native.Apple,std.sys.Fs,std.sys.Clock } {
-    let gate = node(job,"gate")
-    let .Some(body) = nsstring_utf8(node(job,"body")) else { return "the words couldn’t be read" }
     lock_index()
     defer unlock_index()
+    let why = quick_write(job)
+    let gate = node(job,"gate")
+    if node(gate,"id") != native.nil() { native.put(job,"id",node(gate,"id")); save(job,"note",value(gate,"note")) }
+    why
+}
+
+priv fn quick_write(job: native.Obj) -> str needs { native.Apple,std.sys.Fs,std.sys.Clock } {
+    let gate = node(job,"gate")
+    let .Some(body) = nsstring_utf8(node(job,"body")) else { return "the words couldn’t be read" }
     let rev = value(job,"rev")
-    if node(gate,"id") != native.nil() && rev <= value(gate,"rev") { return "" }
+    if rev <= value(gate,"rev") { return "" }
     let dir = directory(job)
     let docs = core.documents.Documents.new(dir)
     let id = native.text(node(gate,"id"))
     let base = nsstring_utf8(node(gate,"disk")) ?? ""
     if id.is_empty() {
-        if core.words.trim(body).is_empty() { return "" }
+        // Blank makes no note, and neither may an older save that comes after it.
+        if core.words.trim(body).is_empty() { save(gate,"rev",rev); return "" }
         if !quick_note(job,gate,body) {
             id = docs.new_id() ?? return "storage unavailable"
             match (try docs.write(id,body)) { .Ok(_) => (), .Err(error) => return save_reason(error) }
@@ -356,11 +365,12 @@ pub fn quick_saved(move job: native.Obj) {
 
 priv fn quick_settled(page: native.Obj,job: native.Obj,why: str) needs { native.Apple } {
     let own = store(page)
+    if node(job,"id") != native.nil() { native.put(own,"quick.id",node(job,"id")); save(own,"quick.note",value(job,"note")) }
     if why.is_empty() {
         forget(own,"quick.failed")
         if value(job,"rev") >= value(own,"writer.rev") { save(own,"writer.dirty",0.0) }
         let main = store(node(own,"loose.main"))
-        if value(node(job,"gate"),"note") == 0.0 || note_syncs(main) { sync_soon(main) }
+        if value(job,"note") == 0.0 || note_syncs(main) { sync_soon(main) }
     } else { native.put(own,"quick.failed",native.string("${save_failure(why)}. Your words are still here.")) }
     quick_foot(page)
 }
@@ -455,7 +465,7 @@ pub fn quick_hide(root: native.Obj) -> bool needs { Library,native.Apple,std.sys
 /// He may have opened this note in inkling's own window meanwhile. Two pages of one note would fork it.
 pub fn quick_front(page: native.Obj) needs { Library,native.Apple,std.sys.Fs,std.sys.Clock } {
     let root = node(store(page),"loose.main")
-    if quick_elsewhere(store(root),node(store(page),"quick.gate")) { let _ = quick_hide(root) }
+    if quick_elsewhere(store(root),store(page)) { let _ = quick_hide(root) }
 }
 
 priv fn quick_open(root: native.Obj) needs { Library,Settings,native.Apple,Events,std.sys.Fs,std.sys.Clock,host.Secrets } {
