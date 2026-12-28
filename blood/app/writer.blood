@@ -62,6 +62,7 @@ pub fn writer_mount(root: native.Obj) needs { native.Apple } {
         native.scroll(scroll,editor,native.Size { w: 400.0,h: 400.0 })
         native.set(scroll,c"setHasVerticalScroller:",native.num(1))
         native.set(scroll,c"setAutohidesScrollers:",native.num(1))
+        native.observe(root,c"readerTouched:","NSScrollViewWillStartLiveScrollNotification",scroll)
         let _ = label(db,node(db,"detail"),"writer.title","")
     }
     let placeholder = label(db,page,"writer.placeholder","Start writing…")
@@ -442,6 +443,7 @@ pub fn writer_event(root: native.Obj, cmd: native.Obj) needs { Library,native.Ap
             if ended && value(db,"review.focus") != 0.0 { return }
         }
         save(db,"writer.focus",if began { 1.0 } else { 0.0 })
+        if began { voice_draft_waits(root) }
         if native.phone() { nav_items(db,bar_page(db)) }
         if began && value(db,"writer.prove") == 1.0 {
             save(db,"writer.prove",0.0)
@@ -458,6 +460,7 @@ pub fn writer_event(root: native.Obj, cmd: native.Obj) needs { Library,native.Ap
     let typed = node(db,"writer.edited") != native.nil()
     let resting = if native.phone() { native.Apple.dimensions(editor,native.Apple.sel(c"contentOffset")) } else { native.Size { w: 0.0,h: 0.0 } }
     if !composing(editor) { style_changes(db) }
+    voice_draft_tend(db)
     if native.phone() && !ended { writer_tool_state(db) }
     // Until the restyled text is laid out, UIKit takes a tap on it for one past the last line.
     if native.phone() && (began || ended) {
@@ -480,6 +483,7 @@ pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.
     else { native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),native.Range { location: 0,length: 0 }) }
     save(db,"writer.styling",0.0)
     restyle(db,body)
+    if voice_drafting(db) { voice_draft_changed(node(db,"voice.root"),value(db,"reader.segment").to_u64()) }
     if external {
         save(db,"writer.rev",value(db,"writer.rev")+1.0)
         save(db,"writer.dirty",1.0)
@@ -552,18 +556,24 @@ pub fn writer_revise(db: native.Obj, r: core.review.Review) needs { native.Apple
 
 pub fn writer_nav(db: native.Obj, item: native.Obj, page: bool) needs { native.Apple } {
     let valid = node(db,"writer.disk") != native.nil()
-    let key = if value(db,"writer.focus") == 1.0 { "writer.done" } else { "writer.look" }
+    let writing = value(db,"writer.focus") == 1.0
+    let key = if writing { "writer.done" } else { "writer.look" }
     let desired = if valid { node(db,key) } else { node(db,"writer.retry") }
-    if desired == native.nil() || desired == node(db,"navState") { return }
+    // While he types, the way back to listening stands beside Done.
+    let heard = valid && (!writing || voice_page_state(db) != 0.0)
+    if desired == native.nil() || (desired == node(db,"navState") && heard == (value(db,"writer.navHeard") == 1.0)) { return }
     native.put(db,"navState",desired)
+    save(db,"writer.navHeard",if heard { 1.0 } else { 0.0 })
     native.set(item,c"setTitle:",native.string(""))
     native.set(item,c"setLeftBarButtonItem:",node(db,"backItem"))
     native.set(item,c"setTitleView:",if valid { node(db,"writer.statusRoom") } else { node(db,"profile.placeholder") })
     native.set(item,c"setRightBarButtonItems:",native.nil())
     native.set(item,c"setRightBarButtonItem:",if valid { node(db,key) } else { native.nil() })
-    if valid && value(db,"writer.focus") == 0.0 && note_browsing(db) {
+    if valid {
         let right = native.make(c"NSMutableArray")
-        for name in [key.clone(),"writer.inside"] { native.set(right,c"addObject:",node(db,name)) }
+        native.set(right,c"addObject:",node(db,key))
+        if heard && node(db,"voice.bar") != native.nil() { native.set(right,c"addObject:",node(db,"voice.bar")) }
+        if !writing && note_browsing(db) { native.set(right,c"addObject:",node(db,"writer.inside")) }
         native.set(item,c"setRightBarButtonItems:",right)
     }
 }
@@ -602,7 +612,7 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     place(start,(l.list-180.0)/2.0,(l.foot-l.top)/2.0+40.0,180.0,48.0)
     shade(start,p,true)
     writer_search(db,l,p,writing)
-    for key in ["reader","reader.wait","paper","byline","listen","highlights","readerRule"] { hidden(node(db,key),writing) }
+    for key in ["reader","reader.wait","paper","byline","listen","highlights","readerRule"] { if !(native.phone() && key=="listen") { hidden(node(db,key),writing) } }
     if !writing { return }
     let detail = node(db,"detail")
     let w = bounds(detail).w

@@ -95,9 +95,63 @@ pub fn listen_proof(root: native.Obj, frame: native.Obj, dir: str) -> u8 needs {
         if !native.render(node(db, "reader.popoverView"), dark, "$name-where.png") { return 20 }
         if !listen_press(vs_find(node(db, "voice.sheetBody"), "listen-there")) || value(db, "reader.speech") != 1.0 || value(db, "reader.segment") + 400.0 < (len - 40).to_f64() { return 21 }
         dispatch(root, 207)
+        let bad = draft_listen_proof(root, frame, dark, name)
+        if bad != 0 { return bad }
         for e in listening(db).queue { let _ = voice_listening(db, .Remove(e.clone())) }
         for p in listening(db).places { let _ = voice_listening(db, .Forget(p.item.clone())) }
         refresh(root, false)
     }
+    0
+}
+
+priv fn draft_says(db: native.Obj) -> str needs { native.Apple } { native.text(node(node(db, "voice.curSeg"), "spoken")) }
+
+/// Hears a draft, corrects a word in it, goes on from there and leaves. Up Next stays as it was.
+priv fn draft_listen_proof(root: native.Obj, frame: native.Obj, dark: bool, name: str) -> u8 needs { native.Apple, native.Graphics, Library, Settings, Events, host.Secrets, std.sys.Clock, std.sys.Fs } {
+    let db = store(root)
+    dispatch(root, 3)
+    select_draft(db, "quiet-desk")
+    go(root, 1.0)
+    proof_wait(0.1)
+    let before = writer_body(db) ?? return 40
+    // The draft is where the last tone left it.
+    let scroll = node(db, "writer.scroll")
+    native.Apple.size(native.get(scroll, c"contentView"), native.Apple.sel(c"scrollToPoint:"), native.Size { w: 0.0, h: 0.0 })
+    let (queue, places) = (listening(db).queue.len(), listening(db).places.len())
+    if !voice_draft_open(db) || !native.render(frame, dark, "$name-draft.png") { return 41 }
+    if !listen_press(node(db, "listen")) || !voice_draft_here(db) || value(db, "reader.speech") != 1.0 || value(db, "reader.segment") > 3.0 { return 42 }
+    dispatch(root, 302)
+    dispatch(root, 302)
+    let said = draft_says(db)
+    if said.is_empty() || node(db, "reader.cue") == native.nil() || voice_strip_on(db) { return 43 }
+    if !native.render(frame, dark, "$name-draft-playing.png") { return 44 }
+    dispatch(root, 300)
+    if value(db, "reader.panel") != 300.0 || !native.render(node(db, "reader.popoverView"), dark, "$name-draft-voice.png") { return 45 }
+    dispatch(root, 321)
+    // He hears a mistake in this sentence, and types.
+    let editor = node(db, "writer.editor")
+    let at = value(db, "reader.segment").to_u64()
+    dispatch(root, 302)
+    let here = native.Range { location: at + 3, length: 0 }
+    native.Apple.set_range(editor, native.Apple.sel(c"setSelectedRange:"), here)
+    native.Apple.attributes(editor, native.Apple.sel(c"insertText:replacementRange:"), native.string("zz"), here)
+    for _ in 0u64..100 { if value(db, "reader.speech") == 2.0 { break }; proof_wait(0.02) }
+    if value(db, "reader.speech") != 2.0 || node(db, "reader.cue") != native.nil() { return 46 }
+    if !native.render(frame, dark, "$name-draft-typed.png") { return 47 }
+    if !listen_press(node(db, "listen")) || value(db, "reader.speech") != 1.0 { return 48 }
+    if value(db, "reader.segment") != at.to_f64() || !draft_says(db).contains("zz") || node(db, "reader.cue") == native.nil() { return 49 }
+    writer_replace(db, before, true)
+    proof_wait(0.1)
+    if value(db, "reader.speech") != 2.0 { return 50 }
+    dispatch(root, 203)
+    // To its end, where it stops, and once more until he leaves.
+    for _ in 0u64..500 { if value(db, "reader.speech") == 0.0 { break }; dispatch(root, 302) }
+    if value(db, "reader.speech") != 0.0 || voice_drafting(db) || node(db, "reader.cue") != native.nil() { return 51 }
+    dispatch(root, 203)
+    if value(db, "reader.speech") != 1.0 { return 52 }
+    dispatch(root, 1)
+    proof_wait(0.1)
+    if value(db, "reader.speech") != 0.0 || voice_strip_on(db) { return 53 }
+    if listening(db).queue.len() != queue || listening(db).places.len() != places || writer_body(db) != .Some(before) { return 54 }
     0
 }

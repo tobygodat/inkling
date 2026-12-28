@@ -90,13 +90,15 @@ pub fn voice_item_id(db: native.Obj) -> str needs { native.Apple } { native.text
 
 /// The page open in the reader is the page of what is playing.
 pub fn voice_here(db: native.Obj) -> bool needs { native.Apple } {
-    if value(db, "reader.speech") == 0.0 || node(db, "reader.model") == native.nil() { return false }
+    if value(db, "reader.speech") == 0.0 || node(db, "reader.model") == native.nil() || voice_drafting(db) { return false }
     if voice_item_id(db) != voice_book(db) { return false }
     let piece = node(db, "voice.piece")
     piece == native.nil() || native.text(node(piece, "reader.narrationID")) == native.text(node(node(db, "reader.model"), "reader.narrationID"))
 }
 /// How the page's own controls stand: idle while something else is playing.
-pub fn voice_page_state(db: native.Obj) -> f64 needs { native.Apple } { if voice_here(db) { value(db, "reader.speech") } else { 0.0 } }
+pub fn voice_page_state(db: native.Obj) -> f64 needs { native.Apple } { if if value(db, "tab") == 2.0 { voice_draft_here(db) } else { voice_here(db) } { value(db, "reader.speech") } else { 0.0 } }
+/// The words being read are on the open page or in the open draft, to be marked there.
+pub fn voice_shown(db: native.Obj) -> bool needs { native.Apple } { voice_here(db) || voice_draft_here(db) }
 priv fn voice_in_view(db: native.Obj) -> bool needs { native.Apple } { voice_here(db) && value(db, "page") > 0.5 && value(db, "tab") != 2.0 }
 
 /// Everything about how the piece being read sounds. The open page has a profile of its own.
@@ -142,6 +144,7 @@ pub fn voice_take_piece(db: native.Obj, item: native.Obj, piece: native.Obj, e: 
     if item == native.nil() { reader_drop(db, "voice.item") } else { native.put(db, "voice.item", item) }
     if piece == native.nil() { reader_drop(db, "voice.piece") } else { native.put(db, "voice.piece", piece) }
     native.put(db, "voice.entry", native.string(entry_key(e)))
+    reader_drop(db, "voice.draft")
     save(db, "voice.endAt", if e.chapter is .Some(c) { if piece == native.nil() { 0.0 } else { piece_chapter_end(piece, c).to_f64() } } else { 0.0 })
 }
 pub fn voice_entry(db: native.Obj) -> books.listening.Entry needs { native.Apple } { entry_from(native.text(node(db, "voice.entry"))) }
@@ -401,6 +404,8 @@ pub fn voice_next(root: native.Obj, held: bool) needs { native.Apple, Library } 
 /// The last words of what was playing are over.
 pub fn voice_over(root: native.Obj) needs { native.Apple, Library } {
     let db = store(root)
+    // A draft has nothing after it, and Up Next waits for him.
+    if voice_drafting(db) { voice_cue_leaves(db); voice_drop(db); refresh(root, false); return }
     let e = voice_entry(db)
     let piece = node(db, "voice.piece")
     let held = value(db, "reader.speech") == 2.0 || value(db, "voice.sleepEnd") == 1.0
@@ -446,7 +451,7 @@ pub fn voice_crosses(root: native.Obj, was: u64, next: VoiceSegment) -> bool nee
 pub fn voice_look_ahead(root: native.Obj) needs { native.Apple, Library } {
     let db = store(root)
     let piece = node(db, "voice.piece")
-    if piece == native.nil() || value(db, "listening.count") == 0.0 { return }
+    if piece == native.nil() || value(db, "listening.count") == 0.0 || voice_drafting(db) { return }
     let end = if value(db, "voice.endAt") > 0.0 { value(db, "voice.endAt") } else { piece_length(piece).to_f64() }
     if end - value(db, "reader.segment") > 3000.0 { return }
     let ids = voice_ids(db)
@@ -562,6 +567,7 @@ pub fn voice_sleep_text(db: native.Obj) -> str needs { native.Apple } {
 }
 /// A book's sleep ends with its chapter.
 pub fn voice_end_name(db: native.Obj) -> str needs { native.Apple } {
+    if voice_drafting(db) { return "End of draft" }
     let m = if value(db, "reader.speech") != 0.0 { node(db, "voice.piece") } else { node(db, "reader.model") }
     if value(m, "reader.count") > 1.0 { "End of chapter" } else { "End of article" }
 }
