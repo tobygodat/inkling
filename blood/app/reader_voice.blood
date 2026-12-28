@@ -133,9 +133,15 @@ priv fn voice_timer(root: native.Obj, seconds: f64, action: std.ffi.CStr, repeat
 }
 
 pub fn voice_silent() -> bool needs { native.Apple } {
+    if voice_muted() { return false }
     if native.snapshots() { return true }
     let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
     native.text(node(env, "INKLING_SILENT_SPEECH")) == "1"
+}
+/// Plays in full at no volume, so a proof can watch the lock screen and nobody hears it.
+pub fn voice_muted() -> bool needs { native.Apple } {
+    let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
+    native.text(node(env, "INKLING_SILENT_SPEECH")) == "muted"
 }
 
 pub fn reader_voice_controls(db: native.Obj, listen_x: f64, stop_x: f64, p: native.Palette) needs { native.Apple } {
@@ -337,6 +343,7 @@ priv fn voice_load_player(root: native.Obj, player: native.Obj, failed: bool) ne
     native.Apple.float_value(player, native.Apple.sel(c"setRate:"), voice_speed(db).to_f32())
     native.set(player, c"setDelegate:", root)
     native.put(db, "voice.player", player)
+    voice_learn_pace(db, value(db, "reader.segLen"), native.Apple.d(player, native.Apple.sel(c"duration")))
     voice_play_current(root)
     refresh(root, false)
 }
@@ -405,6 +412,7 @@ priv fn voice_speak_system(root: native.Obj, seg: VoiceSegment) needs { native.A
         native.put(db, "reader.synth", synth)
     }
     native.set(node(db, "reader.synth"), c"speakUtterance:", utterance)
+    save(db, "voice.saidAt", reader_clock())
 }
 
 priv fn voice_play_current(root: native.Obj) needs { native.Apple, Library } {
@@ -434,6 +442,7 @@ priv fn voice_play_current(root: native.Obj) needs { native.Apple, Library } {
         save(db, "voice.preparing", 1.0)
         voice_dispatch_render(root, seg)
     }
+    voice_session_update(root)
 }
 
 /// Marks the segment on the page. A page the reader has scrolled away from stays where it is.
@@ -564,7 +573,7 @@ pub fn voice_begin(root: native.Obj, at: u64, clear_sel: bool, held: bool) needs
     reader_drop(db, "voice.notice")
     voice_save(db, VoiceState { phase: if held { .Paused } else { .Playing } })
     voice_book_set_listening(!held)
-    voice_session_open(root, native.text(node(node(db, "voice.item"), "title")))
+    voice_session_open(root)
     if held { voice_hold_at(root, first); return }
     if !voice_session_activate(root) { return }
     voice_sleep_watch(root)
@@ -1177,8 +1186,10 @@ pub fn reader_voice_delivery(root: native.Obj, data: native.Obj) needs { native.
         return
     }
     reader_drop(db, "reader.utterance")
+    let quiet = seg.take.pause_ms.to_f64() / 1000.0 * voice_pause_share()
+    voice_learn_pace(db, seg.range.length.to_f64(), (reader_clock() - value(db, "voice.saidAt")) * voice_speed(db) + quiet)
     if !voice_silent() && value(db, "reader.speech") == 1.0 && seg.take.pause_ms > 0 {
-        let secs = seg.take.pause_ms.to_f64() / 1000.0 / voice_speed(db)
+        let secs = quiet / voice_speed(db)
         let t = voice_timer(root, secs, c"voiceGap:", false)
         native.put(db, "voice.gapTimer", t)
     } else {
