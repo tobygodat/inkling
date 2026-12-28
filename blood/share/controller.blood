@@ -146,38 +146,51 @@ pub fn ready(move result: native.Obj) {
     }
 }
 /// Puts what an attachment held with its item. If it couldn't be read it is tried again as the next kind it comes in,
-/// and with none left the item is marked.
+/// and with none left the item is marked: "odd" for an address inkling can't open, "unread" for the rest. Safari's page
+/// marks its item "unseen" when it can't be read, because any other form is without what he selected.
 priv fn take_in(db: native.Obj,result: native.Obj) needs { native.Apple,Callbacks } {
     let todo = native.lookup(db,"todo")
     let one = native.get(todo,c"firstObject")
     let (into,kinds) = (native.lookup(one,"into"),native.lookup(one,"kinds"))
     let (page,link,text) = (native.lookup(result,"page"),native.lookup(result,"link"),native.lookup(result,"text"))
     let first = native.lookup(one,"failed") == native.nil()
+    let at = native.text(if page != native.nil() { native.lookup(page,"url") } else { link })
+    let web = sources.SharedArticle.parse(at) is .Some(_)
     let read = true
-    if !native.text(native.lookup(page,"url")).is_empty() { native.put(db,"page",page) }
-    else if link != native.nil() { native.set(native.lookup(into,"links"),c"addObject:",link) }
+    if web && page != native.nil() { native.put(db,"page",page) }
+    else if web { native.set(native.lookup(into,"links"),c"addObject:",link) }
     // In place of a link, a text that has none may be only its title.
     else if text != native.nil() && (first || !detect(native.text(text)).links.is_empty()) { native.set(native.lookup(into,"texts"),c"addObject:",text) }
     else { read = false }
     if !read {
-        if first { native.put(one,"failed",native.get(kinds,c"firstObject")) }
+        let kind = native.text(native.get(kinds,c"firstObject"))
+        let why = if !at.is_empty() { "odd" } else if kind == "com.apple.property-list" { "unseen" } else { "unread" }
+        if first { native.put(one,"failed",native.string(why)) }
+        if why == "unseen" { native.put(into,why,native.number(1.0)) }
         native.set(kinds,c"removeObjectAtIndex:",native.nil())
         if native.get(kinds,c"count").bits() > 0 { return }
-        let page = native.text(native.lookup(one,"failed")) == "com.apple.property-list"
-        native.put(into,if page { "unseen" } else { "unread" },native.number(1.0))
+        native.put(into,native.text(native.lookup(one,"failed")),native.number(1.0))
     }
     native.set(todo,c"removeObjectAtIndex:",native.nil())
 }
-/// Whether something he shared couldn't be read. Without its copy, a page is still its link, which inkling downloads.
-priv fn missing(db: native.Obj) -> bool needs { native.Apple } {
-    if native.lookup(db,"unread") != native.nil() { return true }
+priv fn marked(db: native.Obj,mark: str) -> bool needs { native.Apple } {
+    let all = native.lookup(db,"items")
+    for i in 0u64..native.get(all,c"count").bits() { if native.lookup(native.send(all,c"objectAtIndex:",native.num(i)),mark) != native.nil() { return true } }
+    false
+}
+/// Why nothing of this can be saved, or "". Without its copy, Safari's page is still the one link beside it, which
+/// inkling downloads and the card says is all there is. With words or another link there is no telling what was lost.
+priv fn refusal(db: native.Obj,s: Shared) -> str needs { native.Apple } {
+    let unseen = marked(db,"unseen") && (s.links.len() != 1 || !s.words.is_empty())
     let all = native.lookup(db,"items")
     for i in 0u64..native.get(all,c"count").bits() {
         let one = native.send(all,c"objectAtIndex:",native.num(i))
-        if native.lookup(one,"unread") != native.nil() { return true }
-        if native.lookup(one,"unseen") != native.nil() && native.get(native.lookup(one,"links"),c"count").bits() == 0 { return true }
+        if native.lookup(one,"unseen") != native.nil() && native.get(native.lookup(one,"links"),c"count").bits() == 0 { unseen = true }
     }
-    false
+    if unseen || native.lookup(db,"unread") != native.nil() || marked(db,"unread") { return "Not everything here could be read, so nothing was saved. Try sharing it again." }
+    if s.links.is_empty() && s.words.is_empty() { return "There’s nothing here inkling can save. It takes web pages, links and text." }
+    if marked(db,"odd") { return "inkling can’t save everything here, so nothing was saved. It takes web pages, links and text." }
+    ""
 }
 
 /// `page` is the copy of `seen` and of no other link. Links beside words are in the words, not in `links`.
@@ -286,6 +299,7 @@ priv fn noted(done: sources.Taken) -> native.Obj needs { native.Apple } {
         native.put(one,"url",native.string(before.article.url))
         if before.had { native.put(one,"had",native.number(1.0)) }
         if before.page is .Some(old) { native.put(one,"page",native.string(old)) }
+        for (key,stamp) in [("leftLink",before.left.link.clone()),("leftPage",before.left.page.clone())] { native.put(one,key,native.string(stamp)) }
         native.set(out,c"addObject:",one)
     }
     out
@@ -297,7 +311,8 @@ priv fn recalled(undo: native.Obj) -> sources.Taken needs { native.Apple } {
         if native.lookup(one,"words") != native.nil() { out.words = native.text(native.lookup(one,"words")); continue }
         let .Some(article) = sources.SharedArticle.parse(native.text(native.lookup(one,"url"))) else { continue }
         let old = native.lookup(one,"page")
-        out.links.push(sources.Receipt { article,had: native.lookup(one,"had") != native.nil(),page: if old == native.nil() { .None } else { .Some(native.text(old)) } })
+        out.links.push(sources.Receipt { article,had: native.lookup(one,"had") != native.nil(),page: if old == native.nil() { .None } else { .Some(native.text(old)) },
+            left: sources.Version { link: native.text(native.lookup(one,"leftLink")),page: native.text(native.lookup(one,"leftPage")) } })
     }
     out
 }
@@ -312,9 +327,9 @@ priv fn told_him(s: Shared,place: str) -> (str,str) needs { native.Apple } {
 }
 priv fn settle(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.Clock,host.Hash } {
     let db = state(c)
-    if missing(db) { compose(c,"Not everything here could be read, so nothing was saved. Try sharing it again."); return }
     let s = sort(given(native.lookup(db,"items")),native.lookup(db,"page"))
-    if s.links.is_empty() && s.words.is_empty() { compose(c,"There’s nothing here inkling can save. It takes web pages, links and text."); return }
+    let no = refusal(db,s)
+    if !no.is_empty() { compose(c,no); return }
     let dir = native.text(native.get(native.group(),c"path"))
     if dir.is_empty() { compose(c,"Couldn’t save this. Open inkling and paste it there."); return }
     let q = sources.SharedArticleQueue.new("$dir/PendingArticles")
@@ -328,13 +343,15 @@ priv fn settle(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.
     let defaults = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSUserDefaults"),c"alloc"),c"initWithSuiteName:",id))
     let place = if native.send(defaults,c"boolForKey:",native.string("sharedLinksGoToLibrary")).bits()&255 != 0 { "Library" } else { "Inbox" }
     let (title,about) = told_him(s,place)
+    let bare = marked(db,"unseen")
+    if bare { about = "Just the link, without any text you selected." }
     native.put(db,"saved",native.string(title))
     native.put(db,"about",native.string(about))
     compose(c,"")
     native.set(native.make(c"UINotificationFeedbackGenerator"),c"notificationOccurred:",native.nil())
     native.say("$title. $about")
     // Long enough to read, or to hear with VoiceOver and find Undo.
-    leave_in(c,if native.Apple.voiceover() != 0 { 8.0 } else { 2.4 })
+    leave_in(c,if bare || native.Apple.voiceover() != 0 { 8.0 } else { 2.4 })
 }
 priv fn leave_in(c: native.Obj,seconds: f64) needs { native.Apple } {
     native.Apple.delayed(c,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"share:"),native.nil(),seconds)
@@ -453,7 +470,7 @@ priv fn compose(c: native.Obj,problem: str) needs { native.Apple } {
     let y = 18.0f64
     let said = if !problem.is_empty() { problem.clone() } else if saved.is_empty() { "Saving…" } else { saved.clone() }
     y = words(card,native.frame(x,y,room,24.0),said,if problem.is_empty() { "Inter-SemiBold" } else { "Inter-Regular" },17.0,p.ink,0)
-    if !saved.is_empty() { y = words(card,native.frame(x,y+2.0,room,0.0),native.text(native.lookup(db,"about")),"Inter-Regular",15.0,p.muted,2) }
+    if !saved.is_empty() { y = words(card,native.frame(x,y+2.0,room,0.0),native.text(native.lookup(db,"about")),"Inter-Regular",15.0,p.muted,if marked(db,"unseen") { 0 } else { 2 }) }
     if ends {
         if tall { move_to(b,native.frame(x,y+8.0,wide,high)); y += 8.0+high-10.0 } else { move_to(b,native.frame(edge-wide,(y+18.0-high)/2.0,wide,high)) }
     }
@@ -627,6 +644,19 @@ priv fn loads(kinds: Vec<str>,answers: Vec<native.Obj>) -> (u64,native.Obj) need
     for a in answers { take_in(db,loaded_from(a)) }
     (native.get(todo,c"count").bits(),db)
 }
+priv fn why(db: native.Obj) -> str needs { native.Apple,Callbacks } { refusal(db,sort(given(native.lookup(db,"items")),native.lookup(db,"page"))) }
+/// An item whose page from Safari didn't load, with what else is in it, and another item's links.
+priv fn alone(own: Vec<str>,texts: Vec<str>,others: Vec<str>) -> str needs { native.Apple,Callbacks } {
+    let (_,db) = loads(["com.apple.property-list"],[native.nil()])
+    assert marked(db,"unseen")
+    let all = native.make(c"NSMutableArray")
+    let item = sent("","",own,texts)
+    native.put(item,"unseen",native.number(1.0))
+    native.set(all,c"addObject:",item)
+    if !others.is_empty() { native.set(all,c"addObject:",sent("","",others,[])) }
+    native.put(db,"items",all)
+    why(db)
+}
 test "what can't be read is tried in its other forms, and is never passed over" {
     provide { native.Apple,Callbacks } {
         let pool = native.pool()
@@ -635,34 +665,51 @@ test "what can't be read is tried in its other forms, and is never passed over" 
         let link = native.url("https://a.example/1")
         let junk = native.make(c"NSMutableDictionary")
         // Nothing, or something no one can read, beside a good link.
-        let bad: Vec<(Vec<str>,Vec<native.Obj>)> = [([url.clone()],[none]),([words.clone()],[none]),([words.clone()],[junk]),([url.clone(),words.clone()],[none,none]),([plist.clone()],[junk]),([plist.clone(),url.clone()],[junk,none]),
+        let bad: Vec<(Vec<str>,Vec<native.Obj>)> = [([url.clone()],[none]),([words.clone()],[none]),([words.clone()],[junk]),([url.clone(),words.clone()],[none,none]),([plist.clone()],[junk]),([plist.clone(),url.clone()],[junk,none]),([plist.clone(),url.clone()],[none,link]),
             // The text beside a link that failed could be its title, and the link is what he shared.
             ([url.clone(),words.clone()],[none,native.string("Tides")])]
         for (kinds,answers) in bad {
             let (left,db) = loads(kinds,answers)
-            assert left == 0 && missing(db)
+            assert left == 0 && why(db).starts_with("Not everything here could be read")
         }
-        let good: Vec<(Vec<str>,Vec<native.Obj>)> = [([url.clone()],[link]),([url.clone(),words.clone()],[none,native.string("https://a.example/1")]),([plist.clone(),url.clone()],[junk,link])]
+        let good: Vec<(Vec<str>,Vec<native.Obj>)> = [([url.clone()],[link]),([url.clone(),words.clone()],[none,native.string("https://a.example/1")]),([url.clone(),words.clone()],[native.url("app://open/1"),native.string("https://a.example/1")])]
         for (kinds,answers) in good {
             let (left,db) = loads(kinds,answers)
             let s = sort(given(native.lookup(db,"items")),none)
-            assert left == 0 && !missing(db) && s.words.is_empty() && s.links.len() == 2
+            assert left == 0 && why(db).is_empty() && s.words.is_empty() && s.links.len() == 2
         }
         let (_,db) = loads([url.clone(),words.clone()],[none,native.string("Tides\nhttps://a.example/1")])
-        assert !missing(db) && sort(given(native.lookup(db,"items")),none).words == "Tides\nhttps://a.example/1\n\nhttps://good.example/1\n"
+        assert why(db).is_empty() && sort(given(native.lookup(db,"items")),none).words == "Tides\nhttps://a.example/1\n\nhttps://good.example/1\n"
         // It waits for each form.
         assert loads([url.clone(),words.clone()],[none]).0 == 1
-        // A page whose copy didn't come is still the link beside it.
-        let (_,db) = loads([plist.clone()],[none])
-        let into = native.send(native.lookup(db,"items"),c"objectAtIndex:",native.num(1))
-        native.set(native.lookup(into,"links"),c"addObject:",native.string("https://a.example/1"))
-        assert !missing(db)
+        // An address inkling can't open is not dropped beside something good.
+        let mail = native.url("mailto:mi@example.org")
+        let odd: Vec<(Vec<str>,Vec<native.Obj>)> = [([url.clone()],[mail]),([url.clone()],[native.url("file:///private/x")]),([url.clone()],[native.url("https://me:key@a.example/1")]),([url.clone(),words.clone()],[mail,native.string("Write to Mi")])]
+        for (kinds,answers) in odd {
+            let (left,db) = loads(kinds,answers)
+            assert left == 0 && why(db).starts_with("inkling can’t save everything here")
+        }
+        // Safari's page without its copy is still its link, and the card says that this is all. With anything else, or
+        // with only another item's link, nothing says what is missing.
+        let one = "https://a.example/1"
+        assert alone([one.clone()],[],[]).is_empty() && alone([one.clone(),"$one#top"],[],[]).is_empty()
+        for no in [alone([],[],[]),alone([],[],[one.clone()]),alone([one.clone()],["Call Mi"],[]),alone([one.clone()],[],["https://b.example/2"])] { assert no.starts_with("Not everything here could be read") }
+        // Safari's page without any copy of it is whole: an editor has none, and what he selected is there.
+        let page = seen_page("")
+        native.put(page,"html",native.string(""))
+        let safari = native.make(c"NSMutableDictionary")
+        native.put(safari,"NSExtensionJavaScriptPreprocessingResultsKey",page)
+        let (_,db) = loads([plist.clone()],[safari])
+        assert why(db).is_empty() && !marked(db,"unseen") && native.lookup(db,"page") != none
+        native.put(page,"url",native.string("file:///private/x"))
+        let (_,db) = loads([plist.clone()],[safari])
+        assert why(db).starts_with("inkling can’t save everything here") && native.lookup(db,"page") == none
         // A text too long to keep is not left out in silence.
         let long = native.make(c"NSMutableDictionary")
         let all = native.make(c"NSMutableArray")
         native.set(all,c"addObject:",sent("",std.text.repeat("a",1048577),[],[]))
         native.put(long,"items",all)
-        assert missing(long)
+        assert why(long).starts_with("Not everything here could be read")
     }
 }
 /// An item as another app makes it. No attachment is loaded: what they held is put in as `ready` does.
@@ -790,6 +837,12 @@ test "undo of a page and words leaves a link that was waiting as it was" {
             assert q.words().is_empty() && q.pending()? == [pools.clone()]
             assert if old.is_empty() { q.page(pools).is_none() } else { q.page(pools) == .Some(old.clone()) }
         }
+        // Once inkling has begun with it, or has it, Undo says so and touches nothing.
+        let _ = q.take(pools,"<p>Before</p>")?
+        let (_,undo) = saved(q,just(sent("","",[],["Call Mi"]),seen_page("")))
+        let .Some(claim) = q.claim(pools)? else { assert false; return }
+        assert !q.take_back(recalled(undo)) && q.page(pools) == .Some("<p>Whole</p>") && q.words().is_empty()
+        assert q.retire(claim)? && !q.take_back(recalled(undo)) && q.pending()?.is_empty()
         // Accepted, the new copy stays.
         let s = just(sent("","",[],["Call Mi"]),seen_page(""))
         assert saved(q,s).0 && q.page(pools) == .Some("<p>Whole</p>")

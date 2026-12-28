@@ -30,27 +30,34 @@ pub fn receive_pending(dir: str,queue: sources.SharedArticleQueue) -> SharedPass
     let links = queue.pending() ?? fail error
     let _ = sources.SourceCatalog.load(dir)?
     let pass = SharedPass {}
-    for link in links {
+    let failed: Vec<(str,sources.Version)> = []
+    for waiting in links {
         if sources.Cancellation.is_cancelled() { pass.stopped = true; return pass }
+        let claim = (queue.claim(waiting) ?? fail error) ?? continue
+        let link = claim.article.clone()
         ArticleEvents.downloading(link.url)
         let reason = ""
         // The page as he saw it, when he was signed in or not. A download is only for one that can't be read.
-        let seen: Option<SavedLink> = if queue.page(link) is .Some(html) { store_page("$dir/library",link,html) } else { .None }
+        let seen: Option<SavedLink> = if claim.page is .Some(html) { store_page("$dir/library",link,html) } else { .None }
         if seen.is_none() { seen = save_link("$dir/library",link.url,mut reason) }
         let .Some(saved) = seen else {
             pass.failures.push((link.url.clone(),if reason.is_empty() { "Couldn’t save this page. Try again." } else { reason.clone() }))
+            failed.push((link.url.clone(),claim.version.clone()))
             continue
         }
         if saved.added { route_import(dir,.Share,saved.id)? }
         pass.received = true
         ArticleEvents.changed()
-        queue.remove(link) ?? fail error
+        // Shared again meanwhile, it stays for the next pass.
+        let _ = queue.retire(claim) ?? fail error
     }
     queue.tidy()
-    // A share can arrive while a previous URL is still in flight. Compare
-    // against the outstanding failures so we do not immediately retry them.
-    let remaining = queue.pending() ?? fail error
-    pass.rescan = remaining.len() > pass.failures.len()
+    // A share can arrive while a URL is still in flight, even of that same URL. Only what
+    // failed and hasn't changed since is not retried immediately.
+    for link in queue.pending() ?? fail error {
+        let now = (link.url.clone(),queue.version(link) ?? continue)
+        if !failed.contains(now) { pass.rescan = true }
+    }
     pass
 }
 
@@ -82,12 +89,11 @@ pub fn receive(job: native.Obj) needs { IndexGuard,Pages,ArticleEvents,native.Ap
 priv fn receive_words(job: native.Obj,queue: sources.SharedArticleQueue) needs { IndexGuard,native.Apple,std.sys.Fs,std.sys.Clock } {
     for one in queue.words() {
         IndexGuard.acquire()
-        let kept = (note_enabled(job) && words_note(job,one.body)) || words_draft(directory(job),one.body)
+        let kept = queue.hand_over(one.name) { body => (note_enabled(job) && words_note(job,body)) || words_draft(directory(job),body) }
         IndexGuard.release()
         if !kept { continue }
         save(job,"sources.received",1.0)
         save(job,"sources.words",1.0)
-        queue.remove_words(one.name) ?? continue
     }
 }
 pub fn words_draft(dir: str,body: str) -> bool needs { std.sys.Fs,std.sys.Clock } {

@@ -35,27 +35,58 @@ test "undo gives back a link that was waiting, with the page it had" {
         // It had no page: the new one doesn't stay.
         let bare = q.take(a,"<p>Private</p>")?
         assert bare.had && q.page(a) == .Some("<p>Private</p>")
-        q.give_back(bare)?
+        assert q.give_back(bare)?
         assert q.pending()? == [a.clone()] && q.page(a).is_none()
         // It had one: that one returns.
         let _ = q.take(a,"<p>First</p>")?
         let second = q.take(a,"<p>Second</p>")?
         assert q.page(a) == .Some("<p>Second</p>")
-        q.give_back(second)?
+        assert q.give_back(second)?
         assert q.pending()? == [a.clone()] && q.page(a) == .Some("<p>First</p>")
         // Shared again without a page, nothing changes either way.
         let plain = q.take(a,"")?
         assert q.page(a) == .Some("<p>First</p>")
-        q.give_back(plain)?
+        assert q.give_back(plain)?
         assert q.pending()? == [a.clone()] && q.page(a) == .Some("<p>First</p>")
         // Taken in by the app meanwhile, no page is left without its link.
         let late = q.take(a,"<p>Third</p>")?
         q.remove(a)?
-        q.give_back(late)?
+        assert !q.give_back(late)?
         assert q.pending()?.is_empty() && q.page(a).is_none()
         // New, it goes whole.
         let new = q.take(a,"<p>New</p>")?
-        q.give_back(new)?
+        assert q.give_back(new)?
         assert q.pending()?.is_empty() && q.page(a).is_none()
+    }
+}
+test "inkling retires only the version it saved, and a late Undo touches nothing" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,host.PureHash } {
+        let q = SharedArticleQueue.new("group/PendingArticles")
+        let a = SharedArticle { url: "https://coast.example/members" }
+        assert q.claim(a)?.is_none() && q.pending()?.is_empty()
+        for html in ["","<p>First</p>"] {
+            let first = q.take(a,html)?
+            let .Some(claim) = q.claim(a)? else { assert false; return }
+            assert claim.page == (if html.is_empty() { .None } else { .Some(html.clone()) })
+            // Being saved, it can't be undone, and it still waits.
+            assert !q.give_back(first)? && q.has(a) && q.page(a) == claim.page
+            // The same words again are a newer share too.
+            for newer in ["<p>Newer</p>",html.clone()] {
+                if newer.is_empty() { continue }
+                let _ = q.take(a,newer)?
+                assert !q.retire(claim)? && !q.give_back(first)? && q.has(a) && q.page(a) == .Some(newer.clone())
+            }
+            let .Some(next) = q.claim(a)? else { assert false; return }
+            assert q.retire(next)? && q.pending()?.is_empty() && q.page(a).is_none()
+            // Shared anew after that, the first Undo and the first claim are still not for this one.
+            let again = q.take(a,html)?
+            assert !q.give_back(first)? && !q.retire(claim)? && !q.retire(next)? && q.has(a)
+            assert q.give_back(again)? && q.pending()?.is_empty()
+        }
+        // Words that were taken in are not said to be taken back.
+        let (kept,done) = q.keep("Call Mi\n",[],.None,"")
+        assert kept == .All && !q.hand_over(done.words,{ _ => false }) && q.words().len() == 1
+        assert q.hand_over(done.words,{ body => body == "Call Mi\n" }) && q.words().is_empty() && !q.take_back(done)
+        assert !q.hand_over(done.words,{ _ => true })
     }
 }

@@ -37,6 +37,16 @@ import UIKit
                         share([Whole(as: guide, item([provider]))])
                     }
                         .accessibilityIdentifier("send-fallback")
+                    // Safari's page that can't be read, beside its link.
+                    Button("Share bare") {
+                        let provider = NSItemProvider()
+                        provider.registerDataRepresentation(forTypeIdentifier: "com.apple.property-list", visibility: .all) { $0(nil, CocoaError(.fileReadUnknown)); return nil }
+                        share([Whole(as: url, item([provider, NSItemProvider(object: url as NSURL)]))])
+                    }
+                        .accessibilityIdentifier("send-bare")
+                    // An address that isn't on the web, beside a good link.
+                    Button("Share odd") { share([Whole(as: guide, item([NSItemProvider(object: guide as NSURL), NSItemProvider(object: URL(string: "mailto:mi@example.org")! as NSURL)]))]) }
+                        .accessibilityIdentifier("send-odd")
                     // Whole items: one names its link, the other has two notes above one.
                     Button("Share items") {
                         share([Whole(as: guide, item(title: "Reading the shore", said: "Reading the shore", [NSItemProvider(object: guide as NSURL)])),

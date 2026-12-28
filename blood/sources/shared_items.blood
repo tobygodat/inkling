@@ -6,9 +6,22 @@ namespace sources
 fn SharedArticleQueue.page_path(q: SharedArticleQueue, article: SharedArticle) -> str needs { host.Hash } {
     std.path.join(q.folder, "${host.sha256_hex(article.url)}.page")
 }
-/// A link in the queue before `take` changed it, so that `give_back` can undo exactly that.
+/// Which write of a link and its page is there, or "" for none. Another write of the same bytes is another version.
 @derive(Eq, Show)
-pub struct Receipt { article: SharedArticle, had: bool, page: Option<str> }
+pub struct Version { link: str = "", page: str = "" }
+pub fn SharedArticleQueue.version(q: SharedArticleQueue, article: SharedArticle) -> Version needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+    Version { link: SharedArticleQueue.stamp(q.file_path(article))?, page: SharedArticleQueue.stamp(q.page_path(article))? }
+}
+fn SharedArticleQueue.stamp(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, .. } if kind == std.sys.IoKind.NotFound => return "",
+        _ => ?,
+    }
+    "${st.inode}-${st.modified.ns}-${st.len}"
+}
+/// A link in the queue before `take` changed it, and what `take` left, so that `give_back` can undo exactly that.
+@derive(Eq, Show)
+pub struct Receipt { article: SharedArticle, had: bool, page: Option<str>, left: Version = Version {} }
 
 /// Fails if the page of a waiting link can't be read, because it couldn't be given back either.
 fn SharedArticleQueue.now(q: SharedArticleQueue, article: SharedArticle) -> Receipt needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
@@ -32,19 +45,51 @@ fn SharedArticleQueue.add(q: SharedArticleQueue, article: SharedArticle, html: s
     if !html.is_empty() { std.sys.Fs.write_atomic(q.page_path(article), html)? }
     // No link, so no page either.
     if !before.had && (try std.sys.Fs.write_atomic(q.file_path(article), article.url)) is .Err(e) { q.drop(article) ?? {}; fail e }
+    match (try q.version(article)) {
+        .Ok(left) => before.left = left
+        .Err(e) => { q.restore(before) ?? {}; fail e }
+    }
     before
 }
 /// Undo. What waited before still waits, with the page it had. If that page can't be written, the newer one stays.
-pub fn SharedArticleQueue.give_back(q: SharedArticleQueue, before: Receipt) needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+/// False, with nothing changed, once inkling has begun to save it or another share has changed it.
+pub fn SharedArticleQueue.give_back(q: SharedArticleQueue, before: Receipt) -> bool needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
     let folder = q.hold()?
     defer { let _ = try std.sys.Fs.close(move folder) }
     q.put_back(before)?
 }
-fn SharedArticleQueue.put_back(q: SharedArticleQueue, before: Receipt) needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+fn SharedArticleQueue.put_back(q: SharedArticleQueue, before: Receipt) -> bool needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+    if q.version(before.article)? != before.left { return false }
+    q.restore(before)?
+    true
+}
+fn SharedArticleQueue.restore(q: SharedArticleQueue, before: Receipt) needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
     if !before.had { q.drop(before.article)?; return }
     let path = q.page_path(before.article)
-    if before.page is .Some(html) { if std.sys.Fs.exists(q.file_path(before.article))? { std.sys.Fs.write_atomic(path, html)?; return } }
+    if before.page is .Some(html) { std.sys.Fs.write_atomic(path, html)?; return }
     SharedArticleQueue.gone(path)?
+}
+/// A waiting link as inkling began to save it.
+@derive(Eq, Show)
+pub struct Claim { article: SharedArticle, page: Option<str>, version: Version }
+
+/// What inkling is about to save, or none if it was taken back. The link is written again, so an Undo from now on
+/// finds it changed. The folder is free again while the page is downloaded and read.
+pub fn SharedArticleQueue.claim(q: SharedArticleQueue, article: SharedArticle) -> Option<Claim> needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+    let folder = q.hold()?
+    defer { let _ = try std.sys.Fs.close(move folder) }
+    if !std.sys.Fs.exists(q.file_path(article))? { return .None }
+    // With no room even for this it still waits, and saving it says why it can't be.
+    std.sys.Fs.write_atomic(q.file_path(article), article.url) ?? {}
+    .Some(Claim { article: article.clone(), page: q.page(article), version: q.version(article)? })
+}
+/// Removes a link that is saved now. False, with nothing changed, if it was shared again meanwhile: that one waits.
+pub fn SharedArticleQueue.retire(q: SharedArticleQueue, claim: Claim) -> bool needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+    let folder = q.hold()?
+    defer { let _ = try std.sys.Fs.close(move folder) }
+    if q.version(claim.article)? != claim.version { return false }
+    q.drop(claim.article)?
+    true
 }
 /// `Part` is when it failed and what had been saved couldn't all be taken back.
 @derive(Copy, Eq, Show)
@@ -76,7 +121,7 @@ pub fn SharedArticleQueue.keep(q: SharedArticleQueue, words: str, links: Vec<Sha
     }
     (.All, done)
 }
-/// Whether all of it is gone. What can be taken back is, whatever else fails.
+/// Whether all of it was taken back. What can be is, whatever else fails or is inkling's by now.
 pub fn SharedArticleQueue.take_back(q: SharedArticleQueue, done: Taken) -> bool needs { std.sys.Fs, host.Hash } {
     let folder = q.hold() ?? return false
     defer { let _ = try std.sys.Fs.close(move folder) }
@@ -84,8 +129,11 @@ pub fn SharedArticleQueue.take_back(q: SharedArticleQueue, done: Taken) -> bool 
 }
 fn SharedArticleQueue.let_go(q: SharedArticleQueue, done: Taken) -> bool needs { std.sys.Fs, host.Hash } {
     let all = true
-    if !done.words.is_empty() && (try q.remove_words(done.words)).is_err() { all = false }
-    for before in done.links { if (try q.put_back(before)).is_err() { all = false } }
+    if !done.words.is_empty() {
+        let waits = std.sys.Fs.exists(std.path.join(q.folder, done.words)) ?? false
+        if !waits || (try q.remove_words(done.words)).is_err() { all = false }
+    }
+    for before in done.links { if !(q.put_back(before) ?? false) { all = false } }
     all
 }
 pub fn SharedArticleQueue.has(q: SharedArticleQueue, article: SharedArticle) -> bool needs { std.sys.Fs, host.Hash } {
@@ -160,6 +208,16 @@ pub fn SharedArticleQueue.words(q: SharedArticleQueue) -> Vec<SharedWords> needs
         out.push(SharedWords { name: name.clone(), body })
     }
     out
+}
+/// Gives words that wait to `save`, and removes them if it kept them. A share that may still take them back holds
+/// the folder, so `save` never sees those.
+pub fn SharedArticleQueue.hand_over(q: SharedArticleQueue, name: str, save: str -> bool) -> bool needs { std.sys.Fs } {
+    let folder = q.hold() ?? return false
+    defer { let _ = try std.sys.Fs.close(move folder) }
+    let body = std.sys.Fs.read_text(std.path.join(q.folder, name)) ?? return false
+    if !save(body) { return false }
+    q.remove_words(name) ?? {}
+    true
 }
 pub fn SharedArticleQueue.remove_words(q: SharedArticleQueue, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     SharedArticleQueue.gone(std.path.join(q.folder, name))?

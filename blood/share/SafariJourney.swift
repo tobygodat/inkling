@@ -136,21 +136,26 @@ extension FoundationJourney {
         }
     }
 
+    /// Picks inkling for something it can't save, and closes the card that says why.
+    @MainActor private func refused(_ source: XCUIApplication, _ id: String, _ words: String, _ picture: String) {
+        source.activate()
+        XCTAssertTrue(source.buttons[id].waitForExistence(timeout: 10))
+        source.buttons[id].tap()
+        pickInkling(source)
+        let card = source.staticTexts[words]
+        XCTAssertTrue(card.waitForExistence(timeout: 25), source.debugDescription)
+        usleep(300_000)
+        capture(picture)
+        XCTAssertEqual(cardIsDark(above: card.frame), shareTone == "dark")
+        source.buttons["share-cancel"].tap()
+        XCTAssertTrue(card.waitForNonExistence(timeout: 8))
+    }
+
     /// One thing that can't be read stops the share before anything is saved, and he can try again.
     @MainActor func testShareUnread() throws {
         try sharing { dir, link, server, app, send in
             let source = XCUIApplication(bundleIdentifier: "com.tobygodat.inkling.share-source")
-            source.activate()
-            XCTAssertTrue(source.buttons["send-unread"].waitForExistence(timeout: 10))
-            source.buttons["send-unread"].tap()
-            pickInkling(source)
-            let card = source.staticTexts["Not everything here could be read, so nothing was saved. Try sharing it again."]
-            XCTAssertTrue(card.waitForExistence(timeout: 25), source.debugDescription)
-            usleep(300_000)
-            capture("share-unread")
-            XCTAssertEqual(cardIsDark(above: card.frame), shareTone == "dark")
-            source.buttons["share-cancel"].tap()
-            XCTAssertTrue(card.waitForNonExistence(timeout: 8))
+            refused(source, "send-unread", "Not everything here could be read, so nothing was saved. Try sharing it again.", "share-unread")
             app.activate()
             sleep(3)
             holds(dir, notes: [], titles: [])
@@ -165,6 +170,31 @@ extension FoundationJourney {
             server.restore()
             send("send-fallback", "Saved to Inbox", "share-fallback", false)
             holds(dir, notes: ["Call Mi\n\n\(guide)\n"], titles: ["Reading the shore"])
+        }
+    }
+
+    /// Safari's page without its copy is only its link, and the card says so. An address inkling can't open is not left out.
+    @MainActor func testShareIncomplete() throws {
+        try sharing { dir, _, server, app, _ in
+            let source = XCUIApplication(bundleIdentifier: "com.tobygodat.inkling.share-source")
+            let title = "Notes from the tidal pools"
+            server.restore()
+            source.activate()
+            XCTAssertTrue(source.buttons["send-bare"].waitForExistence(timeout: 10))
+            source.buttons["send-bare"].tap()
+            pickInkling(source)
+            XCTAssertTrue(source.staticTexts["Just the link, without any text you selected."].waitForExistence(timeout: 25), source.debugDescription)
+            usleep(300_000)
+            capture("share-bare")
+            XCTAssertTrue(source.staticTexts["Saved to Inbox"].exists)
+            XCTAssertTrue(source.buttons["share-undo"].waitForNonExistence(timeout: 14))
+            app.activate()
+            holds(dir, notes: [], titles: [title])
+            refused(source, "send-odd", "inkling can’t save everything here, so nothing was saved. It takes web pages, links and text.", "share-odd")
+            app.activate()
+            sleep(3)
+            holds(dir, notes: [], titles: [title])
+            XCTAssertFalse(app.buttons["share-retry"].exists)
         }
     }
 

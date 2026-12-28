@@ -353,7 +353,7 @@ test "a waiting page is the same to the byte after any failed write of another" 
                 let tripped = std.sync.Shared.with_mutex(ctrl) { st => st.tripped }
                 if was is .Ok(before) {
                     assert q.page(a) == .Some("<p>Second</p>")
-                    q.give_back(before)?
+                    assert q.give_back(before)?
                 } else { failed += 1u64 }
                 assert !tripped || failed > 0
                 assert left_there(q)? == first && !half_written(q)?
@@ -531,6 +531,77 @@ test "a link shared while its page is still being saved waits, and leaves that p
             let _ = try std.sys.Fs.lock(folder,.Unlock)
             let kept = std.tasks.Task.join_ok(move second)
             assert kept == .All && linked && alone && q.page(a) == .Some("<p>Private</p>") && q.pending()? == [a.clone()]
+        }
+    }
+}
+test "words a share may still take back are not taken in" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,std.tasks.PoolTasks,host.PureHash } {
+        for stays in [false,true] {
+            let temp = std.r#test.TempDir.with_prefix("inkling-share-words")?
+            defer { let _ = try temp.close() }
+            let q = sources.SharedArticleQueue.new(temp.path())
+            // A share holds the folder: its words are there, and the rest of it isn't yet.
+            let folder = std.sys.Fs.open(q.folder,.Read)?
+            defer { let _ = try std.sys.Fs.close(move folder) }
+            std.sys.Fs.lock(folder,.Exclusive)?
+            let name = q.enqueue_words("Call Mi\n")?
+            let before = std.sync.Shared.with_mutex(ctrl) { st => st.locks }
+            let drafts = std.path.join(temp.path(),"data")
+            scope {
+                let second = fork { provide { FaultFs(ctrl),std.sys.Clock.Live } { q.hand_over(name) { body => words_draft(drafts,body) } } }
+                while std.sync.Shared.with_mutex(ctrl,{ st => st.locks }) == before && !(std.sys.Fs.exists(drafts) ?? true) {}
+                let early = std.sys.Fs.exists(drafts) ?? true
+                let gone = stays || (try q.remove_words(name)).is_ok()
+                let _ = try std.sys.Fs.lock(folder,.Unlock)
+                let took = std.tasks.Task.join_ok(move second)
+                assert !early && gone && took == stays && q.words().is_empty()
+                assert core.documents.Documents.new(drafts).list().len() == (if stays { 1 } else { 0 })
+            }
+        }
+    }
+}
+/// The first download of a link ends just as he shares that same link again, from Safari.
+priv layer SharedAgain(queue: sources.SharedArticleQueue,left: std.sync.Shared<std.sync.Mutex<u64>>,html: str,works: bool): Pages needs { std.sys.Fs,host.Hash } {
+    fn load(link: sources.SharedArticle,preview: bool) -> ArticlePage fails { PageError } {
+        let first = std.sync.Shared.with_mutex(left) { mut n => if n > 0 { n -= 1; true } else { false } }
+        if first { let _ = queue.take(link,html) ?? fail PageError.Offline }
+        if !works || !first { fail PageError.Failed { message: "The site returned an error (503)." } }
+        ArticlePage { link: link.clone(),html: "<html><head><title>The tide book</title></head><body><article><h1>The tide book</h1><p>The tide comes in twice a day, and every fisherman along this shore keeps his own book of it. Mine begins in the winter my father sold the second boat.</p></article></body></html>" }
+    }
+}
+test "a page shared while the same link is being saved waits, and is saved next" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled } {
+        let whole = "<html><head><title>The tide book</title></head><body><article><h1>The tide book</h1><p>The tide comes in twice a day, and every fisherman along this shore keeps his own book of it. Mine begins in the winter my father sold the second boat.</p><p>Members read on from here. The harbour was still then, and nobody had thought to measure it until the engineers arrived with their poles and their patience.</p></article></body></html>"
+        // The site gives the first download, or refuses it.
+        for works in [true,false] {
+            let temp = std.r#test.TempDir.with_prefix("inkling-share-again")?
+            defer { let _ = try temp.close() }
+            let dir = std.path.join(temp.path(),"data")
+            let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+            let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+            defer std.sync.Shared.release_mutex(move downloads)
+            let left = std.sync.Shared.new_mutex(1u64)
+            defer std.sync.Shared.release_mutex(move left)
+            let a = sources.SharedArticle { url: "https://coast.example/members" }
+            let id = books.import.article_id(a.url)
+            let undo = q.take(a,"")?
+            provide { SharedAgain(q,left,whole,works),QueueEvents(downloads) } {
+                let first = receive_pending(dir,q)?
+                assert first.rescan && first.received == works && first.failures.len() == (if works { 0 } else { 1 })
+                assert q.pending()? == [a.clone()] && q.page(a) == .Some(whole.clone())
+                if works { assert !open_library("$dir/library")?.load(id)?.chapters[0].text.contains("engineers arrived") }
+                // The first share's Undo comes too late for either.
+                assert !q.give_back(undo)? && q.page(a) == .Some(whole.clone())
+                let second = receive_pending(dir,q)?
+                assert second.received && !second.rescan && second.failures.is_empty() && q.pending()?.is_empty() && q.page(a).is_none()
+                if works { let _ = reread_article("$dir/library",id) }
+                assert open_library("$dir/library")?.load(id)?.chapters[0].text.contains("engineers arrived")
+                assert open_library("$dir/library")?.entries().len == 1
+            }
         }
     }
 }
