@@ -22,8 +22,9 @@ Hidden marks stay in the text at a size that takes no room, and come back for
 the phrase the caret is in.
 
 `writer_check.blood` draws the style check's dashes after a paragraph's words, the same way.
-`markup.prose_marks` finds them when TextKit first draws a paragraph, and the ranges stay with that
-paragraph's fragment, so a letter has only its own paragraph read again. `writer.hold` is the sentence
+`markup.prose_marks` finds them when TextKit first draws a paragraph. The ranges are kept by the
+paragraph's words, as TextKit makes new fragments for every paragraph on screen after a Return, so an
+edit has only the paragraphs it changed read again. `writer.hold` is the sentence
 being typed in, which has none until the caret leaves it. Nothing is marked while the draft is read
 aloud. VoiceOver isn't told, as saying it would take an attribute in the text and break up his sentences.
 The switch is an ordinary one.
