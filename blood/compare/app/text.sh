@@ -3,6 +3,7 @@
 # screen at 2x, and says what each frame costs the main thread. A frame is 8.3 ms at 120 Hz.
 # The parts run side by side. TEXT_FENCE=1 puts a code block in the draft.
 # TEXT_PARAGRAPHS=900 makes it 50,000 words, and TEXT_PRESS=455,458 presses those controls first. TEXT_APP times another build.
+# TEXT_LINE is the paragraph the draft repeats, with the words "nobody" and "walked beside" in it.
 # TEXT_REOPEN=1 closes the draft and opens it again before typing.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

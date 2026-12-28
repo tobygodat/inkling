@@ -21,6 +21,13 @@ edit, on the change callback, from the height `writer_mark_line` took before it.
 Hidden marks stay in the text at a size that takes no room, and come back for
 the phrase the caret is in.
 
+`writer_check.blood` draws the style check's dashes after a paragraph's words, the same way.
+`markup.prose_marks` finds them when TextKit first draws a paragraph, and the ranges stay with that
+paragraph's fragment, so a letter has only its own paragraph read again. `writer.hold` is the sentence
+being typed in, which has none until the caret leaves it. Nothing is marked while the draft is read
+aloud. VoiceOver isn't told, as saying it would take an attribute in the text and break up his sentences.
+The switch is an ordinary one.
+
 `writer_fold.blood` is the outline and folding. `writer.folds` is a set of
 folded letters that moves with edits. TextKit asks `fold_shown` about each
 paragraph and leaves the folded ones out. They stay in the text, so undo and
@@ -67,7 +74,7 @@ that one again. If it is still changing, another scan follows. Only a folder or
 index that can't be read makes the folder unavailable.
 
 Actions 400–406 are documents, 410–499 review (430–453 are the format tools,
-455–458 the page's own choices, 459–463 the outline and 464–468 versions) and 500–523 Ask. Only matching
+455–458 the page's own choices, 459–463 the outline, 464–468 versions and 469 the style check) and 500–523 Ask. Only matching
 worker replies reach the UI. Review edits remain separate until confirmed.
 `ask.passage` holds a core citation in chapter-local Markdown bytes. The
 reader captures a UTF-16 range in its rendered snapshot, maps the exact
