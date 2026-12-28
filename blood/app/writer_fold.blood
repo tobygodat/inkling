@@ -60,15 +60,35 @@ priv fn fold_heads(db: native.Obj) -> Vec<FoldHead> needs { native.Apple } {
     out
 }
 
+/// The letters a caret or selection stands at. Past the last letter, that is the last one.
+priv fn fold_look(string: native.Obj, r: native.Range) -> native.Range needs { native.Apple } {
+    let n = native.get(string,c"length").bits()
+    if r.length == 0 && r.location >= n && n > 0 { return native.Range { location: n-1,length: 1 } }
+    native.Range { location: r.location,length: std.num.max(r.length,1) }
+}
+
+/// Where a line's words end, before its line break.
+priv fn line_words_end(string: native.Obj, line: native.Range) -> u64 needs { native.Apple } {
+    let end = line.location+line.length
+    for _ in 0u64..2 {
+        if end == line.location { break }
+        let c = native.send(string,c"characterAtIndex:",native.num(end-1)).bits() & 65535
+        if c != 10 && c != 13 { break }
+        end -= 1
+    }
+    end
+}
+
 priv fn fold_set(db: native.Obj, h: FoldHead, away: bool) needs { native.Apple } {
     if h.body.length == 0 { return }
     native.Apple.set_range(folds(db),native.Apple.sel(if away { c"addIndexesInRange:" } else { c"removeIndexesInRange:" }),h.body)
     if away {
         // The caret is never in words that can't be seen.
         let editor = node(db,"writer.editor")
-        let sel = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+        let string = native.get(native.get(editor,c"textStorage"),c"string")
+        let sel = fold_look(string,native.Apple.selection(editor,native.Apple.sel(c"selectedRange")))
         if sel.location+sel.length > h.body.location && sel.location < h.body.location+h.body.length {
-            native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: h.body.location-1,length: 0 })
+            native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: line_words_end(string,h.line),length: 0 })
         }
     }
     fold_draw(db,native.Range { location: h.line.location,length: h.line.length+h.body.length })
@@ -91,9 +111,9 @@ pub fn fold_turn(db: native.Obj, at: u64) -> bool needs { native.Apple } {
 /// Words that are about to be edited or selected come back.
 pub fn fold_open(db: native.Obj, r: native.Range) needs { native.Apple } {
     if !folded_any(db) { return }
-    let look = native.Range { location: r.location,length: std.num.max(r.length,1) }
-    if !folded_in(db,look) { return }
     let string = native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"string")
+    let look = fold_look(string,r)
+    if !folded_in(db,look) { return }
     let n = native.get(string,c"length").bits()
     // A heading that shows ends what is folded over it, so only the section in question opens.
     let from = line_span(string,look).location
@@ -107,11 +127,53 @@ pub fn fold_open(db: native.Obj, r: native.Range) needs { native.Apple } {
     fold_draw(db,native.Range { location: above,length: to-above })
 }
 
-/// A new line under a folded heading is written into its section, so the section opens.
+/// Before the words in `r` give way to `text`. False when the edit has to wait: deleting back into a
+/// folded section only opens it, so nothing goes that can't be seen going.
+pub fn fold_allows(db: native.Obj, r: native.Range, text: native.Obj) -> bool needs { native.Apple } {
+    if text == native.nil() || !folded_in(db,r) { return true }
+    let editor = node(db,"writer.editor")
+    let undo = native.get(editor,c"undoManager")
+    let waits = native.get(text,c"length").bits() == 0 && value(db,"writer.command") == 0.0 && !composing(editor) &&
+        native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).length == 0 &&
+        !native.yes(undo,c"isUndoing") && !native.yes(undo,c"isRedoing")
+    let line = writer_line(db)
+    fold_open(db,r)
+    if waits && line is .Some(was) { writer_keep(db,was.y) }
+    !waits
+}
+
+/// The folds move with an edit that ended at `old_end` and now covers `r`. The text is still being
+/// edited, so what it reached is only noted here and opened by `fold_typed`.
+pub fn fold_moved(db: native.Obj, r: native.Range, old_end: u64, delta: i64) needs { native.Apple } {
+    if !folded_any(db) { return }
+    let (start,end) = (r.location,r.location+r.length)
+    if folded_in(db,native.Range { location: start,length: old_end-std.num.min(old_end,start) }) && start > 0 { start -= 1 }
+    if delta != 0 { native.Apple.shift(node(db,"writer.folds"),native.Apple.sel(c"shiftIndexesStartingAtIndex:by:"),old_end,delta) }
+    let before = node(db,"writer.reached")
+    if before != native.nil() {
+        let old = span_of(before)
+        start = std.num.min(start,old.location)
+        end = std.num.max(end,old.location+old.length+if delta > 0 { delta.to_u64() } else { 0u64 })
+    }
+    keep_span(db,"writer.reached",native.Range { location: start,length: end-start })
+}
+
+/// Words that were edited show. So does a new line under a folded heading, which is written into its section.
 pub fn fold_typed(db: native.Obj) needs { native.Apple } {
+    let reached = node(db,"writer.reached")
+    if reached == native.nil() { return }
+    let r = span_of(reached)
+    forget(db,"writer.reached")
     if !folded_any(db) { return }
     let editor = node(db,"writer.editor")
     let string = native.get(native.get(editor,c"textStorage"),c"string")
+    // A paragraph whose start is folded hides all of itself.
+    let look = line_span(string,r)
+    while folded_in(db,look) {
+        let left = native.get(node(db,"writer.folds"),c"count").bits()
+        fold_open(db,look)
+        if native.get(node(db,"writer.folds"),c"count").bits() == left { break }
+    }
     let line = line_span(string,native.Apple.selection(editor,native.Apple.sel(c"selectedRange")))
     let next = native.Range { location: line.location+line.length,length: 1 }
     if !folded_in(db,next) { return }
@@ -119,12 +181,21 @@ pub fn fold_typed(db: native.Obj) needs { native.Apple } {
     if markup.outline(words).is_empty() { fold_open(db,next) }
 }
 
-/// After an edit: nothing stays folded without a heading over it.
+/// After an edit: nothing stays folded without a heading over it to open it by.
 pub fn fold_check(db: native.Obj) needs { native.Apple } {
     if !folded_any(db) { return }
     let kept = native.make(c"NSMutableIndexSet")
-    for h in fold_heads(db) { if h.body.length > 0 { native.Apple.set_range(kept,native.Apple.sel(c"addIndexesInRange:"),h.body) } }
-    if native.send(kept,c"containsIndexes:",node(db,"writer.folds")).bits() & 255 == 0 { fold_all(db,false) }
+    for h in fold_heads(db) {
+        if h.line.location > 0 && h.body.length > 0 && folded_in(db,native.Range { location: h.body.location,length: 1 }) {
+            native.Apple.set_range(kept,native.Apple.sel(c"addIndexesInRange:"),h.body)
+        }
+    }
+    loop {
+        let stray = native.Apple.auto(native.get(node(db,"writer.folds"),c"mutableCopy"))
+        native.set(stray,c"removeIndexes:",kept)
+        if native.get(stray,c"count").bits() == 0 { return }
+        fold_open(db,native.Range { location: native.get(stray,c"firstIndex").bits(),length: 1 })
+    }
 }
 
 pub fn fold_all(db: native.Obj, away: bool) needs { native.Apple } {
@@ -227,8 +298,7 @@ pub fn outline_jump(root: native.Obj, at: u64) needs { native.Apple } {
     fold_open(db,native.Range { location: at,length: 1 })
     let line = line_span(string,native.Range { location: at,length: 0 })
     if !native.phone() || value(db,"writer.focus") == 1.0 {
-        let words = native.text(native.Apple.substring(string,native.Apple.sel(c"substringWithRange:"),line))
-        native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: line.location+line.length-(if words.ends_with("\n") { 1u64 } else { 0u64 }),length: 0 })
+        native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: line_words_end(string,line),length: 0 })
         if !native.phone() { native.set(native.get(root,c"window"),c"makeFirstResponder:",editor) }
     }
     writer_show(db,at,28.0)
@@ -308,6 +378,10 @@ pub fn outline_phone(root: native.Obj) needs { native.Apple,Events } {
     let kept = note_browsing(db) && note_selected(db)
     if kept { let _ = offer(root,past,"Versions…","clock.arrow.circlepath",961) }
     group(items,"","",1,past)
+    // The arrows are drawn, so VoiceOver has them by name.
+    let spoken = native.make(c"NSMutableArray")
+    if any { spoken_action(root,spoken,"Fold or Open This Section",460,c"inkField",native.string("")) }
+    native.set(node(db,"writer.editor"),c"setAccessibilityCustomActions:",spoken)
     let b = native.get(node(db,"writer.outline"),c"customView")
     native.set(b,c"setShowsMenuAsPrimaryAction:",native.num(1))
     native.set(b,c"setMenu:",native.send(native.Apple.cls(c"UIMenu"),c"menuWithChildren:",items))

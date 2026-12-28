@@ -1,0 +1,138 @@
+namespace app
+
+const FOLDED: str = "# Quiet\n\nstart\n\n## One 🌿\n\nfirst 👩‍🚀 words\n\n### Inner\n\ndeep words\n\n## Two\n\nsecond words"
+
+/// That draft in a Mac text view, with the app's own delegate methods and storage notification.
+priv fn fold_page(body: str) -> native.Obj needs { native.Apple,Events } {
+    let cls = native.Apple.cls(c"InkFoldTest")
+    if cls == native.nil() {
+        cls = native.subclass(c"NSObject",c"InkFoldTest")
+        for sel in [c"writerEdit:",c"writerCount:",c"writerSave:",c"writerReveal:",c"textDidChange:",c"textViewDidChangeSelection:"] { let _ = native.method(cls,sel,Events.event(),c"v@:@") }
+        let _ = native.method(cls,c"textView:shouldChangeTextInRange:replacementString:",Events.writer_probe(),c"B@:@{_NSRange=QQ}@")
+        native.Apple.register(cls)
+    }
+    let root = native.make(c"InkFoldTest")
+    let db = voice_dict()
+    native.Apple.associate(root,native.Apple.sel(c"inkStore"),db,1)
+    let editor = native.send(native.Apple.cls(c"NSTextView"),c"textViewUsingTextLayoutManager:",native.num(1))
+    native.set(editor,c"setAllowsUndo:",native.num(1))
+    native.put(db,"writer.editor",editor)
+    native.put(db,"writer.face",native.string("Helvetica"))
+    for (key,v) in [("tab",2.0f64),("writer.size",21.0),("writer.leading",1.75),("writer.focus",1.0)] { save(db,key,v) }
+    fold_mount(root,editor)
+    native.set(editor,c"setString:",native.string(body))
+    native.put(db,"writer.disk",native.string(body))
+    caret_to(db,0)
+    restyle(db,body)
+    native.set(editor,c"setDelegate:",root)
+    native.observe(root,c"writerEdit:","NSTextStorageWillProcessEditingNotification",native.get(editor,c"textStorage"))
+    root
+}
+priv fn fold_done(root: native.Obj) needs { native.Apple } {
+    let editor = node(store(root),"writer.editor")
+    native.set(editor,c"setDelegate:",native.nil())
+    native.set(native.get(native.Apple.cls(c"NSNotificationCenter"),c"defaultCenter"),c"removeObserver:",root)
+    let _ = native.msg_two(native.Apple.cls(c"NSObject"),native.Apple.sel(c"cancelPreviousPerformRequestsWithTarget:"),root,native.nil())
+}
+/// Where that phrase starts, in the text's own units.
+priv fn spot(db: native.Obj, words: str) -> u64 needs { native.Apple } {
+    native.Apple.range_of(native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"string"),native.Apple.sel(c"rangeOfString:"),native.string(words)).location
+}
+priv fn put_away(db: native.Obj, words: str) -> bool needs { native.Apple } {
+    native.send(node(db,"writer.folds"),c"containsIndex:",native.num(spot(db,words))).bits() & 255 != 0
+}
+priv fn caret_at(db: native.Obj) -> u64 needs { native.Apple } { native.Apple.selection(node(db,"writer.editor"),native.Apple.sel(c"selectedRange")).location }
+
+test "the caret is never left in words that are folded away" {
+    provide { Services,native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        // On the empty line right under the heading, in the words, and at the very end of the draft.
+        for (at,head) in [("\n\nfirst","## One 🌿"),("deep","## One 🌿"),("","## Two")] {
+            let root = fold_page(FOLDED)
+            let db = store(root)
+            let n = native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"length").bits()
+            caret_to(db,if at.is_empty() { n } else if at.starts_with("\n") { spot(db,at)+1 } else { spot(db,at) })
+            assert fold_turn(db,spot(db,head))
+            assert caret_at(db) == spot(db,head)+markup.utf16_len(head)
+            assert folded_any(db) && writer_body(db) == .Some(FOLDED.clone())
+            // Going to the end of the draft opens a last section that is folded.
+            if at.is_empty() { caret_to(db,n); assert !put_away(db,"second words") }
+            fold_done(root)
+        }
+    }
+}
+
+test "deleting back into a folded section opens it and takes nothing" {
+    provide { Services,native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        for sel in [c"deleteBackward:",c"deleteWordBackward:",c"deleteToBeginningOfParagraph:"] {
+            let root = fold_page(FOLDED)
+            let db = store(root)
+            let editor = node(db,"writer.editor")
+            assert fold_turn(db,spot(db,"## One"))
+            caret_to(db,spot(db,"## Two"))
+            native.set(editor,sel,native.nil())
+            let after = writer_body(db)
+            // Paragraph deletion from its start may do nothing at all.
+            assert after == .Some(FOLDED.clone())
+            native.set(editor,c"deleteBackward:",native.nil())
+            native.set(editor,c"deleteBackward:",native.nil())
+            assert !put_away(db,"## Two")
+            let words = writer_body(db) ?? ""
+            assert words.contains("deep words") && words.contains("first 👩‍🚀 words")
+            fold_done(root)
+        }
+    }
+}
+
+test "an edit that reaches folded words shows them" {
+    provide { Services,native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        // As find and replace does, with words as long, longer and shorter.
+        for with_words in ["DEEP","deeper still","🌿"] {
+            let root = fold_page(FOLDED)
+            let db = store(root)
+            let editor = node(db,"writer.editor")
+            assert fold_turn(db,spot(db,"## One"))
+            let r = native.Range { location: spot(db,"deep"),length: 4 }
+            assert native.Apple.replace(editor,native.Apple.sel(c"shouldChangeTextInRange:replacementString:"),r,native.string(with_words)).bits() & 255 != 0
+            let _ = native.Apple.replace(native.get(editor,c"textStorage"),native.Apple.sel(c"replaceCharactersInRange:withString:"),r,native.string(with_words))
+            let _ = native.get(editor,c"didChangeText")
+            assert writer_body(db) == .Some(FOLDED.replace("deep",with_words)) && !folded_any(db)
+            // The same through the storage alone, as an undo can.
+            assert fold_turn(db,spot(db,"## One"))
+            let _ = native.Apple.replace(native.get(editor,c"textStorage"),native.Apple.sel(c"replaceCharactersInRange:withString:"),native.Range { location: r.location,length: markup.utf16_len(with_words) },native.string("deep"))
+            let _ = native.get(editor,c"didChangeText")
+            assert writer_body(db) == .Some(FOLDED.clone()) && !folded_any(db)
+            fold_done(root)
+        }
+    }
+}
+
+test "folds move with the words, and one that lost its heading opens alone" {
+    provide { Services,native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let root = fold_page(FOLDED)
+        let db = store(root)
+        let editor = node(db,"writer.editor")
+        fold_all(db,true)
+        assert put_away(db,"first") && put_away(db,"### Inner") && put_away(db,"second") && !put_away(db,"## One") && !put_away(db,"## Two")
+        caret_to(db,spot(db,"start"))
+        native.set(editor,c"insertText:",native.string("👩‍🚀 a longer "))
+        assert put_away(db,"first") && !put_away(db,"## One") && !put_away(db,"## Two") && put_away(db,"second")
+        // Typing in a folded heading leaves it folded.
+        caret_to(db,spot(db,"One"))
+        native.set(editor,c"insertText:",native.string("No. "))
+        assert put_away(db,"first") && !put_away(db,"## No.")
+        // A heading that is one no longer.
+        native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: spot(db,"## No."),length: 3 })
+        native.set(editor,c"deleteBackward:",native.nil())
+        fold_check(db)
+        assert !put_away(db,"first") && !put_away(db,"deep") && put_away(db,"second")
+        fold_done(root)
+    }
+}
