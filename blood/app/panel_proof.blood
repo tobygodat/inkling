@@ -100,6 +100,69 @@ priv fn width_proof(root: native.Obj) -> bool needs { native.Apple,Events,Librar
     true
 }
 
+/// Scrolls to a control in Settings and hit-tests its middle, so one that is cut off, covered or gone fails.
+priv fn settings_reach(db: native.Obj,id: str) -> bool needs { native.Apple } {
+    let b = proof_button(node(db,"settings.body"),id)
+    if b == native.nil() || native.get(b,c"isHiddenOrHasHiddenAncestor").bits() != 0 { return false }
+    let _ = native.Apple.rect(b,native.Apple.sel(c"scrollRectToVisible:"),bounds(b))
+    let center = native.Apple.convert_point(b,native.Apple.sel(c"convertPoint:toView:"),native.Size { w: bounds(b).w/2.0,h: bounds(b).h/2.0 },native.nil())
+    let hit = native.Apple.at(native.get(node(db,"preferences"),c"superview"),native.Apple.sel(c"hitTest:"),center)
+    hit == b || native.yes_to(hit,c"isDescendantOf:",b)
+}
+/// The names, headings and notes down the left of a Settings page, each under the one before and all on the page.
+priv fn settings_words(db: native.Obj) -> Option<Vec<str>> needs { native.Apple } {
+    let doc = native.get(native.Apple.associated(node(db,"settings.body"),native.Apple.sel(c"inkScroll")),c"documentView")
+    let out: Vec<str> = []
+    let above = bounds(doc).h
+    let parts = native.get(doc,c"subviews")
+    for i in 0u64..native.get(parts,c"count").bits() {
+        let v = native.send(parts,c"objectAtIndex:",native.num(i))
+        if !is_a(v,c"NSTextField") || frame_of(v).x != MAC_TEXT { continue }
+        let words = native.text(native.get(v,c"stringValue"))
+        if words.is_empty() { continue }
+        let r = frame_of(v)
+        if r.y+r.h > above+0.5 || r.y < 0.0 { return .None }
+        above = r.y
+        out.push(words)
+    }
+    .Some(out)
+}
+/// Writing's page is taller than the window. Every row is there and can be reached, with justified type or not and
+/// with a shortcut chosen or not, and building the page again leaves it scrolled where it was.
+priv fn writing_page_proof(root: native.Obj,dark: bool,name: str) -> u8 needs { native.Apple,native.Graphics,Events,Library,std.sys.Fs,host.Secrets } {
+    let db = store(root)
+    let shell = native.get(node(db,"preferences"),c"superview")
+    let hyphens = "Justified text uses automatic hyphenation."
+    settings_open(root,"writing")
+    for (align,keys) in [(0u64,""),(1,""),(1,"⌃⌥N"),(0,"⌃⌥N")] {
+        if keys.is_empty() { forget(db,"quick.keys") } else { native.put(db,"quick.keys",native.string(keys)) }
+        mac_type(root,TYPE_ALIGN+align)
+        let want = ["Font","Size","Line height","Page width","Weight","Spacing","Paragraphs","Letters","Words","Alignment"].to_vec()
+        if align == 1 { want.push(hyphens.clone()) }
+        for words in ["Quick note","Shortcut from any app","Open inkling at login","The shortcut works while inkling is open."] { want.push(words.clone()) }
+        if settings_words(db) != .Some(want) { return 100 }
+        let ids = ["face","step-0-0","width-0","width-1","settings.option-${TYPE_WEIGHT}","paragraphs-1","letters-1","words-1","settings.option-${TYPE_ALIGN+1}","quick-keys","open-at-login"].to_vec()
+        if !keys.is_empty() { ids.push("quick-keys-off") }
+        for id in ids { if !settings_reach(db,id) { return 101 } }
+        if keys.is_empty() && proof_button(node(db,"settings.body"),"quick-keys-off") != native.nil() { return 102 }
+        // Built again from the bottom, the last switch is still where he left it.
+        if !settings_reach(db,"open-at-login") { return 103 }
+        let left = mac_scrolled(node(db,"settings.body"))
+        redraw(root)
+        if left <= 0.0 || std.f64.abs(mac_scrolled(node(db,"settings.body"))-left) > 0.5 { return 104 }
+        let scroll = native.Apple.associated(node(db,"settings.body"),native.Apple.sel(c"inkScroll"))
+        native.Apple.size(native.get(scroll,c"contentView"),native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: 0.0 })
+        if !native.render(shell,dark,"$name-writing-end-$align-${if keys.is_empty() { "none" } else { "keys" }}.png") { return 105 }
+    }
+    forget(db,"quick.keys")
+    settings_open(root,"appearance")
+    let .Some(reading) = settings_words(db) else { return 106 }
+    if reading.contains("Quick note") { return 107 }
+    for words in ["App","Light or dark","List density","Progress line while reading"] { if !reading.contains(words) { return 107 } }
+    if !settings_reach(db,"reader-progress") { return 108 }
+    0
+}
+
 pub fn panel_proof(root:native.Obj,frame:native.Obj,dir:str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
     let db = store(root)
     let win = native.get(root,c"window")
@@ -120,6 +183,8 @@ pub fn panel_proof(root:native.Obj,frame:native.Obj,dir:str) -> u8 needs { nativ
         settings_open(root,"appearance")
         if !type_proof(root) { return 51 }
         if !width_proof(root) { return 52 }
+        let page = writing_page_proof(root,dark,"$dir/$name")
+        if page != 0 { return page }
         dispatch(root,10)
         // The rows' pictures come from a worker.
         proof_wait(0.1)

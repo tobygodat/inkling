@@ -1,0 +1,535 @@
+namespace app
+
+/// The quick note: a small sheet over whatever app is in front, opened by a shortcut of his own.
+///
+/// It is a panel that takes the keyboard without bringing inkling forward, so putting it away leaves him
+/// where he was. Nothing is made until he has typed something. From then on it is an ordinary note, in the
+/// writing folder if there is one and among the drafts if not, and it is saved as he types.
+pub const QUICK: u64 = 843
+priv const QUICK_NEW: u64 = 844
+priv const QUICK_OPEN: u64 = 845
+priv const QUICK_CHOOSE: u64 = 846
+priv const QUICK_OFF: u64 = 847
+pub const QUICK_LOGIN: u64 = 848
+/// Put away for no longer than this, the same note comes back, so he can go and look something up.
+priv const QUICK_KEEP: f64 = 300.0
+priv const QUICK_FOOT: f64 = 44.0
+
+pub fn quick_tag(tag: u64) -> bool { tag >= QUICK && tag <= QUICK_LOGIN }
+
+pub fn quick_action(root: native.Obj,tag: u64) needs { Library,Settings,native.Apple,Events,std.sys.Fs,std.sys.Clock,host.Secrets } {
+    let db = store(root)
+    if tag == QUICK { quick_show(root,false) }
+    if tag == QUICK_NEW { quick_show(root,true) }
+    if tag == QUICK_OPEN { quick_open(root) }
+    if tag == QUICK_CHOOSE {
+        if value(db,"quick.shown") == 0.0 { quick_show(root,false) }
+        save(db,"quick.choosing",1.0-value(db,"quick.choosing"))
+        forget(db,"quick.told")
+        quick_foot(node(db,"quick.page"))
+    }
+    if tag == QUICK_OFF { quick_forget(root) }
+    if tag == QUICK_LOGIN { login_switch(); if route(root) == "writing" { redraw(root) } }
+}
+
+priv fn quick_page(root: native.Obj) -> native.Obj needs { native.Apple,Events } {
+    let db = store(root)
+    let page = node(db,"quick.page")
+    if page != native.nil() { return page }
+    let cls = native.Apple.cls(c"InkQuick")
+    if cls == native.nil() {
+        cls = native.subclass(c"NSPanel",c"InkQuick")
+        let sends = native.send(native.Apple.cls(c"NSPanel"),c"instanceMethodForSelector:",native.Apple.sel(c"sendEvent:"))
+        let keys = native.send(native.Apple.cls(c"NSPanel"),c"instanceMethodForSelector:",native.Apple.sel(c"performKeyEquivalent:"))
+        let _ = native.Apple.method(cls,native.Apple.sel(c"inkSend:"),sends.bits(),c"v@:@")
+        let _ = native.Apple.method(cls,native.Apple.sel(c"inkKey:"),keys.bits(),c"B@:@")
+        if !native.method(cls,c"sendEvent:",Events.quick_send(),c"v@:@") || !native.method(cls,c"cancelOperation:",Events.quick_send(),c"v@:@") ||
+            !native.method(cls,c"performKeyEquivalent:",Events.quick_key(),c"B@:@") || !native.method(cls,c"canBecomeKeyWindow",Events.always(),c"B@:") {
+            native.Apple.discard(cls)
+            return native.nil()
+        }
+        native.Apple.register(cls)
+    }
+    // Titled, closable, resizable, never bringing the app forward, and its page under the title bar.
+    let win = native.Apple.auto(native.Apple.window(native.get(cls,c"alloc"),native.Apple.sel(c"initWithContentRect:styleMask:backing:defer:"),native.frame(0.0,0.0,480.0,300.0),32907,2,false))
+    native.set(win,c"setReleasedWhenClosed:",native.nil())
+    native.set(win,c"setTitle:",native.string("Quick note"))
+    native.set(win,c"setTitleVisibility:",native.num(1))
+    native.set(win,c"setTitlebarAppearsTransparent:",native.num(1))
+    native.set(win,c"setFloatingPanel:",native.num(1))
+    native.set(win,c"setHidesOnDeactivate:",native.nil())
+    native.set(win,c"setCanHide:",native.nil())
+    native.set(win,c"setRestorable:",native.nil())
+    native.set(win,c"setMovableByWindowBackground:",native.num(1))
+    // On the space he is on, over an app that fills the screen too, and never in the window switcher.
+    native.set(win,c"setCollectionBehavior:",native.num(2+64+256))
+    native.set(win,c"setAnimationBehavior:",native.num(4))
+    native.Apple.size(win,native.Apple.sel(c"setContentMinSize:"),native.Size { w: 340.0,h: 180.0 })
+    for i in 0u64..3 { hidden(native.send(win,c"standardWindowButton:",native.num(i)),true) }
+    page = loose_page(root,"quick",480.0,300.0,QUICK_FOOT)
+    native.set(win,c"setContentView:",page)
+    native.set(win,c"setDelegate:",page)
+    native.put(db,"quick.win",win)
+    native.put(db,"quick.page",page)
+    let own = store(page)
+    native.put(own,"writer.disk",native.string(""))
+    native.put(own,"quick.gate",native.make(c"NSMutableDictionary"))
+    let said = label(own,page,"quick.said","")
+    native.set(said,c"setLineBreakMode:",native.num(4))
+    native.identify(said,"quick-status","")
+    for (key,tag) in [("quick.open",QUICK_OPEN),("quick.choose",QUICK_CHOOSE)] {
+        let b = button(root,page,key,"",tag)
+        native.put(own,key,b)
+    }
+    page
+}
+
+priv fn quick_blank(page: native.Obj) -> bool needs { native.Apple } {
+    let all = native.get(native.get(node(store(page),"writer.editor"),c"textStorage"),c"string")
+    let spaces = native.get(native.Apple.cls(c"NSCharacterSet"),c"whitespaceAndNewlineCharacterSet")
+    native.get(native.send(all,c"stringByTrimmingCharactersInSet:",spaces),c"length").bits() == 0
+}
+
+/// Whether the note this page holds is also open in the app's own window.
+priv fn quick_elsewhere(main: native.Obj,own: native.Obj) -> bool needs { native.Apple } {
+    let id = native.text(node(own,"quick.id"))
+    if id.is_empty() || value(main,"tab") != 2.0 || value(main,"page") == 0.0 { return false }
+    native.text(node(main,"writer.id")) == (if value(own,"quick.note") == 1.0 { "note:$id" } else { id })
+}
+
+priv fn quick_disk(gate: native.Obj,dir: str) -> Option<str> needs { native.Apple,std.sys.Fs } {
+    let id = native.text(node(gate,"id"))
+    if value(gate,"note") == 1.0 {
+        let row = note_lookup(note_database(gate),id)?
+        return note_read(note_local(gate),row.file.path)
+    }
+    .Some(core.documents.Documents.new(dir).read(id) ?? return .None)
+}
+
+pub fn quick_show(root: native.Obj,fresh: bool) needs { Library,native.Apple,Events,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    let page = quick_page(root)
+    if page == native.nil() || directory(db).is_empty() { return }
+    let own = store(page)
+    let win = node(db,"quick.win")
+    if value(db,"quick.shown") == 0.0 || fresh {
+        if value(db,"quick.shown") == 1.0 && !quick_leave(root) { return }
+        // Only now: leaving can let go of the last one.
+        let gate = node(own,"quick.gate")
+        let late = native.Apple.media_time()-value(db,"quick.left") > QUICK_KEEP
+        let same = node(gate,"id") == native.nil() || (!quick_elsewhere(db,own) && quick_disk(gate,directory(db)) == nsstring_utf8(node(gate,"disk")))
+        if fresh || late || !same { quick_clear(page) }
+        loose_look(page)
+        if value(db,"quick.shown") == 0.0 { quick_put(root,win) }
+        save(db,"quick.shown",1.0)
+    }
+    save(db,"quick.choosing",0.0)
+    quick_foot(page)
+    // A test never puts a window on his screen or takes the keyboard.
+    if !isolated() { native.set(win,c"makeKeyAndOrderFront:",native.nil()) }
+    native.set(win,c"makeFirstResponder:",node(own,"writer.editor"))
+}
+
+priv fn quick_clear(page: native.Obj) needs { native.Apple } {
+    let own = store(page)
+    native.put(own,"quick.gate",native.make(c"NSMutableDictionary"))
+    save(own,"writer.rev",0.0)
+    for key in ["quick.failed","quick.failedRev","quick.savedRev","quick.commit","quick.id","quick.note"] { forget(own,key) }
+    loose_set(page,"",false)
+}
+
+/// Where a sheet of this size goes on a screen: where he last put it there, or else in the middle and high up.
+pub fn quick_spot(screen: native.Rect,size: native.Size,moved: Option<native.Size>) -> native.Rect {
+    let (rx,ry): (f64,f64) = if moved is .Some(at) { (clamp(at.w),clamp(at.h)) } else { (0.5,0.72) }
+    let (w,h) = (std.f64.min(size.w,screen.w),std.f64.min(size.h,screen.h))
+    native.frame(screen.x+std.f64.floor((screen.w-w)*rx),screen.y+std.f64.floor((screen.h-h)*ry),w,h)
+}
+test "the quick note always lands whole on the screen it opens on" {
+    let screen = native.frame(1440.0,-200.0,1920.0,1055.0)
+    let size = native.Size { w: 480.0,h: 300.0 }
+    let first = quick_spot(screen,size,.None)
+    assert first.x == 2160.0 && first.y == 343.0
+    let corner = quick_spot(screen,size,.Some(native.Size { w: 1.0,h: 0.0 }))
+    assert corner.x+corner.w == 3360.0 && corner.y == -200.0
+    let small = quick_spot(native.frame(0.0,0.0,400.0,200.0),size,.Some(native.Size { w: 9.0,h: -3.0 }))
+    assert small.x == 0.0 && small.y == 0.0 && small.w == 400.0 && small.h == 200.0
+}
+
+priv fn quick_put(root: native.Obj,win: native.Obj) needs { native.Apple } {
+    let at = native.Apple.dimensions(native.Apple.cls(c"NSEvent"),native.Apple.sel(c"mouseLocation"))
+    let screens = native.get(native.Apple.cls(c"NSScreen"),c"screens")
+    let screen = native.get(native.Apple.cls(c"NSScreen"),c"mainScreen")
+    for i in 0u64..native.get(screens,c"count").bits() {
+        let one = native.send(screens,c"objectAtIndex:",native.num(i))
+        let r = frame_of(one)
+        if at.w >= r.x && at.w < r.x+r.w && at.h >= r.y && at.h <= r.y+r.h { screen = one }
+    }
+    if screen == native.nil() { return }
+    let prefs = native.preferences()
+    let size = frame_of(win)
+    if value(prefs,"inkling.quickWide") > 0.0 { size.w = value(prefs,"inkling.quickWide"); size.h = value(prefs,"inkling.quickTall") }
+    let moved: Option<native.Size> = if node(prefs,"inkling.quickAcross") == native.nil() { .None } else { .Some(native.Size { w: value(prefs,"inkling.quickAcross"),h: value(prefs,"inkling.quickUp") }) }
+    let r = quick_spot(native.Apple.bounds(screen,native.Apple.sel(c"visibleFrame")),native.Size { w: size.w,h: size.h },moved)
+    native.Apple.replace_frame(win,native.Apple.sel(c"setFrame:display:"),r,true)
+    native.put(store(root),"quick.placed",native.string("${r.x} ${r.y} ${r.w} ${r.h}"))
+}
+
+/// Remembers where he left it, as a share of the screen, so it fits any screen it opens on next.
+priv fn quick_remember(db: native.Obj) needs { native.Apple } {
+    let win = node(db,"quick.win")
+    let r = frame_of(win)
+    if isolated() || native.text(node(db,"quick.placed")) == "${r.x} ${r.y} ${r.w} ${r.h}" { return }
+    let s = native.Apple.bounds(native.get(win,c"screen"),native.Apple.sel(c"visibleFrame"))
+    if s.w < 1.0 { return }
+    let prefs = native.preferences()
+    save(prefs,"inkling.quickAcross",clamp((r.x-s.x)/std.f64.max(1.0,s.w-r.w)))
+    save(prefs,"inkling.quickUp",clamp((r.y-s.y)/std.f64.max(1.0,s.h-r.h)))
+    save(prefs,"inkling.quickWide",r.w)
+    save(prefs,"inkling.quickTall",r.h)
+}
+
+/// The line under the words: where they went, and the one thing to do next.
+pub fn quick_foot(page: native.Obj) needs { native.Apple } {
+    let own = store(page)
+    let said = node(own,"quick.said")
+    if said == native.nil() { return }
+    let main = store(node(own,"loose.main"))
+    let p = loose_palette(main)
+    let choosing = value(main,"quick.choosing") == 1.0
+    let blank = quick_blank(page)
+    let (open,choose) = (node(own,"quick.open"),node(own,"quick.choose"))
+    let failed = native.text(node(own,"quick.failed"))
+    let told = native.text(node(main,"quick.told"))
+    let keys = quick_keys_name(main)
+    let words = if !failed.is_empty() { failed } else if !told.is_empty() { told } else if choosing { "Press the keys to use, such as ⌃⌥Space" }
+        else if !blank && value(own,"writer.dirty") == 0.0 && node(own,"quick.id") != native.nil() { "Saved in Writing" } else { "Goes to Writing" }
+    text(said,native.string(words))
+    native.identify(said,"quick-status",words)
+    style(said,"Inter-Regular",12.0,p.muted)
+    let name = if choosing { "Cancel" } else if keys.is_empty() { "Choose a shortcut…" } else { keys.clone() }
+    hidden(open,blank || choosing || !failed.is_empty())
+    hidden(choose,!blank && !choosing)
+    native.identify(open,"quick-open","Open in inkling")
+    native.identify(choose,"quick-choose",if keys.is_empty() || choosing { name } else { "Shortcut $name. Change it" })
+    let (w,h) = (bounds(page).w,bounds(page).h)
+    let room = 0.0f64
+    for (b,title) in [(open,"Open in inkling"),(choose,name)] {
+        mac_word(b,title,"Inter-Medium",12.0,native.navigation(p),p)
+        native.set(native.get(b,c"layer"),c"setBackgroundColor:",native.nil())
+        let wide = native.Apple.dimensions(native.get(b,c"attributedTitle"),native.Apple.sel(c"size")).w+16.0
+        place(b,w-16.0-wide,h-36.0,wide,24.0)
+        if !native.yes(b,c"isHidden") { room = wide }
+    }
+    place(said,24.0,h-32.0,std.f64.max(0.0,w-64.0-room),18.0)
+}
+
+/// A snapshot of the words with everything a save needs, for whichever thread does it.
+priv fn quick_job(page: native.Obj) -> native.Obj needs { native.Apple } {
+    let own = store(page)
+    let main = store(node(own,"loose.main"))
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"page",page)
+    native.put(job,"directory",node(main,"directory"))
+    native.put(job,"body",writer_snapshot(own))
+    native.put(job,"gate",node(own,"quick.gate"))
+    save(job,"rev",value(own,"writer.rev"))
+    if note_enabled(main) && value(main,"notes.writable") == 1.0 {
+        for key in ["notes.db","notes.path","notes.identity","notes.enabled"] { if node(main,key) != native.nil() { native.put(job,key,node(main,key)) } }
+    }
+    job
+}
+
+/// Saves a snapshot, unless a later one is saved already. The gate is only read and changed under the lock,
+/// so a save still under way in the background can't undo one made on the way out. The job takes away which
+/// note it is, for the main thread to read without the lock. Says why when it can't.
+pub fn quick_commit(job: native.Obj) -> str needs { native.Apple,std.sys.Fs,std.sys.Clock } {
+    lock_index()
+    defer unlock_index()
+    let why = quick_write(job)
+    let gate = node(job,"gate")
+    // A save refused as old leaves the gate alone, as the main thread may be reading it by then.
+    save(job,"commit",value(gate,"rev"))
+    if node(gate,"id") != native.nil() { native.put(job,"id",node(gate,"id")); save(job,"note",value(gate,"note")) }
+    why
+}
+
+priv fn quick_write(job: native.Obj) -> str needs { native.Apple,std.sys.Fs,std.sys.Clock } {
+    let gate = node(job,"gate")
+    let .Some(body) = nsstring_utf8(node(job,"body")) else { return "the words couldn’t be read" }
+    let rev = value(job,"rev")
+    if rev <= value(gate,"rev") { return "" }
+    let dir = directory(job)
+    let docs = core.documents.Documents.new(dir)
+    let id = native.text(node(gate,"id"))
+    let base = nsstring_utf8(node(gate,"disk")) ?? ""
+    if id.is_empty() {
+        // Blank makes no note, and neither may an older save that comes after it.
+        if core.words.trim(body).is_empty() { save(gate,"rev",rev); return "" }
+        if !quick_note(job,gate,body) {
+            id = docs.new_id() ?? return "storage unavailable"
+            match (try docs.write(id,body)) { .Ok(_) => (), .Err(error) => return save_reason(error) }
+            native.put(gate,"id",native.string(id))
+        }
+    } else if value(gate,"note") == 1.0 {
+        let row = note_lookup(note_database(gate),id)
+        let path = if row is .Some(r) { r.file.path.clone() } else { native.text(node(gate,"path")) }
+        if note_put(note_database(gate),note_local(gate),id,path,base,body) != .Saved { return note_unsaved(gate) }
+    } else {
+        match (try checkpoint(dir,DraftChange { id,base,body: body.clone() })) {
+            .Ok(key) => native.put(gate,"id",native.string(key)),
+            .Err(error) => return save_reason(error),
+        }
+    }
+    native.put(gate,"disk",node(job,"body"))
+    save(gate,"rev",rev)
+    ""
+}
+
+/// Starts it as a note in the writing folder, named by its first line. False when there is no folder to use.
+priv fn quick_note(job: native.Obj,gate: native.Obj,body: str) -> bool needs { native.Apple } {
+    if node(job,"notes.db") == native.nil() { return false }
+    let (index,folder) = (note_database(job),note_local(job))
+    let name = note_title_name(core.documents.title(body))
+    let path = note_free(folder,"","$name.md",false) ?? return false
+    if !note_create(folder,path,false,body) { return false }
+    let file = note_stat(folder,path) ?? return false
+    let row = note_add(index,file) ?? note_at(index,path) ?? return false
+    let _ = note_record(index,row,body)
+    for key in ["notes.db","notes.path","notes.identity","notes.enabled"] { native.put(gate,key,node(job,key)) }
+    native.put(gate,"path",native.string(path))
+    native.put(gate,"name",native.string(note_stem(path)))
+    native.put(gate,"id",native.string(row.id))
+    save(gate,"note",1.0)
+    true
+}
+
+/// The first save can come after half a first line. Until he names the note himself, it takes the whole one.
+priv fn quick_name(gate: native.Obj) needs { native.Apple } {
+    if value(gate,"note") != 1.0 { return }
+    lock_index()
+    defer unlock_index()
+    let (index,folder) = (note_database(gate),note_local(gate))
+    let _ = note_sweep(index,folder)
+    let path = quick_rename(index,folder,QuickNamed { id: native.text(node(gate,"id")),name: native.text(node(gate,"name")) },native.text(node(gate,"disk"))) ?? return
+    native.put(gate,"path",native.string(path))
+    native.put(gate,"name",native.string(note_stem(path)))
+}
+priv struct QuickNamed { id: str,name: str }
+/// Names the note by its words if it still has the name it was given, and returns where it is then. One that
+/// has pages by now is renamed whole, its folder and all.
+priv fn quick_rename(index: str,folder: NoteRoot,note: QuickNamed,body: str) -> Option<str> needs { native.Apple } {
+    let title = note_title_name(core.documents.title(body))
+    let row = note_lookup(index,note.id)?
+    let stem = note_stem(row.file.path)
+    if title == "Untitled" || stem == title || stem != note.name { return .None }
+    let whole = note_whole(index,note.id)?
+    let file = note_stat(folder,whole.file.path)?
+    let dest = note_free(folder,note_above(file.path),if file.folder { title.clone() } else { "$title.md" },file.folder)?
+    if !note_move_whole(index,folder,whole.id,file,dest) { return .None }
+    .Some(note_lookup(index,note.id)?.file.path)
+}
+
+pub fn quick_save(page: native.Obj) needs { native.Apple,Events } {
+    let own = store(page)
+    if value(own,"writer.dirty") == 0.0 { return }
+    if value(own,"writer.saving") == 1.0 { save(own,"writer.savingAgain",1.0); return }
+    save(own,"writer.saving",1.0)
+    native.Apple.post(native.Apple.background(0,0),native.Apple.retain(quick_job(page)),Events.quick_worker())
+}
+
+@c_fn("ink_quick_worker")
+pub fn quick_worker(move job: native.Obj) {
+    provide { Services,native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        native.put(job,"why",native.string(quick_commit(job)))
+        native.post(job,Events.quick_saved())
+    }
+}
+
+@c_fn("ink_quick_saved")
+pub fn quick_saved(move job: native.Obj) {
+    provide { Services,native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        quick_heard(job)
+    }
+}
+
+/// The background save is over: its news is taken in, and the next one starts if he typed meanwhile.
+pub fn quick_heard(job: native.Obj) needs { native.Apple,Events } {
+    let page = node(job,"page")
+    let own = store(page)
+    save(own,"writer.saving",0.0)
+    let again = value(own,"writer.savingAgain") == 1.0
+    save(own,"writer.savingAgain",0.0)
+    // A new note has taken the page since.
+    if node(own,"quick.gate") != node(job,"gate") { if again { quick_save(page) }; return }
+    quick_settled(page,job,native.text(node(job,"why")))
+    if again { quick_save(page) }
+}
+
+/// Takes in how a save went. They can be heard of in another order than they were made, so a save only speaks
+/// for its own words and those before them, and the note is where the last one to hold the lock left it.
+priv fn quick_settled(page: native.Obj,job: native.Obj,why: str) needs { native.Apple } {
+    let own = store(page)
+    let rev = value(job,"rev")
+    if node(job,"id") != native.nil() && value(job,"commit") > value(own,"quick.commit") {
+        native.put(own,"quick.id",node(job,"id"))
+        save(own,"quick.note",value(job,"note"))
+        save(own,"quick.commit",value(job,"commit"))
+    }
+    if why.is_empty() {
+        save(own,"quick.savedRev",std.f64.max(rev,value(own,"quick.savedRev")))
+        if rev >= value(own,"quick.failedRev") { forget(own,"quick.failed") }
+        if rev >= value(own,"writer.rev") { save(own,"writer.dirty",0.0) }
+        let main = store(node(own,"loose.main"))
+        if value(job,"note") == 0.0 || note_syncs(main) { sync_soon(main) }
+    } else if rev > value(own,"quick.savedRev") && rev >= value(own,"quick.failedRev") {
+        save(own,"quick.failedRev",rev)
+        native.put(own,"quick.failed",native.string("${save_failure(why)}. Your words are still here."))
+    }
+    quick_foot(page)
+}
+
+/// Whether the page holds words its file doesn't, whatever the dirty mark says.
+priv fn quick_unsaved(page: native.Obj,gate: native.Obj) -> bool needs { native.Apple } {
+    if node(gate,"id") == native.nil() { return !quick_blank(page) }
+    let disk = node(gate,"disk")
+    disk == native.nil() || !native.yes_to(writer_snapshot(store(page)),c"isEqualToString:",disk)
+}
+
+/// Saves what is on the page now, before anything takes it away. False keeps it where it is.
+pub fn quick_flush(root: native.Obj) -> bool needs { native.Apple,std.sys.Fs,std.sys.Clock } {
+    let page = node(store(root),"quick.page")
+    if page == native.nil() { return true }
+    let own = store(page)
+    let editor = node(own,"writer.editor")
+    if composing(editor) {
+        save(own,"writer.rev",value(own,"writer.rev")+1.0)
+        save(own,"writer.dirty",1.0)
+        let _ = native.get(editor,c"unmarkText")
+    }
+    // An edit nothing marked still counts. Its number has to pass the last save's, or the save is skipped.
+    let gate = node(own,"quick.gate")
+    lock_index()
+    if quick_unsaved(page,gate) {
+        save(own,"writer.rev",std.f64.max(value(own,"writer.rev"),value(gate,"rev"))+1.0)
+        save(own,"writer.dirty",1.0)
+    }
+    unlock_index()
+    if value(own,"writer.dirty") == 0.0 { return true }
+    let job = quick_job(page)
+    let why = quick_commit(job)
+    quick_settled(page,job,why)
+    why.is_empty()
+}
+
+/// Everything there is to do once he is done with this note, but for putting the window away.
+priv fn quick_leave(root: native.Obj) -> bool needs { Library,native.Apple,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    if !quick_flush(root) { return false }
+    let page = node(db,"quick.page")
+    let gate = node(store(page),"quick.gate")
+    if node(gate,"id") == native.nil() {
+        // Words without a file stay up. Nothing but spaces doesn't wait there for the next note to start under.
+        if !quick_blank(page) { return false }
+        quick_clear(page)
+        return true
+    }
+    // Dropping the note can let go of its gate.
+    let note = value(gate,"note") == 1.0
+    if quick_blank(page) { quick_drop(root,page,gate) } else { quick_name(gate) }
+    if note { note_schedule(root,true); note_schedule_sweep(db); return true }
+    // The new draft is first in the list. The one he has open keeps its place.
+    draft_items(db,directory(db))
+    let open = native.text(node(db,"writer.id"))
+    if !open.is_empty() { select_draft(db,open) }
+    refresh(root,false)
+    true
+}
+
+/// Whether a note emptied of words can go. One that has pages by now holds more than its words.
+priv fn quick_goes(index: str,id: str) -> bool needs { native.Apple } { note_holder(index,id).is_none() }
+/// He took every word out again, so there is no note.
+priv fn quick_drop(root: native.Obj,page: native.Obj,gate: native.Obj) needs { native.Apple,std.sys.Fs } {
+    if !quick_blank(page) { return }
+    let dir = directory(store(root))
+    lock_index()
+    defer unlock_index()
+    let .Some(kept) = quick_disk(gate,dir) else { return }
+    if nsstring_utf8(node(gate,"disk")) != .Some(kept) { return }
+    let id = native.text(node(gate,"id"))
+    if value(gate,"note") == 1.0 && !quick_goes(note_database(gate),id) { return }
+    let gone = if value(gate,"note") == 1.0 {
+        let row = note_lookup(note_database(gate),id)
+        let file: Option<NoteFile> = if row is .Some(r) { note_stat(note_local(gate),r.file.path) } else { .None }
+        if file is .Some(f) { !isolated() && note_trash(note_local(gate),f) } else { false }
+    } else { (try core.documents.Documents.new(dir).remove(id)) is .Ok(_) }
+    if gone { quick_clear(page) }
+}
+
+pub fn quick_hide(root: native.Obj) -> bool needs { Library,native.Apple,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    if value(db,"quick.shown") == 0.0 { return true }
+    if value(db,"quick.choosing") == 1.0 { save(db,"quick.choosing",0.0); forget(db,"quick.told"); quick_foot(node(db,"quick.page")); return true }
+    if !quick_leave(root) { return false }
+    quick_remember(db)
+    save(db,"quick.shown",0.0)
+    save(db,"quick.left",native.Apple.media_time())
+    native.set(node(db,"quick.win"),c"orderOut:",native.nil())
+    true
+}
+
+/// He may have opened this note in inkling's own window meanwhile. Two pages of one note would fork it.
+pub fn quick_front(page: native.Obj) needs { Library,native.Apple,std.sys.Fs,std.sys.Clock } {
+    let root = node(store(page),"loose.main")
+    if quick_elsewhere(store(root),store(page)) { let _ = quick_hide(root) }
+}
+
+priv fn quick_open(root: native.Obj) needs { Library,Settings,native.Apple,Events,std.sys.Fs,std.sys.Clock,host.Secrets } {
+    let db = store(root)
+    save(db,"quick.choosing",0.0)
+    if !quick_hide(root) { return }
+    let page = node(db,"quick.page")
+    let gate = node(store(page),"quick.gate")
+    let id = native.text(node(gate,"id"))
+    if id.is_empty() { return }
+    let note = value(gate,"note") == 1.0
+    quick_clear(page)
+    mac_forward(root)
+    if note { dispatch(root,960); note_show(root,id); return }
+    show_draft(root,id)
+}
+
+pub fn mac_forward(root: native.Obj) needs { native.Apple } {
+    if isolated() { return }
+    native.set(native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication"),c"activateIgnoringOtherApps:",native.num(1))
+    native.set(native.get(root,c"window"),c"makeKeyAndOrderFront:",native.nil())
+}
+
+pub fn show_draft(root: native.Obj,id: str) needs { Library,Settings,native.Apple,std.sys.Fs } {
+    let db = store(root)
+    if !writer_leave(db) { return }
+    if value(db,"tab") != 2.0 { switch_tab(root,3) }
+    forget(db,"notes.item")
+    save(db,"notes.show",0.0)
+    draft_items(db,directory(db))
+    select_draft(db,id)
+    refresh(root,false)
+    go(root,1.0)
+}
+
+/// The shortcut is only heard while inkling is open, so inkling can open itself. macOS keeps the choice.
+priv fn login_item() -> native.Obj needs { native.Apple } { native.get(native.Apple.cls(c"SMAppService"),c"mainAppService") }
+pub fn login_on() -> bool needs { native.Apple } { native.get(login_item(),c"status").bits() == 1 }
+priv fn login_switch() needs { native.Apple } {
+    if isolated() { return }
+    let item = login_item()
+    if login_on() { let _ = native.send(item,c"unregisterAndReturnError:",native.nil()); return }
+    let _ = native.send(item,c"registerAndReturnError:",native.nil())
+    // Turned off for inkling in System Settings, where only he can turn it on again.
+    if !login_on() { let _ = native.get(native.Apple.cls(c"SMAppService"),c"openSystemSettingsLoginItems") }
+}
