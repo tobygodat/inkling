@@ -1,0 +1,360 @@
+/// What search shows: the same results from Inbox, Library and Writing, in the lists' own rows. They are
+/// a list of their own, so the three lists stay as they were.
+namespace app
+
+/// Rows from here on are results. No list has as many of its own.
+pub const FIND_ROW: u64 = 1000000
+const FIND_MOST: u64 = 60
+
+@derive(std.Json)
+struct FindShown { key: str, title: str, path: str, near: str, label: str, chapter: u64, start: u64, end: u64, raw: str, at: u64, marked: bool, named: bool }
+@derive(std.Json)
+struct FindAnswer { terms: Vec<FindTerm> = [], hits: Vec<FindShown> = [] }
+
+/// What is searched for everywhere now. A collection and Deleted are searched by themselves.
+pub fn find_query(db: native.Obj) -> str needs { native.Apple } {
+    if value(db,"searching") == 0.0 || value(db,"pin") != 0.0 || !collection_open(db).is_empty() || value(db,"notes.bin") == 1.0 { return "" }
+    core.words.trim(native.text(native.get(node(db,"search"),if native.phone() { c"text" } else { c"stringValue" }))).clone()
+}
+pub fn find_item(db: native.Obj,i: u64) -> native.Obj needs { native.Apple } {
+    let items = node(db,"find.items")
+    if i < native.get(items,c"count").bits() { native.send(items,c"objectAtIndex:",native.num(i)) } else { native.nil() }
+}
+
+/// Whether a result is the piece on the page.
+pub fn find_is_open(db: native.Obj,item: native.Obj) -> bool needs { native.Apple } {
+    let tab = value(db,"tab").to_u64()
+    let open = if tab == 2 && node(db,"notes.item") != native.nil() { node(db,"notes.item") } else { entry(db,tab,value(db,"selection").to_u64()) }
+    native.text(node(open,"id")) == native.text(node(item,"id")) && node(item,"id") != native.nil()
+}
+
+/// Puts the results in the list, and asks for them if they are for other words. Until they come the
+/// list stays as it is. False when the lists should narrow by themselves, as they do before the index is made.
+/// `find.tab` is the tab the rows in the list belong to, so that no other tab holds on to them.
+pub fn find_rows_ready(db: native.Obj,tab: u64) -> bool needs { native.Apple } {
+    let query = find_query(db)
+    if query.is_empty() || directory(db).is_empty() {
+        // A search closed before its answer came has asked too, and must be able to ask again.
+        if node(db,"find.items") != native.nil() || node(db,"find.asked") != native.nil() { find_clear(db) }
+        save(db,"find.tab",tab.to_f64())
+        return false
+    }
+    if value(db,"find.none") != 0.0 || value(db,"find.works") == 0.0 { save(db,"find.tab",tab.to_f64()); return false }
+    if node(db,"find.items") == native.nil() {
+        if node(db,"visible") == native.nil() || value(db,"find.tab") != tab.to_f64() { save(db,"find.tab",tab.to_f64()); return false }
+        save(db,"dirty",0.0)
+        return true
+    }
+    let visible = native.make(c"NSMutableArray")
+    let count = native.get(node(db,"find.items"),c"count").bits()
+    for i in 0u64..count { native.set(visible,c"addObject:",native.number((FIND_ROW+i).to_f64())) }
+    native.put(db,"search.words",native.string(query))
+    forget(db,"passage.item")
+    remember_cells(db,tab,count)
+    native.put(db,"visible",visible)
+    save(db,"dirty",0.0)
+    true
+}
+/// Whether the list is about to draw the results it shows already, so that it can stay where it is.
+pub fn find_stays(db: native.Obj,tab: u64) -> bool needs { native.Apple } {
+    let items = node(db,"find.items")
+    items != native.nil() && items == node(db,"find.shown") && value(db,"find.shownTab") == tab.to_f64() && !find_query(db).is_empty()
+}
+pub fn find_stood(db: native.Obj,tab: u64) needs { native.Apple } {
+    if node(db,"find.items") == native.nil() { forget(db,"find.shown"); return }
+    native.put(db,"find.shown",node(db,"find.items"))
+    save(db,"find.shownTab",tab.to_f64())
+}
+/// A note opened from the results leaves them in the Mac's list, where his folder would be, until the search is closed.
+pub fn find_over(db: native.Obj) -> bool needs { native.Apple } { !native.phone() && value(db,"searching") == 1.0 && value(db,"find.over") == 1.0 }
+priv fn find_clear(db: native.Obj) needs { native.Apple } {
+    let items = node(db,"find.items")
+    for i in 0u64..native.get(items,c"count").bits() {
+        let item = native.send(items,c"objectAtIndex:",native.num(i))
+        for key in ["search.in","find.key","find.hit","find.reading"] { forget(item,key) }
+    }
+    for key in ["find.items","find.asked","find.for","find.terms","search.words"] { forget(db,key) }
+    save(db,"find.none",0.0)
+}
+
+/// Has the words in the field looked for, as soon as this pass over the window is done.
+pub fn find_want(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let query = find_query(db)
+    if query.is_empty() || value(db,"find.looking") != 0.0 || directory(db).is_empty() || native.text(node(db,"find.asked")) == query { return }
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"findLook:"),native.nil(),0.0)
+}
+/// One search at a time. Words typed meanwhile are looked for when it is done.
+pub fn find_ask(root: native.Obj) needs { native.Apple,Events } {
+    let db = store(root)
+    let query = find_query(db)
+    if query.is_empty() || value(db,"find.looking") != 0.0 || native.text(node(db,"find.asked")) == query { return }
+    native.put(db,"find.asked",native.string(query))
+    save(db,"find.looking",1.0)
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"root",root)
+    native.put(job,"directory",node(db,"directory"))
+    native.put(job,"query",native.string(query))
+    native.Apple.post(native.Apple.background(25,0),native.Apple.retain(job),Events.find_looking())
+}
+@c_fn("ink_find_look")
+pub fn find_looking(move job: native.Obj) {
+    provide { Services,native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let result = native.make(c"NSMutableDictionary")
+        native.put(result,"root",node(job,"root"))
+        native.put(result,"query",node(job,"query"))
+        if (try find_answer(find_file(directory(job)),native.text(node(job,"query")))) is .Ok(answer) { native.put(result,"answer",native.string(std.json.encode(answer))) }
+        native.post(result,Events.find_found())
+    }
+}
+/// What the rows need, with nothing left to work out on the main thread.
+fn find_answer(file: str,query: str) -> FindAnswer needs { native.Apple,std.sys.Fs } fails { NoteError } {
+    if !(std.sys.Fs.exists(file) ?? false) { fail NoteError {} }
+    let conn = find_ready(file)?
+    defer find_close(conn)
+    if !find_whole(conn)? { fail NoteError {} }
+    let (hits,terms) = find_look(conn,query,FIND_MOST)?
+    let out = FindAnswer { terms }
+    for h in hits {
+        let near = if h.raw.is_empty() { "" } else { find_near(find_untitled(find_plain(h.raw),h.title),out.terms.view_of()) }
+        out.hits.push(FindShown { key: h.key.clone(),title: h.title.clone(),path: h.path.clone(),near,label: h.label.clone(),chapter: h.chapter,start: h.start,end: h.end,raw: h.raw.clone(),at: h.at,marked: h.marked,named: h.named })
+    }
+    out
+}
+/// A note often begins with its own name, which the row says already.
+fn find_untitled(text: str,title: str) -> str { if text.starts_with(title) && text.len() > title.len()+1 { text[title.len()..].trim().clone() } else { text } }
+test "a row does not say a note's name twice" {
+    assert find_untitled("On Bees The hive hums.","On Bees") == "The hive hums."
+    assert find_untitled("On Bees","On Bees") == "On Bees" && find_untitled("The hive","On Bees") == "The hive"
+}
+@c_fn("ink_find_found")
+pub fn find_found(move result: native.Obj) {
+    provide { Services,native.Apple,Events } {
+        defer native.Apple.release(result)
+        find_landed(node(result,"root"),result)
+    }
+}
+pub fn find_landed(root: native.Obj,result: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    save(db,"find.looking",0.0)
+    let query = find_query(db)
+    if query.is_empty() { return }
+    // Words typed since have their own answer coming, and this one is still nearer than the last.
+    // One from a search that was closed is not.
+    let found = native.text(node(result,"query"))
+    if found == query || found == native.text(node(db,"find.asked")) { find_take(db,result) }
+    save(db,"dirty",1.0)
+    refresh(root,false)
+}
+priv fn find_take(db: native.Obj,result: native.Obj) needs { native.Apple } {
+    let asked = native.text(node(db,"find.asked"))
+    find_clear(db)
+    native.put(db,"find.asked",native.string(asked))
+    native.put(db,"find.for",node(result,"query"))
+    let .Ok(answer) = (try std.json.decode<FindAnswer>(native.text(node(result,"answer")))) else { save(db,"find.none",1.0); return }
+    save(db,"find.works",1.0)
+    native.put(db,"find.terms",native.string(std.json.encode(answer.terms)))
+    let shelf = native.make(c"NSMutableDictionary")
+    let all = node(db,"sources.all")
+    for i in 0u64..native.get(all,c"count").bits() {
+        let item = native.send(all,c"objectAtIndex:",native.num(i))
+        native.put(shelf,native.text(node(item,"id")),item)
+    }
+    let items = native.make(c"NSMutableArray")
+    native.put(db,"find.items",items)
+    for h in answer.hits {
+        let item = native.nil()
+        if h.key.starts_with("read:") {
+            item = node(shelf,h.key[5..].clone())
+            // Taken away since the index was made.
+            if item == native.nil() { continue }
+            save(item,"find.reading",1.0)
+        } else {
+            item = native.make(c"NSMutableDictionary")
+            let id = h.key[(h.key.find(":") ?? continue)+1..].clone()
+            native.put(item,"title",native.string(h.title))
+            if h.key.starts_with("marks:") {
+                native.put(item,"id",native.string(h.key))
+                native.put(item,"writer.day",native.string("Highlights"))
+            } else {
+                let note = h.key.starts_with("note:")
+                native.put(item,"id",native.string(if note { h.key } else { id }))
+                native.put(item,"writer.day",native.string(note_day(h.at)))
+                if note {
+                    native.put(item,"kind",native.string("Note"))
+                    native.put(item,"item",native.string(id))
+                    native.put(item,"note",native.string(id))
+                    native.put(item,"path",native.string(h.path))
+                    native.put(item,"whole",native.string(h.path))
+                    // The words of a note with pages in it. What moves or goes is the note with its pages.
+                    if (std.path.file_name(note_above(h.path)) ?? "") == note_stem(h.path) {
+                        if note_whole(note_database(db),id) is .Some(row) {
+                            native.put(item,"item",native.string(row.id))
+                            native.put(item,"whole",native.string(row.file.path))
+                        }
+                    }
+                }
+            }
+        }
+        native.put(item,"find.key",native.string(h.key))
+        native.put(item,"find.hit",native.string(std.json.encode(h)))
+        if !h.near.is_empty() { native.put(item,"search.in",native.string(h.near)) }
+        native.set(items,c"addObject:",item)
+    }
+}
+
+/// Opens a result where its words are. The search goes along to the list the piece is in, so Back
+/// comes back to these results.
+pub fn find_open_row(root: native.Obj,i: u64) needs { host.Secrets,std.sys.Clock,std.sys.Fs,Library,Settings,native.Apple,Events } {
+    let db = store(root)
+    let item = find_item(db,i)
+    let .Ok(hit) = (try std.json.decode<FindShown>(native.text(node(item,"find.hit")))) else { return }
+    if native.phone() && value(db,"slide") == 1.0 && value(db,"target") == 1.0 { return }
+    let _ = native.get(node(db,"search"),if native.phone() { c"resignFirstResponder" } else { c"self" })
+    let id = hit.key[(hit.key.find(":") ?? return)+1..].clone()
+    if hit.key.starts_with("read:") {
+        for t in 0u64..2 {
+            for n in 0u64..native.get(node(db,"items$t"),c"count").bits() {
+                if native.text(node(entry(db,t,n),"id")) != id { continue }
+                find_carry(root,t)
+                find_aim(db,entry(db,t,n),hit)
+                open_row(root,1000+n)
+                return
+            }
+        }
+        find_aim(db,item,hit)
+        open_saved(root,id)
+        return
+    }
+    let terms = std.json.decode<Vec<FindTerm>>(native.text(node(db,"find.terms"))) ?? []
+    let p = FindPlace { key: hit.key.clone(),path: hit.path.clone(),start: hit.start,end: hit.end,words: hit.raw.clone(),terms }
+    if !find_place_here(db,p) {
+        // Taken away since the index was made.
+        issue(db,"“${hit.title}” is no longer here.")
+        find_soon(db)
+        refresh(root,false)
+        return
+    }
+    if !hit.key.starts_with("marks:") {
+        if !writer_leave(db) { return }
+        find_carry(root,2)
+        save(db,"find.over",if hit.key.starts_with("note:") { 1.0 } else { 0.0 })
+    }
+    let _ = find_open_place(root,p)
+}
+/// The reader finds the words the way it finds what an answer cites. A name has no place but the page he left.
+priv fn find_aim(db: native.Obj,item: native.Obj,h: FindShown) needs { native.Apple } {
+    if h.start >= h.end { return }
+    let c = core.conversation.Citation { n: 0,item: h.key[5..].clone(),title: h.title.clone(),chapter: h.chapter.to_u32(),start: h.start,end: h.end,words: h.raw.clone() }
+    native.put(item,"ask.passage",native.string(std.json.encode(c)))
+    reader_drop(db,"reader.key")
+}
+/// How far down to draw results brought from another tab, whose list may start higher or lower, so that they stay where they were.
+pub fn find_brought(db: native.Obj,offset: f64) -> f64 needs { native.Apple } {
+    let was = value(db,"find.start")
+    save(db,"find.start",0.0)
+    if was > 0.0 && offset > 0.0 { offset+value(db,"start")-was } else { offset }
+}
+priv fn find_carry(root: native.Obj,to: u64) needs { native.Apple,Library,Settings } {
+    let db = store(root)
+    let from = value(db,"tab").to_u64()
+    if from == to { return }
+    let query = native.text(native.get(node(db,"search"),if native.phone() { c"text" } else { c"stringValue" }))
+    native.put(db,"query$to",native.string(query))
+    save(db,"searching$to",1.0)
+    save(db,"page$to",0.0)
+    // The results are the same list there, as far down as they are here. The Mac counts from the foot.
+    let scroll = node(db,"rows")
+    save(db,"offset$to",if native.phone() { native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h }
+        else { bounds(node(db,"doc")).h-bounds(scroll).h-bounds(native.get(scroll,c"contentView")).y })
+    save(db,"find.start",value(db,"start"))
+    switch_tab(root,to+1)
+    save(db,"offset$from",0.0)
+    save(db,"searching$from",0.0)
+    forget(db,"query$from")
+}
+// --- Inside a piece ---
+
+pub const FIND_HERE: u64 = 560
+/// What the find bar and a line of text take above the keyboard.
+priv const FIND_BAR_ROOM: f64 = 120.0
+/// The iPhone's own find bar over the page, starting with what was searched for to get here.
+pub fn find_here(root: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    if !native.phone() { return }
+    reader_action(root,209)
+    let page = node(db,"reader")
+    let find = native.get(page,c"findInteraction")
+    let words = find_query(db)
+    if !words.is_empty() { native.set(find,c"setSearchText:",native.string(words)) }
+    let _ = native.get(page,c"becomeFirstResponder")
+    native.set(find,c"presentFindNavigatorShowingReplace:",native.nil())
+}
+
+/// The iPhone's page. UIKit scrolls to a found word by its guess at the height of text it has not
+/// laid out, which in a long book stops short of it. The page goes there its own way instead.
+pub fn find_page_class() -> bool needs { native.Apple,Events } {
+    if native.Apple.cls(c"InkReaderText") != native.nil() { return true }
+    let base = native.Apple.cls(c"UITextView")
+    let cls = native.Apple.create(base,c"InkReaderText",0)
+    if cls == native.nil() { return false }
+    for (own,name) in [(c"inkFindBegan:session:",c"findInteraction:didBeginFindSession:"),(c"inkFindEnded:session:",c"findInteraction:didEndFindSession:")] {
+        let original = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(name))
+        if !native.Apple.method(cls,native.Apple.sel(own),original.bits(),c"v@:@@") { return false }
+    }
+    if !native.method(cls,c"findInteraction:didBeginFindSession:",Events.find_began(),c"v@:@@") ||
+        !native.method(cls,c"findInteraction:didEndFindSession:",Events.find_ended(),c"v@:@@") ||
+        !native.method(cls,c"scrollRangeToVisible:inDocument:",Events.find_scroll(),c"v@:@@") { return false }
+    native.Apple.register(cls)
+    true
+}
+
+/// The find bar takes the tab bar's place while it is open.
+priv fn find_bar_open(root: native.Obj,open: bool) needs { native.Apple,Library } {
+    let db = store(root)
+    if db == native.nil() { return }
+    save(db,"reader.finding",if open { 1.0 } else { 0.0 })
+    if open { save(db,"folded",0.0) }
+    travel(root)
+    reader_fold_edges(db,value(db,"reader.hidden")==1.0)
+}
+
+@c_fn("ink_find_began")
+pub fn find_began(move page: native.Obj,move cmd: native.Obj,move find: native.Obj,move session: native.Obj) {
+    provide { Services,native.Apple } {
+        let _ = native.msg_two(page,native.Apple.sel(c"inkFindBegan:session:"),find,session)
+        find_bar_open(native.get(page,c"delegate"),true)
+    }
+}
+
+@c_fn("ink_find_ended")
+pub fn find_ended(move page: native.Obj,move cmd: native.Obj,move find: native.Obj,move session: native.Obj) {
+    provide { Services,native.Apple } {
+        let _ = native.msg_two(page,native.Apple.sel(c"inkFindEnded:session:"),find,session)
+        find_bar_open(native.get(page,c"delegate"),false)
+    }
+}
+
+@c_fn("ink_find_scroll")
+pub fn find_scroll(move page: native.Obj,move cmd: native.Obj,move range: native.Obj,move document: native.Obj) {
+    provide { Services,native.Apple } {
+        let root = native.get(page,c"delegate")
+        let db = store(root)
+        let m = node(db,"reader.model")
+        if m == native.nil() { return }
+        let at = native.msg_two(page,native.Apple.sel(c"offsetFromPosition:toPosition:"),native.get(page,c"beginningOfDocument"),native.get(range,c"start")).bits()
+        // A word already in sight stays where it is.
+        if node(m,"reader.goal") == native.nil() && value(m,"reader.laid") > at.to_f64() {
+            let y = reader_top(native.get(page,c"textLayoutManager"),at,0.0)-bounds(page).y
+            let keys = native.Apple.bounds(native.get(root,c"keyboardLayoutGuide"),native.Apple.sel(c"layoutFrame")).y
+            if y >= 0.0 && y+value(db,"reader.insetTop") < keys-FIND_BAR_ROOM { return }
+        }
+        // Looking for a word is not reading on: his place waits until he scrolls.
+        save(m,"reader.peek",1.0)
+        save(m,"reader.lift",FIND_ABOVE)
+        reader_jump(root,at,0.0,.Open)
+    }
+}

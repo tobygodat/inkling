@@ -374,9 +374,16 @@ priv fn note_append(stmt: u64, id: str, body: str) needs { native.Apple } fails 
 priv fn note_save_version(db: str, id: str, body: str) -> bool needs { native.Apple } fails { NoteError } {
     let conn = note_open(db)?
     defer { let _ = native.Apple.sql_close(conn) }
-    let stmt = note_history_stmt(conn)?
-    defer { let _ = native.Apple.sql_finalize(stmt) }
-    note_append(stmt,id,body)?
+    note_exec(conn,"BEGIN IMMEDIATE")?
+    // A saved text is here before it is read back from the disk, and then nothing about it is new.
+    link_plan(conn)?
+    if link_waiting(conn)? { link_newer(conn,id,body)? }
+    {
+        let stmt = note_history_stmt(conn)?
+        defer { let _ = native.Apple.sql_finalize(stmt) }
+        note_append(stmt,id,body)?
+    }
+    note_exec(conn,"COMMIT")?
     true
 }
 
@@ -427,6 +434,8 @@ priv fn note_take_in(conn: u64, rows: [NoteRow], bodies: [str], replace: bool) -
     defer { let _ = native.Apple.sql_finalize(search) }
     let version = note_history_stmt(conn)?
     defer { let _ = native.Apple.sql_finalize(version) }
+    // Nearly always nothing waits, and then no old text is looked up.
+    let waiting = link_waiting(conn)?
     for i in 0u64..rows.len() {
         let row = rows[i]
         note_row_bind(update,row)?
@@ -435,6 +444,7 @@ priv fn note_take_in(conn: u64, rows: [NoteRow], bodies: [str], replace: bool) -
         note_append(origin,row.id,"")?
         note_apply(update)?
         if native.Apple.sql_changes(conn) != 1 { return false }
+        if waiting { link_newer(conn,row.id,bodies[i])? }
         note_append(search,row.id,bodies[i])?
         note_append(version,row.id,bodies[i])?
         link_put(conn,row.id,bodies[i])?

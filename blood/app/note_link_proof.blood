@@ -1,7 +1,7 @@
 /// Links in the Mac app, with real clicks and keys: compare/app/note_links.py.
 namespace app
 
-priv fn proof_click(root: native.Obj,word: str) -> bool needs { native.Apple } {
+priv fn proof_click(root: native.Obj,word: str) -> bool needs { native.Apple,Library,Events } {
     let editor = node(store(root),"writer.editor")
     let body = writer_body(store(root)) ?? return false
     let at = body.find(word) ?? return false
@@ -11,8 +11,16 @@ priv fn proof_click(root: native.Obj,word: str) -> bool needs { native.Apple } {
     let r = link_box(editor,place)
     proof_press(root,native.Size { w: r.x+r.w/2.0,h: r.y+r.h/2.0 },1)
 }
+/// A second click in quick succession, on words or on a box.
+priv fn proof_again(root: native.Obj,word: str) -> bool needs { native.Apple,Library,Events } {
+    let editor = node(store(root),"writer.editor")
+    let body = writer_body(store(root)) ?? return false
+    let at = body.find(word) ?? return false
+    let r = link_box(editor,native.convert_range(body,native.Range { location: at,length: word.len() },false) ?? return false)
+    proof_press(root,native.Size { w: r.x+r.w/2.0,h: r.y+r.h/2.0 },2,!word.starts_with("["))
+}
 /// Presses and lets go in the editor, as the window hears of it.
-priv fn proof_press(root: native.Obj,point: native.Size,clicks: u64) -> bool needs { native.Apple } {
+priv fn proof_press(root: native.Obj,point: native.Size,clicks: u64,held: bool = false) -> bool needs { native.Apple,Library,Events } {
     let editor = node(store(root),"writer.editor")
     let win = native.get(root,c"window")
     let at = native.Apple.convert_point(editor,native.Apple.sel(c"convertPoint:toView:"),point,native.nil())
@@ -20,14 +28,28 @@ priv fn proof_press(root: native.Obj,point: native.Size,clicks: u64) -> bool nee
     let events: Vec<native.Obj> = []
     for kind in [1u64,2] {
         events.push(native.Apple.mouse(native.Apple.cls(c"NSEvent"),native.Apple.sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
-            kind,at,0,native.Apple.media_time(),native.get(win,c"windowNumber").bits().to_i64(),native.nil(),1,clicks.to_i64(),1.0f32))
+            kind,at,0,native.Apple.media_time(),native.get(win,c"windowNumber").bits(),native.nil(),1,clicks,1.0f32))
     }
     // The text view waits for the button to be let go. A second click on a box never gets that far, and would
     // leave the event for the next click to take as a drag.
-    if clicks == 1 { let _ = native.msg_two(app,native.Apple.sel(c"postEvent:atStart:"),events[1],native.nil()) }
+    if clicks == 1 || held { let _ = native.msg_two(app,native.Apple.sel(c"postEvent:atStart:"),events[1],native.nil()) }
     // The window is never in front, so it would keep a first click for itself.
     let hit = native.Apple.at(native.get(root,c"superview"),native.Apple.sel(c"hitTest:"),at)
+    // Nothing is asked of the text view before the press, as that alone could lay the page out. The handler says
+    // itself which letter it was given.
+    let db = store(root)
+    native.put(db,"writer.pressed",native.string(""))
     native.set(hit,c"mouseDown:",events[0])
+    let held_at = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+    let heard = native.text(node(db,"writer.pressed"))
+    native.put(db,"proof.press",native.string("clicked at ${point.w},${point.h} in the page and ${at.w},${at.h} in the window, on ${native.text(native.get(hit,c"className"))}; then ${held_at.location}+${held_at.length} is selected; the handler ${if heard.is_empty() { "did nothing" } else { "acted on letter$heard" }}"))
+    // On screen the same click also goes to anything that listens for clicks on the page. AppKit gives those none
+    // while the app is in the background, so what they would do is done here: a click must not act twice.
+    let editor_clicks = native.get(editor,c"gestureRecognizers")
+    for i in 0u64..native.get(editor_clicks,c"count").bits() {
+        let one = native.send(editor_clicks,c"objectAtIndex:",native.num(i))
+        if native.get(one,c"action") == native.Apple.sel(c"writerTask:") { writer_press(root,point) }
+    }
     proof_wait(0.05)
     true
 }

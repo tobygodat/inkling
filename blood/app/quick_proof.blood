@@ -1,0 +1,602 @@
+namespace app
+
+/// Drives the quick note and an opened file without a window on screen. A number other than 0 is the step
+/// that went wrong. compare/app/quick.py runs it on drafts and on a writing folder.
+priv fn proof_esc(page: native.Obj) needs { native.Apple } {
+    let _ = native.msg_two(page,native.Apple.sel(c"textView:doCommandBySelector:"),node(store(page),"writer.editor"),native.Apple.sel(c"cancelOperation:"))
+}
+priv fn proof_key(win: native.Obj,characters: str,code: u64,flags: u64) needs { native.Apple } {
+    let event = native.Apple.key_event(native.Apple.cls(c"NSEvent"),native.Apple.sel(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),10,native.Size { w: 0.0,h: 0.0 },flags,0.0,0,native.nil(),native.string(characters),native.string(characters),false,code.to_u16())
+    native.set(win,c"sendEvent:",event)
+}
+priv fn proof_erase(editor: native.Obj) needs { native.Apple } {
+    let all = native.Range { location: 0,length: native.get(native.get(editor,c"textStorage"),c"length").bits() }
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),all)
+    native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string(""),all)
+}
+/// How many notes there are where new ones go, and what the first with this name says.
+priv fn proof_files(dir: str) -> Vec<str> needs { native.Apple } {
+    let list = native.msg_two(native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager"),native.Apple.sel(c"contentsOfDirectoryAtPath:error:"),native.string(dir),native.nil())
+    let out: Vec<str> = []
+    for i in 0u64..native.get(list,c"count").bits() {
+        let name = native.text(native.send(list,c"objectAtIndex:",native.num(i)))
+        if name.ends_with(".md") { out.push(name) }
+    }
+    out
+}
+priv fn proof_mode(path: str,mode: f64) needs { native.Apple } {
+    let changes = native.make(c"NSMutableDictionary")
+    native.put(changes,"NSFilePosixPermissions",native.number(mode))
+    let _ = native.msg_three(native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager"),native.Apple.sel(c"setAttributes:ofItemAtPath:error:"),changes,native.string(path),native.nil())
+}
+priv fn proof_write(path: str,body: str) needs { native.Apple } {
+    let _ = native.msg_two(native.data(body),native.Apple.sel(c"writeToFile:atomically:"),native.string(path),native.num(1))
+}
+priv fn proof_read(path: str) -> str needs { native.Apple } {
+    let d = native.send(native.Apple.cls(c"NSData"),c"dataWithContentsOfFile:",native.string(path))
+    if d == native.nil() { "missing" } else { native.text(native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSString"),c"alloc"),native.Apple.sel(c"initWithData:encoding:"),d,native.num(4)))) }
+}
+
+/// Waits for this many files. A save is written half a second after he types, once the disk has taken it, and a
+/// busy disk can take a third of a second more. quick.py prints how long the slowest took.
+priv fn proof_saved(dir: str,place: str,count: u64) -> bool needs { native.Apple } {
+    let began = native.Apple.media_time()
+    while proof_files(place).len() != count {
+        if native.Apple.media_time()-began > 20.0 { return false }
+        proof_wait(0.01)
+    }
+    let took = native.Apple.media_time()-began
+    let known = std.num.parse_f64(proof_read("$dir/slowest")) ?? 0.0
+    if took > known { proof_write("$dir/slowest","$took") }
+    true
+}
+
+pub fn quick_proof(root: native.Obj,env: native.Obj) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    let dir = directory(db)
+    let notes = note_enabled(db)
+    let place = if notes { "${native.text(native.get(native.string(dir),c"stringByDeletingLastPathComponent"))}/Field notes" } else { "$dir/documents" }
+    if notes {
+        dispatch(root,3)
+        if !note_choose(root,place) || !note_await(db) { return 201 }
+    }
+    let shot = if notes { "notes" } else { "drafts" }
+    let before = proof_files(place).len()
+    dispatch(root,1)
+    dispatch(root,31)
+
+    // Opening it makes nothing.
+    dispatch(root,QUICK)
+    let page = node(db,"quick.page")
+    let own = store(page)
+    let win = node(db,"quick.win")
+    let editor = node(own,"writer.editor")
+    let frame = native.get(page,c"superview")
+    if value(db,"quick.shown") != 1.0 || native.get(win,c"firstResponder") != editor { return 202 }
+    if !native.render(frame,false,"$dir/$shot-empty-light.png") { return 203 }
+    proof_type(editor,"  \n",false)
+    proof_wait(0.7)
+    proof_esc(page)
+    if value(db,"quick.shown") != 0.0 || proof_files(place).len() != before { return 204 }
+
+    // Saved while he types, and all of it once put away.
+    dispatch(root,QUICK)
+    if writer_body(own) != .Some("") { return 240 }
+    proof_type(editor,"Ask Mar",false)
+    if !proof_saved(dir,place,before+1) { return 205 }
+    proof_type(editor,"en about the *lighthouse* 🌊\n\n- the keeper’s log",false)
+    proof_type(editor,"\n",false)
+    proof_type(editor,"which winter it was",false)
+    if !native.render(frame,false,"$dir/$shot-light.png") { return 206 }
+    let words = writer_body(own) ?? ""
+    proof_esc(page)
+    let gate = node(own,"quick.gate")
+    let made = if notes { "Ask Maren about the *lighthouse* 🌊.md" } else { "${native.text(node(gate,"id"))}.md" }
+    if proof_read("$place/$made") != words || words != "Ask Maren about the *lighthouse* 🌊\n\n- the keeper’s log\n- which winter it was" { return 207 }
+    if notes && proof_files(place).contains("Ask Mar.md") { return 208 }
+
+    // Put away while a save is on its way to the disk, there is one note with everything in it.
+    dispatch(root,QUICK)
+    proof_type(editor," 🌧",false)
+    for _ in 0u64..400 { proof_wait(0.002); if value(own,"writer.saving") == 1.0 { break } }
+    proof_type(editor,"!",false)
+    proof_esc(page)
+    for _ in 0u64..1000 { if value(own,"writer.saving") == 0.0 { break }; proof_wait(0.01) }
+    words = "$words 🌧!"
+    if proof_read("$place/$made") != words || proof_files(place).len() != before+1 { return 242 }
+
+    // Back soon, the same note goes on. Back later, a new one starts.
+    dispatch(root,QUICK)
+    if writer_body(own) != .Some(words.clone()) { return 209 }
+    proof_type(editor,", and who kept it",false)
+    proof_esc(page)
+    if proof_read("$place/$made") != "$words, and who kept it" || proof_files(place).len() != before+1 { return 210 }
+    save(db,"quick.left",value(db,"quick.left")-QUICK_KEEP-1.0)
+    dispatch(root,QUICK)
+    if writer_body(own) != .Some("") { return 211 }
+
+    // Half-composed Japanese goes with the rest.
+    proof_type(editor,"にほん",true)
+    if !composing(editor) || !quick_hide(root) || proof_files(place).len() != before+2 { return 212 }
+    // Changed elsewhere meanwhile: this page doesn't write over it.
+    let second = if notes { "にほん.md" } else { "${native.text(node(node(own,"quick.gate"),"id"))}.md" }
+    if proof_read("$place/$second") != "にほん" { return 213 }
+    proof_write("$place/$second","changed on the phone")
+    dispatch(root,QUICK)
+    if writer_body(own) != .Some("") || proof_read("$place/$second") != "changed on the phone" { return 214 }
+
+    // Every word taken out again leaves nothing behind. A test can't use his Trash, so a note stays there.
+    proof_type(editor,"a slip",false)
+    if !proof_saved(dir,place,before+3) { return 215 }
+    proof_erase(editor)
+    proof_esc(page)
+    if proof_files(place).len() != (if notes { before+3 } else { before+2 }) { return 216 }
+
+    // No room to save: it stays up, says so, and keeps the words.
+    dispatch(root,QUICK+1)
+    proof_mode(place,365.0)
+    proof_type(editor,"Must not be lost",false)
+    proof_esc(page)
+    let held = value(db,"quick.shown") == 1.0 && writer_body(own) == .Some("Must not be lost") && node(own,"quick.failed") != native.nil()
+    let drawn = native.render(frame,false,"$dir/$shot-failed-light.png")
+    proof_mode(place,448.0)
+    // Without the writing folder a note becomes a draft, so notes are kept rather than held.
+    if !drawn || (!held && !notes) { return 217 }
+    proof_esc(page)
+    if value(db,"quick.shown") != 0.0 { return 218 }
+
+    // Into the app's own window.
+    dispatch(root,QUICK+1)
+    proof_type(editor,"Read more tonight",false)
+    dispatch(root,QUICK+2)
+    if value(db,"quick.shown") != 0.0 || value(db,"tab") != 2.0 || writer_body(db) != .Some("Read more tonight") { return 219 }
+
+    // Choosing the keys.
+    dispatch(root,QUICK+3)
+    if value(db,"quick.shown") != 1.0 || value(db,"quick.choosing") != 1.0 { return 220 }
+    proof_key(win,"n",45,1048576)
+    if value(db,"quick.choosing") != 1.0 || !native.text(node(db,"quick.told")).contains("⇧⌘") { return 221 }
+    if !native.render(frame,false,"$dir/$shot-refused-light.png") { return 222 }
+    proof_key(win," ",49,1048576)
+    proof_key(win,"n",45,786432)
+    if value(db,"quick.choosing") != 0.0 || quick_keys_name(db) != "⌃⌥N" { return 223 }
+    if writer_body(own) != .Some("") { return 224 }
+    let panel = settings(root)
+    settings_content(window(SETTINGS_WIDE,SETTINGS_HIGH),panel)
+    dispatch(root,SETTINGS_PAGE+1)
+    if native.text(native.get(node(db,"quick.keysPill"),c"title")) != "⌃⌥N" { return 244 }
+    if !native.render(panel,false,"$dir/$shot-settings-light.png") { return 245 }
+    dispatch(root,32)
+    dispatch(root,QUICK)
+    loose_look(page)
+    if !native.render(frame,true,"$dir/$shot-empty-dark.png") { return 225 }
+    let last = proof_files(place).len()
+    proof_type(editor,"${words.replace(" 🌧!","")}, and who kept it",false)
+    if !proof_saved(dir,place,last+1) { return 243 }
+    for _ in 0u64..200 { if value(own,"writer.saving") == 0.0 { break }; proof_wait(0.01) }
+    if !native.render(frame,true,"$dir/$shot-dark.png") { return 226 }
+    dispatch(root,SETTINGS_PAGE+1)
+    if !native.render(panel,true,"$dir/$shot-settings-dark.png") { return 246 }
+    dispatch(root,QUICK+4)
+    if native.text(native.get(node(db,"quick.keysPill"),c"title")) != "Choose…" { return 247 }
+    if !quick_keys_name(db).is_empty() || !quick_hide(root) { return 227 }
+
+    // An edit that nothing marked as unsaved is still saved by Esc: the first words, then more in the same note.
+    let count = proof_files(place).len()
+    dispatch(root,QUICK+1)
+    proof_type(editor,"Nobody marked this",false)
+    save(own,"writer.dirty",0.0)
+    gate = node(own,"quick.gate")
+    if node(gate,"id") != native.nil() || writer_body(own) != .Some("Nobody marked this") { return 248 }
+    proof_esc(page)
+    let unmarked = if notes { "Nobody marked this.md" } else { "${native.text(node(gate,"id"))}.md" }
+    if value(db,"quick.shown") != 0.0 || proof_files(place).len() != count+1 || proof_read("$place/$unmarked") != "Nobody marked this" { return 249 }
+    // The mark can also be there with the number of a save already made.
+    let all = "Nobody marked this"
+    for (mark,more) in [(0.0f64,", or this"),(1.0,", or that")] {
+        dispatch(root,QUICK)
+        if writer_body(own) != .Some(all.clone()) { return 250 }
+        proof_type(editor,more,false)
+        save(own,"writer.dirty",mark)
+        save(own,"writer.rev",value(gate,"rev"))
+        proof_esc(page)
+        all = "$all$more"
+        // A folder note takes its name from its first line, so it is found by the path it has now.
+        let now = "${native.text(node(gate,if notes { "name" } else { "id" }))}.md"
+        if value(db,"quick.shown") != 0.0 || proof_files(place).len() != count+1 || proof_read("$place/$now") != all { return 251 }
+    }
+
+    // A save that was on its way when he took every word out and left makes no note, however late it lands.
+    count = proof_files(place).len()
+    dispatch(root,QUICK+1)
+    proof_type(editor,"Never mind",false)
+    let late = quick_job(page)
+    proof_erase(editor)
+    proof_esc(page)
+    if value(db,"quick.shown") != 0.0 || !quick_commit(late).is_empty() || proof_files(place).len() != count { return 252 }
+    // The next one is a note as ever, and the line under it says so once the save is done.
+    dispatch(root,QUICK)
+    let said = node(own,"quick.said")
+    if native.text(native.get(said,c"stringValue")) != "Goes to Writing" { return 253 }
+    proof_type(editor,"A new one",false)
+    if !proof_saved(dir,place,count+1) { return 253 }
+    for _ in 0u64..1000 { if value(own,"writer.saving") == 0.0 { break }; proof_wait(0.01) }
+    if native.text(native.get(said,c"stringValue")) != "Saved in Writing" { return 253 }
+    proof_esc(page)
+    gate = node(own,"quick.gate")
+    let fresh = "$place/${native.text(node(gate,if notes { "name" } else { "id" }))}.md"
+    if proof_files(place).len() != count+1 || proof_read(fresh) != "A new one" { return 253 }
+
+    // Only a blank page whose file is as it was left can take its note away.
+    quick_drop(root,page,gate)
+    if proof_read(fresh) != "A new one" { return 254 }
+    loose_set(page,"",false)
+    proof_write(fresh,"changed on the phone")
+    quick_drop(root,page,gate)
+    if proof_read(fresh) != "changed on the phone" || node(own,"quick.gate") != gate { return 255 }
+    quick_clear(page)
+    let step = order_proof(root,dir,place,notes)
+    if step != 0 { return step }
+    step = gone_proof(root,dir,place)
+    if step != 0 { return step }
+    step = file_proof(root,dir)
+    if step != 0 { return step }
+    dispatch(root,QUICK+1)
+    step = click_proof(root,page)
+    if step != 0 { return step }
+    proof_erase(editor)
+    if !quick_hide(root) { return 150 }
+    if notes {
+        step = way_proof(root,page,place)
+        if step != 0 { return proof_stopped(root,step,"going back and forward") }
+    }
+    step = side_beside(root,dir,place,notes)
+    if step != 0 { proof_stopped(root,step,"notes beside the sidebar") } else { 0 }
+}
+
+/// The steps of two proofs share numbers. quick.py prints which it was.
+priv fn proof_stopped(root: native.Obj,code: u8,what: str) -> u8 needs { native.Apple } {
+    proof_write("${directory(store(root))}/stopped","$code in $what")
+    code
+}
+
+/// Which window would have the keyboard.
+priv fn proof_front(win: native.Obj) needs { native.Apple } {
+    native.Apple.associate(native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication"),native.Apple.sel(c"inkFront"),win,1)
+}
+priv fn proof_can(root: native.Obj,tag: u64) -> bool needs { native.Apple } {
+    let item = native.make(c"NSMenuItem")
+    native.set(item,c"setTag:",native.num(tag))
+    native.yes_to(root,c"validateMenuItem:",item)
+}
+
+/// Clicks in a page of its own do one thing each, and the Link button stays in that page.
+priv fn click_proof(root: native.Obj,page: native.Obj) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let code = clicks_proof(root,page)
+    let own = store(page)
+    // quick.py prints it.
+    if code != 0 { proof_write("${directory(store(root))}/stopped","$code in ${native.text(node(own,"loose.kind"))}, ${native.text(node(own,"proof.step"))}: ${native.text(node(own,"proof.press"))}\n${writer_body(own) ?? "no text"}") }
+    code
+}
+priv fn clicks_proof(root: native.Obj,page: native.Obj) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let own = store(page)
+    let editor = node(own,"writer.editor")
+    let rest = "\n\nSee [map](https://kingfisher.org/map?at=1#north) and words.\n"
+    proof_erase(editor)
+    proof_type(editor,"- [ ] Rope$rest",false)
+    if writer_body(own) != .Some("- [ ] Rope$rest") { return 140 }
+    let opens = value(own,"links.opens")
+    for mark in ["x"," "] {
+        let was = if mark == "x" { "[ ]" } else { "[x]" }
+        native.put(own,"proof.step",native.string("$was to [$mark]"))
+        if !proof_click(page,was) || writer_body(own) != .Some("- [$mark] Rope$rest") { return 141 }
+        // The handler was given one letter, once.
+        if native.text(node(own,"writer.pressed")).split(" ").len() != 2 { return 139 }
+    }
+    native.put(own,"proof.step",native.string("a second click"))
+    if !proof_again(page,"[ ]") || writer_body(own) != .Some("- [x] Rope$rest") { return 142 }
+    if value(own,"links.opens") != opens { return 143 }
+    for n in 1u64..3 {
+        if !proof_click(page,"map") || value(own,"links.opens") != opens+n.to_f64() { return 144 }
+        if native.text(node(own,"links.opened")) != "https://kingfisher.org/map?at=1#north" { return 145 }
+    }
+    // Words are only selected, in a link too.
+    if !proof_click(page,"words") || native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).length != 0 { return 146 }
+    for (word,at) in [("words",0u64),("map",1)] {
+        if !proof_again(page,word) { return 146 }
+        let place = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+        let storage = native.get(native.get(editor,c"textStorage"),c"string")
+        if native.text(native.Apple.substring(storage,native.Apple.sel(c"substringWithRange:"),place)) != word { return 146+at.to_u8() }
+    }
+    if value(own,"links.opens") != opens+2.0 || writer_body(own) != .Some("- [x] Rope$rest") { return 148 }
+    // The Link button, with the draft behind it left alone.
+    let db = store(root)
+    let behind = writer_body(db)
+    let dirty = value(db,"writer.dirty")
+    proof_type(editor,"",false)
+    proof_front(native.get(page,c"window"))
+    dispatch(root,436)
+    let back = proof_can(root,810) || proof_can(root,811)
+    proof_front(native.nil())
+    if back || writer_body(own) == .Some("- [x] Rope$rest") || behind.is_none() || writer_body(db) != behind || value(db,"writer.dirty") != dirty || value(db,"links.on") != 0.0 { return 149 }
+    0
+}
+
+/// Back and Forward are off while the quick note is in front, and work again in the app's own window.
+priv fn way_proof(root: native.Obj,page: native.Obj,place: str) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    dispatch(root,960)
+    if !note_await(db) { return 151 }
+    let ids: Vec<str> = []
+    for name in proof_files(place) { if ids.len() < 2 && note_at(note_database(db),name) is .Some(row) { ids.push(row.id.clone()) } }
+    if ids.len() < 2 { return 152 }
+    for id in ids { note_show(root,id); if !note_await(db) || link_from(db) != id { return 153 } }
+    if !proof_can(root,810) || proof_can(root,811) { return 154 }
+    proof_front(native.get(page,c"window"))
+    let off = !proof_can(root,810) && !proof_can(root,811)
+    proof_front(native.nil())
+    if !off { return 155 }
+    dispatch(root,810)
+    if link_from(db) != ids[0] || !proof_can(root,811) { return 156 }
+    dispatch(root,811)
+    if link_from(db) != ids[1] || !proof_can(root,810) { return 157 }
+    0
+}
+
+priv fn proof_said(page: native.Obj) -> str needs { native.Apple } { native.text(native.get(node(store(page),"quick.said"),c"stringValue")) }
+/// Commits a save as the worker does, without telling the page. `quick_heard` does that when the proof wants it.
+priv fn proof_commit(page: native.Obj) -> native.Obj needs { native.Apple,std.sys.Fs,std.sys.Clock } {
+    let job = quick_job(page)
+    native.put(job,"why",native.string(quick_commit(job)))
+    job
+}
+
+/// Saves whose news comes late: after a newer one failed, after a retry worked, and after the note moved.
+priv fn order_proof(root: native.Obj,dir: str,place: str,notes: bool) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    let page = node(db,"quick.page")
+    let own = store(page)
+    let editor = node(own,"writer.editor")
+    let count = proof_files(place).len()
+
+    // The first words are saved, more are not, and only then is the first save heard of.
+    dispatch(root,QUICK+1)
+    proof_type(editor,"First words",false)
+    let first = proof_commit(page)
+    proof_type(editor," and more",false)
+    proof_mode(place,365.0)
+    proof_esc(page)
+    let failed = proof_said(page)
+    quick_heard(first)
+    let kept = value(db,"quick.shown") == 1.0 && writer_body(own) == .Some("First words and more") && value(own,"writer.dirty") == 1.0
+    proof_mode(place,448.0)
+    if !native.text(node(first,"why")).is_empty() || !failed.contains("still here") { return 180 }
+    if !kept || proof_said(page) != failed || node(own,"quick.failed") == native.nil() { return 181 }
+    proof_esc(page)
+    let gate = node(own,"quick.gate")
+    let file = "$place/${native.text(node(gate,if notes { "name" } else { "id" }))}.md"
+    if value(db,"quick.shown") != 0.0 || proof_files(place).len() != count+1 || proof_read(file) != "First words and more" { return 182 }
+    if proof_said(page) != "Saved in Writing" || native.text(node(own,"quick.id")) != native.text(node(gate,"id")) { return 183 }
+
+    // A save that failed is heard of after the retry that worked.
+    dispatch(root,QUICK)
+    proof_type(editor,", then a third",false)
+    proof_mode(place,365.0)
+    let second = proof_commit(page)
+    proof_mode(place,448.0)
+    if native.text(node(second,"why")).is_empty() || !quick_flush(root) { return 184 }
+    quick_heard(second)
+    if node(own,"quick.failed") != native.nil() || value(own,"writer.dirty") != 0.0 || proof_said(page) != "Saved in Writing" { return 185 }
+    if proof_read(file) != "First words and more, then a third" { return 186 }
+
+    // News of a save while newer words wait, one more save asked for meanwhile: not called saved until they are.
+    save(own,"writer.saving",1.0)
+    proof_type(editor,", a fourth",false)
+    let third = proof_commit(page)
+    proof_type(editor," and a fifth",false)
+    quick_save(page)
+    quick_heard(third)
+    if value(own,"writer.saving") != 1.0 || value(own,"writer.savingAgain") != 0.0 || value(own,"writer.dirty") != 1.0 || proof_said(page) != "Goes to Writing" { return 187 }
+    for _ in 0u64..2000 { if value(own,"writer.saving") == 0.0 { break }; proof_wait(0.01) }
+    if value(own,"writer.dirty") != 0.0 || proof_said(page) != "Saved in Writing" || proof_read(file) != "First words and more, then a third, a fourth and a fifth" { return 188 }
+
+    // Changed elsewhere, a draft goes on under a new name. Older news doesn't send it back to the old one.
+    if !notes {
+        proof_type(editor,".",false)
+        let fourth = proof_commit(page)
+        proof_write(file,"changed on the phone")
+        proof_type(editor,"!",false)
+        if !quick_flush(root) { return 189 }
+        quick_heard(fourth)
+        let id = native.text(node(own,"quick.id"))
+        if id == native.text(node(fourth,"id")) || id != native.text(node(gate,"id")) || proof_said(page) != "Saved in Writing" { return 190 }
+        if proof_read(file) != "changed on the phone" || proof_read("$place/$id.md") != "First words and more, then a third, a fourth and a fifth.!" { return 191 }
+    }
+    if !quick_hide(root) { return 192 }
+
+    // An older save that gets its turn after Esc saved newer words changes nothing, not even the gate.
+    dispatch(root,QUICK+1)
+    proof_type(editor,"Older",false)
+    let older = quick_job(page)
+    proof_type(editor," and newer",false)
+    proof_esc(page)
+    gate = node(own,"quick.gate")
+    let id = native.text(node(gate,"id"))
+    file = "$place/${native.text(node(gate,if notes { "name" } else { "id" }))}.md"
+    let was = native.Apple.auto(native.get(gate,c"copy"))
+    if value(db,"quick.shown") != 0.0 || proof_read(file) != "Older and newer" { return 197 }
+    if !quick_commit(older).is_empty() || !native.yes_to(gate,c"isEqual:",was) { return 198 }
+    quick_heard(older)
+    if proof_read(file) != "Older and newer" || native.text(node(own,"quick.id")) != id || native.text(node(older,"id")) != id || proof_said(page) != "Saved in Writing" { return 199 }
+    0
+}
+
+/// Leaves a draft whose emptying was saved in an earlier event, by Esc and by asking for a new one. Nothing but
+/// the page holds its gate then. quick.py turns freed objects into traps, so using it afterwards ends the proof.
+priv fn gone_proof(root: native.Obj,dir: str,place: str) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let page = node(store(root),"quick.page")
+    let own = store(page)
+    let editor = node(own,"writer.editor")
+    for again in [false,true] {
+        let count = proof_files(place).len()
+        let pool = native.pool()
+        dispatch(root,QUICK+1)
+        native.Apple.pop(pool)
+        proof_type(editor,"soon gone",false)
+        if !proof_saved(dir,place,count+1) { return 193 }
+        proof_erase(editor)
+        for _ in 0u64..2000 { if value(own,"writer.saving") == 0.0 && value(own,"writer.dirty") == 0.0 { break }; proof_wait(0.01) }
+        if value(own,"writer.dirty") != 0.0 { return 194 }
+        pool = native.pool()
+        if again { dispatch(root,QUICK+1) } else { proof_esc(page) }
+        native.Apple.pop(pool)
+        // A test can't use his Trash, so a note in the folder stays.
+        if proof_files(place).len() != (if note_enabled(store(root)) { count+1 } else { count }) || writer_body(own) != .Some("") { return 195 }
+    }
+    if quick_hide(root) { 0 } else { 196 }
+}
+
+priv fn proof_read_at(storage: native.Obj,key: str,at: u64) -> native.Obj needs { native.Apple } {
+    native.msg_three(storage,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string(key),native.num(at),native.nil())
+}
+/// Whether the words on this page are set as Writing's own settings say, whatever Reading's are.
+priv fn proof_set(page: native.Obj) -> bool needs { native.Apple } {
+    let db = store(page)
+    let storage = native.get(node(db,"writer.editor"),c"textStorage")
+    let body = writer_body(db) ?? return false
+    // The middle of a plain paragraph that holds a space.
+    let from = body.find("goes out at six") ?? return false
+    let index = markup.Utf16Index.build(body)
+    let at = index.to_utf16(body,from)
+    let size = value(db,"writer.size")
+    if !native.yes_to(proof_read_at(storage,"NSFont",at),c"isEqual:",reader_face_font("Gill Sans",true,false,size)) { return false }
+    let para = proof_read_at(storage,"NSParagraphStyle",at)
+    let (letter,space) = (native.Apple.d(proof_read_at(storage,"NSKern",at),native.Apple.sel(c"doubleValue")),native.Apple.d(proof_read_at(storage,"NSKern",at+4),native.Apple.sel(c"doubleValue")))
+    native.get(para,c"alignment").bits() == 3 && std.f64.abs(letter-size*0.015) < 0.01 && std.f64.abs(space-size*0.075) < 0.01
+}
+/// Writing and Reading each have type of their own. The quick note and an opened file take Writing's, though the app is on a book.
+priv fn loose_type_proof(root: native.Obj,dir: str,file: native.Obj) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    let before = core.files.read("$dir/settings.json") ?? r#"{"provider":"Claude"}"#
+    let apart = patch(std.json.Cursor.new(before),"reading",r#"{"synced":false}"#) ?? return 160
+    proof_write("$dir/settings.json",apart)
+    load_settings(db,dir)
+    dispatch(root,1)
+    settings_open(root,"writing")
+    for tag in [TYPE_FACE+10,TYPE_WEIGHT+1,TYPE_LETTERS+1,TYPE_WORDS+1,TYPE_ALIGN+1,TYPE_WIDE-1] { mac_type(root,tag) }
+    let reading = reading_detail(db)
+    if reading.weight != 0 || reading.words != 0 || reading.alignment != 0 || native.text(node(db,"reader.face")) == "Gill Sans" { return 161 }
+    dispatch(root,QUICK+1)
+    let page = node(db,"quick.page")
+    proof_type(node(store(page),"writer.editor"),"The tide goes out at six, and nobody waits for it on the harbour wall.",false)
+    if !proof_set(page) { return 162 }
+    loose_look(file)
+    if !proof_set(file) || value(store(file),"writer.width") != value(db,"settings.writing.width") { return 163 }
+    for (tone,name) in [(31u64,"light"),(32,"dark")] {
+        dispatch(root,tone)
+        for (one,kind) in [(page,"quick"),(file,"file")] {
+            loose_look(one)
+            if !proof_set(one) || !native.render(native.get(one,c"superview"),tone == 32,"$dir/$kind-type-$name.png") { return 164 }
+        }
+    }
+    if !quick_hide(root) { return 165 }
+    for tag in [TYPE_FACE,TYPE_WEIGHT,TYPE_LETTERS,TYPE_WORDS,TYPE_ALIGN] { mac_type(root,tag) }
+    proof_write("$dir/settings.json",before)
+    load_settings(db,dir)
+    loose_look(file)
+    if proof_set(file) { return 166 }
+    0
+}
+
+/// Whether the View menu ticks this command.
+priv fn proof_ticked(root: native.Obj,tag: u64) -> bool needs { native.Apple } {
+    let item = native.Apple.auto(native.get(native.Apple.cls(c"NSMenuItem"),c"new"))
+    native.set(item,c"setTag:",native.num(tag))
+    native.yes_to(root,c"validateMenuItem:",item) && native.get(item,c"state").bits() == 1
+}
+
+/// What he chose for writing holds in the draft, the quick note and a file alike.
+priv fn look_proof(root: native.Obj,file: native.Obj) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    let pages = loose_pages(db)
+    if pages.len() != 2 || pages[0] != node(db,"quick.page") || pages[1] != file { return 170 }
+    for page in pages {
+        // Its words start where its own margin says, not where the draft's do.
+        let editor = node(store(page),"writer.editor")
+        let inset = native.Apple.dimensions(editor,native.Apple.sel(c"textContainerInset"))
+        let origin = native.Apple.dimensions(editor,native.Apple.sel(c"textContainerOrigin"))
+        if origin.w != inset.w || origin.h != inset.h { return 171 }
+    }
+    let marks = value(db,"writer.hide")
+    if proof_ticked(root,458) != (marks == 1.0) { return 172 }
+    for _ in 0u64..2 {
+        dispatch(root,458)
+        for page in pages { if value(store(page),"writer.hide") != value(db,"writer.hide") { return 173 } }
+        if value(db,"writer.hide") == marks && proof_ticked(root,458) != (marks == 1.0) { return 174 }
+    }
+    for tag in [456u64,457,455] {
+        dispatch(root,tag)
+        for page in pages { if value(store(page),"writer.fade") != (tag-455).to_f64() { return 175 } }
+        for other in 455u64..458 { if proof_ticked(root,other) != (other == tag) { return 176 } }
+    }
+    0
+}
+
+priv fn file_proof(root: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    file_class()
+    let application = native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication")
+    native.set(application,c"setDelegate:",root)
+    let path = "$dir/Harbour.md"
+    let first = "\u{FEFF}# The harbour\r\n\r\nThe **tide** goes out at six.\r\n\r\n> Nobody waits for it.\r\n"
+    proof_write(path,first)
+    proof_mode(path,416.0)
+    let error = 0u64
+    let doc = native.Apple.auto(native.msg_three(native.get(native.Apple.cls(c"InkFile"),c"alloc"),native.Apple.sel(c"initWithContentsOfURL:ofType:error:"),native.file(path),native.string("net.daringfireball.markdown"),native.num(error)))
+    if doc == native.nil() { return 230 }
+    // Opened as Finder opens one, so the document hears about changes to its file.
+    native.set(native.get(native.Apple.cls(c"NSDocumentController"),c"sharedDocumentController"),c"addDocument:",doc)
+    let _ = native.get(doc,c"makeWindowControllers")
+    let page = node(store(doc),"page")
+    let own = store(page)
+    let editor = node(own,"writer.editor")
+    let frame = native.get(page,c"superview")
+    for (tone,name) in [(31u64,"light"),(32,"dark")] {
+        dispatch(root,tone)
+        loose_look(page)
+        if !native.render(frame,tone == 32,"$dir/file-$name.png") { return 231 }
+    }
+    let set = loose_type_proof(root,dir,page)
+    if set != 0 { return set }
+    // Setting the page in other type is not an edit.
+    if native.yes(doc,c"isDocumentEdited") { return 232 }
+    let step = look_proof(root,page)
+    if step != 0 { return step }
+    proof_type(editor,"One line more.\n",false)
+    if !native.yes(doc,c"isDocumentEdited") { return 233 }
+    let _ = native.send(doc,c"saveDocument:",native.nil())
+    for _ in 0u64..200 { proof_wait(0.01); if !native.yes(doc,c"isDocumentEdited") { break } }
+    let saved = "${first}One line more.\r\n"
+    if native.bytes(native.send(native.Apple.cls(c"NSData"),c"dataWithContentsOfFile:",native.string(path))) != std.bytes.of_str(saved) { return 234 }
+    let about = native.msg_two(native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager"),native.Apple.sel(c"attributesOfItemAtPath:error:"),native.string(path),native.nil())
+    if value(about,"NSFilePosixPermissions") != 416.0 { return 235 }
+    // Another app saves it at the same moment, which macOS may say nothing about. Coming back to the window shows it.
+    proof_write(path,"# Rewritten\n")
+    let _ = native.msg_two(native.notifications(),native.Apple.sel(c"postNotificationName:object:"),native.string("NSWindowDidBecomeKeyNotification"),native.get(page,c"window"))
+    if writer_body(own) != .Some("# Rewritten\n") { return 236 }
+    // Later on it shows by itself.
+    proof_wait(1.2)
+    proof_write(path,"# Rewritten again\n")
+    for _ in 0u64..500 { proof_wait(0.01); if writer_body(own) == .Some("# Rewritten again\n") { break } }
+    if writer_body(own) != .Some("# Rewritten again\n") { return 241 }
+    let clicks = click_proof(root,page)
+    if clicks != 0 { return clicks+20 }
+    let _ = native.send(doc,c"saveDocument:",native.nil())
+    for _ in 0u64..200 { proof_wait(0.01); if !native.yes(doc,c"isDocumentEdited") { break } }
+    let _ = native.get(doc,c"close")
+    // His own drafts open as drafts.
+    let docs = core.documents.Documents.new(dir)
+    docs.write("mine","Mine already") ?? return 237
+    if !file_known(root,"${note_real(dir)}/documents/mine.md") || writer_body(store(root)) != .Some("Mine already") { return 238 }
+    if file_known(root,path) { return 239 }
+    0
+}

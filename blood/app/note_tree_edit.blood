@@ -6,23 +6,23 @@ priv fn tree_writable(db: native.Obj) -> bool needs { native.Apple } {
     value(db,"notes.writable") == 1.0 && !native.text(node(db,"notes.db")).is_empty()
 }
 
+/// Whether the buttons over the tree can add to it now.
+priv fn tree_adds(db: native.Obj) -> bool needs { native.Apple } {
+    tree_writable(db) && node(db,"tree.mode") == native.nil() && value(db,"agent.panelOpen") == 0.0
+}
+
 priv fn tree_edit_mount(db: native.Obj,parent: native.Obj,outline: native.Obj) needs { native.Apple } {
     let types = native.send(native.Apple.cls(c"NSArray"),c"arrayWithObject:",native.string(TREE_TYPE))
     native.set(outline,c"registerForDraggedTypes:",types)
     let _ = native.msg_two(outline,native.Apple.sel(c"setDraggingSourceOperationMask:forLocal:"),native.num(16),native.num(1))
     let _ = native.msg_two(outline,native.Apple.sel(c"setDraggingSourceOperationMask:forLocal:"),native.nil(),native.nil())
-    let bar = box(db,parent,"tree.bar")
-    for (key,name) in [("new","New note"),("page","Page inside"),("folder","New folder"),("rename","Rename"),("trash","Trash")] {
-        tree_button(db,bar,"tree.$key",name)
-    }
     let form = box(db,parent,"tree.form")
     for key in ["tree.title","tree.hint"] {
-        let field = label(db,form,key,"")
-        native.set(field,c"setLineBreakMode:",native.num(5))
-        native.set(field,c"setUsesSingleLineMode:",native.num(1))
+        lines(label(db,form,key,""),2)
     }
     let name = native.make(c"NSTextField")
     native.identify(name,"tree.name","Filename")
+    native.set(native.get(name,c"cell"),c"setScrollable:",native.num(1))
     native.set(name,c"setDelegate:",outline)
     native.set(name,c"setUsesSingleLineMode:",native.num(1))
     native.set(name,c"setFont:",native.font("Inter-Regular",13.0))
@@ -33,40 +33,46 @@ priv fn tree_edit_mount(db: native.Obj,parent: native.Obj,outline: native.Obj) n
 }
 
 priv fn tree_edit_layout(db: native.Obj,parent: native.Obj,p: native.Palette) needs { native.Apple } {
-    let r = bounds(parent)
-    place(node(db,"tree.bar"),8.0,r.h-84.0,r.w-16.0,27.0)
-    let start = 0.0
-    for (key,w) in [("new",66.0f64),("page",78.0),("folder",74.0),("rename",56.0),("trash",44.0)] {
-        let b = node(db,"tree.$key")
-        tint(b,p,false)
-        place(b,start,0.0,w,26.0)
-        start += w
-    }
-    let width = r.w-28.0
-    place(node(db,"tree.form"),14.0,r.h-82.0,width,76.0)
     style(node(db,"tree.title"),"Inter-Medium",12.5,p.ink)
     style(node(db,"tree.hint"),"Inter-Regular",11.5,p.muted)
-    place(node(db,"tree.title"),0.0,0.0,width,18.0)
-    place(node(db,"tree.hint"),0.0,20.0,width,18.0)
-    place(node(db,"tree.name"),0.0,44.0,width-155.0,24.0)
     tint(node(db,"tree.cancel"),p,false)
     tint(node(db,"tree.confirm"),p,true)
-    place(node(db,"tree.cancel"),width-151.0,42.0,60.0,28.0)
-    place(node(db,"tree.confirm"),width-88.0,42.0,88.0,28.0)
     tree_edit_show(db)
 }
 
+/// The tree has what the form, the agents' settings or a word on the folder leave of the sidebar.
 priv fn tree_edit_show(db: native.Obj) needs { native.Apple } {
     let editing = node(db,"tree.mode") != native.nil()
-    let writable = tree_writable(db)
     let agents = value(db,"agent.panelOpen") == 1.0
-    hidden(node(db,"tree.bar"),!writable || editing || agents)
+    let said = !editing && !agents && native.get(native.get(node(db,"tree.status"),c"stringValue"),c"length").bits() > 0
     hidden(node(db,"tree.form"),!editing)
-    for key in ["tree.status","tree.open","tree.local"] { hidden(node(db,key),editing || agents) }
+    hidden(node(db,"tree.status"),!said)
     for key in ["tree.drafts","tree.choose","tree.agents","tree.review"] { tree_enable(db,key,!editing) }
+    for key in ["tree.new","tree.folder"] { tree_enable(db,key,tree_adds(db)) }
     let scroll = node(db,"tree.scroll")
     let r = bounds(native.get(scroll,c"superview"))
-    place(scroll,8.0,64.0,r.w-16.0,r.h-if agents { 270.0 } else if writable { 150.0 } else { 120.0 })
+    // With nothing to list, the word stands where the list would.
+    let bare = native.get(node(db,"tree.outline"),c"numberOfRows").bits() == 0
+    let width = r.w-2.0*MAC_SIDE
+    let (th,hh) = (mac_fit(node(db,"tree.title"),width+4.0,2),mac_fit(node(db,"tree.hint"),width+4.0,2))
+    // The rows stay where they are while he looks for a place among them.
+    let typed = 19.0+hh+(if native.text(node(db,"tree.mode")) == "move" { std.f64.max(th,30.0) } else { th })
+    // Only a name to type needs its line.
+    let form = typed+(if native.yes(node(db,"tree.name"),c"isHidden") { 0.0 } else { 34.0 })+36.0
+    place(node(db,"tree.form"),MAC_SIDE,r.h-TREE_FOOT-form,width,form)
+    place(node(db,"tree.title"),-2.0,8.0,width+4.0,th)
+    place(node(db,"tree.hint"),-2.0,11.0+th,width+4.0,hh)
+    place(node(db,"tree.name"),0.0,typed,width,24.0)
+    place(node(db,"tree.cancel"),width-152.0,form-36.0,60.0,26.0)
+    place(node(db,"tree.confirm"),width-88.0,form-36.0,88.0,26.0)
+    let had = bounds(scroll).h
+    place(scroll,4.0,0.0,r.w-4.0,std.f64.max(0.0,r.h-TREE_FOOT-(if editing { form } else if agents { agent_high(db,r) } else if said && !bare { 30.0 } else { 0.0 })))
+    // The settings are about the chosen row, so a shorter tree still shows it.
+    if agents && bounds(scroll).h < had && tree_selection(node(db,"tree.outline")) != native.nil() {
+        native.set(node(db,"tree.outline"),c"scrollRowToVisible:",native.get(node(db,"tree.outline"),c"selectedRow"))
+    }
+    let _ = native.get(node(db,"tree.outline"),c"sizeLastColumnToFit")
+    place(node(db,"tree.status"),MAC_SIDE-2.0,if bare { 6.0 } else { r.h-TREE_FOOT-24.0 },r.w-2.0*MAC_SIDE+4.0,18.0)
 }
 
 priv fn tree_real_item(item: native.Obj) -> bool needs { native.Apple } {
@@ -88,7 +94,8 @@ test "tree moves reject cycles and no-ops, not sibling paths with the same prefi
 }
 
 priv fn tree_destination(source: native.Obj,target: native.Obj) -> bool needs { native.Apple } {
-    target != native.nil() && native.text(node(target,"id")) != "recent" &&
+    // Beside the rows is the folder itself.
+    native.text(node(target,"id")) != "recent" &&
         tree_move_allowed(native.text(node(source,"path")),native.text(node(target,"path")))
 }
 
@@ -96,24 +103,40 @@ priv fn tree_prompt(db: native.Obj,title: str,hint: str) needs { native.Apple } 
     text(node(db,"tree.title"),native.string(title))
     native.set(node(db,"tree.title"),c"setToolTip:",native.string(title))
     text(node(db,"tree.hint"),native.string(hint))
+    tree_edit_show(db)
 }
 
-/// Where an item is, as the tree names it.
+/// An item by the name it has in the tree.
 priv fn tree_name(item: native.Obj) -> str needs { native.Apple } {
     let path = native.text(node(item,"path"))
-    if tree_page(item) { "$path.md" } else { path }
+    tree_short(tree_title(std.path.file_name(path) ?? path,node(item,"folder") != native.nil()))
+}
+/// A long name leaves room for what is asked about it.
+priv fn tree_short(name: str) -> str {
+    let kept = ""
+    let n = 0u64
+    for c in name.chars() {
+        if n == 32 { return "${kept.trim()}…" }
+        if n < 30 { std.text.push_char(mut kept,c) }
+        n += 1
+    }
+    name.clone()
+}
+test "a prompt shortens a long name and never cuts a letter in two" {
+    assert tree_short("Morning") == "Morning"
+    assert tree_short("ééééééééééééééééééééééééééééééééé") == "éééééééééééééééééééééééééééééé…"
 }
 
 priv fn tree_edit_selection(db: native.Obj,item: native.Obj) needs { native.Apple } {
     let can_edit = tree_real_item(item)
-    for key in ["tree.rename","tree.trash"] { tree_enable(db,key,can_edit) }
+    for key in ["tree.rename","tree.move","tree.trash"] { tree_enable(db,key,can_edit) }
     tree_enable(db,"tree.page",can_edit && !native.text(node(item,"note")).is_empty())
     if native.text(node(db,"tree.mode")) != "move" { return }
     let source = node(db,"tree.source")
     let name = tree_name(source)
     let valid = tree_destination(source,item)
     let dest = if native.text(node(item,"id")).is_empty() { native.text(node(db,"notes.name")) } else { tree_name(item) }
-    let title = if !valid { "Choose a folder or note for “$name”" } else if native.text(node(item,"note")).is_empty() { "Move “$name” to “$dest”?" } else { "Move “$name” inside “$dest”?" }
+    let title = if !valid { "Choose where “$name” goes. “${native.text(node(db,"notes.name"))}” below is the top." } else if native.text(node(item,"note")).is_empty() { "Move “$name” to “$dest”?" } else { "Move “$name” inside “$dest”?" }
     tree_prompt(db,title,"Links to it will follow.")
     tree_enable(db,"tree.confirm",valid)
 }
@@ -162,28 +185,29 @@ priv fn tree_begin(db: native.Obj,action: str,item: native.Obj) needs { native.A
     }
     if source != native.nil() { native.put(db,"tree.source",source) }
     native.put(db,"tree.mode",native.string(action))
-    let path = tree_name(source)
+    let path = native.text(node(source,"path"))
+    let shown = tree_name(source)
     let folder = node(source,"folder") != native.nil()
     let page = tree_page(source)
     let name = node(db,"tree.name")
     let typing = create || action == "rename"
     hidden(name,!typing)
-    text(name,native.string(if action == "rename" { std.path.file_name(path) ?? path } else { "" }))
+    text(name,native.string(if action == "rename" { "${std.path.file_name(path) ?? path}${if page { ".md" } else { "" }}" } else { "" }))
     let confirm = if create { "Create" } else if action == "rename" { "Rename" } else if action == "move" { "Move here" } else { "Trash" }
     native.set(node(db,"tree.confirm"),c"setTitle:",native.string(confirm))
     native.identify(node(db,"tree.confirm"),"tree.confirm",confirm)
     tree_enable(db,"tree.confirm",true)
     if create {
-        let dest = if path.is_empty() { native.text(node(db,"notes.name")) } else { path.clone() }
+        let dest = if path.is_empty() { native.text(node(db,"notes.name")) } else { shown.clone() }
         let kind = if inside { "New page" } else if action == "new" { "New note" } else { "New folder" }
         tree_prompt(db,"$kind in “$dest”",if action != "folder" { "The filename gets .md at the end." } else { "Enter a folder name." })
     } else if action == "rename" {
-        tree_prompt(db,"Rename “$path”","Links to it will follow.")
+        tree_prompt(db,"Rename “$shown”","Links to it will follow.")
     } else if action == "trash" {
         let index = native.text(node(db,"notes.db"))
         let count = if folder && note_lookup(index,native.text(node(source,"id"))) is .Some(row) { note_inside_count(index,row) } else { 0 }
         let along = if count == 0 { "" } else if page { " and its ${note_pages(count)}" } else if count == 1 { " and the item in it" } else { " and the $count items in it" }
-        tree_prompt(db,"Move “$path”$along to the Trash?",if count > 0 { "All of it goes together. Links to it will stop working." } else if folder && !page { "The folder is empty." } else { "Links to this note will stop working." })
+        tree_prompt(db,"Move “$shown”$along to the Trash?",if count > 0 { "All of it goes together. Links to it will stop working." } else if folder && !page { "The folder is empty." } else { "Links to this note will stop working." })
     }
     let outline = node(db,"tree.outline")
     tree_edit_selection(db,tree_selection(outline))
@@ -275,10 +299,12 @@ pub fn tree_drop(move receiver: native.Obj,move cmd: native.Obj,move outline: na
 pub fn tree_accept(move receiver: native.Obj,move cmd: native.Obj,move outline: native.Obj,move info: native.Obj,move item: native.Obj,index: u64) -> bool {
     provide { native.Apple } {
         if !tree_drop_allowed(outline,info,item) { return false }
-        let row = native.send(outline,c"rowForItem:",item)
-        if row.bits() >= native.get(outline,c"numberOfRows").bits() { return false }
         let db = store(tree_root(outline))
-        tree_select(outline,row)
+        if item == native.nil() { native.set(outline,c"deselectAll:",native.nil()) } else {
+            let row = native.send(outline,c"rowForItem:",item)
+            if row.bits() >= native.get(outline,c"numberOfRows").bits() { return false }
+            tree_select(outline,row)
+        }
         tree_begin(db,"move",node(db,"tree.drag"))
         true
     }

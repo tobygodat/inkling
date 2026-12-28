@@ -81,6 +81,37 @@ test "conversation keeps latest 200 with citations and survives relaunch" {
     }
 }
 
+test "a conversation kept before passages were listed takes new turns and loses nothing" {
+    provide { std.sys.MemFs } {
+        // As the Swift app and the first Blood ones wrote it, with and without a chapter's title.
+        let old = r#"{
+  "turns" : [
+    { "answer" : "Alone. [1]", "asked" : "What of solitude?", "citations" : [
+        { "chapter" : 4, "end" : 31, "item" : "walden", "n" : 1, "place" : "Solitude", "start" : 4, "title" : "Walden", "words" : "I love to be alone.\nI 🌊 do." } ],
+      "context" : "Walden · Solitude", "edit" : false, "made" : 1763200000000 },
+    { "answer" : "Version 1 is in the draft to review.", "asked" : "Fix grammar", "citations" : [ ], "context" : "Letter", "edit" : true, "made" : 1763200000001 },
+    { "answer" : "Sand. [1]", "asked" : "What of dunes?", "citations" : [ { "chapter" : 0, "end" : 4, "item" : "a", "n" : 1, "start" : 0, "title" : "Dunes", "words" : "Sand" } ], "context" : "Inbox", "made" : 1763200000002 }
+  ]
+}"#
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.write_text("data/conversation.json",old)?
+        let kept = core.conversation.Conversation.load("data")
+        assert kept.turns.len() == 3 && kept.turns[0].citations[0].place == "Solitude" && kept.turns[0].citations[0].words == "I love to be alone.\nI 🌊 do."
+        assert kept.turns[1].edit && kept.turns[2].citations[0].place == ""
+        for t in kept.turns { assert t.sent.is_empty(); for c in t.citations { assert c.mark == "" } }
+        let before = kept.turns.clone()
+        let long = "${"The same line of an estuary. ".repeat(40)}🌊 And its end."
+        let sent = core.conversation.Citation { n: 2,item: "marks:k",title: "On Tides",place: "Highlights",chapter: 0,start: 9,end: 9+long.len(),words: long.clone(),mark: "m40" }
+        kept.push(core.conversation.Turn { asked: "New?",context: "Inbox",answer: "Yes.",sent: [sent.clone()],made: 1763200000003 })
+        kept.save("data")?
+        let back = core.conversation.Conversation.load("data")
+        assert back == kept && back.turns.slice(0,3) == before && back.turns[3].sent == [sent]
+        // What the app that wrote the old file asks of each passage is still there.
+        let raw = std.sys.Fs.read_text("data/conversation.json")?
+        assert raw.contains("\"citations\"") && raw.contains("\"words\"")
+    }
+}
+
 test "settings and independent reading layout survive a reload" {
     provide { std.sys.MemFs } {
         let s = core.store.Settings.load("data")

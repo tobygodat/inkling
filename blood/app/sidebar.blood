@@ -1,6 +1,6 @@
 namespace app
 
-/// Keep the rail and the list mounted as one unit, including during a reversal.
+/// The sidebar is a slim rail of sections and the list of the open one. It moves as one unit, including during a reversal.
 /// Only the visible panel reserves space in the reading column.
 pub fn panel_visible(db: native.Obj, l: Layout) -> bool needs { native.Apple } {
     value(db,"sidebarHidden")==0.0 && (value(db,"panel.overlay")==1.0 || value(db,"page")==0.0 || (!l.compact && value(db,"tab")!=2.0))
@@ -8,6 +8,11 @@ pub fn panel_visible(db: native.Obj, l: Layout) -> bool needs { native.Apple } {
 pub fn page_left(db: native.Obj,l: Layout) -> f64 needs { native.Apple } {
     if native.phone() || l.compact || value(db,"tab")==2.0 || !panel_visible(db,l) { 0.0 } else { l.side+l.list }
 }
+
+/// A list that fills the window lies over Ask.
+pub fn ask_covered(db: native.Obj,l: Layout) -> bool needs { native.Apple } { !native.phone() && l.compact && panel_visible(db,l) }
+/// What the Mac's list, and what is playing under it, leave at the foot for Sync stopped.
+pub fn side_foot_room(db: native.Obj) -> f64 needs { native.Apple } { if value(db,"account.stopped") != 0.0 { 58.0 } else { 0.0 } }
 
 /// Ask's place across the window: the middle of the page, or as far over as the panel on a draft needs.
 pub fn ask_across(db: native.Obj,l: Layout,most: f64,gap: f64) -> (f64,f64) needs { native.Apple } {
@@ -32,7 +37,7 @@ pub fn panel_icon(b: native.Obj, name: str, id: str, title: str, size: f64, tint
     native.set(b,c"setContentTintColor:",native.color(tint))
     native.set(b,c"setToolTip:",native.string(title))
     native.identify(b,id,title)
-    native.fill(b,background,12.0)
+    native.fill(b,background,8.0)
 }
 
 pub fn panel_frame(root: native.Obj,mount: bool,l: Layout,p: native.Palette) needs { native.Apple } {
@@ -48,64 +53,143 @@ pub fn panel_frame(root: native.Obj,mount: bool,l: Layout,p: native.Palette) nee
     let _ = native.Apple.scalar(layer,native.Apple.sel(c"setShadowRadius:"),20.0)
     native.Apple.size(layer,native.Apple.sel(c"setShadowOffset:"),native.Size { w:0.0,h:0.0 })
     let old = frame_of(panel)
-    let width = if l.compact { l.width } else { l.side+l.list }
-    place(panel,if show { 0.0 } else { -width-60.0 },0.0,width,l.height)
+    place(panel,if show { 0.0 } else { -l.side-l.list-60.0 },0.0,l.side+l.list,l.height)
     mac_group_shown(panel,show)
     if !show && native.yes_to(mac_focused(native.get(root,c"window")),c"isDescendantOf:",panel) { native.set(native.get(root,c"window"),c"makeFirstResponder:",root) }
     mac_panel_motion(db,show,old,l)
 }
 
+/// Beside the window's buttons: the open section and what its list can do. What narrows the list has a line
+/// under them while it is in use.
+const SIDE_BUTTON: f64 = 28.0
+const SIDE_LINE: f64 = 10.0
+const SIDE_LIST: f64 = 50.0
+/// Clear of the button that hides the sidebar.
+const SIDE_NAME: f64 = 122.0
+
+pub fn side_button(v: native.Obj,l: Layout,from_end: u64) needs { native.Apple } {
+    place(v,l.list-8.0-(SIDE_BUTTON+2.0)*(from_end+1).to_f64()+2.0,SIDE_LINE,SIDE_BUTTON,SIDE_BUTTON)
+}
+
 pub fn panel_header(db:native.Obj,l:Layout,p:native.Palette) -> f64 needs { native.Apple } {
     let tab = value(db,"tab").to_u64()
     let search = value(db,"searching")==1.0
-    let heading = node(db,"page-heading")
-    hidden(heading,search)
-    style(heading,"Inter-SemiBold",15.0,p.ink)
-    lines(heading,1)
-    if collection_picking(db) { text(heading,native.string(list_name(db))) }
-    // Clear of the toggle, where the writing page has its title too.
-    baseline(heading,56.0,29.5,l.list-186.0,22.0)
-    let _ = native.get(heading,c"sizeToFit")
-    let named = std.f64.min(std.f64.ceil(bounds(heading).w),l.list-126.0-56.0-(if collection_picking(db) { 56.0 } else { 0.0 }))
-    baseline(heading,56.0,29.5,named,22.0)
+    let y = SIDE_LIST
     let field = node(db,"search")
     hidden(field,!search)
-    native.set(field,c"setBordered:",native.nil())
-    native.set(field,c"setDrawsBackground:",native.nil())
-    style(field,"Inter-Regular",14.0,p.ink)
-    let short = if tab==2 { 0.0 } else { 38.0 }
-    place(field,61.0,15.0,l.list-161.0-short,20.0)
     let plate = node(db,"settings.searchPlate")
     hidden(plate,!search)
-    native.fill(plate,p.segment,9.0)
-    place(plate,51.0,8.0,l.list-145.0-short,32.0)
+    if search {
+        native.fill(plate,p.segment,8.0)
+        place(plate,MAC_SIDE-8.0,y,l.list-2.0*(MAC_SIDE-8.0),28.0)
+        side_field(field,l,y,p)
+        y += 34.0
+    }
     let lens = node(db,"panel.search")
-    panel_icon(lens,if search { "xmark" } else { "magnifyingglass" },"panel.search",if search { "Close Search" } else { "Search" },15.0,p.muted,p.ground)
-    place(lens,l.list-88.0,7.0,34.0,34.0)
+    panel_icon(lens,if search { "xmark" } else { "magnifyingglass" },"panel.search",if search { "Close Search" } else { "Search" },13.5,p.muted,p.ground)
+    side_button(lens,l,1)
     let books = tab==1
     let chosen = if tab==2 { 0u64 } else { value(db,if books { "bookFilter" } else { "filter" }).to_u64() }
     let group = !collection_open(db).is_empty()
     let filter = node(db,"panel.filter")
     hidden(filter,tab==2)
-    panel_icon(filter,"line.3.horizontal.decrease","panel.filter","Filter",15.0,if chosen==0 && !group { p.muted } else { native.navigation(p) },p.ground)
+    panel_icon(filter,"line.3.horizontal.decrease","panel.filter","Filter",13.5,if chosen==0 && !group { p.muted } else { native.navigation(p) },p.ground)
     native.set(filter,c"setAccessibilityValue:",native.string(if group { list_name(db) } else { filter_name(books,chosen) }))
-    place(filter,l.list-126.0,7.0,34.0,34.0)
-    // The filter in use stands beside the title, and a click on it brings the whole list back.
+    side_button(filter,l,2)
+    // The filter in use has a line over the list, and a click on it brings the whole list back.
+    let picking = collection_picking(db)
+    let heading = node(db,"page-heading")
+    let named = std.f64.ceil(native.Apple.dimensions(quiet_measure(native.text(native.get(heading,c"stringValue"))),native.Apple.sel(c"size")).w)+6.0
+    let x = SIDE_NAME-l.side
+    // It gives way when the list is dragged too narrow for it.
+    hidden(heading,!picking && x+named > l.list-8.0-(SIDE_BUTTON+2.0)*3.0)
+    style(heading,"Inter-SemiBold",13.0,p.ink)
+    lines(heading,1)
+    if !picking { place(heading,x,SIDE_LINE+5.5,named,17.0) }
     let clear = node(db,"filter.clear")
-    hidden(clear,(chosen==0 && !group) || (search && !collection_picking(db)))
-    if chosen!=0 || group {
-        let picking = collection_picking(db)
+    hidden(clear,(chosen==0 && !group) || (search && !picking))
+    if (chosen!=0 || group) && (!search || picking) {
         let name = if group { list_name(db) } else { filter_name(books,chosen) }
         native.identify(clear,"filter.clear",if picking { "Done adding to $name" } else { "$name. Show all" })
         native.set(clear,c"setToolTip:",native.string(if picking { "Done" } else { "Show All" }))
-        mac_word(clear,if picking { "Done" } else { "$name  ×" },"Inter-Medium",13.0,native.navigation(p),p)
+        mac_word(clear,if picking { "Done" } else { "$name  ×" },"Inter-Medium",12.5,native.navigation(p),p)
+        native.set(native.get(clear,c"cell"),c"setLineBreakMode:",native.num(5))
         let _ = native.get(clear,c"sizeToFit")
-        place(clear,56.0+named+8.0,13.0,std.f64.min(std.f64.ceil(bounds(clear).w),l.list-126.0-64.0-named),22.0)
+        let room = l.list-2.0*MAC_SIDE
+        let wide = std.f64.min(std.f64.ceil(bounds(clear).w),room)
+        if picking {
+            text(heading,native.string(name))
+            place(heading,MAC_SIDE-2.0,y+3.0,room-wide-6.0,17.0)
+        }
+        place(clear,if picking { l.list-MAC_SIDE-wide } else { MAC_SIDE },y,wide,22.0)
         native.fill(clear,p.ground,6.0)
+        y += 28.0
     }
     mac_filter_item(native.get(node(db,"panel"),c"superview"))
-    save(db,"start",53.0)
-    53.0
+    save(db,"start",y)
+    y
+}
+pub fn side_field(v: native.Obj,l: Layout,y: f64,p: native.Palette) needs { native.Apple } {
+    native.set(v,c"setBordered:",native.nil())
+    native.set(v,c"setDrawsBackground:",native.nil())
+    native.set(v,c"setFocusRingType:",native.num(1))
+    style(v,"Inter-Regular",13.0,p.ink)
+    place(v,MAC_SIDE,y+5.0,l.list-2.0*MAC_SIDE,18.0)
+}
+
+/// Where the width is kept. A snapshot build has nowhere, unless a proof gives it a place of its own.
+priv fn side_prefs(db: native.Obj) -> native.Obj needs { native.Apple } {
+    if native.snapshots() { node(db,"panel.prefs") } else { native.preferences() }
+}
+/// The width the sidebar was left at.
+pub fn side_width(db: native.Obj) -> f64 needs { native.Apple } {
+    if native.phone() { return SIDE_WIDE }
+    if value(db,"panel.width")==0.0 && side_prefs(db)!=native.nil() { save(db,"panel.width",value(side_prefs(db),"inkling.sidebarWidth")) }
+    let w = value(db,"panel.width")
+    if w<=0.0 { SIDE_WIDE } else { w }
+}
+priv fn side_widen(root: native.Obj,to: f64) needs { native.Apple,Library } {
+    let db = store(root)
+    let l = measure(value(db,"layoutWidth"),value(db,"layoutHeight"),0.0,0.0,17.0,false,std.f64.floor(to))
+    save(db,"panel.width",l.side+l.list)
+    save(db,"mac.instant",value(db,"mac.instant")+1.0)
+    refresh(root,false)
+    save(db,"mac.instant",value(db,"mac.instant")-1.0)
+}
+priv fn side_keep(db: native.Obj) needs { native.Apple } {
+    if side_prefs(db)!=native.nil() { native.put(side_prefs(db),"inkling.sidebarWidth",native.number(value(db,"panel.width"))) }
+}
+/// The sidebar's edge. It is dragged to another width, and two clicks bring back the one it came with.
+@c_fn("ink_side_edge")
+pub fn side_edge(move v: native.Obj,move cmd: native.Obj,move event: native.Obj) {
+    provide { Services,native.Apple } {
+        let root = native.Apple.associated(v,native.Apple.sel(c"inkRoot"))
+        let db = store(root)
+        if cmd==native.Apple.sel(c"mouseUp:") { side_keep(db); return }
+        let x = native.Apple.dimensions(event,native.Apple.sel(c"locationInWindow")).w
+        if cmd==native.Apple.sel(c"mouseDown:") {
+            save(db,"panel.grab",bounds(node(db,"panel")).w-x)
+            if native.get(event,c"clickCount").bits()==2 { side_widen(root,SIDE_WIDE); save(db,"panel.grab",SIDE_WIDE-x) }
+            return
+        }
+        side_widen(root,x+value(db,"panel.grab"))
+    }
+}
+@c_fn("ink_side_cursor")
+pub fn side_cursor(move v: native.Obj,move cmd: native.Obj) {
+    provide { native.Apple } {
+        native.Apple.cursor_rect(v,native.Apple.sel(c"addCursorRect:cursor:"),bounds(v),native.get(native.Apple.cls(c"NSCursor"),c"resizeLeftRightCursor"))
+    }
+}
+@c_fn("ink_side_step")
+pub fn side_step(move v: native.Obj,move cmd: native.Obj) -> bool {
+    provide { Services,native.Apple } {
+        let root = native.Apple.associated(v,native.Apple.sel(c"inkRoot"))
+        let db = store(root)
+        side_widen(root,bounds(node(db,"panel")).w+(if cmd==native.Apple.sel(c"accessibilityPerformIncrement") { 20.0 } else { -20.0 }))
+        side_keep(db)
+        true
+    }
 }
 
 pub fn sidebar(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { native.Apple } {
@@ -116,6 +200,13 @@ pub fn sidebar(root: native.Obj, mount: bool, l: Layout, p: native.Palette) need
     if mount {
         native.add(panel,bar)
         let _ = box(db,panel,"panel.edge")
+        let grip = native.make(c"InkSideEdge")
+        native.Apple.associate(grip,native.Apple.sel(c"inkRoot"),root,0)
+        native.set(grip,c"setAccessibilityElement:",native.num(1))
+        native.set(grip,c"setAccessibilityRole:",native.string("AXSplitter"))
+        native.identify(grip,"panel.grip","Sidebar width")
+        native.add(panel,grip)
+        native.put(db,"panel.grip",grip)
         let _ = button(root,panel,"account.banner","Sync stopped",799)
         let _ = button(root,root,"toggleSidebar","",70)
         for i in 0u64..3 {
@@ -130,35 +221,38 @@ pub fn sidebar(root: native.Obj, mount: bool, l: Layout, p: native.Palette) need
     }
     let edge = node(db,"panel.edge")
     native.fill(edge,p.hairline,0.0)
-    hidden(edge,l.compact)
     place(edge,l.side+l.list-1.0,0.0,1.0,l.height)
+    let grip = node(db,"panel.grip")
+    place(grip,l.side+l.list-6.0,0.0,6.0,l.height)
+    for v in [edge,grip] { hidden(v,l.compact) }
+    native.set(grip,c"setAccessibilityValue:",native.number(l.side+l.list))
+    native.set(native.get(grip,c"window"),c"invalidateCursorRectsForView:",grip)
     let toggle = node(db,"toggleSidebar")
     let shown = panel_visible(db,l)
     hidden(toggle,false)
-    place(toggle,90.0,17.0,34.0,34.0)
-    panel_icon(toggle,"sidebar.left","toggleSidebar",if shown { "Hide Sidebar" } else { "Show Sidebar" },16.0,p.muted,p.ground)
+    place(toggle,88.0,SIDE_LINE+10.0,SIDE_BUTTON,SIDE_BUTTON)
+    panel_icon(toggle,"sidebar.left","toggleSidebar",if shown { "Hide Sidebar" } else { "Show Sidebar" },14.5,p.muted,p.ground)
     native.set(native.get(toggle,c"layer"),c"setBackgroundColor:",native.nil())
     let add = node(db,"add")
-    place(add,l.list-50.0,7.0,34.0,34.0)
-    panel_icon(add,if selected==2 { "square.and.pencil" } else { "plus" },if selected==2 { "new-document" } else { "add" },["Save Link","Add Book","New Document"][selected],16.0,p.muted,p.ground)
-    hidden(node(db,"search"),value(db,"searching")==0.0)
-    hidden(node(db,"settings.searchPlate"),value(db,"searching")==0.0)
+    side_button(add,l,0)
+    panel_icon(add,if selected==2 { "square.and.pencil" } else { "plus" },if selected==2 { "new-document" } else { "add" },["Save Link","Add Book","New Document"][selected],14.0,p.muted,p.ground)
     hidden(node(db,"divider"),true)
-    place(bar,22.0,63.0,48.0,140.0)
+    place(bar,0.0,60.0,l.side,120.0)
     hidden(bar,false)
     native.fill(bar,p.ground,0.0)
     for i in 0u64..3 {
         let id = ["tab-inbox","tab-library","tab-writing"][i].clone()
         let row = node(db,id)
-        place(row,3.0,i.to_f64()*48.0,42.0,42.0)
-        panel_icon(row,active_symbol(id,["tray","books.vertical","doc.text"][i],selected==i),id,["Inbox","Library","Writing"][i],17.0,if selected==i { native.navigation(p) } else { p.muted },if selected==i { native.wash(p) } else { p.ground })
-        native.set(row,c"setAccessibilityValue:",native.number(if selected==i { 1.0 } else { 0.0 }))
-        native.set(row,c"setAccessibilitySelected:",native.num(if selected==i { 1 } else { 0 }))
+        let on = selected==i
+        panel_icon(row,active_symbol(id,["tray","books.vertical","doc.text"][i],on),id,["Inbox","Library","Writing"][i],15.0,if on { native.navigation(p) } else { p.muted },if on { native.wash(p) } else { p.ground })
+        place(row,(l.side-SIDE_BUTTON)/2.0,30.0*i.to_f64(),SIDE_BUTTON,SIDE_BUTTON)
+        native.set(row,c"setAccessibilityValue:",native.number(if on { 1.0 } else { 0.0 }))
+        native.set(row,c"setAccessibilitySelected:",native.num(if on { 1 } else { 0 }))
     }
     let banner = node(db,"account.banner")
     hidden(banner,value(db,"account.stopped")==0.0)
     native.identify(banner,"sync-stopped-banner","Sync stopped")
-    place(banner,l.side,l.height-(if l.compact { 116.0 } else { 55.0 }),l.list-16.0,38.0)
+    place(banner,l.side,l.height-55.0,l.list-16.0,38.0)
     native.fill(banner,p.ground,8.0)
     mac_caption(banner,"●  Sync stopped","Inter-Medium",12.0,p.ink)
     let (x,width) = ask_bar_across(db,l)

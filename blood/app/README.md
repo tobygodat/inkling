@@ -53,12 +53,14 @@ text or a reading list row. Reading progress is independent of tab selection.
 | --- | --- |
 | main.blood | AppKit entry point, common root, native callbacks and dispatch |
 | ios/phone.blood | UIKit scenes and the system navigation controller |
-| registry.blood, sidebar.blood | Screen order, phone dock and Mac sidebar |
+| registry.blood, sidebar.blood | Screen order, phone dock, and the Mac's sidebar: its rail, top row and the edge that is dragged. Its width is `inkling.sidebarWidth` in the preferences, which a snapshot build never reads or writes |
+| note_tree.blood, note_tree_edit.blood, agent_panel.blood | Writing's folder in the Mac sidebar, what it asks before a change, and what agents may do in it |
 | state.blood, layout.blood | Page transition, scroll intent and geometry |
 | header.blood, narrowing.blood | Root navigation item, search, filters and removable chips |
 | shortcuts.blood, profile.blood, customize.blood | Pinned destinations, tab state and native pushes |
 | collections.blood, collection_proof.blood | His collections of articles and books: menus, the list while one is open, and the Mac's proof. Kept by `books/collections.blood` in `library/collections.json` |
 | voice_piece.blood, voice_queue.blood, listen_proof.blood | What is playing, apart from the page on screen: its text, the kept listening place, the sleep timer, Up Next, the strip that shows it elsewhere, and the Mac's proof. Kept by `books/listening.blood` in `library/listening.json` |
+| voice_draft.blood | A draft read back word for word: the copy that plays, the marks in the editor, the pause when he types and the sentence it goes on from |
 | voice_remote.blood, voice_session.blood | Listening from outside the app: how far a skip goes, the time and picture the lock screen and Control Center show, and shorter silences. `INKLING_SILENT_SPEECH=muted` plays in full at no volume, for a proof of these |
 | sorting.blood | Sorts new pieces into collections in the background, by the rules in `books/sorting.blood`. What it read is kept in `library/sorted.json`, which can be lost. Collections go to his other devices by `sync/collections.blood` |
 | collection.blood, scrub.blood, archive.blood | UIKit collection document, list transitions and row actions |
@@ -155,6 +157,25 @@ state. The reader uses the same loader with a 6 MiB limit for previews.
 Search is a shared field. Each list stores its own query and restores
 it on tab return, including when the first view back is the reader.
 
+What is typed there is looked for in every article, book, note, draft and
+highlight. `find_index.blood` keeps their words in `Search/index.sqlite` in
+the data folder, an SQLite FTS5 index with nothing in it that isn't
+elsewhere: a damaged one, or one of another `FIND_VERSION`, is deleted and
+made again. `find_work.blood` brings it up to date on a worker after the
+library, a note or a draft changes, reading only what changed.
+`find_show.blood` puts the results in the list and opens one at its words,
+which leaves the saved reading place alone until he scrolls on.
+`find_open.blood` opens anything that isn't in the reader: `find_open_place`
+takes a `FindPlace` and brings its words into view in a draft, a note or
+imported highlights, or gives back false if the piece is gone. Back is to
+the same results as far down as they were, in the list the piece is in; a
+note's stay over the Mac's folder until the search is closed. A passage of
+the index holds many short highlights, so `find_mark` works out which
+highlight or comment a match is in from the notebook as it is now. The Mac
+proof is `INKLING_FIND_PROOF=1`, the iPhone's is
+`FoundationJourney/testSearchOpensAtTheWords`, and `INKLING_FIND_BENCH=<folder of notes>`
+writes timings to `timings.txt`.
+
 The iPhone build embeds InklingShare. Both bundles use the app's
 `InklingAppGroup` value. The build renders a shared
 entitlement file beside the unsigned products and embeds the group in
@@ -173,6 +194,28 @@ Opening the composer does not send anything. Live submission uses the
 selected provider, native Keychain and URLSession. Headless submission
 uses a fake answer. Headless link fetches accept only loopback fixtures.
 
+`ask_library.blood` picks the passages from the search index, at most
+`ASK_MOST` in all and `ASK_EACH` from one piece. The index can be behind,
+so each passage is looked for word for word in the live book, draft, note
+or highlight, and one that isn't there is left out. Comments on imported
+highlights are never sent. `ask_writing` in `settings.json` lets notes and
+drafts in; it is off at first and doesn't sync. `Turn.sent` keeps what went
+without being cited, whole, as `Turn.citations` does for the rest: at most
+200 turns, in `conversation.json` alone, which Clear empties. The words
+that went from the page itself (`reader_ask_body`, cut at the end of its
+chapter) are not kept there. A card carries its own question (`AskCard`),
+so the same passage under two questions opens at the words of each.
+`find_cited` opens notes, drafts and highlights through `find_open_place`.
+`Citation.mark` is the id of the imported highlight, and only that one is
+opened, wherever it stands in its notebook now. A conversation from before
+`mark` goes by the words. When what a card cites is gone, or his writing
+can't be saved, Ask stays open. A note or draft whose passage has changed
+opens and says so. A cited book opens like a search result: his place stays
+until he scrolls on. Earlier turns are never part of a request. The Mac proof is `INKLING_ASK_PROOF=1` with `INKLING_FAKE_AI=1`: it writes each
+request to `asked.json` in the data folder instead of sending it, and
+rebuilds the whole body from the kept turn, which has to match byte for
+byte apart from the page's own words, which it hands back to be checked.
+
 Native UI handles stay on the main thread. `submit` copies immutable input,
 retains a job for the dispatch queue, and passes the root as an opaque
 return address. `complete` consumes the retain from `native.post` on the
@@ -189,6 +232,20 @@ picture's record, stays as it was made.
 - `compare/app/races.sh APP` opens pages while their jobs are being filled
   and fails if two threads use one at once. It takes a Mac snapshot build,
   or a simulator build with `RACES_UDID`.
+- `compare/app/film.sh MOVE` films the Mac app off screen, following
+  `moves.txt`. A step can also drag or double-click the sidebar's edge, press
+  a command in the menu bar or a right-click menu, drop one row of Writing on
+  another, and show the window as it looks in front. The verbs are in `film.m`.
+- `compare/app/notes.py`, `note_pages.py` and `agents.py` prove Writing's
+  folder, with the `com.tobygodat.inkling.noteproof` bundle ID and made-up
+  notes under `/private/tmp`.
+- `compare/app/side.py` proves the Mac's sidebar at 234 pt and in windows down
+  to 420 by 420, with Agents and a new note open, a search, the strip of
+  what is playing, and sync stopped, for which it only sets what a stopped
+  account leaves. It walks the settings for agents both ways with Tab, through
+  `access.m`, then proves Search Sidebar and the width kept between launches.
+  The width goes in a preferences domain the script makes and deletes. Its
+  pictures land in `out/notes/side`.
 - `compare/app/compare.sh` runs Swift/Blood travel, dock and folding
   comparisons, checks the demo against Swift and exercises missing artwork
   offline. The portable driver uses a test hash. The app uses CommonCrypto.
@@ -213,8 +270,8 @@ picture's record, stays as it was made.
 For the Mac list comparison, run with `INKLING_MAC_LISTS=1` and compare
 the resulting directory with
 `uv run --no-project --with pillow python compare/app/pixels.py --mac-lists out/mac-run/RUN_ID --pairs out/mac-pairs`.
-This reports the 578 pt sidebar and list area separately from each full
-frame and checks the settings window sizes.
+This reports the left 578 pt, where the Swift app has its sidebar and list,
+separately from each full frame and checks the settings window sizes.
 
 After collecting a paired run, use
 `uv run --no-project --with pillow python compare/app/pixels.py --run out/mac-run/RUN_ID --pairs out/pairs`.

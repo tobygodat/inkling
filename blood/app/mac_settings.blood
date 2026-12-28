@@ -7,6 +7,7 @@ pub fn settings_pages() -> Vec<SettingsPage> {
     [
         SettingsPage { key: "appearance",title: "Reading",icon: "textformat.size" },
         SettingsPage { key: "writing",title: "Writing",icon: "doc.text" },
+        SettingsPage { key: "listening",title: "Listening",icon: "headphones" },
         SettingsPage { key: "feeds",title: "Feeds",icon: "dot.radiowaves.up.forward",group: true },
         SettingsPage { key: "newsletters",title: "Newsletters",icon: "envelope" },
         SettingsPage { key: "provider",title: "AI Provider",icon: "sparkles",group: true },
@@ -214,35 +215,41 @@ priv fn swatches(f: Form,section: str,top: f64) needs { native.Apple } {
     }
 }
 
-const SAMPLE: str = "I went to the woods because I wished to live deliberately, to front only the essential facts of life, and see if I could not learn what it had to teach, and not, when I came to die, discover that I had not lived. I did not wish to live what was not life, living is so dear; nor did I wish to practise resignation, unless it was quite necessary. I wanted to live deep and suck out all the marrow of life."
+const SAMPLE: str = "To be awake is to be alive.\nI have never yet met a man who was quite awake. How could I have looked him in the face? We must learn to reawaken and keep ourselves awake, not by mechanical aids, but by an infinite expectation of the dawn, which does not forsake us in our soundest sleep. I know of no more encouraging fact than the unquestionable ability of man to elevate his life by a conscious endeavor."
+/// How far down the rows of a page with a sample begin. The sample stays while they scroll under it.
+pub const MAC_HEAD: f64 = 246.0
+const SAMPLE_HIGH: f64 = 166.0
 
-/// A page seen through a window: the paper, the font, the size and the lines as they will be.
-priv fn mac_sample(f: Form,section: str,y: f64,h: f64) needs { native.Apple } {
+/// The title of a page, in the page or above the rows.
+pub fn Form.mac_title(f: Form,title: str) needs { native.Apple } {
+    let v = label(f.db,f.doc,"settings.title",title)
+    style(v,"SourceSerif4-Semibold",24.0,f.p.ink)
+    heading_trait(v)
+    baseline(v,MAC_TEXT,46.0,f.w-2.0*MAC_TEXT,34.0)
+}
+pub fn mac_sampled(key: str) -> bool { key == "appearance" || key == "writing" }
+
+/// A page seen through a window: the paper and the type as they will be.
+pub fn Form.mac_sample(f: Form,writing: bool) needs { native.Apple } {
     let db = f.db
+    let section = if writing { "writing" } else { "reading" }
     let modes = core.appearance.modes()
     let which = 0u64
     for i in 3u64..modes.len() { if modes[i].label() == native.text(node(db,"settings.$section.mode")) { which = i-2 } }
     let paper = paper_palette(which,app_palette(db))
-    let w = f.w-2.0*MAC_EDGE
+    let (w,h) = (f.w-2.0*MAC_EDGE,SAMPLE_HIGH)
     let page = box(db,f.doc,"settings.sample.page")
     native.fill(page,paper.ground,12.0)
     native.set(native.get(page,c"layer"),c"setMasksToBounds:",native.num(1))
     outline(page,f.p.hairline,1.0)
-    place(page,MAC_EDGE,y,w,h)
-    let size = value(db,"settings.$section.size")
-    let line = size*value(db,"settings.$section.spacing")/100.0
-    let para = native.make(c"NSMutableParagraphStyle")
-    for sel in [c"setMinimumLineHeight:",c"setMaximumLineHeight:"] { let _ = native.Apple.scalar(para,native.Apple.sel(sel),line) }
-    let font = reader_face_font(native.text(node(db,"settings.$section.face")),false,false,size)
-    let attributes = native.make(c"NSMutableDictionary")
-    native.put(attributes,"NSParagraphStyle",para)
-    native.put(attributes,"NSFont",font)
-    native.put(attributes,"NSColor",native.color(paper.ink))
-    let words = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSAttributedString"),c"alloc"),native.Apple.sel(c"initWithString:attributes:"),native.string(SAMPLE),attributes))
+    place(page,MAC_EDGE,MAC_TOP+2.0,w,h)
     let v = label(db,page,"settings.sample.words","")
     lines(v,0)
+    let words = passage_text(db,SAMPLE,writing,paper)
     native.set(v,c"setAttributedStringValue:",words)
     // The room above the first line grows with the line. The letters start at one height.
+    let font = native.msg_three(words,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("NSFont"),native.nil(),native.nil())
+    let line = value(db,"settings.$section.size")*value(db,"settings.$section.spacing")/100.0
     let lead = line-native.Apple.d(font,native.Apple.sel(c"ascender"))+native.Apple.d(font,native.Apple.sel(c"descender"))
     place(v,26.0,22.0-std.f64.max(0.0,lead),w-52.0,900.0)
     // It reaches far past its window, over what VoiceOver should come to next.
@@ -257,11 +264,20 @@ priv fn mac_sample(f: Form,section: str,y: f64,h: f64) needs { native.Apple } {
     native.set(native.get(foot,c"layer"),c"addSublayer:",fade)
 }
 
-pub fn mac_appearance(f: Form,section: str,start: f64) -> f64 needs { native.Apple } {
+/// The commands of the type rows: a font each, then two for every other row.
+pub const TYPE_FACE: u64 = 870
+const TYPE_WEIGHT: u64 = 882
+const TYPE_ALIGN: u64 = 884
+const TYPE_PARAGRAPHS: u64 = 886
+const TYPE_LETTERS: u64 = 888
+const TYPE_WORDS: u64 = 890
+pub const TYPE_WIDE: u64 = 893
+
+pub fn mac_appearance(f: Form,section: str) -> f64 needs { native.Apple } {
     let db = f.db
-    mac_sample(f,section,start+4.0,148.0)
-    swatches(f,section,start+168.0)
-    let y = start+250.0
+    swatches(f,section,6.0)
+    let y = 90.0f64
+    let detail = if section == "writing" { draft_detail(db) } else { reading_detail(db) }
     let pick = f.mac_choice("Font",native.text(node(db,"settings.$section.face")),"face",691,y)
     native.put(db,"settings.facePick",pick)
     native.put(db,"settings.faceMenu",node(db,"settings.choicePlate"))
@@ -272,11 +288,52 @@ pub fn mac_appearance(f: Form,section: str,start: f64) -> f64 needs { native.App
     y = f.mac_steps("Size","${size.to_i64()}","step-0",692,(size > 15.0,size < 32.0),y)
     let spacing = value(db,"settings.$section.spacing")
     y = f.mac_steps("Line height",line_label(spacing,false),"step-1",694,(spacing > 120.0,spacing < 220.0),y)
-    if section == "writing" { return y }
+    let wide = value(db,"settings.$section.width")
+    y = f.mac_steps("Page width","${wide.to_i64()}","width",TYPE_WIDE-1,(wide > core.appearance.NARROWEST.to_f64(),wide < core.appearance.WIDEST.to_f64()),y)
+    y = f.mac_segments("Weight",["Regular","Bold"],TYPE_WEIGHT,detail.weight,y)
+    y = f.mac_group("Spacing",y)
+    y = f.mac_steps("Paragraphs",["Tight","Standard","Open","Wide"][detail.paragraphs],"paragraphs",TYPE_PARAGRAPHS,(detail.paragraphs > 0,detail.paragraphs < 3),y)
+    y = f.mac_steps("Letters",["Default","Slight","Open","Wide"][detail.letters],"letters",TYPE_LETTERS,(detail.letters > 0,detail.letters < 3),y)
+    y = f.mac_steps("Words",["Default","Slight","Open","Wide"][detail.words],"words",TYPE_WORDS,(detail.words > 0,detail.words < 3),y)
+    y = f.mac_segments("Alignment",["Natural","Justified"],TYPE_ALIGN,detail.alignment,y)
+    if detail.alignment == 1 { y = f.mac_note("Justified text uses automatic hyphenation.","",y) }
+    if section == "writing" { return quick_settings(f,y) }
     y = f.mac_group("App",y)
     y = f.mac_segments("Light or dark",["System","Light","Dark"],680,value(db,"tone").to_u64(),y)
     y = f.mac_segments("List density",["Compact","Comfortable"],683,value(db,"settings.density").to_u64(),y)
     f.mac_switch("Progress line while reading","reader-progress",718,value(db,"progressEnabled") == 1.0,y)
+}
+
+pub fn mac_type(root: native.Obj,tag: u64) needs { native.Apple,Library,std.sys.Fs } {
+    let db = store(root)
+    let writing = route(root) == "writing"
+    if tag < TYPE_WEIGHT {
+        if !save_face(db,writing,type_faces()[tag-TYPE_FACE]) { unsaved(db,"Couldn’t save this font. The page keeps the one it had."); return }
+        refresh(root,false)
+        redraw(root)
+        return
+    }
+    if tag >= TYPE_WIDE-1 {
+        if !save_width(db,writing,tag == TYPE_WIDE) { unsaved(db,"Couldn’t save this setting. The others haven’t changed."); return }
+        refresh(root,false)
+        redraw(root)
+        return
+    }
+    if tag < TYPE_PARAGRAPHS { set_detail(root,if tag < TYPE_ALIGN { "weight" } else { "alignment" },tag%2); return }
+    let d = if writing { draft_detail(db) } else { reading_detail(db) }
+    let (id,now) = if tag < TYPE_LETTERS { ("paragraphs",d.paragraphs) } else if tag < TYPE_WORDS { ("letters",d.letters) } else { ("words",d.words) }
+    set_detail(root,id,if tag%2 == 1 { std.num.min(3,now+1) } else if now == 0 { 0 } else { now-1 })
+}
+priv fn save_width(db: native.Obj,writing: bool,up: bool) -> bool needs { native.Apple,std.sys.Fs } {
+    let dir = directory(db)
+    if dir.is_empty() { return false }
+    let path = "$dir/settings.json"
+    let old = if std.sys.Fs.exists(path) ?? return false { core.files.read(path) ?? return false } else { r#"{"provider":"Claude"}"# }
+    let now = core.store.Settings.decode(old).look(if writing { .Writing } else { .Reading }).page_width
+    let .Some(next) = change_setting(old,writing,"page_width","${core.appearance.step_width(now,up)}") else { return false }
+    core.files.ordered(core.files.Destination { dir: dir.clone(),leaf: "settings.json",temp: "settings.tmp" },next) ?? return false
+    load_settings(db,dir)
+    true
 }
 
 /// The faces drop from the control that names the one in use, which lies under the pointer.
@@ -286,10 +343,22 @@ pub fn mac_face_menu(root: native.Obj) needs { native.Apple } {
     let section = if route(root) == "writing" { "writing" } else { "reading" }
     let now = native.text(node(db,"settings.$section.face"))
     let chosen = native.nil()
-    let faces = core.appearance.faces()
+    let faces = type_faces()
+    let (at,first) = (0u64,true)
     for i in 0u64..faces.len() {
-        command(menu,root,faces[i],"",720+i,false)
-        if faces[i] == now { chosen = native.send(menu,c"itemAtIndex:",native.num(i)) }
+        if i == 0 || faces[i] == "San Francisco" {
+            if !first { native.set(menu,c"addItem:",native.get(native.Apple.cls(c"NSMenuItem"),c"separatorItem")); at += 1 }
+            command(menu,root,if first { "Serif" } else { "Sans serif" },"",0,false)
+            first = false
+            at += 1
+        }
+        command(menu,root,faces[i],"",TYPE_FACE+i,false)
+        let item = native.send(menu,c"itemAtIndex:",native.num(at))
+        at += 1
+        let look = native.make(c"NSMutableDictionary")
+        native.put(look,"NSFont",reader_face_font(faces[i],false,false,15.0))
+        native.set(item,c"setAttributedTitle:",native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSAttributedString"),c"alloc"),native.Apple.sel(c"initWithString:attributes:"),native.string(faces[i]),look)))
+        if faces[i] == now { chosen = item }
     }
     native.set(chosen,c"setState:",native.num(1))
     native.put(db,"settings.faces",menu)

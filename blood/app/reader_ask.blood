@@ -20,18 +20,24 @@ pub fn reader_ask_selection(db:native.Obj) needs { native.Apple } {
     native.put(db,"ask.selection",native.msg_two(text,native.Apple.sel(c"substringWithRange:"),native.num(r.location),native.num(r.length)))
 }
 
-/// Bound the freeform context to the actual chapter prose near the held line.
-/// Avoid converting an entire long book to UTF-8 on the main thread.
-pub fn reader_ask_body(db:native.Obj) -> str needs { native.Apple } {
+/// The chapter a place in the page's one string is in.
+fn reader_chapter_at(m:native.Obj,at:u64) -> u64 needs { native.Apple } {
+    let found=0u64
+    for i in 0u64..value(m,"reader.count").to_u64() { if value(m,"reader.start$i").to_u64()<=at { found=i } }
+    found
+}
+/// What a question takes along from the page: the words from the held line on, as far as its chapter goes.
+/// Avoid converting an entire long book to UTF-8 on the main thread. Gives the chapter too, or nothing
+/// while the page isn't the one that is open.
+pub fn reader_ask_body(db:native.Obj) -> Option<(str,u64)> needs { native.Apple } {
     let m=node(db,"reader.model")
-    let chapter=value(node(db,"reader.item"),"chapter").to_u64()
     let text=native.get(node(m,"reader.text"),c"string")
-    let start=value(m,"reader.prose$chapter").to_u64()
-    let end=std.num.min(native.get(text,c"length").bits(),start+value(m,"reader.words$chapter").to_u64())
-    if start>=end { return "" }
-    let offset=std.num.clamp(value(db,"ask.offset").to_u64(),start,std.num.max(start,std.num.max(end,1200u64)-1200))
-    let bytes=native.msg_two(text,native.Apple.sel(c"substringWithRange:"),native.num(offset),native.num(std.num.min(1200u64,end-offset)))
-    native.text(bytes)
+    if text==native.nil() || node(m,"reader.ticket")!=node(db,"reader.ticket") { return .None }
+    // Where he is now. The page can have moved on since Ask was opened.
+    let at=std.num.min(value(m,"reader.anchor").to_u64(),native.get(text,c"length").bits())
+    let i=reader_chapter_at(m,at)
+    // After the prose comes the button to the next chapter, with its title on it.
+    .Some((question_within(text,at,(value(m,"reader.prose$i")+value(m,"reader.words$i")).to_u64()),i))
 }
 
 pub fn reader_ask_job(db:native.Obj,job:native.Obj) needs { native.Apple } {

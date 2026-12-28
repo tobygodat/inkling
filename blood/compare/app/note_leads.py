@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory(prefix="inkling-notes.", dir="/private/tmp") as
     (vault / "Long.md").write_text("# Long\n\n" + "".join(f"{n}. " + "The path goes on along the bank, past the lock. " * (n % 7 + 1) + "\n\n" for n in range(600)))
     (vault / "Days").mkdir()
     (vault / "Way.md").write_text("All of it is in [[Long]].")
-    for n in range(30):
+    for n in range(50):
         (vault / "Days" / f"Day {n + 1}.md").write_text(f"High water at {n % 12 + 1} by the [[Tides]].")
     if "NOTES_BUILT" not in os.environ:
         subprocess.run([root / "build.sh", "mac"], cwd=root, env=env, check=True)
