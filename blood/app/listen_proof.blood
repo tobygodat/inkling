@@ -271,6 +271,12 @@ priv fn draft_types(db: native.Obj, part: str, words: str) -> bool needs { nativ
     native.Apple.attributes(editor, native.Apple.sel(c"insertText:replacementRange:"), native.string(words), r)
     writer_body(db) != .Some(body)
 }
+/// Typing pauses the voice a moment later, which a busy Mac makes longer. False when it never does, or
+/// when the reading is over instead.
+priv fn draft_pauses(db: native.Obj) -> bool needs { native.Apple } {
+    for _ in 0u64..100 { if value(db, "reader.speech") != 1.0 { break }; proof_wait(0.02) }
+    value(db, "reader.speech") == 2.0
+}
 /// Everything the voice stands on is inside the draft as it is now, and is said from its words.
 priv fn draft_current(db: native.Obj) -> bool needs { native.Apple } {
     let body = writer_body(db) ?? return false
@@ -316,7 +322,7 @@ priv fn draft_told_proof(root: native.Obj) -> u8 needs { native.Apple, Library, 
             if state == 0 { dispatch(root, 203); if !told_here(db, kept, false) { return 201 } }
             else {
                 if !draft_types(db, "${long[2]}\n\n${long[3]}\n\n${long[4]}\n\n${long[5]}", "Fern slept.") { return 202 }
-                if state == 1 { proof_wait(0.05); if value(db, "reader.speech") != 2.0 { return 203 } }
+                if state == 1 && !draft_pauses(db) { return 203 }
             }
             for ahead in [true, true, true, false, false] {
                 on = if ahead { on + 1 } else { on - 1 }
@@ -386,8 +392,7 @@ priv fn draft_safe_proof(root: native.Obj, frame: native.Obj, dark: bool, name: 
         // Paused, changed and gone on in, it says no more.
         let _ = draft_types(db, secrets[turn].split(" ")[0], "Marmalade")
         if !told_draft(db, plain, "Marmalade ${secrets[turn]}") { return 148 }
-        proof_wait(0.05)
-        if value(db, "reader.speech") != 2.0 || !told_draft(db, plain, "Marmalade ${secrets[turn]}") { return 149 }
+        if !draft_pauses(db) || !told_draft(db, plain, "Marmalade ${secrets[turn]}") { return 149 }
         dispatch(root, 203)
         if !draft_says(db).contains("Marmalade") || !told_draft(db, plain, "Marmalade ${secrets[turn]}") { return 150 }
     }
@@ -407,7 +412,7 @@ priv fn draft_safe_proof(root: native.Obj, frame: native.Obj, dark: bool, name: 
             native.put(db, "voice.session", target)
             // The one before it goes too, so every place in the old copy is wrong.
             if !draft_types(db, "Two 漢字 birds sang é late.\n\nThree 👩🏽‍💻 birds", "Tern 🐦‍⬛") { return 152 }
-            if late { proof_wait(0.05); if value(db, "reader.speech") != 2.0 { return 153 } }
+            if late && !draft_pauses(db) { return 153 }
             if i == 0 { dispatch(root, 301) } else if i == 1 { dispatch(root, 302) } else if i == 2 { voice_scrub(root, 1e6) }
             else {
                 let sentence = i < 5
@@ -471,13 +476,11 @@ priv fn draft_safe_proof(root: native.Obj, frame: native.Obj, dark: bool, name: 
     if value(db, "reader.speech") != 1.0 || !draft_says(db).contains("Five") { return 189 }
     native.put(db, "voice.gapTimer", voice_timer(root, 600.0, c"voiceGap:", false))
     if !draft_types(db, "Five", "Six") { return 180 }
-    proof_wait(0.05)
-    if value(db, "reader.speech") != 2.0 || !voice_drafting(db) { return 181 }
+    if !draft_pauses(db) || !voice_drafting(db) { return 181 }
     dispatch(root, 203)
     if !draft_says(db).contains("Six") { return 182 }
     // Play with words selected reads those, as they are now.
-    if !draft_types(db, "Two 漢字", "Ten 漢") { return 183 }
-    proof_wait(0.05)
+    if !draft_types(db, "Two 漢字", "Ten 漢") || !draft_pauses(db) { return 183 }
     let body = writer_body(db) ?? return 183
     native.Apple.set_range(node(db, "writer.editor"), native.Apple.sel(c"setSelectedRange:"), native.Range { location: markup.utf16_len(body[..(body.find("Four") ?? 0)]), length: 4 })
     dispatch(root, 203)
@@ -545,8 +548,7 @@ priv fn draft_listen_proof(root: native.Obj, frame: native.Obj, dark: bool, name
     if !listen_press(node(db, "listen")) || value(db, "reader.speech") != 1.0 { return 48 }
     if value(db, "reader.segment") != at.to_f64() || !draft_says(db).contains("zz") || node(db, "reader.cue") == native.nil() { return 49 }
     writer_replace(db, before, true)
-    proof_wait(0.1)
-    if value(db, "reader.speech") != 2.0 { return 50 }
+    if !draft_pauses(db) { return 50 }
     dispatch(root, 203)
     // To its end, where it stops, and once more until he leaves.
     for _ in 0u64..500 { if value(db, "reader.speech") == 0.0 { break }; dispatch(root, 302) }
