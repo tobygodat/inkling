@@ -132,24 +132,25 @@ async function run() {
       const ways = `![w](../${work}/map.png) [s](Map.md) [t](../${work}/Map.md)\n`;
       const led = ways.replace("(Map.md)", `(../${work}/Map.md)`);
       const here = "![n](map.png) ![[./map.png]]\n";
-      for (const [p, text] of [[`${work}/Plan.md`, `![[./map.png|300]] ![m](map.png)\n\nWords.\n${ways}`], [`${work}/Log.md`, `![[./map.png|300]] ![m](map.png)\n\nWords.\n${ways}`], [`${work}/Map.md`, "Of work.\n"], [`${home}/Map.md`, "Of home.\n"]]) {
+      for (const [p, text] of [[`${work}/Plan.md`, `![[./map.png|300]] ![m](map.png)\n\nWords.\n\n${ways}`], [`${work}/Log.md`, `![[./map.png|300]] ![m](map.png)\n\nWords.\n\n${ways}`], [`${work}/Map.md`, "Of work.\n"], [`${home}/Map.md`, "Of home.\n"]]) {
         fs.mkdirSync(path.dirname(a.at(p)), { recursive: true });
         fs.writeFileSync(a.at(p), text);
       }
       await meet();
       for (const d of [a, b]) for (const dir of [work, home]) fs.writeFileSync(d.at(`${dir}/map.png`), dir);
       await did(mover, "move", `${work}/Plan.md`, home);
-      fs.writeFileSync(other.at(`${work}/Plan.md`), `![[./map.png|300]] ![m](map.png)\n\nMore words.\n${ways}`);
+      fs.writeFileSync(other.at(`${work}/Plan.md`), `![[./map.png|300]] ![m](map.png)\n\nMore words.\n\n${ways}`);
       await meet();
-      assert.equal(a.tree()[`${home}/Plan.md`], `${right}More words.\n${led}`);
+      assert.equal(a.tree()[`${home}/Plan.md`], `${right}More words.\n\n${led}`);
       // The other device hears of the move, the links put right and new ones for the picture there all at once.
       await did(mover, "move", `${work}/Log.md`, home);
-      assert.equal(mover.tree()[`${home}/Log.md`], `${right}Words.\n${led}`);
+      assert.equal(mover.tree()[`${home}/Log.md`], `${right}Words.\n\n${led}`);
       fs.appendFileSync(mover.at(`${home}/Log.md`), here);
       await mover.settle();
       await meet();
       const settled = a.tree();
-      assert.equal(settled[`${home}/Log.md`], `${right}Words.\n${led}${here}`);
+      assert.deepEqual(Object.keys(settled).filter((p) => p.startsWith(home) && p.includes(", edited ")), []);
+      assert.equal(settled[`${home}/Log.md`], `${right}Words.\n\n${led}${here}`);
       await meet();
       assert.deepEqual(a.tree(), settled);
     }
