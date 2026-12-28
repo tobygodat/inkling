@@ -1,0 +1,320 @@
+/// The index search looks in: every text on this device, a passage at a time, in a file of its own. It
+/// holds nothing that isn't somewhere else, so one that can't be read is deleted and made again.
+namespace app
+
+const FIND_VERSION: str = "1"
+/// A passage's row says which piece it is from, so finding the piece reads nothing. Row 0 is its name.
+const FIND_ROOM: u64 = 1048576
+
+@derive(Eq,Show)
+pub struct FindPiece {
+    /// "read:", "draft:", "note:" or "marks:" and the id it has there.
+    key: str
+    /// Changes when the text or its name does.
+    stamp: str
+    title: str
+    byline: str = ""
+    path: str = ""
+    /// When it was last changed, in milliseconds, for writing.
+    at: u64 = 0
+}
+/// One chapter, or all of a text that has none.
+pub struct FindText { chapter: u64, name: str, words: str }
+
+/// A passage that was found, in the piece it is from.
+@derive(Eq,Show)
+pub struct FindHit {
+    key: str
+    title: str
+    byline: str
+    path: str
+    at: u64
+    chapter: u64 = 0
+    start: u64 = 0
+    end: u64 = 0
+    /// The chapter's name, in a book.
+    label: str = ""
+    /// The passage as it is stored, Markdown and all.
+    raw: str = ""
+    marked: bool = false
+    /// The piece's own name has every word.
+    named: bool = false
+    score: f64 = 0.0
+}
+
+pub fn find_file(dir: str) -> str { "$dir/Search/index.sqlite" }
+
+priv fn find_open(file: str) -> u64 needs { native.Apple } fails { NoteError } {
+    let conn = 0u64
+    errdefer { let _ = native.Apple.sql_close(conn) }
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(file) ?? fail NoteError {}
+        if native.Apple.sql_open(path,mut conn,0x01000006,0) != 0 { fail NoteError {} }
+    }
+    if native.Apple.sql_timeout(conn,2000) != 0 { fail NoteError {} }
+    note_exec(conn,"PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456")?
+    let version = find_one(conn,"PRAGMA user_version")?
+    if version == FIND_VERSION { return conn }
+    if version != "0" { fail NoteError {} }
+    note_exec(conn,"PRAGMA journal_mode=WAL")?
+    note_exec(conn,r#"BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS piece(pk INTEGER PRIMARY KEY,key TEXT NOT NULL UNIQUE,stamp TEXT NOT NULL,title TEXT NOT NULL,byline TEXT NOT NULL,path TEXT NOT NULL,at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS passage(id INTEGER PRIMARY KEY,chapter INTEGER NOT NULL,start INTEGER NOT NULL,stop INTEGER NOT NULL,marked INTEGER NOT NULL,raw TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS chapter(piece INTEGER NOT NULL,n INTEGER NOT NULL,name TEXT NOT NULL,PRIMARY KEY(piece,n)) WITHOUT ROWID;
+        CREATE VIRTUAL TABLE IF NOT EXISTS word USING fts5(words,name,content='',contentless_delete=1,tokenize='unicode61 remove_diacritics 0');
+        CREATE VIRTUAL TABLE IF NOT EXISTS term USING fts5vocab(word,'row');"#)?
+    note_exec(conn,"PRAGMA user_version=$FIND_VERSION; COMMIT")?
+    conn
+}
+priv fn find_one(conn: u64,sql: str) -> str needs { native.Apple } fails { NoteError } {
+    let stmt = note_prepare(conn,sql)?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    if !note_step(stmt)? { return "" }
+    note_column(stmt,0)?
+}
+/// Opens the index to add to it, and starts a new one if this one is broken or older.
+pub fn find_ready(file: str) -> u64 needs { native.Apple,std.sys.Fs } fails { NoteError } {
+    if (try find_open(file)) is .Ok(conn) { return conn }
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? fail NoteError {}) ?? fail NoteError {}
+    for end in ["","-wal","-shm"] { std.sys.Fs.remove("$file$end") ?? {} }
+    find_open(file)?
+}
+pub fn find_close(conn: u64) needs { native.Apple } { let _ = native.Apple.sql_close(conn) }
+
+// --- Keeping it up ---
+
+/// What the index has, by key.
+pub fn find_known(conn: u64) -> Map<str,(str,u64)> needs { native.Apple } fails { NoteError } {
+    let out: Map<str,(str,u64)> = Map.new()
+    let stmt = note_prepare(conn,"SELECT key,stamp,pk FROM piece")?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    while note_step(stmt)? { let _ = out.insert(note_column(stmt,0)?,(note_column(stmt,1)?,note_number(note_column(stmt,2)?))) }
+    out
+}
+pub fn find_forget(conn: u64,pk: u64) needs { native.Apple } fails { NoteError } {
+    let (low,high) = (pk*FIND_ROOM,(pk+1)*FIND_ROOM)
+    note_exec(conn,"DELETE FROM word WHERE rowid>=$low AND rowid<$high; DELETE FROM passage WHERE id>=$low AND id<$high; DELETE FROM chapter WHERE piece=$pk; DELETE FROM piece WHERE pk=$pk")?
+}
+/// Puts a piece in, in place of what the index had of it. `marks` are the passages he highlighted.
+pub fn find_put(conn: u64,old: u64,piece: FindPiece,texts: Vec<FindText>,marks: Vec<str>) needs { native.Apple } fails { NoteError } {
+    if old != 0 { find_forget(conn,old)? }
+    agent_exec(conn,"INSERT INTO piece(key,stamp,title,byline,path,at) VALUES(?,?,?,?,?,CAST(? AS INTEGER))",[piece.key.clone(),piece.stamp.clone(),piece.title.clone(),piece.byline.clone(),piece.path.clone(),"${piece.at}"])?
+    let pk = note_number(find_one(conn,"SELECT last_insert_rowid()")?)
+    let row = pk*FIND_ROOM
+    agent_exec(conn,"INSERT INTO word(rowid,words,name) VALUES($row,'',?)",[find_words("${piece.title} ${piece.byline}")])?
+    let folded: Vec<str> = []
+    // Its first words are enough to know a highlight by, and it may go on into the next passage.
+    for m in marks {
+        let words = find_words(m).split(" ")
+        folded.push(std.text.join(words.slice(0,std.num.min(8u64,words.len()))," "))
+    }
+    let put = note_prepare(conn,"INSERT INTO passage(id,chapter,start,stop,marked,raw) VALUES(CAST(? AS INTEGER),?,?,?,?,?)")?
+    defer { let _ = native.Apple.sql_finalize(put) }
+    let say = note_prepare(conn,"INSERT INTO word(rowid,words,name) VALUES(CAST(? AS INTEGER),?,'')")?
+    defer { let _ = native.Apple.sql_finalize(say) }
+    for t in texts {
+        if !t.name.is_empty() { agent_exec(conn,"INSERT OR REPLACE INTO chapter VALUES($pk,${t.chapter},?)",[t.name.clone()])? }
+        for s in find_cut(t.words) {
+            let raw = t.words[s.start..s.end].clone()
+            let words = find_words(find_plain(raw))
+            if words.is_empty() { continue }
+            row += 1
+            if row >= (pk+1)*FIND_ROOM { return }
+            let marked = for f in folded { if !f.is_empty() && words.contains(f) { break true } } else { false }
+            note_bind(put,1,"$row")?
+            note_bind(put,2,"${t.chapter}")?
+            note_bind(put,3,"${s.start}")?
+            note_bind(put,4,"${s.end}")?
+            note_bind(put,5,if marked { "1" } else { "0" })?
+            note_bind(put,6,raw)?
+            note_apply(put)?
+            note_bind(say,1,"$row")?
+            note_bind(say,2,words)?
+            note_apply(say)?
+        }
+    }
+}
+
+// --- Looking ---
+
+@derive(Copy) priv struct FindRow { piece: u64, row: u64, score: f64 }
+
+/// The best passage of each piece that has what is asked for, best first.
+priv fn find_rows(conn: u64,ask: str,limit: u64) -> Vec<FindRow> needs { native.Apple } fails { NoteError } {
+    let stmt = agent_query(conn,"SELECT rowid/$FIND_ROOM AS p,rowid,min(rank),count(*) FROM word WHERE word MATCH ? GROUP BY p ORDER BY 3 LIMIT $limit",[ask.clone()])?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    let out: Vec<FindRow> = []
+    while note_step(stmt)? {
+        // A piece that comes back to it is likelier the one he means.
+        let again = std.num.min(8u64,note_number(note_column(stmt,3)?)).to_f64()
+        out.push(FindRow { piece: note_number(note_column(stmt,0)?),row: note_number(note_column(stmt,1)?),score: find_rank(note_column(stmt,2)?)*(1.0+again*0.03) })
+    }
+    out
+}
+priv fn find_rank(said: str) -> f64 { 0.0-(std.num.parse_f64(said) ?? 0.0) }
+
+/// The words the index has that he probably meant, for one it doesn't have.
+priv fn find_meant(conn: u64,term: FindTerm) -> Vec<str> needs { native.Apple } fails { NoteError } {
+    let word = term.typed.clone()
+    let most = find_forgiven(word)
+    let out: Vec<str> = []
+    if most == 0 || !term.run.is_empty() || word.byte(0) >= 128 || word.byte(1) >= 128 { return out }
+    let begun = !term.start.is_empty()
+    let best = most+1
+    let found: Vec<(str,u64,u64)> = []
+    // The first letter is rarely the wrong one, though the first two may be swapped.
+    let swapped = "${word[1..2]}${word[..1]}"
+    for low in [word[..1].clone(),swapped.clone()] {
+        let stmt = agent_query(conn,"SELECT term,doc FROM term WHERE term>=?1 AND term<?1||'~'",[low.clone()])?
+        defer { let _ = native.Apple.sql_finalize(stmt) }
+        while note_step(stmt)? {
+            let other = note_column(stmt,0)?
+            if other.len() < 3 || (word.byte(0) == word.byte(1) && low == swapped) { continue }
+            let apart = find_apart(word,other,most,begun)
+            if apart > most || apart > best { continue }
+            best = apart
+            found.push((other,apart,note_number(note_column(stmt,1)?)))
+        }
+    }
+    let common = 0u64
+    for (_,apart,n) in found { if apart == best { common = std.num.max(common,n) } }
+    found.sort_by { a,b => b.2.cmp(a.2) }
+    for (other,apart,n) in found { if apart == best && n*20 >= common && out.len() < 4 { out.push(other.clone()) } }
+    out
+}
+/// What he typed, with the words the index doesn't have put right. A word that has no match at all stays.
+pub fn find_mend(conn: u64,terms: Vec<FindTerm>) -> Vec<FindTerm> needs { native.Apple } fails { NoteError } {
+    let out: Vec<FindTerm> = []
+    for t in terms {
+        let next = t.clone()
+        if t.run.is_empty() && find_forgiven(t.typed) > 0 && find_one(conn,"SELECT rowid FROM word WHERE word MATCH '${t.ask()}' LIMIT 1")?.is_empty() {
+            let meant = find_meant(conn,t)?
+            if !meant.is_empty() { next.any = meant; next.start = "" }
+        }
+        out.push(next)
+    }
+    out
+}
+priv fn find_all(terms: Vec<FindTerm>,by: str) -> str {
+    let parts: Vec<str> = []
+    for t in terms { parts.push(t.ask()) }
+    std.text.join(parts,by)
+}
+priv fn find_has(rows: Vec<FindRow>,piece: u64) -> Option<u64> {
+    for i in 0u64..rows.len() { if rows[i].piece == piece { return .Some(i) } }
+    .None
+}
+
+/// Everything with these words in it, best first, a piece once each. A piece with all of them in its name
+/// comes before one that only mentions them, and one with them together before one with them apart.
+/// Gives back the words as they were understood, which is what to mark.
+pub fn find_look(conn: u64,typed: str,limit: u64) -> (Vec<FindHit>,Vec<FindTerm>) needs { native.Apple } fails { NoteError } {
+    let terms = find_mend(conn,find_read(typed))?
+    let hits: Vec<FindHit> = []
+    if terms.is_empty() { return (hits,terms) }
+    let all = find_all(terms," AND ")
+    let rows = find_rows(conn,"words : ($all)",limit*2)?
+    if terms.len() > 1 {
+        let run: Vec<str> = []
+        for t in terms { run.push(if t.run.is_empty() { t.typed.clone() } else { std.text.join(t.run," ") }) }
+        let begun = !terms[terms.len()-1].start.is_empty()
+        for r in find_rows(conn,"words : \"${std.text.join(run," ")}\"${if begun { " *" } else { "" }}",limit)? {
+            let better = FindRow { piece: r.piece,row: r.row,score: r.score*1.5 }
+            if find_has(rows,r.piece) is .Some(i) { if rows[i].score < better.score { rows[i] = better } } else { rows.push(better) }
+        }
+        // The words may be pages apart in one piece.
+        if rows.len() < limit {
+            let each: Vec<str> = []
+            for t in terms { each.push("SELECT rowid/$FIND_ROOM FROM word WHERE word MATCH '${t.ask()}'") }
+            let stmt = note_prepare(conn,"${std.text.join(each," INTERSECT ")} LIMIT 200")?
+            defer { let _ = native.Apple.sql_finalize(stmt) }
+            let more: Vec<u64> = []
+            while note_step(stmt)? { more.push(note_number(note_column(stmt,0)?)) }
+            for piece in more {
+                if rows.len() >= limit { break }
+                if find_has(rows,piece).is_some() { continue }
+                let one = agent_query(conn,"SELECT rowid,rank FROM word WHERE word MATCH ? AND rowid>${piece*FIND_ROOM} AND rowid<${(piece+1)*FIND_ROOM} ORDER BY rank LIMIT 1",["words : (${find_all(terms," OR ")})"])?
+                defer { let _ = native.Apple.sql_finalize(one) }
+                if note_step(one)? { rows.push(FindRow { piece,row: note_number(note_column(one,0)?),score: find_rank(note_column(one,1)?)*0.5 }) }
+            }
+        }
+    }
+    for r in find_rows(conn,"name : ($all)",limit)? {
+        if find_has(rows,r.piece) is .Some(i) { rows[i].score += 1000.0 } else { rows.push(FindRow { piece: r.piece,row: r.row,score: 1000.0+r.score }) }
+    }
+    rows.sort_by { a,b => if a.score == b.score { a.piece.cmp(b.piece) } else if a.score > b.score { .Less } else { .Greater } }
+    for r in rows {
+        if hits.len() >= limit { break }
+        if find_hit(conn,r)? is .Some(hit) { hits.push(hit) }
+    }
+    for h in mut hits {
+        if h.score < 1000.0 { continue }
+        h.named = find_covers(h.title,terms)
+        // Named for who wrote it. What he wrote comes after what is called that.
+        if !h.named { h.score -= 500.0 }
+    }
+    hits.sort_by { a,b => if a.score == b.score { b.at.cmp(a.at) } else if a.score > b.score { .Less } else { .Greater } }
+    (hits,terms)
+}
+fn find_covers(text: str,terms: Vec<FindTerm>) -> bool {
+    let seen: Vec<u64> = []
+    for (_,t) in find_hits(text,terms.view_of()) { if !seen.contains(t) { seen.push(t) } }
+    seen.len() == terms.len()
+}
+priv fn find_hit(conn: u64,r: FindRow) -> Option<FindHit> needs { native.Apple } fails { NoteError } {
+    let stmt = note_prepare(conn,"SELECT p.key,p.title,p.byline,p.path,p.at,coalesce(t.chapter,0),coalesce(t.start,0),coalesce(t.stop,0),coalesce(t.marked,0),coalesce(t.raw,''),coalesce(c.name,'') FROM piece p LEFT JOIN passage t ON t.id=${r.row} LEFT JOIN chapter c ON c.piece=p.pk AND c.n=t.chapter WHERE p.pk=${r.piece}")?
+    defer { let _ = native.Apple.sql_finalize(stmt) }
+    if !note_step(stmt)? { return .None }
+    let marked = note_column(stmt,8)? == "1"
+    .Some(FindHit { key: note_column(stmt,0)?,title: note_column(stmt,1)?,byline: note_column(stmt,2)?,path: note_column(stmt,3)?,at: note_number(note_column(stmt,4)?),
+        chapter: note_number(note_column(stmt,5)?),start: note_number(note_column(stmt,6)?),end: note_number(note_column(stmt,7)?),marked,raw: note_column(stmt,9)?,label: note_column(stmt,10)?,
+        score: r.score*(if marked { 1.2 } else { 1.0 }) })
+}
+
+// --- Tests ---
+
+priv fn find_sample(conn: u64,key: str,title: str,words: str) needs { native.Apple } fails { NoteError } {
+    find_put(conn,0,FindPiece { key: key.clone(),stamp: "1",title: title.clone(),byline: "Someone Else" },[FindText { chapter: 0,name: "",words: words.clone() }],["the pequod sailed at noon"])?
+}
+test "the index finds a passage by its words, mended or apart, and names come first" {
+    provide { native.Apple,std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("find")?
+        defer { std.r#test.TempDir.close(move dir) ?? {} }
+        let file = "${dir.path()}/Search/index.sqlite"
+        let conn = find_ready(file)?
+        let filler = "Nothing here has to do with it at all. ".repeat(60)
+        find_sample(conn,"read:moby","Moby Dick","# Loomings\n\nCall me Ishmael.\n\n$filler\n\nThe white whale breached near the ship.\n\n$filler\n\nThe Pequod sailed at noon, and the ambergris was sold.")?
+        find_sample(conn,"note:1","Whale notes","Read more about ambergris and candles.")?
+        find_sample(conn,"note:2","Groceries","A ship, some white bread, a whale of a time.")?
+        find_sample(conn,"note:3","Far apart","A lantern.\n\n$filler\n\nThen a harbour.")?
+        let (hits,_) = find_look(conn,"white whale",20)?
+        assert hits.len() == 2 && hits[0].key == "read:moby" && hits[0].raw.contains("white whale")
+        let (named,_) = find_look(conn,"whale",20)?
+        assert named.len() == 3 && named[0].key == "note:1" && named[0].named
+        let (typing,_) = find_look(conn,"amberg",20)?
+        assert typing.len() == 2
+        let (mended,terms) = find_look(conn,"ambregris",20)?
+        assert mended.len() == 2 && terms[0].any == ["ambergris"]
+        let (apart,_) = find_look(conn,"lantern harbor",20)?
+        assert apart.len() == 1 && apart[0].key == "note:3"
+        let (marked,_) = find_look(conn,"pequod",20)?
+        assert marked.len() == 1 && marked[0].marked
+        let (author,_) = find_look(conn,"someone else",20)?
+        assert author.len() == 4 && !author[0].named
+        for odd in ["\"","'","') --","a","NEAR(","*","zzzzqqqq","𝔘 🌊","white \"","-"] { let _ = find_look(conn,odd,20)? }
+        // Written again, only the new words are there.
+        let known = find_known(conn)?
+        let (_,pk) = known.lookup("note:2") ?? ("",0u64)
+        find_put(conn,pk,FindPiece { key: "note:2",stamp: "2",title: "Groceries" },[FindText { chapter: 0,name: "",words: "Only bread." }],[])?
+        assert find_look(conn,"white whale",20)?.0.len() == 1 && find_known(conn)?.len() == 4
+        find_close(conn)
+        // One that is damaged is started again, and one that isn't is kept.
+        let kept = find_ready(file)?
+        assert find_known(kept)?.len() == 4
+        find_close(kept)
+        std.sys.write_text(file,"not an index")?
+        let fresh = find_ready(file)?
+        assert find_known(fresh)?.len() == 0
+        find_close(fresh)
+    }
+}
