@@ -144,7 +144,14 @@ pub struct LibraryOutcome {
     pub highlights: Vec<(books.book.BookId, books.highlights.Marks)> = []
     /// Books that couldn't go up or come down, with why. The rest carry on.
     pub problems: Vec<str> = []
+    /// The pass ended early, with something recorded. The next should follow at once.
+    pub more: bool = false
+    /// How many books are still to come down.
+    pub left: u64 = 0
 }
+
+/// A pass ends once it has downloaded for this long, so a new device's library appears as it comes.
+priv const BATCH_NS: u64 = 4_000_000_000
 
 priv fn parse_listing(bytes: [u8]) -> ServerListing fails { std.json.Bad } {
     let cur = std.json.Cursor.new(bytes)
@@ -427,8 +434,13 @@ pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, hos
         }
     }
 
+    let missing: Vec<ServerBookRow> = []
     for row in listing.books {
-        if has_entry_id(entries.view_of(), row.id) { continue }
+        if !has_entry_id(entries.view_of(), row.id) { missing.push(row.clone()) }
+    }
+    let began = std.sys.Clock.now()
+    for i in 0u64..missing.len() {
+        let row = missing[i].clone()
         let dl_opt: Option<books.library.Entry> = try {
             Option.Some(download_book(api, dir, row, mut out.problems)?)
         } catch {
@@ -443,18 +455,32 @@ pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, hos
             // The app records the books that did come, so the next pass goes on from here.
             Error.Offline if !out.books.is_empty() => {
                 out.problems.push("Sync stopped before ${row.title}: ${Error.Offline.display()}")
+                out.more = true
+                out.left = missing.len() - i
                 return out
             }
             _ => ?
         }
         if dl_opt is .Some(entry) {
             out.books.push(entry)
+            if i + 1 < missing.len() && std.sys.Clock.now() - began >= BATCH_NS {
+                out.more = true
+                out.left = missing.len() - i - 1
+                break
+            }
         }
     }
 
     // Sync highlights before taking any inbox or incoming items, and only for books already on
     // the server so Readwise always has the book's title, author and source URL.
-    sync_highlights(api, dir, entries.view_of(), out.books.view_of(), on_server.view_of(), mut out.highlights)?
+    let marked = try sync_highlights(api, dir, entries.view_of(), out.books.view_of(), on_server.view_of(), mut out.highlights)
+    if marked is .Err(e) {
+        // The books that came are kept, and their highlights come with the next pass.
+        if e != Error.Offline || out.books.is_empty() { fail e }
+        out.problems.push("Sync stopped before the highlights: ${e.display()}")
+        out.more = true
+    }
+    if out.more { return out }
 
     for item in listing.inbox {
         if item.state != "waiting" { continue }

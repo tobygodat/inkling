@@ -1236,6 +1236,76 @@ priv fn near(p: books.book.Position, chapter: u64, fraction: f32) -> bool {
     p.chapter == chapter && p.fraction > fraction - 0.03f32 && p.fraction < fraction + 0.03f32
 }
 
+/// Each look at it is three seconds after the last.
+priv layer SlowClock(looks: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sync.Shared.with_mutex(looks) { mut n => n += 1; n * 3_000_000_000 } }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv layer DropHighlights(f: Fake): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
+        if url.ends_with("/v1/highlights") { fail Error.Offline }
+        fake_handle_request(f, method, url, headers, body)?
+    }
+}
+
+test "a slow first sync comes in parts that each go on from the last" {
+    let fake = Fake.memory()
+    defer fake.close()
+    let rng = std.sync.Shared.new_mutex(29u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let looks = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move looks)
+
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), FakeTransport(fake), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let api = fake_signed_api()?
+        let mac = std.r#test.TempDir.with_prefix("sync-parts-mac")?
+        defer { let _ = try mac.close() }
+        let phone = std.r#test.TempDir.with_prefix("sync-parts-phone")?
+        defer { let _ = try phone.close() }
+        let source = books.library.Library.open(mac.path())?
+        for title in ["One", "Two", "Three", "Four", "Five"] { let _ = source.insert(make_test_book(title))? }
+        let _ = library_sync(api, mac.path())?
+
+        let library = books.library.Library.open(phone.path())?
+        for left in [3u64, 1, 0] {
+            let pass = provide { SlowClock(looks) } { library_sync(api, phone.path())? }
+            assert pass.left == left && pass.more == (left > 0) && pass.problems.is_empty()
+            for entry in pass.books { library.record(entry.clone())? }
+            assert library.entries().len == 5 - left
+        }
+    }
+}
+
+test "books that came are kept when the connection goes before their highlights" {
+    let fake = Fake.memory()
+    defer fake.close()
+    let rng = std.sync.Shared.new_mutex(31u64)
+    defer std.sync.Shared.release_mutex(move rng)
+
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let mac = std.r#test.TempDir.with_prefix("sync-marks-mac")?
+        defer { let _ = try mac.close() }
+        let phone = std.r#test.TempDir.with_prefix("sync-marks-phone")?
+        defer { let _ = try phone.close() }
+        provide { FakeTransport(fake) } {
+            let source = books.library.Library.open(mac.path())?
+            let _ = source.insert(make_test_book("One"))?
+            let _ = library_sync(fake_signed_api()?, mac.path())?
+        }
+        provide { DropHighlights(fake) } {
+            let api = fake_signed_api()?
+            let pass = library_sync(api, phone.path())?
+            assert pass.books.len() == 1 && pass.more && pass.left == 0
+            let library = books.library.Library.open(phone.path())?
+            library.record(pass.books[0].clone())?
+            assert (try library_sync(api, phone.path())) == .Err(Error.Offline)
+        }
+    }
+}
+
 test "a place crosses between two parses of a book" {
     let fake = Fake.memory()
     defer fake.close()
