@@ -536,6 +536,53 @@ final class FoundationJourney: XCTestCase {
     }
 
     /// Collections made, filled, opened, renamed, merged and deleted by hand, and still there the next time.
+    /// A collection fills by its name, says why, and leaves out what he takes out.
+    @MainActor func testCollectionsSortThemselves() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let fixtures = ProcessInfo.processInfo.environment["INKLING_FIXTURES"] ?? ""
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": "light", "INKLING_DEMO": "bundled",
+                                 "INKLING_FIXTURES": fixtures, "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
+        app.launch()
+        defer { app.terminate() }
+        let walking = app.buttons["item-Walking"], back = app.buttons["collection-back"], filter = app.buttons["filter"]
+        @MainActor func tap(_ button: XCUIElement, line: UInt = #line) {
+            XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 10), "\(button)", line: line)
+            button.tap()
+        }
+        XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 20))
+        tap(filter)
+        tap(app.buttons["Collections"])
+        tap(app.buttons["New Collection…"])
+        let field = app.alerts.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.typeText("Walking")
+        tap(app.alerts.buttons["Create"])
+        XCTAssertTrue(back.waitForExistence(timeout: 5))
+        XCTAssertTrue(walking.waitForExistence(timeout: 15))
+        sleep(1)
+        capture("collection-sorted")
+        walking.press(forDuration: 0.9)
+        sleep(1)
+        capture("collection-sorted-why")
+        tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Remove from “Walking”")).firstMatch)
+        XCTAssertTrue(walking.waitForNonExistence(timeout: 5))
+        sleep(4)
+        XCTAssertFalse(walking.exists)
+        tap(filter)
+        sleep(1)
+        capture("collection-sorted-filter")
+        tap(app.buttons["Add Automatically"])
+        tap(filter)
+        tap(app.buttons["Collections"])
+        sleep(1)
+        capture("collection-sorted-switch")
+        tap(app.buttons["Sort Automatically"])
+        tap(filter)
+        XCTAssertTrue(app.buttons["Rename…"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Add Automatically"].exists)
+    }
+
     @MainActor func testCollections() {
         continueAfterFailure = false
         let app = XCUIApplication()

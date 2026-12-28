@@ -1,0 +1,335 @@
+/// Which collections an article or a book belongs in, told from its words, on the device.
+///
+/// Each subject has words that speak for it, weighed by how rare they are in ordinary articles. The
+/// weights are fixed, so two devices find the same for the same piece. Sorting only ever adds. What
+/// he put in, took out, renamed or deleted by hand stands.
+namespace books.sorting
+
+/// Counts up when the table or the rules change, so every piece is read again.
+pub const VERSION: u64 = 1
+
+/// How much of a piece is read, in characters.
+priv const READ: u64 = 6000
+/// A piece must score this much for a subject, and nearly as much as for its best one.
+priv const ENOUGH: f64 = 18.0
+priv const NEARLY: f64 = 0.9
+priv const IN_TITLE: f64 = 1.2
+/// How often a piece must use a name that is no subject, when its title lacks it.
+priv const NAMED_OFTEN: u64 = 6
+/// Sorting makes no collection for fewer pieces than this, or than one in `SHARE`.
+priv const FEWEST: u64 = 3
+priv const SHARE: u64 = 60
+/// Nor more collections than this.
+priv const MOST: u64 = 12
+
+/// One subject to a line: its key, the name its collection gets, other words he might name one with,
+/// and the words that speak for it with a thousand times their weight.
+priv const SUBJECTS: [str; 38] = [
+    "ai|AI|ai artificial intelligence machine learning llm llms agents|agent:3000 agentic:4749 agents:3000 agi:4348 ai:1927 alignment:3389 anthropic:4348 benchmark:3846 benchmarks:4348 chatgpt:3518 claude:3846 deepmind:4749 diffusion:3846 embeddings:4348 fine-tuning:4749 gpt:5438 gradient:4749 hallucination:5438 hallucinations:4348 inference:3668 interpretability:4065 learning:922 llm:3000 llms:3174 model:1753 models:2072 multimodal:5438 network:2477 networks:2854 neural:2924 openai:3389 prompt:3389 prompts:3518 pytorch:4749 reinforcement:3518 rlhf:4749 superintelligence:5438 token:1923 tokens:1759 training:2217 transformer:4749",
+    "prog|Programming|programming code coding software engineering development dev|algorithm:1364 api:3174 apis:3846 backend:5438 bug:3668 bugs:4348 cache:4065 code:2127 coding:3083 compiler:4348 css:4348 database:3275 debugging:4749 developer:3668 developers:3174 engineer:3275 engineers:3389 framework:2619 frontend:4749 function:2249 functions:2924 git:5438 github:3668 html:4065 java:5438 javascript:4348 library:3518 linux:5438 memory:1500 programmer:4348 programmers:4749 programming:2924 python:3846 react:4348 repository:5438 runtime:4348 rust:4348 server:3083 servers:4065 software:2318 sql:4348 syntax:4348 thread:3846 threads:4749 typescript:4749 unix:5438",
+    "des|Design|design ui ux typography interface interfaces product|color:2522 component:3846 components:3174 design:2046 designer:1923 designers:3389 designing:3275 figma:4348 font:5438 fonts:5438 icon:4749 icons:4749 interface:3668 interfaces:4065 kerning:5438 layout:3668 palette:4065 prototype:4749 prototyping:5438 typeface:5438 typefaces:5438 typography:4749 ui:3846 usability:5438 ux:5438 visual:2569 wireframe:5438",
+    "start|Startups|startups startup founders vc venture capital|accelerator:5438 arr:3846 cofounder:4749 founder:3174 founders:3083 fundraising:4749 investor:2032 investors:3668 launch:3174 pitch:3846 raised:3000 seed:3389 startup:2789 startups:3083 traction:4065 valuation:4065 vc:3846 vcs:3668 venture:3668 yc:5438",
+    "biz|Business|business companies strategy management marketing|acquisition:3846 brand:3083 business:2099 ceo:3000 commerce:4065 companies:2046 company:1845 competitive:3000 customer:3083 customers:3083 enterprise:3389 management:3000 managers:3174 market:1885 marketing:3389 merger:5438 profit:3389 profits:4749 retail:4065 revenue:2924 sales:3275 shareholders:4348 strategy:2434",
+    "money|Money|money investing finance finances savings|asset:3389 assets:3518 bonds:4065 budget:3518 debt:3518 dividend:5438 dividends:5438 etf:5438 finances:4749 fund:2854 funds:3174 income:3275 index:3275 interest:1906 invest:3083 investing:3174 investment:2569 investments:3518 investor:2032 mortgage:4749 portfolio:3668 retirement:4749 saving:3846 savings:3846 stocks:4749 wealth:2729",
+    "econ|Economics|economics economy|capitalism:3668 demand:2789 economic:2434 economics:3518 economist:4348 economists:4348 economy:2672 fiscal:4065 gdp:4348 growth:2021 inequality:4065 inflation:3174 labor:3083 monetary:4749 prices:3174 productivity:1694 recession:4749 supply:2854 tariffs:5438 trade:3000 unemployment:3846 wages:4749",
+    "pol|Politics|politics government policy|biden:4348 campaign:3275 congress:3668 conservative:3846 democracy:3846 democrats:4749 election:3668 elections:4749 government:2217 legislation:4065 liberal:3518 minister:3846 parliament:4065 party:3083 policy:2394 political:2318 politics:3000 president:3668 republicans:5438 senate:4065 senator:4065 socialism:4749 trump:4348 vote:3668 voters:4348 voting:4065",
+    "hist|History|history historical|18th:4749 19th:3518 ad:4065 ancient:3174 archaeology:5438 bc:4749 centuries:3518 century:2477 colonial:4749 dynasty:4749 emperor:4749 empire:3518 historian:3846 historians:4348 historical:3174 history:1753 king:3389 medieval:4749 revolution:3518 roman:3518 war:1427",
+    "phil|Philosophy|philosophy ethics|aristotle:4348 consciousness:4065 epistemology:5438 ethics:3846 existence:3275 hegel:5438 kant:5438 metaphysics:4749 moral:3174 nietzsche:5438 ontology:4749 philosopher:3846 philosophers:3846 philosophical:3389 philosophy:3174 plato:4749 reason:1996 truth:2522",
+    "psy|Psychology|psychology mind|anxiety:4065 behavior:2186 behaviour:3518 brain:3174 cognitive:3389 emotional:3275 emotions:3846 empathy:4749 feelings:3668 identity:1427 memory:1500 mental:2729 mind:2099 psychological:4065 psychologist:4749 psychology:3518 psychosis:4749 therapy:2375 trauma:5438",
+    "health|Health|health medicine medical|blood:3174 clinical:3846 diabetes:4749 diet:4749 disease:3846 doctor:4065 doctors:4065 exercise:2924 health:2672 healthcare:3846 hospital:4348 insulin:5438 longevity:4065 medical:3518 medicine:4749 patient:3668 patients:4348 sleep:3083 symptoms:4065 therapy:2375 treatment:3389 vaccine:4348 virus:4348",
+    "food|Cooking|cooking food recipes recipe bread baking|bake:4065 baking:3846 bread:3668 butter:4749 chef:3846 chicken:4065 cook:3668 cooking:4065 delicious:4065 dinner:3389 dough:4065 flour:4348 garlic:4348 ingredients:3518 meal:3846 oven:4348 recipe:3518 recipes:4065 restaurant:3846 restaurants:3846 salt:3174 sauce:4065 sugar:4065 tablespoon:4749 tablespoons:4749 teaspoon:4749 teaspoons:5438",
+    "clim|Climate|climate energy|batteries:4749 battery:4348 carbon:3846 climate:3083 co2:4065 decarbonization:5438 electricity:4065 emissions:3668 energy:2434 fossil:4065 greenhouse:4065 grid:3846 renewable:4065 renewables:4348 solar:4065 sustainability:4348 sustainable:3083 warming:4065 wind:3846",
+    "bio|Biology|biology genetics evolution|bacteria:4749 biological:3846 biology:3518 cell:4065 cells:3668 darwin:4749 dna:4749 evolution:3174 gene:5438 genes:4065 genetic:4348 genome:5438 hybrid:4348 mutation:4348 natural:1973 neuronal:4749 neurons:4065 organism:5438 organisms:4348 protein:4348 proteins:5438 selection:3518 species:1694",
+    "phys|Physics and Space|physics space astronomy|astronomers:4348 astronomy:4348 cosmology:5438 electron:4749 galaxies:4348 galaxy:3846 hubble:4065 nasa:4348 orbit:4348 particle:4749 particles:4749 photon:5438 physics:3174 quantum:4065 relativity:5438 space:1770 spacecraft:3846 star:3389 stars:3846 telescope:4348 universe:3668 wave:2924",
+    "math|Math|math mathematics maths statistics|algebra:4749 complexity:2924 convex:4065 dimensional:4749 equation:3668 equations:4348 geometry:4348 math:2789 mathematical:3275 mathematicians:4348 mathematics:3275 matrix:3275 polynomial:4749 probability:3389 proof:2924 proofs:3668 statistics:3846 theorem:4348 theorems:4065",
+    "books|Books and Writing|books writing fiction poetry literature novels literary|author:2924 authors:3846 book:1973 books:2283 essay:2854 essays:3518 fiction:3389 literary:3668 literature:3174 novel:2729 novelist:4065 novels:4065 poem:3389 poems:4065 poet:4749 poetry:4348 prose:4348 publisher:3846 reader:2854 readers:2924 stories:2672 story:1885 writer:2789 writers:3174 writing:1806",
+    "music|Music|music albums songs|album:3846 albums:4065 band:3668 bands:3846 bebop:4749 concert:4348 drums:4749 guitar:4749 indie:4749 jazz:4065 lyrics:4749 melody:4749 music:2672 musician:5438 musicians:4749 piano:3846 pop:4065 record:2854 rock:3389 singer:3846 song:3389 songs:3668 vocals:5438",
+    "film|Film and TV|film tv films movies cinema television movie|actor:4749 actors:5438 actress:3846 cinema:4749 director:3518 documentary:4348 film:3083 films:3846 hollywood:5438 movie:3668 movies:4065 netflix:4348 oscar:5438 scene:2854 scenes:3174 screen:3000 screenplay:5438 television:4065",
+    "art|Art|art artists painting museums|art:2477 artist:3174 artists:3518 artwork:3846 contemporary:3083 curator:5438 drawing:3668 exhibition:4065 gallery:4065 museum:3846 museums:4348 painter:4348 painting:3846 paintings:4749 sculptor:4749 sculpture:4749",
+    "city|Cities|cities city urbanism architecture housing|affordable:3668 architecture:2924 building:1996 buildings:3518 cities:2789 city:2156 density:4065 housing:3668 neighborhood:3518 neighborhoods:4065 pedestrian:4749 planning:1395 rent:3846 residents:3518 street:3083 streets:3668 transit:4348 urban:3846 zoning:4749",
+    "edu|Education|education teaching learning schools school|admissions:5438 campus:3846 classroom:3668 college:2522 curriculum:4065 degree:2569 education:2522 graduate:3083 learning:922 scholarship:4065 school:2021 schools:2789 student:2672 students:2569 teacher:3275 teachers:3846 teaching:2854 tuition:5438 undergraduate:4348 university:2283",
+    "work|Work|work career careers jobs|career:2522 careers:3846 colleagues:3174 coworkers:4749 employees:3518 hired:4065 hiring:3518 interview:3000 interviews:3389 job:1885 jobs:2924 manager:3389 office:2672 promotion:3846 remote:4348 resume:4348 salary:4348 senior:3174 workplace:5438",
+    "love|Relationships|relationships love dating friendship|dating:4348 friend:2477 friends:2099 friendship:4348 friendships:3668 husband:3846 intimacy:4348 love:1864 lover:3846 marriage:3668 partner:3275 relationship:2283 relationships:3000 romantic:4065 wife:3174",
+    "kids|Parenting|parenting kids children|babies:3846 baby:3846 child:3000 children:2434 daughter:3275 father:2924 kid:3083 kids:2619 mother:2854 parent:3389 parenting:4348 parents:2854 pregnancy:4749 son:2854 toddler:5438 toddlers:5438",
+    "rel|Religion|religion faith theology|bible:4348 biblical:4065 buddhist:4749 christ:4348 christian:3846 church:3389 faith:3083 god:2854 gospel:3668 islam:5438 jesus:4065 lord:3518 prayer:4749 religion:3846 religious:3846 scripture:4348 spiritual:4065 theology:4749",
+    "trav|Travel|travel trips hiking|beach:3668 flight:4065 hike:4348 hiking:4348 hotel:3518 itinerary:5438 mountain:3846 mountains:4348 summit:4749 tourists:4749 trail:4065 trails:4348 travel:3389 traveling:4065 trip:3275 trips:4749 vacation:4749 visit:3000 visited:3389",
+    "sport|Sports|sports sport running football|athlete:4749 athletes:5438 championship:5438 coach:5438 football:4348 league:4749 marathon:4065 miles:3000 nba:5438 nfl:4749 pace:3275 player:1694 players:1336 race:2569 races:3846 runner:4749 runners:4348 running:2156 season:3174 soccer:5438 sport:4065 sports:3668 team:1973 teams:2854",
+    "sec|Security|security privacy cybersecurity|authentication:4065 breach:4749 certificate:3668 certificates:4749 credentials:4065 cyber:3846 cybersecurity:4348 encrypted:4749 encryption:4749 hacker:4065 hackers:4348 identity:1427 malware:4749 password:4749 passwords:5438 phishing:4749 privacy:2924 security:2729 surveillance:4065 vulnerability:3846",
+    "cryp|Crypto|crypto cryptocurrency bitcoin blockchain|bitcoin:3668 blockchain:3846 blockchains:4749 crypto:3083 dao:5438 daos:4749 decentralized:4065 defi:4348 ethereum:3846 nft:3846 nfts:4065 onchain:5438 rollup:5438 solana:4749 stablecoin:4749 token:1923 tokens:1759 validators:4749 wallet:3846 web3:3846",
+    "law|Law|law legal|amendment:3668 appeal:3518 attorney:4348 constitution:4065 constitutional:4065 court:4065 courts:4749 criminal:4065 judge:3518 judges:4065 justice:3668 law:2619 laws:2729 lawsuit:4749 lawyer:3846 lawyers:5438 legal:3275 plaintiff:4749 regulation:3174 ruling:4348 statute:4749 supreme:3846",
+    "war|War|war military defence defense|army:3846 commander:5438 defence:4749 defense:4065 hitler:4749 invasion:4348 military:3083 missile:5438 nato:5438 navy:4348 nazi:4348 nuclear:4348 russia:4065 soldiers:4065 troops:5438 ukraine:4348 war:1427 warfare:4065 weapons:4749",
+    "game|Games|games gaming chess|board:2924 chess:3275 console:4348 dice:4348 game:2318 gamers:5438 games:2522 gaming:4348 multiplayer:4749 nintendo:4749 payoff:4065 player:1694 players:1336 playing:2569 rpg:4749 strategies:3083",
+    "nat|Nature|nature animals birds gardening gardens wildlife|animals:3668 bird:3846 birding:4749 birds:3668 ecology:5438 flowers:3518 forest:3668 garden:3275 gardening:4348 gardens:3846 habitat:4065 native:3668 ocean:4065 plant:4065 plants:3518 pollinators:4749 species:1694 trees:3275 wildlife:4348",
+    "fash|Fashion|fashion clothes style|clothes:3389 clothing:3846 couture:5438 designer:1923 dress:4348 dresses:5438 fashion:3275 garment:4749 garments:4348 prada:5438 runway:4348 style:2789 tailor:4348 textile:4348 vogue:5438 wear:3518",
+    "media|Media|media journalism internet social|algorithm:1364 blog:2318 content:2072 facebook:2924 instagram:3174 internet:2156 journalism:4749 journalist:4348 journalists:4065 media:2434 misinformation:4749 news:2729 newsletter:3518 newsroom:4749 online:2156 platform:2854 platforms:3275 posts:3174 social:1906 tiktok:4065 twitter:2522",
+    "prod|Productivity|productivity habits planning|busy:3518 focus:1845 goals:2477 habit:4065 habits:3668 intentions:3846 notes:2283 planning:1395 prioritize:3518 procrastination:4749 productive:3518 productivity:1694 routine:3275 schedule:3846 task:2249 tasks:2477 tools:2217 workflow:3389",
+]
+
+@derive(Eq, Show, std.Json)
+pub struct Finding {
+    /// A subject's key after `sort-`, or the id of a collection with a name of its own.
+    pub to: str
+    /// The words it went by.
+    pub why: str
+}
+/// What was found in one piece.
+@derive(Eq, Show, std.Json)
+pub struct Reading {
+    pub item: str
+    pub found: Vec<Finding>
+}
+
+priv struct Subject { key: str, name: str, also: Vec<str> }
+@derive(Copy)
+priv struct Weight { subject: u64, weight: f64 }
+pub struct Sorter {
+    priv subjects: Vec<Subject>
+    priv words: Map<str, Vec<Weight>>
+    /// The collections with a name that is no subject, and the words of that name.
+    priv named: Vec<(str, Vec<str>)>
+}
+
+/// Lowercase words of letters, digits and inner hyphens.
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let low = std.text.ascii_lower_str(text)
+    let bytes = std.bytes.of_str(low)
+    let start = bytes.len()
+    for i in 0u64..bytes.len()+1 {
+        let c = if i < bytes.len() { bytes[i] } else { 32u8 }
+        let letter = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 122u8)
+        if letter || (c == 45u8 && start < i) { if start > i { start = i }; continue }
+        if start < i { out.push(low[start..i].clone()) }
+        start = bytes.len()
+    }
+    out
+}
+/// Words a name may have that don't say what it is about.
+priv const PLAIN: [str; 24] = ["a","about","all","and","article","articles","essays","for","good","great","in","my","of","on","other","papers","pieces","posts","reading","stuff","the","things","to","read"]
+priv fn is_plain(word: str) -> bool { for p in PLAIN { if p == word { return true } }; false }
+priv fn telling(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words_of(name) { if !is_plain(w) && !out.contains(w) { out.push(w.clone()) } }
+    out
+}
+priv fn subjects() -> Vec<Subject> {
+    let out: Vec<Subject> = []
+    for line in SUBJECTS {
+        let part = line.split("|")
+        out.push(Subject { key: part[0].clone(), name: part[1].clone(), also: part[2].split(" ") })
+    }
+    out
+}
+/// The subject a collection's name means, when all that it says is about one.
+priv fn meant(all: [Subject], name: str) -> Option<u64> {
+    let said = telling(name)
+    if said.is_empty() { return .None }
+    for i in 0u64..all.len() { if (said.all { w => all[i].also.contains(w) }) { return .Some(i) } }
+    .None
+}
+
+/// The collections sorting has to look for by name, by id.
+pub fn wanted(s: books.collections.Shelf) -> Vec<(str, str)> {
+    let all = subjects()
+    let out: Vec<(str, str)> = []
+    for c in s.live() {
+        if c.named == 0 || c.id.starts_with("sort-") || meant(all, c.name) is .Some(_) || telling(c.name).is_empty() { continue }
+        out.push((c.id.clone(), c.name.clone()))
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+pub fn Sorter.new(wanted: [(str, str)]) -> Sorter {
+    let words: Map<str, Vec<Weight>> = Map.new()
+    for i in 0u64..SUBJECTS.len() {
+        for one in SUBJECTS[i].split("|")[3].split(" ") {
+            let colon = one.find(":") ?? continue
+            let weight = Weight { subject: i, weight: (std.num.parse_u64(one[colon+1..one.len()]) ?? 0).to_f64()/1000.0 }
+            let have = words.get_cloned(one[0..colon]) ?? []
+            have.push(weight)
+            words.insert(one[0..colon].clone(), have)
+        }
+    }
+    let named: Vec<(str, Vec<str>)> = []
+    for (id, name) in wanted { named.push((id.clone(), telling(name))) }
+    Sorter { subjects: subjects(), words, named }
+}
+
+priv struct Heard { word: str, count: u64, titled: bool }
+priv fn hear(mut all: Vec<Heard>, mut at: Map<str, u64>, word: str, titled: bool) {
+    if at.get_cloned(word) is .Some(i) {
+        all[i].count += if titled { 4 } else { 1 }
+        all[i].titled = all[i].titled || titled
+        return
+    }
+    at.insert(word.clone(), all.len())
+    all.push(Heard { word: word.clone(), count: if titled { 4 } else { 1 }, titled })
+}
+
+/// The start of a text, as many characters as are read.
+priv fn beginning(text: str, most: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    let count = 0u64
+    for i in 0u64..bytes.len() {
+        if bytes[i] & 0xc0u8 == 0x80u8 { continue }
+        if count == most { return text[0..i].clone() }
+        count += 1
+    }
+    text.clone()
+}
+/// What of a book is read: its start, or for one with many chapters a little of each of twelve.
+pub fn sample(book: books.book.Book) -> str {
+    let n = book.chapters.len()
+    let out = ""
+    if n < 5 {
+        for c in book.chapters { if out.len() < READ*4 { out.push(beginning(c.shown(), READ)); out.push("\n") } }
+        return beginning(out, READ)
+    }
+    let parts = std.num.min(n, 12)
+    for i in 0u64..parts { out.push(beginning(book.chapters[i*n/parts].shown(), READ/parts)); out.push("\n") }
+    out
+}
+
+pub fn Sorter.read(s: Sorter, title: str, text: str) -> Vec<Finding> {
+    let heard: Vec<Heard> = []
+    // Only words from the table and from his own names go in, never one just because a page has it.
+    let at: Map<str, u64> = Map.new()
+    let total = 0u64
+    for (part, titled) in [(title.clone(), true), (beginning(text, READ), false)] {
+        for w in words_of(part) {
+            total += if titled { 4 } else { 1 }
+            if s.words.contains(w) || (s.named.any { n => n.1.contains(w) }) { hear(mut heard, mut at, w, titled) }
+        }
+    }
+    let out: Vec<Finding> = []
+    let long = 1.2*(0.25+0.75*total.to_f64()/900.0)
+    let scores: Vec<f64> = []
+    let twice: Vec<u64> = []
+    let titles: Vec<bool> = []
+    let parts: Vec<Vec<(f64, str)>> = []
+    for _ in s.subjects { scores.push(0.0); twice.push(0); titles.push(false); parts.push([]) }
+    for h in heard {
+        for w in s.words.get_cloned(h.word) ?? [] {
+            let tf = h.count.to_f64()
+            let score = tf*2.2/(tf+long)*w.weight
+            scores[w.subject] += score
+            if h.count >= 2 { twice[w.subject] += 1 }
+            if h.titled { titles[w.subject] = true }
+            parts[w.subject].push((score, h.word.clone()))
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0u64..scores.len() { if titles[i] { scores[i] *= IN_TITLE }; order.push(i) }
+    order.sort_by { a, b => if scores[a] == scores[b] { a.cmp(b) } else if scores[a] > scores[b] { .Less } else { .Greater } }
+    for i in order[0..2] {
+        if scores[i] < ENOUGH || scores[i] < NEARLY*scores[order[0]] || twice[i] < 2 { continue }
+        let why = parts[i].clone()
+        why.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else if a.0 > b.0 { .Less } else { .Greater } }
+        let said: Vec<str> = []
+        for (_, w) in why { if said.len() < 3 { said.push(w.clone()) } }
+        out.push(Finding { to: "sort-${s.subjects[i].key}", why: std.text.join(said, ", ") })
+    }
+    for (id, name) in s.named {
+        if (name.all { w => heard.any { h => h.word == w && (h.titled || h.count >= NAMED_OFTEN) } }) { out.push(Finding { to: id.clone(), why: std.text.join(name, ", ") }) }
+    }
+    out
+}
+
+/// Where pieces on a subject go.
+priv enum Place {
+    To(str)
+    /// He deleted it, turned its sorting off, or made it something else.
+    Nowhere
+    /// There is none yet.
+    Fresh
+}
+priv fn is_about(all: [Subject], subject: u64, c: books.collections.Collection) -> bool {
+    match meant(all, c.name) { .Some(i) => i == subject, .None => c.id == "sort-${all[subject].key}" }
+}
+priv fn place(s: books.collections.Shelf, all: [Subject], subject: u64) -> Place {
+    let own = "sort-${all[subject].key}"
+    let live = s.live()
+    // One he made or named comes before the one sorting made.
+    for by_hand in [true, false] {
+        for c in live { if (c.named > 0) == by_hand && is_about(all, subject, c) { return if c.sorting { .To(c.id.clone()) } else { .Nowhere } } }
+    }
+    let last: Option<books.collections.Collection> = .None
+    for c in s.collections { if c.gone && is_about(all, subject, c) { if last is .Some(l) { if l.gone_at >= c.gone_at { continue } }; last = .Some(c.clone()) } }
+    if last is .Some(c) {
+        let .Some(home) = s.home(c.id) else { return .Nowhere }
+        for l in live { if l.id == home && l.sorting { return .To(home) } }
+        return .Nowhere
+    }
+    if s.find(own) is .Some(_) { .Nowhere } else { .Fresh }
+}
+
+/// Whether sorting has anything to go by for this collection: a subject, a name to look for, or one
+/// of either that was merged into it.
+pub fn can_fill(s: books.collections.Shelf, c: books.collections.Collection) -> bool {
+    let all = subjects()
+    for one in s.collections {
+        if one.id != c.id && !(one.gone && s.home(one.id) == .Some(c.id.clone())) { continue }
+        if one.id.starts_with("sort-") || meant(all, one.name) is .Some(_) { return true }
+        if one.id == c.id && !telling(one.name).is_empty() { return true }
+    }
+    false
+}
+
+/// Puts every piece where its words say. Returns whether anything changed.
+pub fn sort(mut s: books.collections.Shelf, all: [Reading], now: u64) -> bool {
+    if !s.sorting { return false }
+    let known = subjects()
+    let at = s.next(now)
+    let changed = false
+    let made = 0u64
+    for c in s.live() { if c.id.starts_with("sort-") { made += 1 } }
+    let counts: Vec<u64> = []
+    for _ in known { counts.push(0) }
+    for r in all { for f in r.found { for i in 0u64..known.len() { if f.to == "sort-${known[i].key}" { counts[i] += 1 } } } }
+    let order: Vec<u64> = []
+    for i in 0u64..known.len() { order.push(i) }
+    order.sort_by { a, b => if counts[a] == counts[b] { a.cmp(b) } else { counts[b].cmp(counts[a]) } }
+    // Where each finding leads.
+    let ways: Map<str, str> = Map.new()
+    for i in order {
+        if counts[i] == 0 { continue }
+        let own = "sort-${known[i].key}"
+        match place(s, known, i) {
+            .To(id) => {
+                ways.insert(own.clone(), id.clone())
+                // Made here before he, or his other device, made one of his own.
+                if id != own && s.find(own) is .Some(k) {
+                    let c = s.collections[k].clone()
+                    if !c.gone && c.named == 0 && c.sorting_at == 0 { s.collections[k].gone = true; s.collections[k].gone_at = at; s.collections[k].into = id.clone(); changed = true }
+                }
+            },
+            .Fresh => {
+                if counts[i] < std.num.max(FEWEST, all.len()/SHARE) || made >= MOST { continue }
+                s.collections.push(books.collections.Collection { id: own.clone(), name: known[i].name.clone(), made: at })
+                ways.insert(own.clone(), own.clone())
+                made += 1
+                changed = true
+            },
+            .Nowhere => {},
+        }
+    }
+    for c in s.live() { if c.sorting && !c.id.starts_with("sort-") { ways.insert(c.id.clone(), c.id.clone()) } }
+    // A piece already there stays as it is, and one he took out stays out, also of what it was merged into.
+    let settled: Map<str, bool> = Map.new()
+    for m in s.members {
+        settled.insert("${m.collection}\n${m.item}", true)
+        if s.home(m.collection) is .Some(home) { settled.insert("$home\n${m.item}", true) }
+    }
+    for r in all {
+        for f in r.found {
+            let to = ways.get_cloned(f.to) ?? continue
+            let key = "$to\n${r.item}"
+            if settled.contains(key) { continue }
+            settled.insert(key, true)
+            s.members.push(books.collections.Member { collection: to, item: r.item.clone(), inside: true, by_hand: false, at, why: f.why.clone() })
+            changed = true
+        }
+    }
+    changed
+}

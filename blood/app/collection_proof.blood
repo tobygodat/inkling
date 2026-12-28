@@ -94,5 +94,55 @@ pub fn collection_proof(root: native.Obj,frame: native.Obj,dark: bool,out: str) 
     collections_load(db)
     if !filters(root,["Collections","Design"]) || !filters(root,["Delete Collection"]) { return 26 }
     forget(db,"collection.lost")
-    0
+    sorting_proof(root,frame,dark,out)
+}
+
+/// Waits for the pass in the background, as his own changes start it.
+priv fn sorted_now(root: native.Obj) -> bool needs { native.Apple,Events } {
+    let db = store(root)
+    save(db,"sorting.due",1.0)
+    sorting_tick(root)
+    for _ in 0u64..300 { if value(db,"sorting.busy") == 0.0 && value(db,"sorting.due") == 0.0 { return true }; proof_wait(0.02); sorting_tick(root) }
+    false
+}
+/// Saves three articles on one subject and lets them sort themselves, then disagrees.
+priv fn sorting_proof(root: native.Obj,frame: native.Obj,dark: bool,out: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let dir = "${directory(db)}/library"
+    let inbox = shown(db)
+    let before = std.sys.Fs.read_text(books.collections.path(dir)) ?? return 27
+    let sun = "Solar panels and wind turbines give energy without carbon emissions. A greener grid needs batteries, and slows the warming of the climate. "
+    let titles = ["The Grid in Winter","What a Roof Can Do","Counting Carbon at Home"]
+    let lib = open_library(dir) ?? return 27
+    for i in 0u64..3 {
+        let _ = lib.insert(books.book.Book { id: books.book.BookId.new("sun$i"),title: titles[i].clone(),format: .Article,chapters: [books.book.Chapter { text: "# ${titles[i]}\n\n${sun.repeat(4)}" }] }) ?? return 27
+    }
+    reload(db)
+    refresh(root,false)
+    if !sorted_now(root) || !filters(root,["Collections","Climate"]) || shown(db) != 3 { return 28 }
+    if !native.render(frame,dark,"$out-collection-sorted.png") { return 29 }
+    // The article's menu says why it is here, and one press takes it out for good.
+    dispatch(root,row_named(db,titles[1]) ?? return 30)
+    proof_wait(0.1)
+    dispatch(root,COLLECT_MENU)
+    let menu = node(db,"collection.menu")
+    let why = native.text(native.get(native.send(menu,c"itemWithTitle:",native.string("Climate")),c"subtitle"))
+    if !why.starts_with("Added for “") || !why.ends_with("”") { return 31 }
+    if !choose(menu,["Climate"]) || shown(db) != 2 || !sorted_now(root) || shown(db) != 2 { return 32 }
+    if !filters(root,["Rename…"]) { return 33 }
+    answer(root,"Weekend")
+    if !sorted_now(root) || list_name(db) != "Weekend" || shown(db) != 2 { return 34 }
+    // Off for this one, then off for all, which hides the switch for one.
+    if !filters(root,["Add Automatically"]) || collection_sorting(db,collection_open(db)) != 2.0 { return 35 }
+    if !filters(root,["Collections","Sort Automatically"]) || value(db,"collections.sorting") != 0.0 || filters(root,["Add Automatically"]) { return 36 }
+    if !filters(root,["Collections","Sort Automatically"]) || value(db,"collections.sorting") != 1.0 { return 37 }
+    if !filters(root,["Delete Collection"]) || !sorted_now(root) || native.get(node(db,"collections"),c"count").bits() != 0 || shown(db) != inbox+3 { return 38 }
+    forget(db,"collection.lost")
+    let last = open_library(dir) ?? return 39
+    for i in 0u64..3 { let _ = last.remove(books.book.BookId.new("sun$i")) ?? return 39 }
+    // The dark run starts as this one did.
+    std.sys.write_text(books.collections.path(dir),before) ?? return 39
+    reload(db)
+    refresh(root,false)
+    if shown(db) != inbox { 40 } else { 0 }
 }

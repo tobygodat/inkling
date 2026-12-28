@@ -58,6 +58,7 @@ text or a reading list row. Reading progress is independent of tab selection.
 | header.blood, narrowing.blood | Root navigation item, search, filters and removable chips |
 | shortcuts.blood, profile.blood, customize.blood | Pinned destinations, tab state and native pushes |
 | collections.blood, collection_proof.blood | His collections of articles and books: menus, the list while one is open, and the Mac's proof. Kept by `books/collections.blood` in `library/collections.json` |
+| sorting.blood | Sorts new pieces into collections in the background, by the rules in `books/sorting.blood`. What it read is kept in `library/sorted.json`, which can be lost |
 | collection.blood, scrub.blood, archive.blood | UIKit collection document, list transitions and row actions |
 | account.blood, account_form.blood, oauth.blood | Serialized account operations, sync and system sign-in |
 | source_jobs.blood, source_import.blood, source_settings.blood, source_store.blood | Worker, pagination, concurrent settings, native library adapter and fixture transport |
