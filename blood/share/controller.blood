@@ -24,23 +24,21 @@ priv fn state(c: native.Obj) -> native.Obj needs { native.Apple } {
 priv fn items(c: native.Obj) -> native.Obj needs { native.Apple } {
     native.get(native.get(c,c"extensionContext"),c"inputItems")
 }
-/// Whether words follow a link: on its line, or anywhere after the last one. Then it is part of what he wrote.
-/// A title comes before its link, and in a list of pages the next line is the next title.
-priv fn words_follow(after: str,last: bool) -> bool {
-    let end = if last { after.len() } else { after.find("\n") ?? after.len() }
-    for c in after[..end].chars() { if std.text.is_alphabetic(c) || (c >= '0' && c <= '9') { return true } }
+priv fn has_words(t: str) -> bool {
+    for c in t.chars() { if std.text.is_alphabetic(c) || (c >= '0' && c <= '9') { return true } }
     false
 }
-/// The web links in a text, the text without them, and whether they stand inside a sentence.
-priv fn detect(original: str) -> (Vec<sources.SharedArticle>,str,bool) needs { native.Apple,Callbacks } {
-    let out: Vec<sources.SharedArticle> = []
-    if sources.SharedArticle.parse(original) is .Some(a) { out.push(a); return (out,"",false) }
+/// `after` is whether words follow a link on its line, or anywhere after the last one, so it is part of what he
+/// wrote: in a list of pages the next line is the next title. `before` is whether words share its line ahead of it.
+struct Found { links: Vec<sources.SharedArticle> = [], rest: str = "", before: bool = false, after: bool = false }
+/// The web links in a text, the text without them, and where its words stand.
+priv fn detect(original: str) -> Found needs { native.Apple,Callbacks } {
+    let out = Found {}
+    if sources.SharedArticle.parse(original) is .Some(a) { out.links.push(a); return out }
     let text = native.string(original)
     let detector = native.msg_two(native.Apple.cls(c"NSDataDetector"),native.Apple.sel(c"dataDetectorWithTypes:error:"),native.num(32),native.nil())
     let matches = Callbacks.matches(detector,native.Apple.sel(c"matchesInString:options:range:"),text,0,native.Range { location: 0,length: native.get(text,c"length").bits() })
-    let rest = ""
     let at = 0u64
-    let inside = false
     for i in 0u64..native.get(matches,c"count").bits() {
         let found = native.send(matches,c"objectAtIndex:",native.num(i))
         let .Some(a) = sources.SharedArticle.parse(native.text(native.get(native.get(found,c"URL"),c"absoluteString"))) else { continue }
@@ -48,14 +46,18 @@ priv fn detect(original: str) -> (Vec<sources.SharedArticle>,str,bool) needs { n
         let raw = original[r.location..r.location+r.length]
         // NSDataDetector takes a bare domain for http. Only a link that says http is one.
         if a.url.starts_with("http://") && !std.text.lower(raw).starts_with("http:") { a = sources.SharedArticle { url: "https:${a.url[5..a.url.len()]}" } }
-        if !out.is_empty() && words_follow(original[at..r.location],false) { inside = true }
-        rest.push(original[at..r.location])
+        let between = original[at..r.location]
+        if !out.links.is_empty() && has_words(between[..between.find("\n") ?? between.len()]) { out.after = true }
+        let line = if between.contains("\n") { (between.rfind("\n") ?? 0)+1 } else { 0 }
+        if has_words(between[line..]) { out.before = true }
+        out.rest.push(between)
         at = r.location+r.length
-        if !out.contains(a) { out.push(a) }
+        if !out.links.contains(a) { out.links.push(a) }
     }
-    if !out.is_empty() && words_follow(original[at..original.len()],true) { inside = true }
-    rest.push(original[at..original.len()])
-    (out,rest,inside)
+    let last = original[at..original.len()]
+    if !out.links.is_empty() && has_words(last) { out.after = true }
+    out.rest.push(last)
+    out
 }
 /// Everything he shared, one after another. A page from Safari, links and text can come together.
 priv fn read(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.Clock,host.Hash } {
@@ -148,16 +150,24 @@ priv fn sort(given: Vec<str>,texts: Vec<str>,page: native.Obj) -> Shared needs {
         }
     }
     for g in given { if sources.SharedArticle.parse(g) is .Some(a) { if !out.links.contains(a) { out.links.push(a) } } }
+    // Beside a link or another text, words before a link can be the title an app gives with it. Alone, they are his.
+    let alone = texts.len() == 1 && out.links.is_empty()
     let kept = ""
+    let told: Vec<sources.SharedArticle> = []
     for t in texts {
-        let (found,rest,inside) = detect(t)
-        let matters = inside || sources.shared_words_matter(rest) || (found.is_empty() && out.links.is_empty() && !rest.trim().is_empty())
-        if matters { if !kept.is_empty() { kept.push("\n\n") }; kept.push(t.trim()); continue }
-        for a in found { if !out.links.contains(a) { out.links.push(a.clone()) } }
+        let found = detect(t)
+        let matters = found.after || (alone && found.before) || sources.shared_words_matter(found.rest) || (found.links.is_empty() && out.links.is_empty() && !found.rest.trim().is_empty())
+        if matters {
+            if !kept.is_empty() { kept.push("\n\n") }
+            kept.push(t.trim())
+            for a in found.links { told.push(a.clone()) }
+            continue
+        }
+        for a in found.links { if !out.links.contains(a) { out.links.push(a.clone()) } }
     }
     if kept.is_empty() { return out }
-    // Words worth keeping take their links with them.
-    for a in out.links { if !kept.contains(a.url) { kept.push("\n\n${a.url}") } }
+    // Words worth keeping take their links with them, but for those they already have.
+    for a in out.links { if !told.contains(a) { kept.push("\n\n${a.url}") } }
     Shared { words: "$kept\n" }
 }
 priv fn settle(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.Clock,host.Hash } {
@@ -356,8 +366,8 @@ priv fn take_back(db: native.Obj) needs { native.Apple,std.sys.Fs,host.Hash } {
 }
 
 priv fn only(text: str) -> str needs { native.Apple,Callbacks } {
-    let (links,_,_) = detect(text)
-    if links.len() == 1 { links[0].url.clone() } else { "" }
+    let found = detect(text)
+    if found.links.len() == 1 { found.links[0].url.clone() } else { "" }
 }
 test "the system detector finds links as they are written and never a private one" {
     provide { native.Apple,Callbacks } {
@@ -366,8 +376,8 @@ test "the system detector finds links as they are written and never a private on
         assert only("Worth reading — example.com/notes.") == "https://example.com/notes"
         assert only("🔎 Check http://example.com/notes.") == "http://example.com/notes"
         assert only("🔎 Check example.com/notes.") == "https://example.com/notes"
-        let (two,rest,_) = detect("🔎 example.com and https://www.example.org !")
-        assert two.len() == 2 && rest == "🔎  and  !"
+        let two = detect("🔎 example.com and https://www.example.org !")
+        assert two.links.len() == 2 && two.rest == "🔎  and  !"
         assert only("mailto:reader@example.com") == ""
         assert only("https://reader:token@example.com/") == ""
         assert only("https://EXAMPLE.org/page#note") == "https://example.org/page"
@@ -383,17 +393,20 @@ test "what he shared becomes a page, links or words" {
         let several = sort(["https://a.example/1","https://a.example/2","https://a.example/1","file:///private/x"],[],none)
         assert several.links.len() == 2 && several.words.is_empty()
         assert sort([],["Ask Maren about the lighthouse"],none).words == "Ask Maren about the lighthouse\n"
-        // A link inside his own sentence takes nothing from it. A title before its link is only a title.
-        for own in ["Ask Jo about https://example.org before lunch","https://example.org is what Jo meant","Ask Jo about https://a.example and https://b.example","見て https://example.org これ","Ask Jo about\nhttps://example.org\nbefore lunch"] {
+        // Words on a link's line are his, wherever the link stands. A title has a line of its own.
+        for own in ["Ask Jo about https://example.org before lunch","https://example.org is what Jo meant","Ask Jo about https://a.example and https://b.example","見て https://example.org これ","Ask Jo about\nhttps://example.org\nbefore lunch",
+            "Ask Jo about https://example.org","Tides https://example.org","Look: https://example.org.","Спроси Машу про https://example.org","灯台について https://example.org","Tides\nAsk Jo about https://example.org","Ask Jo about https://a.example/1\nand Mo about https://a.example/2"] {
             let s = sort([],[own.clone()],none)
             assert s.links.is_empty() && s.words == "$own\n"
         }
-        for link in ["https://example.org","Tides https://example.org","Tides\nhttps://example.org","Look: https://example.org.","🔎 https://example.org !"] {
+        for link in ["https://example.org","Tides\nhttps://example.org","Tides\r\n  https://example.org\n","灯台\nhttps://example.org","🔎 https://example.org !"] {
             let s = sort([],[link.clone()],none)
             assert s.words.is_empty() && s.links == [sources.SharedArticle { url: "https://example.org" }]
         }
         let pairs = sort([],["Tides\nhttps://a.example/1\nPools\nhttps://a.example/2"],none)
         assert pairs.words.is_empty() && pairs.links.len() == 2
+        // Beside a link of its own, a text that ends in the link is still the page's title.
+        assert sort(["https://example.org"],["Tides https://example.org"],none).words.is_empty()
         let quote = sort(["https://a.example/1"],["“The tide waits.”"],none)
         assert quote.links.is_empty() && quote.words == "“The tide waits.”\n\nhttps://a.example/1\n"
         assert sort(["https://a.example/1"],["A title"],none).words.is_empty()
@@ -404,5 +417,24 @@ test "what he shared becomes a page, links or words" {
         native.put(page,"words",native.string("A shell shifts."))
         assert sort([],[],page).words == "> A shell shifts.\n\n[Pools](https://coast.example/pools)\n"
         assert sort([],[" "],none).words.is_empty()
+    }
+}
+test "a note keeps every link once, and a longer address is another link" {
+    provide { native.Apple,Callbacks } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let none = native.nil()
+        let longer = "See https://example.org/123 before lunch"
+        assert sort(["https://example.org/1"],[longer.clone()],none).words == "$longer\n\nhttps://example.org/1\n"
+        assert sort(["https://example.org/123"],[longer.clone()],none).words == "$longer\n"
+        assert sort(["https://example.org/123#top","https://example.org/1","https://example.org/1"],[longer.clone()],none).words == "$longer\n\nhttps://example.org/1\n"
+        let twice = "See https://example.org/1 and https://example.org/1 again"
+        assert sort(["https://example.org/1"],[twice.clone()],none).words == "$twice\n"
+        let other = "Смотри https://example.org/123 до обеда"
+        assert sort(["https://example.org/1"],[other.clone()],none).words == "$other\n\nhttps://example.org/1\n"
+        assert sort(["https://example.org/123"],[other.clone()],none).words == "$other\n"
+        // One text's link counts for the others too, whichever came first.
+        assert sort([],["https://example.org/1",longer.clone()],none).words == "$longer\n\nhttps://example.org/1\n"
+        assert sort([],["https://example.org/123",longer.clone()],none).words == "$longer\n"
     }
 }
