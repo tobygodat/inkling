@@ -32,6 +32,20 @@ priv fn proof_read(path: str) -> str needs { native.Apple } {
     if d == native.nil() { "missing" } else { native.text(native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSString"),c"alloc"),native.Apple.sel(c"initWithData:encoding:"),d,native.num(4)))) }
 }
 
+/// Waits for this many files. A save is written half a second after he types, once the disk has taken it, and a
+/// busy disk can take a third of a second more. quick.py prints how long the slowest took.
+priv fn proof_saved(dir: str,place: str,count: u64) -> bool needs { native.Apple } {
+    let began = native.Apple.media_time()
+    while proof_files(place).len() != count {
+        if native.Apple.media_time()-began > 20.0 { return false }
+        proof_wait(0.01)
+    }
+    let took = native.Apple.media_time()-began
+    let known = std.num.parse_f64(proof_read("$dir/slowest")) ?? 0.0
+    if took > known { proof_write("$dir/slowest","$took") }
+    true
+}
+
 pub fn quick_proof(root: native.Obj,env: native.Obj) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
     let db = store(root)
     let dir = directory(db)
@@ -64,8 +78,7 @@ pub fn quick_proof(root: native.Obj,env: native.Obj) -> u8 needs { native.Apple,
     dispatch(root,QUICK)
     if writer_body(own) != .Some("") { return 240 }
     proof_type(editor,"Ask Mar",false)
-    proof_wait(0.8)
-    if proof_files(place).len() != before+1 { return 205 }
+    if !proof_saved(dir,place,before+1) { return 205 }
     proof_type(editor,"en about the *lighthouse* 🌊\n\n- the keeper’s log",false)
     proof_type(editor,"\n",false)
     proof_type(editor,"which winter it was",false)
@@ -76,6 +89,16 @@ pub fn quick_proof(root: native.Obj,env: native.Obj) -> u8 needs { native.Apple,
     let made = if notes { "Ask Maren about the *lighthouse* 🌊.md" } else { "${native.text(node(gate,"id"))}.md" }
     if proof_read("$place/$made") != words || words != "Ask Maren about the *lighthouse* 🌊\n\n- the keeper’s log\n- which winter it was" { return 207 }
     if notes && proof_files(place).contains("Ask Mar.md") { return 208 }
+
+    // Put away while a save is on its way to the disk, there is one note with everything in it.
+    dispatch(root,QUICK)
+    proof_type(editor," 🌧",false)
+    for _ in 0u64..400 { proof_wait(0.002); if value(own,"writer.saving") == 1.0 { break } }
+    proof_type(editor,"!",false)
+    proof_esc(page)
+    for _ in 0u64..1000 { if value(own,"writer.saving") == 0.0 { break }; proof_wait(0.01) }
+    words = "$words 🌧!"
+    if proof_read("$place/$made") != words || proof_files(place).len() != before+1 { return 242 }
 
     // Back soon, the same note goes on. Back later, a new one starts.
     dispatch(root,QUICK)
@@ -99,8 +122,7 @@ pub fn quick_proof(root: native.Obj,env: native.Obj) -> u8 needs { native.Apple,
 
     // Every word taken out again leaves nothing behind. A test can't use his Trash, so a note stays there.
     proof_type(editor,"a slip",false)
-    proof_wait(0.8)
-    if proof_files(place).len() != before+3 { return 215 }
+    if !proof_saved(dir,place,before+3) { return 215 }
     native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: 0,length: 6 })
     native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string(""),native.Range { location: 0,length: 6 })
     proof_esc(page)
@@ -139,8 +161,10 @@ pub fn quick_proof(root: native.Obj,env: native.Obj) -> u8 needs { native.Apple,
     dispatch(root,QUICK)
     loose_look(page)
     if !native.render(frame,true,"$dir/$shot-empty-dark.png") { return 225 }
-    proof_type(editor,"$words, and who kept it",false)
-    proof_wait(0.8)
+    let last = proof_files(place).len()
+    proof_type(editor,"${words.replace(" 🌧!","")}, and who kept it",false)
+    if !proof_saved(dir,place,last+1) { return 243 }
+    for _ in 0u64..200 { if value(own,"writer.saving") == 0.0 { break }; proof_wait(0.01) }
     if !native.render(frame,true,"$dir/$shot-dark.png") { return 226 }
     dispatch(root,QUICK+4)
     if !quick_keys_name(db).is_empty() || !quick_hide(root) { return 227 }

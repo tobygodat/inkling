@@ -294,20 +294,27 @@ priv fn quick_note(job: native.Obj,gate: native.Obj,body: str) -> bool needs { n
 /// The first save can come after half a first line. Until he names the note himself, it takes the whole one.
 priv fn quick_name(gate: native.Obj) needs { native.Apple } {
     if value(gate,"note") != 1.0 { return }
-    let (index,folder,id) = (note_database(gate),note_local(gate),native.text(node(gate,"id")))
-    let title = note_title_name(core.documents.title(native.text(node(gate,"disk"))))
     lock_index()
     defer unlock_index()
+    let (index,folder) = (note_database(gate),note_local(gate))
     let _ = note_sweep(index,folder)
-    let row = note_lookup(index,id) ?? return
+    let path = quick_rename(index,folder,QuickNamed { id: native.text(node(gate,"id")),name: native.text(node(gate,"name")) },native.text(node(gate,"disk"))) ?? return
+    native.put(gate,"path",native.string(path))
+    native.put(gate,"name",native.string(note_stem(path)))
+}
+priv struct QuickNamed { id: str,name: str }
+/// Names the note by its words if it still has the name it was given, and returns where it is then. One that
+/// has pages by now is renamed whole, its folder and all.
+priv fn quick_rename(index: str,folder: NoteRoot,note: QuickNamed,body: str) -> Option<str> needs { native.Apple } {
+    let title = note_title_name(core.documents.title(body))
+    let row = note_lookup(index,note.id)?
     let stem = note_stem(row.file.path)
-    if title == "Untitled" || stem == title || stem != native.text(node(gate,"name")) { return }
-    let file = note_stat(folder,row.file.path) ?? return
-    let dest = note_free(folder,note_above(file.path),"$title.md",false) ?? return
-    if note_move_saved(index,folder,id,file,dest) {
-        native.put(gate,"path",native.string(dest))
-        native.put(gate,"name",native.string(note_stem(dest)))
-    }
+    if title == "Untitled" || stem == title || stem != note.name { return .None }
+    let whole = note_whole(index,note.id)?
+    let file = note_stat(folder,whole.file.path)?
+    let dest = note_free(folder,note_above(file.path),if file.folder { title.clone() } else { "$title.md" },file.folder)?
+    if !note_move_whole(index,folder,whole.id,file,dest) { return .None }
+    .Some(note_lookup(index,note.id)?.file.path)
 }
 
 pub fn quick_save(page: native.Obj) needs { native.Apple,Events } {
@@ -399,6 +406,8 @@ priv fn quick_drop(root: native.Obj,page: native.Obj,gate: native.Obj) needs { n
     let dir = directory(store(root))
     if quick_disk(gate,dir) != nsstring_utf8(node(gate,"disk")) { return }
     let id = native.text(node(gate,"id"))
+    // It has pages by now, and they are still his.
+    if value(gate,"note") == 1.0 && note_holder(note_database(gate),id) is .Some(_) { return }
     lock_index()
     let gone = if value(gate,"note") == 1.0 {
         let row = note_lookup(note_database(gate),id)
