@@ -20,8 +20,11 @@ pub fn index_rows(db: native.Obj, tab: u64) needs { native.Apple } {
     // Going Back does this for the whole library in one frame, so an open list looks up only what it needs.
     let open = !searching && ((tab == 0 && !bySite && !flags.unread && !flags.short && inbox_filter == 0) || (tab == 1 && value(db,"bookFilter") == 0.0))
     let (items,archived) = (node(db,"items$tab"),native.string("archived"))
+    if collection_rows(db,tab,needle,visible) { count = 0 }
+    let guests = native.get(node(db,"guests$tab"),c"count").bits() > 0
     for i in 0u64..count {
         let item = native.send(items,c"objectAtIndex:",native.num(i))
+        if guests && collection_guest(db,tab,item) { continue }
         if open {
             if native.Apple.d(native.send(item,c"objectForKey:",archived),native.Apple.sel(c"doubleValue")) == 0.0 { native.set(visible,c"addObject:",native.number(i.to_f64())) }
             continue
@@ -131,7 +134,7 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
     save(db,"fontSize",l.size)
     let restore = value(db,"restoreOffset")
     if kept {
-        restore = if seen > 0.0 { seen+list_shift(db,seen,l.list) } else { seen }
+        restore = if seen > 0.0 { seen+list_shift(db,seen,rows_width(db,l.list)) } else { seen }
         h = std.f64.max(h,rows_height(db,n,pitch))
         // Never past the top, unless a pull already holds it there.
         restore = std.f64.min(std.f64.max(0.0,h-height),std.f64.max(std.f64.min(0.0,seen),restore))
@@ -239,9 +242,10 @@ pub fn render_rows(root: native.Obj,force: bool) needs { native.Apple } {
     let visible = node(db,"visible")
     let count = native.get(visible,c"count").bits()
     let nominal = pitch
+    let wide = rows_width(db,r.w)
     let capacity = (r.h/nominal).to_u64()+3
     let first = window_start(offset,nominal,count)
-    let bottoms = measured_rows(db,visible,r.w,std.num.min(count,first+capacity))
+    let bottoms = measured_rows(db,visible,wide,std.num.min(count,first+capacity))
     if bottoms != native.nil() {
         let known = native.get(bottoms,c"count").bits()
         let total = row_top(bottoms,known,nominal)+(count-known).to_f64()*nominal
@@ -264,7 +268,7 @@ pub fn render_rows(root: native.Obj,force: bool) needs { native.Apple } {
     save(db,"cells",pool.to_f64())
     let tab = value(db,"tab").to_u64()
     save(db,"motion.tab",tab.to_f64())
-    save(db,"motion.filter",value(db,"filter")+10.0*value(db,"bookFilter"))
+    save(db,"motion.filter",value(db,"filter")+10.0*value(db,"bookFilter")+(if collection_open(db).is_empty() { 0.0 } else { 1000.0 }))
     save(db,"motion.count",count.to_f64())
     save(db,"motion.narrow",if narrowed(db) || (native.phone() && list_searching(db)) { 1.0 } else { 0.0 })
     defer { forget(db,"motion.positions"); save(db,"motion.shift",0.0); save(db,"motion.dy",0.0) }
@@ -324,9 +328,10 @@ pub fn render_rows(root: native.Obj,force: bool) needs { native.Apple } {
             if passage != native.nil() && native.get(passage,c"superview") == cell { hidden(passage,true); hidden(node(db,"passage.stand"),true) }
             hidden(node(db,"rule$slot"),true)
             if measure == native.nil() { measure = native.make(c"UILabel") }
-            let plan = if index*7 < native.get(node(db,"settings.rowPlans"),c"count").bits() && bottoms != native.nil() { row_kept(db,index) } else { row_plan(measure,item,r.w,size,roomy,tab == 2) }
+            let plan = if index*7 < native.get(node(db,"settings.rowPlans"),c"count").bits() && bottoms != native.nil() { row_kept(db,index) } else { row_plan(measure,item,wide,size,roomy,tab == 2) }
             spoken_row(root,row,item,row_draw(db,"$slot",item,plan,size,p,roomy,tab == 2,restoring(db,item)),tab == 2)
             note_other(root,cell,slot,item,plan,p)
+            collection_tick(db,cell,row,slot,item,native.frame(0.0,0.0,r.w,pitch),p)
             continue
         }
         if tab!=2 {
@@ -334,6 +339,7 @@ pub fn render_rows(root: native.Obj,force: bool) needs { native.Apple } {
             command(menu,root,if value(item,"archived")!=0.0 { "Bring Back" } else { "Archive" },"",642,false)
             native.Apple.associate(native.send(menu,c"itemAtIndex:",native.nil()),native.Apple.sel(c"inkValue"),node(item,"id"),1)
             native.set(native.send(menu,c"itemAtIndex:",native.nil()),c"setImage:",reader_mac_symbol(if value(item,"archived")!=0.0 { "arrow.uturn.backward" } else { "archivebox" },14.0,0.0))
+            collection_submenu(root,menu,node(item,"id"))
             native.set(row,c"setMenu:",menu)
         }
         native.set(native.get(row,c"layer"),c"setBackgroundColor:",native.get(native.get(native.Apple.cls(c"NSColor"),c"clearColor"),c"CGColor"))
@@ -344,9 +350,10 @@ pub fn render_rows(root: native.Obj,force: bool) needs { native.Apple } {
         mac_selection(row,open)
         place(choice,MAC_SIDE-10.0,0.0,r.w-2.0*(MAC_SIDE-10.0),pitch-2.0)
         native.fill(choice,if open && active { native.wash(p) } else { p.segment },10.0)
-        let about = mac_row(db,"$slot",item,r.w,pitch,p,value(db,"settings.density") > 0.0,tab == 2)
+        let about = mac_row(db,"$slot",item,wide,pitch,p,value(db,"settings.density") > 0.0,tab == 2)
         native.set(row,c"setAccessibilityLabel:",native.string(about))
         native.set(row,c"setAccessibilitySelected:",native.num(if open { 1 } else { 0 }))
+        collection_tick(db,cell,row,slot,item,native.frame(0.0,0.0,r.w,pitch-2.0),p)
     }
 }
 
