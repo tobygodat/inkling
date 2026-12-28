@@ -535,6 +535,123 @@ final class FoundationJourney: XCTestCase {
         XCTAssertTrue(field.waitForNonExistence(timeout: 5))
     }
 
+    /// Collections made, filled, opened, renamed, merged and deleted by hand, and still there the next time.
+    @MainActor func testCollections() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let fixtures = ProcessInfo.processInfo.environment["INKLING_FIXTURES"] ?? ""
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": "light", "INKLING_DEMO": "bundled",
+                                 "INKLING_FIXTURES": fixtures, "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
+        app.launch()
+        defer { app.terminate() }
+        let walking = app.buttons["item-Walking"], idlers = app.buttons["item-An Apology for Idlers"], emerson = app.buttons["item-Self-Reliance"]
+        let walden = app.buttons["item-Walden"], back = app.buttons["collection-back"], filter = app.buttons["filter"], undo = app.buttons["undo-archive"]
+        @MainActor func tap(_ button: XCUIElement, line: UInt = #line) {
+            XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 10), "\(button)", line: line)
+            button.tap()
+        }
+        @MainActor func name(_ words: String, _ action: String) {
+            let field = app.alerts.textFields.firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            if let old = field.value as? String, old != "Name" { field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: old.count)) }
+            field.typeText(words)
+            tap(app.alerts.buttons[action])
+            XCTAssertTrue(app.alerts.firstMatch.waitForNonExistence(timeout: 5))
+        }
+        XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 20))
+
+        tap(filter)
+        sleep(1)
+        capture("collections-filter")
+        tap(app.buttons["Collections"])
+        tap(app.buttons["New Collection…"])
+        name("Design", "Create")
+        XCTAssertTrue(back.waitForExistence(timeout: 5))
+        XCTAssertTrue(walking.waitForNonExistence(timeout: 5))
+        capture("collection-empty")
+        tap(app.buttons["collection-add"])
+        tap(walking)
+        tap(emerson)
+        tap(walden)
+        XCTAssertEqual(walden.value as? String, "In this collection")
+        XCTAssertEqual(idlers.value as? String, "Not in this collection")
+        sleep(1)
+        capture("collection-pick")
+        tap(back)
+        XCTAssertTrue(idlers.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(walden.exists && walking.exists && emerson.exists)
+        sleep(1)
+        capture("collection")
+
+        // A book opened from Inbox's collection, and the way back to it.
+        tap(walden)
+        let page = app.buttons["BackButton"]
+        XCTAssertTrue(page.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        sleep(1)
+        tap(app.buttons["place"])
+        let grouped = app.buttons["collections-from-reader"]
+        XCTAssertTrue(grouped.waitForExistence(timeout: 5))
+        XCTAssertEqual(grouped.label, "Collections: Design")
+        sleep(1)
+        capture("collection-details")
+        tap(grouped)
+        tap(app.buttons["New Collection…"])
+        name("Woods", "Create")
+        XCTAssertTrue(grouped.wait(for: \.label, toEqual: "Collections: Design, Woods", timeout: 5))
+        tap(app.buttons["close-reading-details"])
+        tap(page)
+        XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 5))
+
+        // Out by the row's menu, and back in one step.
+        emerson.press(forDuration: 0.9)
+        sleep(1)
+        capture("collection-row-menu")
+        tap(app.buttons["Remove from “Design”"])
+        XCTAssertTrue(emerson.waitForNonExistence(timeout: 5))
+        capture("collection-undo")
+        tap(undo)
+        XCTAssertTrue(emerson.waitForExistence(timeout: 5))
+
+        tap(filter)
+        sleep(1)
+        capture("collection-menu")
+        tap(app.buttons["Rename…"])
+        name("Essays", "Rename")
+        XCTAssertTrue(app.staticTexts["Essays"].waitForExistence(timeout: 5))
+        tap(filter)
+        tap(app.buttons["Merge Into"])
+        tap(app.buttons["Woods"])
+        XCTAssertTrue(app.staticTexts["Woods"].waitForExistence(timeout: 5))
+        XCTAssertTrue(walking.exists && emerson.exists && walden.exists)
+        tap(undo)
+        XCTAssertTrue(app.staticTexts["Essays"].waitForExistence(timeout: 5))
+        tap(filter)
+        tap(app.buttons["Delete Collection"])
+        XCTAssertTrue(idlers.waitForExistence(timeout: 5))
+        XCTAssertTrue(walking.exists && emerson.exists)
+        XCTAssertFalse(back.exists)
+        app.terminate()
+
+        // The next time, at the largest text.
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        // What he is reading fills the screen at this size, and the rest is under it.
+        XCTAssertTrue(idlers.wait(for: \.isHittable, toEqual: true, timeout: 20))
+        tap(filter)
+        // The menu itself scrolls at this size.
+        app.buttons["Newsletters"].swipeUp()
+        tap(app.buttons["Collections"])
+        XCTAssertFalse(app.buttons["Essays"].exists)
+        tap(app.buttons["Woods"])
+        XCTAssertTrue(walden.waitForExistence(timeout: 5))
+        XCTAssertFalse(walking.exists)
+        tap(filter)
+        tap(app.buttons["Add or Remove Items…"])
+        XCTAssertTrue(walking.waitForExistence(timeout: 5))
+        sleep(1)
+        capture("collection-largest-pick")
+    }
+
     /// Each page of Appearance opens over the one before it, from Profile and from a tab, and Back goes one page.
     @MainActor func testAppearancePages() {
         continueAfterFailure = false

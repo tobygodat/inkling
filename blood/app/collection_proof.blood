@@ -1,0 +1,98 @@
+namespace app
+
+/// Presses an entry of a menu, or of the menu under one of its entries.
+priv fn choose(menu: native.Obj,titles: [str]) -> bool needs { native.Apple } {
+    let at = menu
+    for i in 0u64..titles.len() {
+        let index = native.send(at,c"indexOfItemWithTitle:",native.string(titles[i])).bits()
+        if index >= native.get(at,c"numberOfItems").bits() { return false }
+        if i+1 == titles.len() { native.set(at,c"performActionForItemAtIndex:",native.num(index)); return true }
+        at = native.get(native.send(at,c"itemAtIndex:",native.num(index)),c"submenu")
+    }
+    false
+}
+priv fn filters(root: native.Obj,titles: [str]) -> bool needs { native.Apple } {
+    mac_filter(root)
+    choose(node(store(root),"panel.filterMenu"),titles)
+}
+/// Answers the question just asked with a name. A hidden run never shows it.
+priv fn answer(root: native.Obj,name: str) needs { native.Apple } {
+    let db = store(root)
+    native.put(db,"notes.field",native.string(name))
+    let press = native.make(c"NSButton")
+    native.set(press,c"setTag:",native.num(COLLECT))
+    native.Apple.associate(press,native.Apple.sel(c"inkValue"),node(db,"collection.asked"),1)
+    native.set(root,c"act:",press)
+}
+priv fn shown(db: native.Obj) -> u64 needs { native.Apple } { native.get(node(db,"visible"),c"count").bits() }
+priv fn row_named(db: native.Obj,title: str) -> Option<u64> needs { native.Apple } {
+    let visible = node(db,"visible")
+    for i in 0u64..native.get(visible,c"count").bits() {
+        let n = native.get(native.send(visible,c"objectAtIndex:",native.num(i)),c"unsignedLongLongValue").bits()
+        if native.text(node(entry(db,value(db,"tab").to_u64(),n),"title")) == title { return .Some(1000+n) }
+    }
+    .None
+}
+
+/// Makes, fills, opens, renames, merges, deletes and brings back collections as he would on the Mac.
+pub fn collection_proof(root: native.Obj,frame: native.Obj,dark: bool,out: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    dispatch(root,1)
+    let inbox = shown(db)
+    let all = 0u64
+    for i in 0u64..native.get(node(db,"sources.all"),c"count").bits() { if value(native.send(node(db,"sources.all"),c"objectAtIndex:",native.num(i)),"archived") == 0.0 { all += 1 } }
+    if !filters(root,["Collections","New Collection…"]) { return 1 }
+    answer(root,"Design")
+    if list_name(db) != "Design" || shown(db) != 0 { return 2 }
+    if !native.render(frame,dark,"$out-collection-empty.png") { return 3 }
+    dispatch(root,COLLECT_ITEMS)
+    if !collection_picking(db) || shown(db) != all { return 4 }
+    let book = row_named(db,"Walden") ?? return 5
+    dispatch(root,book)
+    for i in 0u64..3 { dispatch(root,1000+i) }
+    if shown(db) != all || value(db,"collection.pick") != 1.0 { return 6 }
+    proof_wait(0.1)
+    if !native.render(frame,dark,"$out-collection-pick.png") { return 7 }
+    dispatch(root,50)
+    if collection_picking(db) || list_name(db) != "Design" || shown(db) != 4 { return 8 }
+    dispatch(root,row_named(db,"Walden") ?? return 9)
+    proof_wait(0.1)
+    if native.text(node(node(db,"loaded"),"title")) != "Walden" { return 10 }
+    if !native.render(frame,dark,"$out-collection.png") { return 11 }
+    // Out by the article's own menu, with the page left open.
+    dispatch(root,COLLECT_MENU)
+    if !choose(node(db,"collection.menu"),["Design"]) || shown(db) != 3 { return 12 }
+    if native.text(node(node(db,"loaded"),"title")) != "Walden" { return 13 }
+    dispatch(root,50)
+    if !collection_open(db).is_empty() || shown(db) != inbox { return 14 }
+    reload(db)
+    refresh(root,false)
+    if shown(db) != inbox || native.text(node(node(db,"loaded"),"title")) != "Walden" { return 15 }
+    // A row's own menu is made as it opens.
+    let first = node(entry(db,0,0),"id")
+    let part = native.make(c"NSMenu")
+    native.Apple.associate(part,native.Apple.sel(c"inkItem"),first,1)
+    native.set(root,c"menuNeedsUpdate:",part)
+    if !choose(part,["New Collection…"]) { return 16 }
+    answer(root,"Food")
+    if !filters(root,["Collections","Food"]) || shown(db) != 1 { return 17 }
+    if !filters(root,["Rename…"]) { return 18 }
+    answer(root,"Cooking")
+    if list_name(db) != "Cooking" { return 19 }
+    if !filters(root,["Merge Into","Design"]) || list_name(db) != "Design" || shown(db) != 3 { return 20 }
+    if !filters(root,["Put Back “Cooking”"]) || list_name(db) != "Cooking" || shown(db) != 1 { return 21 }
+    if !filters(root,["Delete Collection"]) || !collection_open(db).is_empty() || shown(db) != inbox { return 22 }
+    if !filters(root,["Collections","Design"]) || !filters(root,["All"]) || shown(db) != inbox || !collection_open(db).is_empty() { return 23 }
+    // A file that can't be read is said, and never written over.
+    let file = books.collections.path("${directory(db)}/library")
+    let good = std.sys.Fs.read_text(file) ?? return 24
+    std.sys.write_text(file,"{") ?? return 24
+    collection_act(root,"put\nnone\n${native.text(first)}")
+    if (std.sys.Fs.read_text(file) ?? "") != "{" || value(db,"collections.broken") != 1.0 { return 25 }
+    forget(db,"issue")
+    std.sys.write_text(file,good) ?? return 24
+    collections_load(db)
+    if !filters(root,["Collections","Design"]) || !filters(root,["Delete Collection"]) { return 26 }
+    forget(db,"collection.lost")
+    0
+}
