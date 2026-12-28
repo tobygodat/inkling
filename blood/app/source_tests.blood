@@ -876,3 +876,39 @@ test "a page taken in from the share sheet is kept until it is read, whatever is
         }
     }
 }
+
+test "a shared page with more words is kept over one whose picture never came" {
+    let asked = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move asked)
+    let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move downloads)
+    provide { std.sys.Host,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled,PublicCopy(asked),QueueEvents(downloads) } {
+        let a = sources.SharedArticle { url: "https://coast.example/members" }
+        let id = books.import.article_id(a.url)
+        let extra = "<p>The extra edition tells how all the old maps were recovered and who on the crew made the journey across the sea.</p>"
+        let photo = "<div class='relative overflow-hidden'><picture><img alt='The tide' src='/chart.png'></picture></div>"
+        for comes in [false,true] {
+            for (had,has) in [(false,false),(true,true),(true,false),(false,true)] {
+                let temp = std.r#test.TempDir.with_prefix("inkling-share-picture")?
+                defer { let _ = try temp.close() }
+                let dir = std.path.join(temp.path(),"data")
+                let lib = "$dir/library"
+                let q = sources.SharedArticleQueue.new(std.path.join(temp.path(),"PendingArticles"))
+                assert store_page(lib,a,tide_book("")) is .Some(_)
+                for page in [tide_book("$TIDE_REST${if had { photo } else { "" }}"),tide_book("$TIDE_REST${if has { photo } else { "" }}$extra")] {
+                    let _ = q.take(a,page)?
+                    let pass = if comes { provide { Dots } { receive_pending(dir,q)? } } else { receive_pending(dir,q)? }
+                    assert pass.received && pass.failures.is_empty() && q.pending()?.is_empty()
+                }
+                let _ = reread_article(lib,id)
+                let _ = reread_article(lib,id)
+                let text = open_library(lib)?.load(id)?.chapters[0].text
+                // Only a picture that is really here is kept over the newer page.
+                let newer = !(comes && had && !has)
+                assert text.contains("engineers arrived") && text.contains("old maps were recovered") == newer
+                assert std.sys.Fs.read_text(books.library.original_path(lib,id,.Article))?.contains("old maps were recovered") == newer
+                assert text.contains("](images/") == (comes && (had || has))
+            }
+        }
+    }
+}

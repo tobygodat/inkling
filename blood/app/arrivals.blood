@@ -174,7 +174,7 @@ pub fn gather_again(dir:str,id:books.book.BookId,page:str) -> bool needs { Index
         let book=books.library.load(dir,id)?
         let names=picture_names(dir,id)?
         let done=match importing.rebuild_article(book,page,names.view_of()) { .Ok(r) => r, .Err(_) => return false }
-        if was.ready && was.page is .Some(other) && stays(dir,id,book,other,names.view_of(),done)? { return false }
+        if was.ready && was.page is .Some(other) && stays(dir,id,book,other,was.all,names.view_of(),done)? { return false }
         let (late,some)=(false,false)
         for url in done.wanted {
             let here=for a in was.all.all { if a.url==url && !a.file.is_empty() && std.sys.Fs.exists("${arriving(dir,id)}/${a.file}")? { break true } } else { false }
@@ -192,10 +192,12 @@ pub fn gather_again(dir:str,id:books.book.BookId,page:str) -> bool needs { Index
     fail std.sys.IoError {kind:.WouldBlock,path:arriving(dir,id)}
 }
 /// Whether `other`, which waits, stays and `done` doesn't take its place.
-priv fn stays(dir:str,id:books.book.BookId,book:books.book.Book,other:str,names:[str],done:importing.Rebuilt) -> bool needs { std.sys.Fs,std.sys.Random,host.Hash } fails { std.sys.IoError } {
+priv fn stays(dir:str,id:books.book.BookId,book:books.book.Book,other:str,all:Arrivals,names:[str],done:importing.Rebuilt) -> bool needs { std.sys.Fs,std.sys.Random,host.Hash } fails { std.sys.IoError } {
     let then=match importing.rebuild_article(book,other,names) { .Ok(r) => r, .Err(_) => return false }
     if !fits(dir,id,book,then)? { return false }
-    !done.outdoes(then) || !fits(dir,id,book,done)?
+    let held:Vec<str>=[]
+    for a in all.all { if !a.file.is_empty() && then.wanted.contains(a.url) && std.sys.Fs.exists("${arriving(dir,id)}/${a.file}")? { held.push(a.url.clone()) } }
+    !done.outdoes(then,held.view_of()) || !fits(dir,id,book,done)?
 }
 /// Puts a page he saved again where it waits, or is none if the article or what waits changed since `was`.
 priv fn kept_again(dir:str,id:books.book.BookId,book:books.book.Book,was:Waited,page:str,wanted:Vec<str>,asked:[(str,Option<Vec<u8>>)],late:bool) -> Option<bool> needs { IndexGuard,std.sys.Fs } fails { std.sys.IoError } {
@@ -443,6 +445,45 @@ test "a page that waits stays when a later one says less, and goes when one says
         assert !gather_again("pictures",id,"<html><body><article><p>Sign in.</p></article></body></html>")? && arrived("pictures",id)
         provide { books.import.NoImages } { assert gather_again("pictures",id,pier_page(KEEPER))? }
         assert reread_article("pictures",id) && reads("pictures",id,"brass measure")? && pictures_in(books.library.load("pictures",id)?)==2
+    }
+}
+
+/// Gives the cover and has no chart.
+priv layer CoverOnly: books.import.ImageFetcher { fn fetch(url:str) -> Option<Vec<u8>> { if url.ends_with("cover.png") { .Some(dot()) } else { .None } } }
+test "a picture that never came doesn't keep a page with more words out, and one that did still counts" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter } {
+        let chart="<img alt='Its length by year' src='/chart.png'>"
+        let cover="<img width=1600 src='/cover.png'>"
+        let (first,more)=(pier_page(KEEPER),pier_page("$KEEPER$HARBOR"))
+        for (dir,without,takes) in [("missing",chart.clone(),true),("here",cover,false)] {
+            let id=old_pier(dir)?.id
+            provide { CoverOnly } {
+                assert gather_again(dir,id,first)?
+                // With no more words, either picture is something the first has and this hasn't.
+                assert !gather_again(dir,id,first.replace(without,""))? && waits(dir,id)?==first
+                assert gather_again(dir,id,more.replace(without,""))?==takes
+                let now=waits(dir,id)?
+                assert if takes { now==more.replace(without,"") } else { now==first }
+            }
+            assert reread_article(dir,id) && reads(dir,id,"brass measure")? && reads(dir,id,"harbor board")?==takes
+            assert pictures_in(books.library.load(dir,id)?)==1
+            let traced=Tracer.of(dir,id)
+            for h in open_library(dir)?.highlights(id) { assert drawn(books.library.load(dir,id)?,traced.find(h))=="the birds came back" }
+        }
+        // At another address it is still that picture.
+        let id=old_pier("moved")?.id
+        provide { Dots } {
+            assert gather_again("moved",id,first)?
+            assert gather_again("moved",id,more.replace("/chart.png","/chart.png?signed=2"))?
+        }
+        assert reread_article("moved",id) && reads("moved",id,"harbor board")? && pictures_in(books.library.load("moved",id)?)==2
+        // A picture inside the page has no address to ask for.
+        let _=old_pier("inside")?
+        let own="data:image/png;base64,${sync.base64_encode(dot().view_of())}"
+        provide { books.import.NoImages } {
+            assert gather_again("inside",id,first.replace("/chart.png",own))?
+            assert !gather_again("inside",id,first.replace(chart,""))?
+        }
     }
 }
 
