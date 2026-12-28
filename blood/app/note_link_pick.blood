@@ -112,32 +112,66 @@ priv fn link_words(index: str,from: str,id: str) -> str needs { native.Apple } f
     "[${note_stem(path).replace("[","\\[").replace("]","\\]")}](${link_encode(link_relative(note_above(from),path),false)})"
 }
 
-/// Makes the note a link in the note at `from` is for, and the folders on the way to it. A plain name goes
-/// beside that note. Returns it, or why it couldn't.
-pub fn note_link_make(index: str,folder: NoteRoot,from: str,target: str,wiki: bool) -> (Option<NoteRow>,str) needs { native.Apple } {
-    let sorry = "Couldn’t make this note. Your other notes haven’t changed. Try another name."
-    let dir = if !wiki { note_above(from) } else if target.contains("/") { "" } else { link_place(from) }
-    let path = link_join(dir,target.trim()) ?? return (.None,"This link leads out of your writing folder, so no note was made.")
-    if target.trim().ends_with("/") { return (.None,"This link names a folder and no note, so no note was made.") }
+/// Where the note that a link in the note at `from` has none for goes, so that the link then finds it: from the
+/// note's own folder for a Markdown link and after "./" or "../", from the top for another path, and beside the
+/// note for a plain name. "" and why where the link can't be for a note.
+pub fn note_link_place(from: str,target: str,wiki: bool) -> (str,str) {
+    let words = target.trim().clone()
+    let last = if (try words.rfind("/")) is .Ok(at) { words[at+1..words.len()].trim().clone() } else { words.clone() }
+    if last.is_empty() || last == "." || last == ".." { return ("","This link has no name for a note, so no note was made.") }
+    let dir = if !wiki || words.starts_with("./") || words.starts_with("../") { note_above(from) } else if words.contains("/") { "" } else { link_place(from) }
+    let path = link_join(dir,words) ?? return ("","This link leads out of your writing folder, so no note was made.")
     if !std.text.lower(path).ends_with(".md") { path.push(".md") }
-    let parent = ""
+    let depth = 0u64
+    for part in std.text.split_views(path,"/") {
+        depth += 1
+        if part.starts_with(".") || part.contains(":") || part.contains("\\") { return ("","A name can’t start with a full stop, or have a colon or a backslash in it. No note was made.") }
+        if !note_component(part) || part.len() > 255 { return ("",LINK_SORRY) }
+    }
+    if depth > NOTE_DEPTH || note_stem(path).trim().is_empty() { return ("",LINK_SORRY) }
+    (path,"")
+}
+priv const LINK_SORRY: str = "Couldn’t make this note. Your other notes haven’t changed. Try another name."
+
+/// Whether what is typed after "[[" in the note at `from` could be a new note:
+/// it has a name a note can have, and a link of those words finds none.
+pub fn note_link_fresh(index: str,from: str,target: str) -> bool needs { native.Apple } {
+    if link_file(target.trim(),true) || note_link_place(from,target,true).0.is_empty() { return false }
+    link_free(index,from,target) ?? false
+}
+priv fn link_free(index: str,from: str,target: str) -> bool needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let names = link_names(conn,.Now)
+    link_find(mut names,target.trim().clone(),true,from)?.is_none()
+}
+
+/// Makes the note a link in the note at `from` is for, and the folders on the way to it. Returns it, or why it
+/// couldn't. Everything that can be known to be wrong is found before the first folder is made.
+pub fn note_link_make(index: str,folder: NoteRoot,from: str,target: str,wiki: bool) -> (Option<NoteRow>,str) needs { native.Apple } {
+    let (path,why) = note_link_place(from,target,wiki)
+    if path.is_empty() { return (.None,why) }
     let parts: Vec<str> = []
     for part in std.text.split_views(path,"/") { parts.push(part.to_owned()) }
-    for i in 0u64..parts.len() {
-        let part = parts[i].clone()
-        if part.starts_with(".") || part.contains(":") || part.contains("\\") { return (.None,"A name can’t start with a full stop, or have a colon or a backslash in it. No note was made.") }
-        if i+1 == parts.len() { break }
-        let known = note_select(index,"folder=1 AND parent=? AND name=? LIMIT 1",[parent.clone(),note_key(part)]) ?? return (.None,sorry)
-        if !known.is_empty() { parent = known[0].file.path.clone(); continue }
-        let made = note_child(parent,part)
-        if !note_create_folder(folder,made) { return (.None,sorry) }
-        let _ = note_add(index,note_stat(folder,made) ?? return (.None,sorry))
+    let parent = ""
+    let had = 0u64
+    while had+1 < parts.len() {
+        let known = note_select(index,"folder=1 AND parent=? AND name=? LIMIT 1",[parent.clone(),note_key(parts[had])]) ?? return (.None,LINK_SORRY)
+        if known.is_empty() { break }
+        parent = known[0].file.path.clone()
+        had += 1
+    }
+    for i in had..parts.len()-1 { if !note_folder_name(parts[i]) { return (.None,LINK_SORRY) } }
+    for i in had..parts.len()-1 {
+        let made = note_child(parent,parts[i])
+        if !note_create_folder(folder,made) { return (.None,LINK_SORRY) }
+        let _ = note_add(index,note_stat(folder,made) ?? return (.None,LINK_SORRY))
         parent = made
     }
     let last = note_child(parent,parts[parts.len()-1])
-    if !note_create(folder,last,false,"") { return (.None,sorry) }
-    let file = note_stat(folder,last) ?? return (.None,sorry)
-    let row = note_add(index,file) ?? note_at(index,last) ?? return (.None,sorry)
+    if !note_create(folder,last,false,"") { return (.None,LINK_SORRY) }
+    let file = note_stat(folder,last) ?? return (.None,LINK_SORRY)
+    let row = note_add(index,file) ?? note_at(index,last) ?? return (.None,LINK_SORRY)
     let _ = note_record(index,row,"")
     (.Some(row),"")
 }

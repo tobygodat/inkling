@@ -40,6 +40,73 @@ test "a link with no note makes it where the link says" {
     }
 }
 
+/// Every place on disk and in the index, read again from the disk.
+priv fn places(r: PageRig) -> str needs { native.Apple } {
+    let _ = note_list(r.index,r.folder)
+    agent_scalar(r.index,"SELECT group_concat(path,' ') FROM (SELECT path FROM notes WHERE gone=0 ORDER BY path)") ?? ""
+}
+
+test "the note made for a link is the one the link finds, wherever it is written" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pick")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Work","/"),("Work/Plan","/"),("Work/Plan/Plan.md","a"),("Work/Drafts","/"),("Work/Drafts/Poem.md","p"),("Essay.md","b")])?
+        for (from,words,path) in [("Work/Plan/Plan.md","[[./Nearby]]","Work/Plan/Nearby.md"),("Work/Plan/Plan.md","[[../Up]]","Work/Up.md"),("Work/Plan/Plan.md","[[../../Top]]","Top.md"),
+            ("Work/Plan/Plan.md","[[../New/Deep]]","Work/New/Deep.md"),("Work/Plan/Plan.md","[[./Gone/../Side.md]]","Work/Plan/Side.md"),("Work/Plan/Plan.md","[[Work/./Flat]]","Work/Flat.md"),
+            ("Work/Plan/Plan.md","[[Work/Rooted]]","Work/Rooted.md"),("Work/Plan/Plan.md","[[Beside]]","Work/Beside.md"),("Work/Drafts/Poem.md","[[Kept]]","Work/Drafts/Kept.md"),
+            ("Work/Plan/Plan.md","[m](./Mark.md)","Work/Plan/Mark.md"),("Work/Plan/Plan.md","[m](../Down%20here.md)","Work/Down here.md"),("Work/Plan/Plan.md","[m](/Slash.md)","Slash.md"),
+            ("Essay.md","[[./Root]]","Root.md"),("Essay.md","[[ ./Spaced ]]","Spaced.md"),("Essay.md","[[work/DRAFTS/Ode]]","Work/Drafts/Ode.md")] {
+            let before = places(r)
+            assert !before.contains(path)
+            let hit = markup.link_at(words,if words.starts_with("[[") { words.len()/2 } else { 1 })
+            let .Some(hit) = hit else { assert words == ""; return }
+            let target = link_decode(hit.target,hit.wiki)
+            let (made,why) = note_link_make(r.index,r.folder,from,target,hit.wiki)
+            let .Some(row) = made else { assert "$words $why" == ""; return }
+            assert row.file.path == path && note_link_goal(r.index,from,target,hit.wiki) == row.id && note_read(r.folder,path) == .Some("")
+            // Nothing else came but a folder on the way.
+            let strays = places(r).replace(path,"").replace("Work/New ","").replace(" ","")
+            assert strays == before.replace("Work/New ","").replace(" ","")
+        }
+    }
+}
+
+test "a link that is for no note makes nothing, not even a folder on the way" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pick")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Work","/"),("Work/Plan","/"),("Work/Plan/Plan.md","a"),("Work/Drafts","/"),("Work/Drafts/Poem.md","p"),("Essay.md","b")])?
+        let before = places(r)
+        let beside = std.sys.Fs.list(r.dir)?.len()
+        let long = "x".repeat(260)
+        for from in ["Work/Plan/Plan.md","Essay.md"] {
+            for target in [""," ",".","..","./","../","/","Work/","Work/.","Work/./","Work/Drafts/..","Work/Drafts/.. ","./.","../..","New/","New/.","New/..","../../../Out","../../../../Out","New/../../../../Out",
+                "New/.hidden",".hidden/New","New/a:b","New/a\\b","New/ .md","New/$long","New/OneDrive/Note","New/Dropbox/Note","Work/Drafts/Poem"] {
+                for wiki in [true,false] {
+                    if target == "Work/Drafts/Poem" && !wiki { continue }
+                    let (made,why) = note_link_make(r.index,r.folder,from,target,wiki)
+                    assert "$target ${made.is_none()} ${why.is_empty()}" == "$target true false" && places(r) == before
+                }
+                // The folders with names kept for other apps are only known to be no good when one is made.
+                if !target.contains("/OneDrive/") && !target.contains("/Dropbox/") { assert !note_link_fresh(r.index,from,target) }
+            }
+        }
+        // Beside the writing folder there is still only what the test put there.
+        assert std.sys.Fs.list(r.dir)?.len() == beside
+    }
+}
+
+test "a new note is offered only where the words typed find none" {
+    provide { native.Apple, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "inkling-pick")?
+        defer { let _ = try temp.close() }
+        let r = page_rig(temp.path(),[("Work","/"),("Work/Drafts","/"),("Work/Drafts/Poem.md","p"),("Work/Drafts/Café.md","c"),("Essay.md","b")])?
+        for (from,typed) in [("Essay.md","Work/Drafts/Poem"),("Essay.md","work/drafts/POEM "),("Essay.md","Work/Drafts/Poem.md"),("Essay.md","Work/./Drafts/Poem"),("Essay.md","Drafts/Poem"),("Essay.md","Poem"),("Essay.md","./Work/Drafts/Poem"),
+            ("Work/Drafts/Café.md","./Poem"),("Work/Drafts/Café.md","../Drafts/Poem"),("Essay.md","Cafe\u{301}"),("Essay.md","Essay"),("Essay.md","plan.pdf")] { assert "$typed ${note_link_fresh(r.index,from,typed)}" == "$typed false" }
+        for (from,typed) in [("Essay.md","Work/Drafts/Poe"),("Essay.md","Work/Poem"),("Essay.md","Home/Drafts/Poem"),("Essay.md","./Poem"),("Work/Drafts/Café.md","../Poem"),("Essay.md","Ode"),("Essay.md","v1.2")] { assert "$typed ${note_link_fresh(r.index,from,typed)}" == "$typed true" }
+    }
+}
+
 test "a link opens at its heading or its block" {
     provide { native.Apple } {
         let body = "# Top\n\n```\n## One\n```\n## One, two: three ##\nwords\n\nA line. ^abc\n### Été\n"

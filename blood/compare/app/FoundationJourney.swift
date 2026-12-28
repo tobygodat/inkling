@@ -560,6 +560,10 @@ final class FoundationJourney: XCTestCase {
         editor.typeText(" [[")
         offer("Work/")
         XCTAssertEqual(offered(), ["Poem, in Work/Drafts"], "and no new note without a name")
+        editor.typeText("Drafts/Poem")
+        sleep(1)
+        XCTAssertEqual(offered(), ["Poem, in Work/Drafts"], "nor one that is there")
+        for _ in 0..<11 { editor.typeText(XCUIKeyboardKey.delete.rawValue) }
         capture("twins-folder")
         for _ in 0..<5 { editor.typeText(XCUIKeyboardKey.delete.rawValue) }
         offer("Works/")
@@ -616,6 +620,59 @@ final class FoundationJourney: XCTestCase {
         XCTAssertEqual(words(), "First [[Work/Drafts/Lift]] [[Home/Drafts/Poem]]")
         XCTAssertEqual(text("Home/Drafts/Poem.md"), "The kettle sings at home.")
         XCTAssertEqual(text("Workshop/Poem.md"), "The plane curls the oak.")
+    }
+
+    /// Links from a note's own folder to notes there are none of yet.
+    @MainActor func testLinksThatMakeNotes() throws {
+        let data = URL(fileURLWithPath: NSTemporaryDirectory() + UUID().uuidString)
+        let writing = data.appending(path: "Writing"), plan = writing.appending(path: "Work/Plan")
+        try FileManager.default.createDirectory(at: plan, withIntermediateDirectories: true)
+        try "[[./Nearby]]\n\n[[../Up]]\n\n[[Work/.]]\n".write(to: plan.appending(path: "Notes.md"), atomically: true, encoding: .utf8)
+        func files() -> [String] {
+            (FileManager.default.enumerator(atPath: writing.path)?.allObjects as? [String] ?? []).filter { !$0.hasPrefix(".") }.sorted()
+        }
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_SNAPSHOTS": "YES", "INKLING_APPEARANCE": ProcessInfo.processInfo.environment["INKLING_APPEARANCE"] ?? "light", "INKLING_DEMO": "bundled", "INKLING_DATA_DIR": data.path]
+        app.launch()
+        defer { app.terminate() }
+        app.buttons["tab-writing"].tap()
+        let editor = app.textViews["editor"], back = app.buttons["BackButton"], make = app.alerts.buttons["Make Note"]
+        for name in ["doc-Work", "doc-Plan", "doc-Notes"] {
+            XCTAssertTrue(app.buttons[name].waitForExistence(timeout: 10))
+            app.buttons[name].tap()
+        }
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        sleep(1)
+        let words = editor.value as? String ?? ""
+        func tap(_ line: CGFloat) { editor.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 75, dy: line)).tap() }
+        func empty() -> Bool { !(editor.value as? String ?? "").contains("[[") }
+        // Each paragraph is about 43 points under the last.
+        for (line, path) in [(CGFloat(36), "Work/Plan/Nearby.md"), (79, "Work/Up.md")] {
+            let before = files()
+            tap(line)
+            XCTAssertTrue(make.waitForExistence(timeout: 5))
+            capture("makes-asked")
+            make.tap()
+            sleep(1)
+            XCTAssertEqual(files(), (before + [path]).sorted())
+            XCTAssertTrue(empty(), "the new note is open")
+            back.tap()
+            sleep(1)
+            XCTAssertEqual(editor.value as? String, words)
+            tap(line)
+            sleep(1)
+            XCTAssertFalse(make.exists, "the link has its note now")
+            XCTAssertTrue(empty())
+            back.tap()
+            sleep(1)
+        }
+        let before = files()
+        tap(122)
+        sleep(1)
+        XCTAssertFalse(make.exists)
+        XCTAssertEqual(editor.value as? String, words)
+        XCTAssertEqual(files(), before)
+        capture("makes-none")
     }
 
     /// Run by compare/notes/phone.mjs, which has the server and the Mac's side.
