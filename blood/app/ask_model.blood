@@ -1,14 +1,15 @@
 namespace app
 
-/// Mirrors Library.sources. Only the titles explicitly named and attached
-/// items are searched. Exclude title words before falling back to the screen.
-pub fn passages(dir: str, asked: str, context: str, attached: Vec<str>) -> Vec<core.conversation.Citation> needs { std.sys.Fs } {
-    let lib = open_library("$dir/library") ?? return []
-    let titles: Vec<str> = []
-    for entry in lib.entries() { titles.push(entry.title.clone()) }
-    let ids: Vec<str> = []
-    for i in core.question.named(asked,titles) { ids.push(lib.entries()[i].id.value.clone()) }
-    for id in attached { if !ids.contains(id) { ids.push(id.clone()) } }
+/// Passages of the books and articles he attached or, without any, of those he names in the question. The words of
+/// their titles are left out, and what is on screen stands in for a question that has no others.
+pub fn passages(reach: AskReach, asked: str, context: str, attached: Vec<str>) -> Vec<core.conversation.Citation> needs { std.sys.Fs } {
+    let lib = open_library("${reach.dir}/library") ?? return []
+    let ids = attached.clone()
+    if ids.is_empty() {
+        let titles: Vec<str> = []
+        for entry in lib.entries() { titles.push(entry.title.clone()) }
+        for i in core.question.named(asked,titles) { ids.push(lib.entries()[i].id.value.clone()) }
+    }
     let excluded: Vec<str> = []
     for id in ids {
         if lib.entry(books.book.BookId.new(id)) is .Some(e) {
@@ -23,13 +24,30 @@ pub fn passages(dir: str, asked: str, context: str, attached: Vec<str>) -> Vec<c
         }
         if !words.is_empty() { break }
     }
-    let out: Vec<core.conversation.Citation> = []
-    for i in 0u64..std.num.min(ids.len(),3u64) {
-        let book = lib.load(books.book.BookId.new(ids[i])) ?? continue
-        for hit in books.search.passages(book,words,3) {
-            let place = if book.chapters.len() > 1 { book.chapters[hit.chapter].label(hit.chapter) } else { "" }
-            out.push(core.conversation.Citation { n: out.len().to_u32()+1,item: ids[i].clone(),title: book.title.clone(),
+    let found: Vec<Vec<core.conversation.Citation>> = []
+    for id in ids {
+        if found.len() == ASK_MOST { break }
+        let e = lib.entry(books.book.BookId.new(id)) ?? continue
+        let book = lib.load(e.id) ?? continue
+        if books.library.is_placeholder(book) { continue }
+        let many = book.chapters.len() > 1
+        book.chapters = book.chapters.slice(0,std.num.min(ask_till(reach,e),book.chapters.len()))
+        let made: Vec<core.conversation.Citation> = []
+        for hit in books.search.passages(book,words,ASK_EACH) {
+            let place = if many { book.chapters[hit.chapter].label(hit.chapter) } else { "" }
+            made.push(core.conversation.Citation { n: 0,item: id.clone(),title: ask_name(e),
                 place,chapter: hit.chapter.to_u32(),start: hit.start,end: hit.end,words: hit.text.clone() })
+        }
+        if !made.is_empty() { found.push(made) }
+    }
+    // Each gives its best before any gives a second, so the last one he added isn't left out.
+    let out: Vec<core.conversation.Citation> = []
+    for turn in 0u64..ASK_EACH {
+        for made in found {
+            if turn >= made.len() || out.len() == ASK_MOST { continue }
+            let c = made[turn].clone()
+            c.n = out.len().to_u32()+1
+            out.push(c)
         }
     }
     out
@@ -75,6 +93,8 @@ pub fn ask_job(root: native.Obj, question: str, kind: u64) needs { Library,nativ
     native.put(job,"directory",node(db,"directory"))
     native.put(job,"ask.token",token)
     native.put(job,"ask.question",native.string(question))
+    if note_enabled(db) { for key in ["notes.db","notes.path","notes.identity"] { if node(db,key) != native.nil() { native.put(job,key,node(db,key)) } } }
+    ask_follow(db)
     let tab = value(db,"tab").to_u64()
     let row = value(db,"selection").to_u64()
     let page = ask_page(db)
@@ -119,6 +139,7 @@ pub fn ask_job(root: native.Obj, question: str, kind: u64) needs { Library,nativ
             let selection = node(db,"ask.selection")
             let about = if selection != native.nil() { question_prefix(selection,4000) }
                 else if writing { question_prefix(node(db,"writer.disk"),8000) }
+                else if node(node(db,"reader.model"),"reader.ticket") != node(db,"reader.ticket") { native.string("") }
                 else { native.string(question_window(native.get(node(node(db,"reader.model"),"reader.text"),c"string"),value(db,"ask.offset").to_u64())) }
             native.put(job,"ask.body",about)
         }
@@ -183,13 +204,18 @@ priv fn fake_delay() -> u64 needs { std.sys.Env } { std.num.parse_u64(std.sys.En
 
 /// How the next canned answer comes. Films write it to `fake.txt` in the data folder: milliseconds
 /// before the first word, then `key`, `offline` or `cut` for what goes wrong.
-priv struct Canned { wait: u64,fault: str }
-priv fn canned(dir: str, fake: bool) -> Canned needs { std.sys.Fs } {
+priv struct Canned { wait: u64,fault: str,keep: str }
+/// The Ask proof reads what would have gone to the provider from `asked.json`.
+priv fn canned(dir: str, fake: bool) -> Canned needs { std.sys.Fs,std.sys.Env } {
     let said = if fake { std.sys.Fs.read_text("$dir/fake.txt") ?? "" } else { "" }
     let parts = core.words.trim(said).split(" ")
-    Canned { wait: std.num.parse_u64(parts[0]) ?? 0,fault: if parts.len() > 1 { parts[1].clone() } else { "" } }
+    Canned { wait: std.num.parse_u64(parts[0]) ?? 0,fault: if parts.len() > 1 { parts[1].clone() } else { "" },
+        keep: if fake && std.sys.Env.var_bytes("INKLING_ASK_PROOF").is_some() { "$dir/asked.json" } else { "" } }
 }
-priv fn Canned.start(c: Canned, prompt: core.ai.Prompt, backend: core.ai.Backend, provider: core.ai.Provider) needs { core.ai.Events,host.Http,std.sys.Clock } {
+priv fn Canned.start(c: Canned, prompt: core.ai.Prompt, backend: core.ai.Backend, provider: core.ai.Provider) needs { core.ai.Events,host.Http,std.sys.Clock,std.sys.Fs } {
+    if !c.keep.is_empty() && (try core.providers.request(provider,provider.default_model(),"proof",prompt)) is .Ok(sent) {
+        std.sys.write_text(c.keep,std.text.from_utf8_slice(sent.body.view_of()) ?? "") ?? {}
+    }
     for _ in 0u64..c.wait/20 {
         if core.ai.Events.cancelled() { return }
         std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
@@ -233,9 +259,11 @@ pub fn ask_work(job: native.Obj, output: native.Obj) needs { native.Apple,Events
     let citations: Vec<core.conversation.Citation> = []
     if shortcut == 0 {
         // What he named or attached comes first. What he attached is all there is to look in.
-        citations = passages(dir,asked,body,attached)
+        let reach = AskReach { dir: dir.clone(),writing: settings.ask_writing,notes: native.text(node(job,"notes.db")),
+            folder: NoteRoot { path: native.text(node(job,"notes.path")),identity: native.text(node(job,"notes.identity")) },
+            open: native.text(node(job,"ask.open")),chapter: value(job,"ask.chapter").to_u64(),page: !body.is_empty() }
+        citations = passages(reach,asked,body,attached)
         if attached.is_empty() && citations.len() < ASK_MOST {
-            let reach = AskReach { dir: dir.clone(),writing: settings.ask_writing,open: native.text(node(job,"ask.open")),chapter: value(job,"ask.chapter").to_u64(),page: !body.is_empty() }
             for c in citations { if !reach.had.contains(c.item) { reach.had.push(c.item.clone()) } }
             for c in ask_library(reach,asked,ASK_MOST-citations.len()) { let next = c.clone(); next.n = citations.len().to_u32()+1; citations.push(next) }
         }
