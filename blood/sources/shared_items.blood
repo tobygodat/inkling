@@ -6,11 +6,31 @@ namespace sources
 fn SharedArticleQueue.page_path(q: SharedArticleQueue, article: SharedArticle) -> str needs { host.Hash } {
     std.path.join(q.folder, "${host.sha256_hex(article.url)}.page")
 }
-/// Saves the page with its link. Without the page the link still saves, and the app downloads it.
-pub fn SharedArticleQueue.enqueue_page(q: SharedArticleQueue, article: SharedArticle, html: str) needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+/// What `take` changed, so that `give_back` can undo exactly that.
+@derive(Eq, Show)
+pub struct Receipt { article: SharedArticle, had: bool, page: Option<str> }
+
+/// Saves a link, with its page unless `html` is empty. Without the page the link still saves, and the app
+/// downloads it. A link that is waiting already keeps its receipt.
+pub fn SharedArticleQueue.take(q: SharedArticleQueue, article: SharedArticle, html: str) -> Receipt needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(q.folder)?
-    let _ = try { std.sys.Fs.write_atomic(q.page_path(article), html)?; true } catch { std.sys.IoError { .. } => false }
-    q.enqueue(article)?
+    let before = Receipt { article: article.clone(), had: q.has(article), page: q.page(article) }
+    if !html.is_empty() { let _ = try { std.sys.Fs.write_atomic(q.page_path(article), html)?; true } catch { std.sys.IoError { .. } => false } }
+    // The app may have taken it in meanwhile, so this looks again.
+    if !q.has(article) {
+        // No link, so no page either.
+        if (try q.enqueue(article)) is .Err(e) { SharedArticleQueue.gone(q.page_path(article)) ?? {}; fail e }
+    }
+    before
+}
+/// Undo. What waited before still waits, with the page it had.
+pub fn SharedArticleQueue.give_back(q: SharedArticleQueue, before: Receipt) needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+    if !before.had { q.remove(before.article)?; return }
+    let path = q.page_path(before.article)
+    if before.page is .Some(html) {
+        if q.has(before.article) && (try { std.sys.Fs.write_atomic(path, html)?; true } catch { std.sys.IoError { .. } => false }) { return }
+    }
+    SharedArticleQueue.gone(path)?
 }
 pub fn SharedArticleQueue.has(q: SharedArticleQueue, article: SharedArticle) -> bool needs { std.sys.Fs, host.Hash } {
     std.sys.Fs.exists(q.file_path(article)) ?? false

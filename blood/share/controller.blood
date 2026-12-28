@@ -59,13 +59,27 @@ priv fn detect(original: str) -> Found needs { native.Apple,Callbacks } {
     out.rest.push(last)
     out
 }
+/// An item as it came: its title and text, and room for what its attachments hold.
+priv fn described(item: native.Obj) -> native.Obj needs { native.Apple } {
+    let out = native.make(c"NSMutableDictionary")
+    for key in ["links","texts"] { native.put(out,key,native.make(c"NSMutableArray")) }
+    for (key,said) in [("title",native.get(item,c"attributedTitle")),("said",native.get(item,c"attributedContentText"))] {
+        let text = native.get(said,c"string")
+        if is(text,c"NSString") && native.get(text,c"length").bits() <= 1048576 { native.put(out,key,text) }
+    }
+    out
+}
 /// Everything he shared, one after another. A page from Safari, links and text can come together.
 priv fn read(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.Clock,host.Hash } {
     let db = state(c)
     let todo = native.make(c"NSMutableArray")
+    let all = native.make(c"NSMutableArray")
     let input = items(c)
     for i in 0u64..std.num.min(128u64,native.get(input,c"count").bits()) {
-        let list = native.get(native.send(input,c"objectAtIndex:",native.num(i)),c"attachments")
+        let whole = native.send(input,c"objectAtIndex:",native.num(i))
+        let into = described(whole)
+        native.set(all,c"addObject:",into)
+        let list = native.get(whole,c"attachments")
         for j in 0u64..std.num.min(128u64,native.get(list,c"count").bits()) {
             let item = native.send(list,c"objectAtIndex:",native.num(j))
             for kind in ["com.apple.property-list","public.url","public.plain-text"] {
@@ -73,13 +87,14 @@ priv fn read(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.Cl
                 let one = native.make(c"NSMutableDictionary")
                 native.put(one,"provider",item)
                 native.put(one,"kind",native.string(kind))
+                native.put(one,"into",into)
                 native.set(todo,c"addObject:",one)
                 break
             }
         }
     }
     native.put(db,"todo",todo)
-    for key in ["links","texts"] { native.put(db,key,native.make(c"NSMutableArray")) }
+    native.put(db,"items",all)
     next(c)
 }
 priv fn next(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.Clock,host.Hash } {
@@ -87,6 +102,7 @@ priv fn next(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.Cl
     let one = native.get(todo,c"firstObject")
     if one == native.nil() { settle(c); return }
     let block = native.Apple.auto(native.Apple.pair_block(native.Apple.retain(c),Callbacks.loaded()))
+    native.put(state(c),"into",native.lookup(one,"into"))
     let (provider,kind) = (native.lookup(one,"provider"),native.lookup(one,"kind"))
     let _ = native.msg_three(provider,native.Apple.sel(c"loadItemForTypeIdentifier:options:completionHandler:"),kind,native.nil(),block)
     native.set(todo,c"removeObjectAtIndex:",native.nil())
@@ -124,101 +140,156 @@ pub fn ready(move result: native.Obj) {
         if native.lookup(db,"closed") != native.nil() { return }
         if native.lookup(result,"page") != native.nil() { native.put(db,"page",native.lookup(result,"page")) }
         for (key,list) in [("link","links"),("text","texts")] {
-            if native.lookup(result,key) != native.nil() { native.set(native.lookup(db,list),c"addObject:",native.lookup(result,key)) }
+            if native.lookup(result,key) != native.nil() { native.set(native.lookup(native.lookup(db,"into"),list),c"addObject:",native.lookup(result,key)) }
         }
         next(c)
     }
 }
 
-struct Shared { links: Vec<sources.SharedArticle> = [], page: str = "", title: str = "", words: str = "" }
+/// `page` is the copy of `seen` and of no other link. Links beside words are in the words, not in `links`.
+struct Shared { links: Vec<sources.SharedArticle> = [], seen: Option<sources.SharedArticle> = .None, page: str = "", title: str = "", words: str = "" }
+/// One item: its links and texts, its title, and the text it is described with.
+struct Item { links: Vec<str> = [], texts: Vec<str> = [], title: str = "", said: str = "" }
 priv fn strings(list: native.Obj) -> Vec<str> needs { native.Apple } {
     let out: Vec<str> = []
     for i in 0u64..native.get(list,c"count").bits() { out.push(native.text(native.send(list,c"objectAtIndex:",native.num(i)))) }
     out
 }
-/// What to save. `detect` finds the links in a text and gives back the rest of it.
-priv fn sort(given: Vec<str>,texts: Vec<str>,page: native.Obj) -> Shared needs { native.Apple,Callbacks } {
+priv fn given(all: native.Obj) -> Vec<Item> needs { native.Apple } {
+    let out: Vec<Item> = []
+    for i in 0u64..native.get(all,c"count").bits() {
+        let one = native.send(all,c"objectAtIndex:",native.num(i))
+        out.push(Item { links: strings(native.lookup(one,"links")),texts: strings(native.lookup(one,"texts")),title: native.text(native.lookup(one,"title")),said: native.text(native.lookup(one,"said")) })
+    }
+    out
+}
+/// Words alone, to compare two texts whatever the space between them.
+priv fn plain(t: str) -> str { std.text.join(std.text.split_whitespace(t)," ") }
+priv fn within(some: Vec<sources.SharedArticle>,all: Vec<sources.SharedArticle>) -> bool {
+    for a in some { if !all.contains(a) { return false } }
+    true
+}
+/// What to save. A text is his, and makes a note, unless it is shown to be something else: the title its own item
+/// gives the link, a title on the line above its link, or what Safari's page already says. Every item is read before
+/// anything is decided, so their order and number don't matter.
+priv fn sort(items: Vec<Item>,page: native.Obj) -> Shared needs { native.Apple,Callbacks } {
     let out = Shared {}
+    let kept: Vec<str> = []
+    let told: Vec<sources.SharedArticle> = []
+    let known: Vec<str> = []
     if page != native.nil() {
         if sources.SharedArticle.parse(native.text(native.lookup(page,"url"))) is .Some(a) {
             let words = native.text(native.lookup(page,"words"))
-            out.title = native.text(native.lookup(page,"title"))
-            if !words.trim().is_empty() { out.words = sources.shared_quote(words,out.title,.Some(a)); return out }
-            out.links.push(a)
-            out.page = native.text(native.lookup(page,"html"))
-            return out
+            let title = native.text(native.lookup(page,"title"))
+            known.push(plain(title))
+            if words.trim().is_empty() {
+                out.links.push(a.clone())
+                out.page = native.text(native.lookup(page,"html"))
+                out.title = title
+            } else {
+                known.push(plain(words))
+                kept.push(sources.shared_quote(words,title,.Some(a.clone())).trim())
+                told.push(a.clone())
+            }
+            out.seen = .Some(a)
         }
     }
-    for g in given { if sources.SharedArticle.parse(g) is .Some(a) { if !out.links.contains(a) { out.links.push(a) } } }
-    // An app may give its links with their titles: as many as the links, each with no other link in it. Everything
-    // is weighed together, before any text adds a link, so the order it came in decides nothing.
-    let all: Vec<Found> = []
-    let own = 0u64
-    let titles = true
-    for t in texts {
-        let found = detect(t)
-        let matters = sources.shared_words_matter(found.rest)
-        if matters || found.before || found.after || (found.links.is_empty() && !found.rest.trim().is_empty()) {
-            own += 1
-            if matters || found.after { titles = false }
-            for a in found.links { if !out.links.contains(a) { titles = false } }
+    let seen: Vec<sources.SharedArticle> = if out.seen is .Some(a) { [a.clone()] } else { [] }
+    let note = !kept.is_empty()
+    let others: Vec<sources.SharedArticle> = []
+    let texts: Vec<(str,Vec<sources.SharedArticle>)> = []
+    for item in items {
+        let own: Vec<sources.SharedArticle> = []
+        for g in item.links { if sources.SharedArticle.parse(g) is .Some(a) { own.push(a) } }
+        for a in own { others.push(a.clone()) }
+        let all: Vec<(str,Found)> = []
+        let near: Vec<sources.SharedArticle> = own.clone()
+        for t in item.texts {
+            let found = detect(t)
+            for a in found.links { near.push(a.clone()) }
+            all.push((t.clone(),found))
         }
-        all.push(found)
-    }
-    let note = own > 0 && !(titles && own == out.links.len())
-    let kept = ""
-    let told: Vec<sources.SharedArticle> = []
-    for i in 0u64..all.len() {
-        // In a note even a title over its link stays, as no page is saved to bring it.
-        if note && !all[i].rest.trim().is_empty() {
-            if !kept.is_empty() { kept.push("\n\n") }
-            kept.push(texts[i].trim())
-            for a in all[i].links { told.push(a.clone()) }
-            continue
+        // An item is often described with the text it also carries. Only that is left out.
+        let said = detect(item.said)
+        let twice = false
+        for (_,found) in all { if plain(found.rest) == plain(said.rest) && within(said.links,near) { twice = true } }
+        if !twice { all.push((item.said.clone(),said)) }
+        for (t,found) in all {
+            let bare = plain(found.rest)
+            if bare.is_empty() { for a in found.links { others.push(a.clone()) }; continue }
+            if known.contains(bare) && within(found.links,seen) { continue }
+            let named = !own.is_empty() && bare == plain(item.title) && within(found.links,own)
+            let above = !found.links.is_empty() && !found.before && !found.after && !sources.shared_words_matter(found.rest)
+            if !named && !above { note = true }
+            texts.push((t.trim().clone(),found.links.clone()))
         }
-        for a in all[i].links { if !out.links.contains(a) { out.links.push(a.clone()) } }
     }
-    if kept.is_empty() { return out }
-    // Words worth keeping take their links with them, but for those they already have.
-    for a in out.links { if !told.contains(a) { kept.push("\n\n${a.url}") } }
-    Shared { words: "$kept\n" }
+    // Beside words nothing is downloaded, so there a title stays, once, and every link goes in with them.
+    for (t,links) in texts {
+        if note && !kept.contains(t) { kept.push(t.clone()) }
+        for a in links { if note { told.push(a.clone()) } else { others.push(a.clone()) } }
+    }
+    for a in others {
+        if seen.contains(a) || told.contains(a) || out.links.contains(a) { continue }
+        if note { kept.push(a.url.clone()); told.push(a.clone()) } else { out.links.push(a.clone()) }
+    }
+    if note { out.words = "${std.text.join(kept,"\n\n")}\n" }
+    out
+}
+/// Saves it all or nothing. `undo` gets what to take back.
+priv fn keep(q: sources.SharedArticleQueue,s: Shared,undo: native.Obj) -> bool needs { native.Apple,std.sys.Fs,std.sys.Clock,host.Hash } {
+    if !s.words.is_empty() {
+        let name = q.enqueue_words(s.words) ?? return false
+        let one = native.make(c"NSMutableDictionary")
+        native.put(one,"words",native.string(name))
+        native.set(undo,c"addObject:",one)
+    }
+    for a in s.links {
+        // The copy is of one page only.
+        let copied = !s.page.is_empty() && (if s.seen is .Some(p) { p.url == a.url } else { false })
+        let before = q.take(a,if copied { s.page } else { "" }) ?? { forget(q,undo); return false }
+        // One that was waiting already, and got nothing new, isn't his to take back here.
+        if before.had && !copied { continue }
+        let one = native.make(c"NSMutableDictionary")
+        native.put(one,"url",native.string(a.url))
+        if before.had { native.put(one,"had",native.number(1.0)) }
+        if before.page is .Some(old) { native.put(one,"page",native.string(old)) }
+        native.set(undo,c"addObject:",one)
+    }
+    true
+}
+priv fn forget(q: sources.SharedArticleQueue,undo: native.Obj) needs { native.Apple,std.sys.Fs,host.Hash } {
+    for i in 0u64..native.get(undo,c"count").bits() {
+        let one = native.send(undo,c"objectAtIndex:",native.num(i))
+        if native.lookup(one,"words") != native.nil() { q.remove_words(native.text(native.lookup(one,"words"))) ?? continue; continue }
+        let .Some(article) = sources.SharedArticle.parse(native.text(native.lookup(one,"url"))) else { continue }
+        let old = native.lookup(one,"page")
+        q.give_back(sources.Receipt { article,had: native.lookup(one,"had") != native.nil(),page: if old == native.nil() { .None } else { .Some(native.text(old)) } }) ?? continue
+    }
+}
+/// The card's two lines. `place` is where links go.
+priv fn told_him(s: Shared,place: str) -> (str,str) needs { native.Apple } {
+    if s.links.is_empty() { return ("Saved to Writing",s.words.replace("> ","").trim().split("\n")[0].clone()) }
+    let to = if s.words.is_empty() { place.clone() } else { "$place and Writing" }
+    if s.links.len() == 1 && !s.title.trim().is_empty() { return ("Saved to $to",s.title.trim().clone()) }
+    let sites: Vec<str> = []
+    for a in s.links { let site = native.text(native.get(native.url(a.url),c"host")); if !sites.contains(site) { sites.push(site) } }
+    (if s.links.len() > 1 { "${s.links.len()} links saved to $to" } else { "Saved to $to" },std.text.join(sites,", "))
 }
 priv fn settle(c: native.Obj) needs { native.Apple,Callbacks,std.sys.Fs,std.sys.Clock,host.Hash } {
     let db = state(c)
-    let texts = strings(native.lookup(db,"texts"))
-    if texts.is_empty() && native.get(native.lookup(db,"links"),c"count").bits() == 0 && native.lookup(db,"page") == native.nil() {
-        let said = native.text(native.get(native.get(native.get(items(c),c"firstObject"),c"attributedContentText"),c"string"))
-        if !said.is_empty() && said.len() <= 1048576 { texts.push(said) }
-    }
-    let s = sort(strings(native.lookup(db,"links")),texts,native.lookup(db,"page"))
+    let s = sort(given(native.lookup(db,"items")),native.lookup(db,"page"))
     if s.links.is_empty() && s.words.is_empty() { compose(c,"There’s nothing here inkling can save. It takes web pages, links and text."); return }
     let dir = native.text(native.get(native.group(),c"path"))
     if dir.is_empty() { compose(c,"Couldn’t save this. Open inkling and paste it there."); return }
     let q = sources.SharedArticleQueue.new("$dir/PendingArticles")
     let undo = native.make(c"NSMutableArray")
     native.put(db,"undo",undo)
-    let full = "This couldn’t be saved on this iPhone. Check your available storage and try again."
-    if !s.words.is_empty() {
-        let name = q.enqueue_words(s.words) ?? { compose(c,full); return }
-        native.set(undo,c"addObject:",native.string(name))
-    }
-    for a in s.links {
-        // One that was waiting already isn't his to take back here.
-        let had = q.has(a)
-        if s.page.is_empty() { q.enqueue(a) ?? { compose(c,full); return } } else { q.enqueue_page(a,s.page) ?? { compose(c,full); return } }
-        if !had { native.set(undo,c"addObject:",native.string(a.url)) }
-    }
+    if !keep(q,s,undo) { compose(c,"This couldn’t be saved on this iPhone. Check your available storage and try again."); return }
     let id = native.send(native.bundle(),c"objectForInfoDictionaryKey:",native.string("InklingAppGroup"))
     let defaults = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSUserDefaults"),c"alloc"),c"initWithSuiteName:",id))
-    let place = if s.links.is_empty() { "Writing" } else if native.send(defaults,c"boolForKey:",native.string("sharedLinksGoToLibrary")).bits()&255 != 0 { "Library" } else { "Inbox" }
-    let title = if s.links.len() > 1 { "${s.links.len()} links saved to $place" } else { "Saved to $place" }
-    let about = if s.links.is_empty() { s.words.replace("> ","").trim().split("\n")[0].clone() }
-        else if !s.title.trim().is_empty() { s.title.trim() }
-        else {
-            let sites: Vec<str> = []
-            for a in s.links { let site = native.text(native.get(native.url(a.url),c"host")); if !sites.contains(site) { sites.push(site) } }
-            std.text.join(sites,", ")
-        }
+    let place = if native.send(defaults,c"boolForKey:",native.string("sharedLinksGoToLibrary")).bits()&255 != 0 { "Library" } else { "Inbox" }
+    let (title,about) = told_him(s,place)
     native.put(db,"saved",native.string(title))
     native.put(db,"about",native.string(about))
     compose(c,"")
@@ -371,10 +442,7 @@ pub fn action(move c: native.Obj,move cmd: native.Obj,move button: native.Obj) {
 }
 priv fn take_back(db: native.Obj) needs { native.Apple,std.sys.Fs,host.Hash } {
     let q = sources.SharedArticleQueue.new("${native.text(native.get(native.group(),c"path"))}/PendingArticles")
-    for one in strings(native.lookup(db,"undo")) {
-        if one.ends_with(".words") && !one.contains("/") { q.remove_words(one) ?? continue }
-        else if sources.SharedArticle.parse(one) is .Some(a) { q.remove(a) ?? continue }
-    }
+    forget(q,native.lookup(db,"undo"))
     native.say("Not saved")
 }
 
@@ -382,6 +450,8 @@ priv fn only(text: str) -> str needs { native.Apple,Callbacks } {
     let found = detect(text)
     if found.links.len() == 1 { found.links[0].url.clone() } else { "" }
 }
+/// One item without a title of its own.
+priv fn one(links: Vec<str>,texts: Vec<str>,page: native.Obj) -> Shared needs { native.Apple,Callbacks } { sort([Item { links: links.clone(),texts: texts.clone() }],page) }
 test "the system detector finds links as they are written and never a private one" {
     provide { native.Apple,Callbacks } {
         let pool = native.pool()
@@ -401,35 +471,32 @@ test "what he shared becomes a page, links or words" {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         let none = native.nil()
-        let titled = sort([],["Notes from the tidal pools\nhttps://coast.example/pools#crabs"],none)
+        let titled = one([],["Notes from the tidal pools\nhttps://coast.example/pools#crabs"],none)
         assert titled.words.is_empty() && titled.links == [sources.SharedArticle { url: "https://coast.example/pools" }]
-        let several = sort(["https://a.example/1","https://a.example/2","https://a.example/1","file:///private/x"],[],none)
+        let several = one(["https://a.example/1","https://a.example/2","https://a.example/1","file:///private/x"],[],none)
         assert several.links.len() == 2 && several.words.is_empty()
-        assert sort([],["Ask Maren about the lighthouse"],none).words == "Ask Maren about the lighthouse\n"
+        assert one([],["Ask Maren about the lighthouse"],none).words == "Ask Maren about the lighthouse\n"
         // Words on a link's line are his, wherever the link stands. A title has a line of its own.
         for own in ["Ask Jo about https://example.org before lunch","https://example.org is what Jo meant","Ask Jo about https://a.example and https://b.example","見て https://example.org これ","Ask Jo about\nhttps://example.org\nbefore lunch",
             "Ask Jo about https://example.org","Tides https://example.org","Look: https://example.org.","Спроси Машу про https://example.org","灯台について https://example.org","Tides\nAsk Jo about https://example.org","Ask Jo about https://a.example/1\nand Mo about https://a.example/2"] {
-            let s = sort([],[own.clone()],none)
+            let s = one([],[own.clone()],none)
             assert s.links.is_empty() && s.words == "$own\n"
         }
         for link in ["https://example.org","Tides\nhttps://example.org","Tides\r\n  https://example.org\n","灯台\nhttps://example.org","🔎 https://example.org !"] {
-            let s = sort([],[link.clone()],none)
+            let s = one([],[link.clone()],none)
             assert s.words.is_empty() && s.links == [sources.SharedArticle { url: "https://example.org" }]
         }
-        let pairs = sort([],["Tides\nhttps://a.example/1\nPools\nhttps://a.example/2"],none)
+        let pairs = one([],["Tides\nhttps://a.example/1\nPools\nhttps://a.example/2"],none)
         assert pairs.words.is_empty() && pairs.links.len() == 2
-        // Beside a link of its own, a text that ends in the link is still the page's title.
-        assert sort(["https://example.org"],["Tides https://example.org"],none).words.is_empty()
-        let quote = sort(["https://a.example/1"],["“The tide waits.”"],none)
+        let quote = one(["https://a.example/1"],["“The tide waits.”"],none)
         assert quote.links.is_empty() && quote.words == "“The tide waits.”\n\nhttps://a.example/1\n"
-        assert sort(["https://a.example/1"],["A title"],none).words.is_empty()
         let page = native.make(c"NSMutableDictionary")
         for (key,said) in [("url","https://coast.example/pools"),("title","Pools"),("words",""),("html","<p>Whole</p>")] { native.put(page,key,native.string(said)) }
-        let whole = sort(["https://coast.example/pools"],[],page)
+        let whole = one(["https://coast.example/pools"],[],page)
         assert whole.links.len() == 1 && whole.page == "<p>Whole</p>" && whole.title == "Pools"
         native.put(page,"words",native.string("A shell shifts."))
-        assert sort([],[],page).words == "> A shell shifts.\n\n[Pools](https://coast.example/pools)\n"
-        assert sort([],[" "],none).words.is_empty()
+        assert one([],[],page).words == "> A shell shifts.\n\n[Pools](https://coast.example/pools)\n"
+        assert one([],[" "],none).words.is_empty()
     }
 }
 test "a note keeps every link once, and a longer address is another link" {
@@ -438,17 +505,17 @@ test "a note keeps every link once, and a longer address is another link" {
         defer native.Apple.pop(pool)
         let none = native.nil()
         let longer = "See https://example.org/123 before lunch"
-        assert sort(["https://example.org/1"],[longer.clone()],none).words == "$longer\n\nhttps://example.org/1\n"
-        assert sort(["https://example.org/123"],[longer.clone()],none).words == "$longer\n"
-        assert sort(["https://example.org/123#top","https://example.org/1","https://example.org/1"],[longer.clone()],none).words == "$longer\n\nhttps://example.org/1\n"
+        assert one(["https://example.org/1"],[longer.clone()],none).words == "$longer\n\nhttps://example.org/1\n"
+        assert one(["https://example.org/123"],[longer.clone()],none).words == "$longer\n"
+        assert one(["https://example.org/123#top","https://example.org/1","https://example.org/1"],[longer.clone()],none).words == "$longer\n\nhttps://example.org/1\n"
         let twice = "See https://example.org/1 and https://example.org/1 again"
-        assert sort(["https://example.org/1"],[twice.clone()],none).words == "$twice\n"
+        assert one(["https://example.org/1"],[twice.clone()],none).words == "$twice\n"
         let other = "Смотри https://example.org/123 до обеда"
-        assert sort(["https://example.org/1"],[other.clone()],none).words == "$other\n\nhttps://example.org/1\n"
-        assert sort(["https://example.org/123"],[other.clone()],none).words == "$other\n"
+        assert one(["https://example.org/1"],[other.clone()],none).words == "$other\n\nhttps://example.org/1\n"
+        assert one(["https://example.org/123"],[other.clone()],none).words == "$other\n"
         // One text's link counts for the others too, whichever came first.
-        assert sort([],["https://example.org/1",longer.clone()],none).words == "$longer\n\nhttps://example.org/1\n"
-        assert sort([],["https://example.org/123",longer.clone()],none).words == "$longer\n"
+        assert one([],["https://example.org/1",longer.clone()],none).words == "$longer\n\nhttps://example.org/1\n"
+        assert one([],["https://example.org/123",longer.clone()],none).words == "$longer\n"
     }
 }
 test "nothing shared beside a note takes its words, in any order" {
@@ -458,33 +525,146 @@ test "nothing shared beside a note takes its words, in any order" {
         let none = native.nil()
         let (a,b,c) = ("https://a.example/1","https://b.example/2","https://c.example/3")
         let (jo,mi) = ("Ask Jo about $a","Позвони Ми про $b")
-        assert sort([],[jo.clone(),mi.clone()],none).words == "$jo\n\n$mi\n"
-        assert sort([],[mi.clone(),jo.clone()],none).words == "$mi\n\n$jo\n"
-        for own in [jo.clone(),mi.clone()] { assert sort([c.clone()],[own.clone()],none).words == "$own\n\n$c\n" }
-        assert sort([c.clone()],[jo.clone(),mi.clone()],none).words == "$jo\n\n$mi\n\n$c\n"
+        assert one([],[jo.clone(),mi.clone()],none).words == "$jo\n\n$mi\n"
+        assert one([],[mi.clone(),jo.clone()],none).words == "$mi\n\n$jo\n"
+        for own in [jo.clone(),mi.clone()] { assert one([c.clone()],[own.clone()],none).words == "$own\n\n$c\n" }
+        assert one([c.clone()],[jo.clone(),mi.clone()],none).words == "$jo\n\n$mi\n\n$c\n"
         let group1: Vec<Vec<str>> = [[a.clone(),"Call Mi"],["Call Mi",a.clone()]]
         for texts in group1 {
-            let s = sort([],texts,none)
+            let s = one([],texts,none)
             assert s.links.is_empty() && s.words == "Call Mi\n\n$a\n"
         }
-        // One address can't have two titles, nor two addresses one.
-        assert sort([a.clone()],["Call Mi","Tides"],none).words == "Call Mi\n\nTides\n\n$a\n"
-        assert sort([a.clone(),b.clone()],["Call Mi"],none).words == "Call Mi\n\n$a\n\n$b\n"
+        // Nor does their number, nor that the link is the same.
+        assert one([a.clone()],["Call Mi"],none).words == "Call Mi\n\n$a\n"
+        assert one([a.clone()],[jo.clone()],none).words == "$jo\n"
+        assert one([a.clone(),b.clone()],["Call Mi","Tides"],none).words == "Call Mi\n\nTides\n\n$a\n\n$b\n"
+        assert one([a.clone(),b.clone()],["Call Mi"],none).words == "Call Mi\n\n$a\n\n$b\n"
         // In a note a title is worth as much as the rest.
-        assert sort([],["Tides\n$a","Call Mi"],none).words == "Tides\n$a\n\nCall Mi\n"
-        assert sort([],["Call Mi","Tides\n$a"],none).words == "Call Mi\n\nTides\n$a\n"
-        // Titles that came with their links are still only titles.
-        let group2: Vec<Vec<str>> = [["Tides"],["Tides $a"],["Tides\n$a"],[a.clone(),"Tides"],["Tides",a.clone()]]
-        for texts in group2 {
-            let s = sort([a.clone()],texts,none)
-            assert s.words.is_empty() && s.links == [sources.SharedArticle { url: a.clone() }]
-        }
-        let group3: Vec<Vec<str>> = [["Tides","Pools"],["Tides $a","Pools $b"],["Pools $b","Tides"]]
-        for texts in group3 {
-            let s = sort([a.clone(),b.clone()],texts,none)
-            assert s.words.is_empty() && s.links.len() == 2
-        }
-        let titled = sort([],["Tides\n$a","Pools\n$b",c.clone()],none)
+        assert one([],["Tides\n$a","Call Mi"],none).words == "Tides\n$a\n\nCall Mi\n"
+        assert one([],["Call Mi","Tides\n$a"],none).words == "Call Mi\n\nTides\n$a\n"
+        let titled = one([],["Tides\n$a","Pools\n$b",c.clone()],none)
         assert titled.words.is_empty() && titled.links.len() == 3
+    }
+}
+/// An item as another app makes it. No attachment is loaded: what they held is put in as `ready` does.
+priv fn sent(title: str,said: str,links: Vec<str>,texts: Vec<str>) -> native.Obj needs { native.Apple } {
+    let item = native.make(c"NSExtensionItem")
+    for (name,t) in [(c"setAttributedTitle:",title.clone()),(c"setAttributedContentText:",said.clone())] {
+        if t.is_empty() { continue }
+        native.set(item,name,native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSAttributedString"),c"alloc"),c"initWithString:",native.string(t))))
+    }
+    let out = described(item)
+    for l in links { native.set(native.lookup(out,"links"),c"addObject:",native.string(l)) }
+    for t in texts { native.set(native.lookup(out,"texts"),c"addObject:",native.string(t)) }
+    out
+}
+priv fn both_ways(one: native.Obj,two: native.Obj,page: native.Obj) -> (Shared,Shared) needs { native.Apple,Callbacks } {
+    let (there,back) = (native.make(c"NSMutableArray"),native.make(c"NSMutableArray"))
+    for o in [one,two] { native.set(there,c"addObject:",o) }
+    for o in [two,one] { native.set(back,c"addObject:",o) }
+    (sort(given(there),page),sort(given(back),page))
+}
+priv fn just(one: native.Obj,page: native.Obj) -> Shared needs { native.Apple,Callbacks } {
+    let all = native.make(c"NSMutableArray")
+    native.set(all,c"addObject:",one)
+    sort(given(all),page)
+}
+priv fn seen_page(words: str) -> native.Obj needs { native.Apple } {
+    let page = native.make(c"NSMutableDictionary")
+    for (key,said) in [("url","https://coast.example/pools"),("title","Pools"),("words",words.clone()),("html","<p>Whole</p>")] { native.put(page,key,native.string(said)) }
+    page
+}
+test "only the item that brings a link can name it" {
+    provide { native.Apple,Callbacks } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let none = native.nil()
+        let (a,b) = ("https://a.example/1","https://b.example/2")
+        // Its title, however it is repeated, is no note.
+        let named = [sent("Приливы",""  ,[a.clone()],["Приливы"]),sent("Tides","Tides",[a.clone()],[]),sent("Tides","Tides",[a.clone()],["Tides $a"]),sent("Tides","Tides $a",[a.clone()],["Tides\n$a"]),sent("Tides",a,[a.clone()],["  Tides "]),sent("","Tides",[],["Tides\n$a"])]
+        for o in named {
+            let s = just(o,none)
+            assert s.words.is_empty() && s.links.len() == 1 && s.links[0].url == a
+        }
+        // Anything else is, and so is a title that names no link of its own.
+        assert just(sent("Tides","",[a.clone()],["Ask Jo about $a"]),none).words == "Ask Jo about $a\n"
+        assert just(sent("","Call Mi",[a.clone()],[]),none).words == "Call Mi\n\n$a\n"
+        assert just(sent("Tides","",[a.clone()],["Tides $b"]),none).words == "Tides $b\n\n$a\n"
+        // An item with only a text, beside one with a link.
+        let (x,y) = both_ways(sent("","Call Mi",[],[]),sent("Tides","Tides",[a.clone()],[]),none)
+        for s in [x,y] { assert s.links.is_empty() && s.words.contains("Call Mi") && s.words.contains("Tides") && s.words.ends_with("\n\n$a\n") }
+        // Another item's title proves nothing.
+        let (x,y) = both_ways(sent("","",[],["Tides"]),sent("Tides","",[a.clone()],[]),none)
+        for s in [x,y] { assert s.words == "Tides\n\n$a\n" }
+        // Described with the text it carries, it is said once.
+        assert just(sent("","Call  Mi",[],["Call Mi"]),none).words == "Call Mi\n"
+        assert just(sent("","Ask Jo about $a",[a.clone()],["Ask Jo about"]),none).words == "Ask Jo about\n\n$a\n"
+        assert just(sent("","See $b",[a.clone()],["See"]),none).words == "See\n\nSee $b\n\n$a\n"
+    }
+}
+test "a page from Safari takes nothing else with it, and nothing else takes its copy" {
+    provide { native.Apple,Callbacks,std.sys.MemFs,std.sys.Clock.Live,host.PureHash } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let (p,b) = ("https://coast.example/pools","https://b.example/2")
+        let page = seen_page("")
+        let q = sources.SharedArticleQueue.new("group/PendingArticles")
+        let (pools,other) = (sources.SharedArticle { url: p.clone() },sources.SharedArticle { url: b.clone() })
+        // Its own title and address again are nothing new.
+        for o in [sent("","",["$p#crabs"],[]),sent("Pools","Pools",[p.clone()],["Pools"]),sent("","Pools $p",[p.clone()],[p.clone()])] {
+            let s = just(o,page)
+            assert s.links == [pools.clone()] && s.words.is_empty() && s.page == "<p>Whole</p>"
+            assert told_him(s,"Inbox") == ("Saved to Inbox","Pools")
+        }
+        // Another link is a page of its own, without this one's copy.
+        let s = just(sent("Pools","Pools",[b.clone(),p.clone()],[]),page)
+        assert s.links == [pools.clone(),other.clone()] && s.words.is_empty()
+        assert told_him(s,"Inbox") == ("2 links saved to Inbox","coast.example, b.example")
+        let undo = native.make(c"NSMutableArray")
+        assert keep(q,s,undo) && q.pending()?.len() == 2 && q.page(pools) == .Some("<p>Whole</p>") && q.page(other).is_none()
+        forget(q,undo)
+        assert q.pending()?.is_empty() && q.page(pools).is_none()
+        // Words beside it are a note, with the links that came with them. Those are not downloaded.
+        let (x,y) = both_ways(sent("Pools","",[p.clone()],[]),sent("","",[b.clone()],["Call Mi"]),page)
+        for s in [x,y] {
+            assert s.links == [pools.clone()] && s.words == "Call Mi\n\n$b\n"
+            assert told_him(s,"Library") == ("Saved to Library and Writing","Pools")
+            let undo = native.make(c"NSMutableArray")
+            assert keep(q,s,undo) && q.pending()? == [pools.clone()] && q.page(pools) == .Some("<p>Whole</p>") && q.page(other).is_none() && q.words().len() == 1
+            forget(q,undo)
+            assert q.pending()?.is_empty() && q.words().is_empty() && q.page(pools).is_none()
+        }
+        // What he selected is a quote. Said again it adds nothing, and other things join it.
+        let picked = seen_page("A shell shifts.")
+        let quote = "> A shell shifts.\n\n[Pools]($p)"
+        for o in [sent("Pools","A shell shifts.",[p.clone()],[]),sent("","A shell\nshifts. $p",[],["Pools"])] {
+            let s = just(o,picked)
+            assert s.links.is_empty() && s.words == "$quote\n" && s.page.is_empty()
+        }
+        let s = just(sent("","",[p.clone(),b.clone()],["Call Mi"]),picked)
+        assert s.links.is_empty() && s.words == "$quote\n\nCall Mi\n\n$b\n" && told_him(s,"Inbox").0 == "Saved to Writing"
+    }
+}
+test "undo of a page and words leaves a link that was waiting as it was" {
+    provide { native.Apple,Callbacks,std.sys.MemFs,std.sys.Clock.Live,host.PureHash } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let q = sources.SharedArticleQueue.new("group/PendingArticles")
+        let pools = sources.SharedArticle { url: "https://coast.example/pools" }
+        for old in ["","<p>Before 🌊</p>"] {
+            let _ = q.take(pools,old)?
+            let s = just(sent("","",[],["Call Mi"]),seen_page(""))
+            let undo = native.make(c"NSMutableArray")
+            assert keep(q,s,undo) && q.page(pools) == .Some("<p>Whole</p>") && q.words().len() == 1
+            forget(q,undo)
+            assert q.words().is_empty() && q.pending()? == [pools.clone()]
+            assert if old.is_empty() { q.page(pools).is_none() } else { q.page(pools) == .Some(old.clone()) }
+        }
+        // Accepted, the new copy stays.
+        let s = just(sent("","",[],["Call Mi"]),seen_page(""))
+        assert keep(q,s,native.make(c"NSMutableArray")) && q.page(pools) == .Some("<p>Whole</p>")
+        // Shared again with nothing new, there is nothing to undo.
+        let again = native.make(c"NSMutableArray")
+        assert keep(q,just(sent("","",[pools.url.clone()],[]),native.nil()),again) && native.get(again,c"count").bits() == 0
     }
 }

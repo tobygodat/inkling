@@ -280,7 +280,7 @@ test "a page he was signed in to see is saved whole, and one that can't be read 
             let rest = "Members read on from here. The harbour was still then, and nobody had thought to measure it until the engineers arrived with their poles and their patience."
             // The site refuses a download of this one, so only his own copy can save it.
             let members = sources.SharedArticle { url: "https://coast.example/failed" }
-            queue.enqueue_page(members,"<html><head><title>The tide book</title></head><body><article><h1>The tide book</h1><p>$start</p><p>$rest</p></article></body></html>")?
+            let _ = queue.take(members,"<html><head><title>The tide book</title></head><body><article><h1>The tide book</h1><p>$start</p><p>$rest</p></article></body></html>")?
             assert receive_pending("data",queue)?.received && queue.pending()?.is_empty() && queue.page(members).is_none()
             let id = books.import.article_id(members.url)
             assert open_library("data/library")?.load(id)?.chapters[0].text.contains("engineers arrived")
@@ -289,16 +289,29 @@ test "a page he was signed in to see is saved whole, and one that can't be read 
             let .Some(one) = store_page("data/library",short,"<html><head><title>Cut</title></head><body><article><h1>Cut</h1><p>$start</p></article></body></html>") else { assert false; return }
             let cut = books.import.article_id(short.url)
             assert one.added && !open_library("data/library")?.load(cut)?.chapters[0].text.contains("engineers arrived")
-            queue.enqueue_page(short,"<html><head><title>Cut</title></head><body><article><h1>Cut</h1><p>$start</p><p>$rest</p></article></body></html>")?
+            let _ = queue.take(short,"<html><head><title>Cut</title></head><body><article><h1>Cut</h1><p>$start</p><p>$rest</p></article></body></html>")?
             assert receive_pending("data",queue)?.received
             let _ = reread_article("data/library",cut)
             assert open_library("data/library")?.load(cut)?.chapters[0].text.contains("engineers arrived")
             // Nothing to read in it, so the site is asked.
             let canonical = sources.SharedArticle { url: "https://coast.example/shore" }
-            queue.enqueue_page(canonical,"")?
+            let _ = queue.take(canonical,"")?
             assert receive_pending("data",queue)?.received && queue.pending()?.is_empty()
             assert open_library("data/library")?.entry(books.import.article_id(canonical.url)) is .Some(_)
         }
+    }
+}
+test "a shared page doesn't stay when its link can't be saved" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host,host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-share-fault")?
+        defer { let _ = try temp.close() }
+        let queue = sources.SharedArticleQueue.new(temp.path())
+        let page = sources.SharedArticle { url: "https://coast.example/members" }
+        std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { deny_path: ".link" } }
+        provide { FaultFs(ctrl) } { assert (try queue.take(page,"<p>Private</p>")).is_err() }
+        assert queue.page(page).is_none() && queue.pending()?.is_empty()
     }
 }
 test "shared text becomes a draft named by its words" {

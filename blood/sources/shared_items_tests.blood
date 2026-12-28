@@ -5,7 +5,7 @@ test "a shared page waits beside its link and leaves with it" {
         let q = SharedArticleQueue.new("group/PendingArticles")
         let a = SharedArticle { url: "https://coast.example/members" }
         assert !q.has(a) && q.page(a).is_none()
-        q.enqueue_page(a,"<p>Whole</p>")?
+        let _ = q.take(a,"<p>Whole</p>")?
         assert q.has(a) && q.page(a) == .Some("<p>Whole</p>") && q.pending()? == [a.clone()]
         q.remove(a)?
         assert !q.has(a) && q.page(a).is_none() && q.pending()?.is_empty()
@@ -27,4 +27,36 @@ test "a quote keeps its paragraphs and says where it is from" {
     assert shared_quote(" One.\nTwo.\r\n\r\n\r\nThree. ","Tides [new]",.Some(a)) == "> One.\n> Two.\n>\n> Three.\n\n[Tides \\[new\\]](https://coast.example/tide_%28sea%29)\n"
     assert shared_quote("One.","",.None) == "> One.\n"
     assert !shared_words_matter("Notes from the tidal pools\n") && shared_words_matter("“The tide waits.”") && shared_words_matter(std.text.repeat("word ",60))
+}
+test "undo gives back a link that was waiting, with the page it had" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,host.PureHash } {
+        let q = SharedArticleQueue.new("group/PendingArticles")
+        let a = SharedArticle { url: "https://coast.example/members" }
+        q.enqueue(a)?
+        // It had no page: the new one doesn't stay.
+        let bare = q.take(a,"<p>Private</p>")?
+        assert bare.had && q.page(a) == .Some("<p>Private</p>")
+        q.give_back(bare)?
+        assert q.pending()? == [a.clone()] && q.page(a).is_none()
+        // It had one: that one returns.
+        let _ = q.take(a,"<p>First</p>")?
+        let second = q.take(a,"<p>Second</p>")?
+        assert q.page(a) == .Some("<p>Second</p>")
+        q.give_back(second)?
+        assert q.pending()? == [a.clone()] && q.page(a) == .Some("<p>First</p>")
+        // Shared again without a page, nothing changes either way.
+        let plain = q.take(a,"")?
+        assert q.page(a) == .Some("<p>First</p>")
+        q.give_back(plain)?
+        assert q.pending()? == [a.clone()] && q.page(a) == .Some("<p>First</p>")
+        // Taken in by the app meanwhile, no page is left without its link.
+        let late = q.take(a,"<p>Third</p>")?
+        q.remove(a)?
+        q.give_back(late)?
+        assert q.pending()?.is_empty() && q.page(a).is_none()
+        // New, it goes whole.
+        let new = q.take(a,"<p>New</p>")?
+        q.give_back(new)?
+        assert q.pending()?.is_empty() && q.page(a).is_none()
+    }
 }
