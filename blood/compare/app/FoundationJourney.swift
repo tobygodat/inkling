@@ -1244,6 +1244,8 @@ final class FoundationJourney: XCTestCase {
         XCTAssertTrue(app.buttons["citation-3"].waitForExistence(timeout: 5))
         sleep(1)
         capture("ask-sent")
+        // It opens at its start, under the line that was tapped.
+        XCTAssertTrue(sent.isHittable && app.buttons["citation-3"].isHittable && app.buttons["citation-4"].isHittable)
         app.buttons["ask-close"].tap()
         XCTAssertTrue(inbox.wait(for: \.isHittable, toEqual: true, timeout: 5))
         app.navigationBars.buttons["open-profile"].tap()
