@@ -123,6 +123,34 @@ async function run() {
     await both("links to notes there are none of", null, "One [[Essay]] two.", "One [[A/Gone]] two.", "One [[B/Gone]] two.");
     await both("a link to two pages of the web", null, "[r](https://example.org/docs) a", "[r](https://a.example/docs) a", "[r](https://b.example/docs) a");
     await both("a link pointed elsewhere where the other wrote", null, "One [[Essay]] two.", "One [[Work/Poem]] two.", "One [[Essay]] and two.");
+
+    // Pictures aren't synced, so each device has its own copies. The folder the note goes to has another map.
+    for (const [n, mover, other] of [[1, a, b], [2, b, a]]) {
+      const [work, home] = [`Work${n}`, `Home${n}`];
+      const right = `![[../${work}/map.png|300]] ![m](../${work}/map.png)\n\n`;
+      const here = "![n](map.png) ![[./map.png]]\n";
+      for (const [p, text] of [[`${work}/Plan.md`, "![[./map.png|300]] ![m](map.png)\n\nWords.\n"], [`${work}/Log.md`, "![[./map.png|300]] ![m](map.png)\n\nWords.\n"], [`${home}/In.md`, ""]]) {
+        fs.mkdirSync(path.dirname(a.at(p)), { recursive: true });
+        fs.writeFileSync(a.at(p), text);
+      }
+      await meet();
+      for (const d of [a, b]) for (const dir of [work, home]) fs.writeFileSync(d.at(`${dir}/map.png`), dir);
+      await did(mover, "move", `${work}/Plan.md`, home);
+      fs.writeFileSync(other.at(`${work}/Plan.md`), "![[./map.png|300]] ![m](map.png)\n\nMore words.\n");
+      await meet();
+      assert.equal(a.tree()[`${home}/Plan.md`], `${right}More words.\n`);
+      // The other device hears of the move, the links put right and new ones for the picture there all at once.
+      await did(mover, "move", `${work}/Log.md`, home);
+      assert.equal(mover.tree()[`${home}/Log.md`], `${right}Words.\n`);
+      fs.appendFileSync(mover.at(`${home}/Log.md`), here);
+      await mover.settle();
+      await meet();
+      const settled = a.tree();
+      assert.equal(settled[`${home}/Log.md`], `${right}Words.\n${here}`);
+      await meet();
+      assert.deepEqual(a.tree(), settled);
+    }
+    step("pictures beside a note that moved to where another has their name, and new links to that one");
     fs.rmSync(tmp, { recursive: true });
   } finally {
     await w.stop();
@@ -144,6 +172,19 @@ async function app() {
     fs.renameSync(mac.at("Essay.md"), mac.at("Poem.md"));
     await launch("off");
     assert.equal(mac.tree()["Other.md"], "One [[Poem]] and [e](Poem.md).\n");
+    for (const dir of ["Work", "Home"]) {
+      fs.mkdirSync(mac.at(dir));
+      fs.writeFileSync(mac.at(`${dir}/map.png`), dir);
+    }
+    fs.writeFileSync(mac.at("Work/Plan.md"), "![[./map.png|300]] ![m](map.png)\n");
+    await launch("off");
+    fs.renameSync(mac.at("Work/Plan.md"), mac.at("Home/Plan.md"));
+    await launch("off");
+    const plan = "![[../Work/map.png|300]] ![m](../Work/map.png)\n";
+    assert.equal(mac.tree()["Home/Plan.md"], plan);
+    await launch("off");
+    assert.equal(mac.tree()["Home/Plan.md"], plan);
+    for (const dir of ["Work", "Home"]) fs.rmSync(mac.at(`${dir}/map.png`));
     step("renamed in Finder while the app was closed, with no sync");
 
     await launch("on");

@@ -427,6 +427,13 @@ priv fn note_take_in(conn: u64, rows: [NoteRow], bodies: [str], replace: bool) -
     defer { let _ = native.Apple.sql_finalize(search) }
     let version = note_history_stmt(conn)?
     defer { let _ = native.Apple.sql_finalize(version) }
+    // Nearly always nothing waits, and then no old text is looked up.
+    let waiting = false
+    {
+        let get = note_prepare(conn,"SELECT EXISTS(SELECT 1 FROM fixes)")?
+        defer { let _ = native.Apple.sql_finalize(get) }
+        waiting = note_step(get)? && note_column(get,0)? == "1"
+    }
     for i in 0u64..rows.len() {
         let row = rows[i]
         note_row_bind(update,row)?
@@ -435,6 +442,7 @@ priv fn note_take_in(conn: u64, rows: [NoteRow], bodies: [str], replace: bool) -
         note_append(origin,row.id,"")?
         note_apply(update)?
         if native.Apple.sql_changes(conn) != 1 { return false }
+        if waiting { link_newer(conn,row.id,bodies[i])? }
         note_append(search,row.id,bodies[i])?
         note_append(version,row.id,bodies[i])?
         link_put(conn,row.id,bodies[i])?
