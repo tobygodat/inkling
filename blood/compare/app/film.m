@@ -131,6 +131,8 @@ static NSView *named(NSView *view, NSString *name) {
             return;
         }
         if ([verb isEqual:@"wait"]) return;
+        // Set pages ahead of time, as the app does on screen.
+        if ([verb isEqual:@"live"]) { db[@"film.live"] = @1; return; }
         // What goes wrong with the next answer: key, offline or cut.
         if ([verb isEqual:@"fault"]) { [[NSString stringWithFormat:@"0 %@",part[1]] writeToFile:[env[@"INKLING_DATA_DIR"] stringByAppendingPathComponent:@"fake.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil]; return; }
         if ([verb isEqual:@"tab"]) { [stage selectNextKeyView:nil]; return; }
