@@ -1,0 +1,158 @@
+namespace app
+
+/// The room above a page's first line, under the bar.
+pub const MAC_PAGE_TOP: f64 = 40.0
+/// Where the bar's title starts when the window's buttons and the sidebar's are to its left.
+pub const MAC_BAR: f64 = 132.0
+/// How much of the page you left is shown before it is opened again.
+pub const MAC_LINES: f64 = 7.0
+const MAC_PAGE_Y: f64 = 60.0
+
+/// What stands beside the list while no page is open: the one you are in the middle of, where the
+/// reader will put it, or a line that says what to do.
+pub fn mac_nothing(root: native.Obj,mount: bool,l: Layout,p: native.Palette) needs { native.Apple,Library } {
+    let db = store(root)
+    if mount {
+        let _ = label(db,root,"nothingOpen","")
+        let host = box(db,root,"passage.page")
+        let edge = native.make(c"InkReaderEdge")
+        native.put(db,"passage.edge",edge)
+        native.add(host,edge)
+        quiet(label(db,host,"passage.more","Continue reading"))
+        let _ = button(root,host,"passage.open","",1000)
+    }
+    let empty = node(db,"nothingOpen")
+    let host = node(db,"passage.page")
+    let tab = value(db,"tab").to_u64()
+    let gone = value(db,"page") != 0.0 || (l.compact && panel_visible(db,l))
+    let left = page_left(db,l)
+    let shown = !gone && tab < 2 && mac_passage(root,host,native.frame(left,MAC_PAGE_Y,l.width-left,l.height-MAC_PAGE_Y),p)
+    hidden(host,!shown)
+    // A list with nothing in it says so itself.
+    hidden(empty,gone || shown || native.get(node(db,"items$tab"),c"count").bits() == 0)
+    text(empty,native.string(if note_browsing(db) { "Choose a note" } else if tab == 2 { "Choose a document or start a new one" } else { "Choose something to read" }))
+    style(empty,"SourceSerif4-Regular",19.0,p.muted)
+    native.set(empty,c"setAlignment:",native.nil())
+    let (side,column) = reader_column(db,l.width-left,56.0)
+    place(empty,left+side-2.0,MAC_PAGE_Y+MAC_PAGE_TOP,column,28.0)
+}
+
+/// The last page opened of those begun and not finished, whatever the list is narrowed to.
+priv fn mac_passage_item(db: native.Obj,tab: u64) -> Option<u64> needs { native.Apple } {
+    let items = node(db,"items$tab")
+    let (key,number) = (native.string("progress"),native.Apple.sel(c"doubleValue"))
+    let (best,newest) = (0u64,-1.0f64)
+    for i in 0u64..native.get(items,c"count").bits() {
+        let item = native.send(items,c"objectAtIndex:",native.num(i))
+        let progress = native.Apple.d(native.send(item,c"objectForKey:",key),number)
+        if progress > 0.005 && progress < 0.98 && value(item,"archived") == 0.0 && value(item,"opened") > newest { newest = value(item,"opened"); best = i }
+    }
+    if newest < 0.0 { .None } else { .Some(best) }
+}
+
+priv fn mac_passage(root: native.Obj,host: native.Obj,r: native.Rect,p: native.Palette) -> bool needs { native.Apple,Library } {
+    let db = store(root)
+    let tab = value(db,"tab").to_u64()
+    passage_turn(db,tab)
+    let .Some(i) = mac_passage_item(db,tab) else { forget(db,"passage.item"); return false }
+    let item = entry(db,tab,i)
+    native.put(db,"passage.item",item)
+    place(host,r.x,r.y,r.w,r.h)
+    passage_prepare(root,r.w,0.0,p)
+    // It stands on the page here and takes no room in the list.
+    save(db,"passage.height",0.0)
+    let v = passage_view(db)
+    let below = c"addSubview:positioned:relativeTo:"
+    if native.get(v,c"superview") != host { native.Apple.insert_view(host,native.Apple.sel(below),v,-1,native.nil()) }
+    let whole = MAC_PAGE_TOP+value(db,"passage.seen")
+    // Clear of Ask in a low window.
+    let tall = std.f64.max(120.0,std.f64.min(whole,r.h-150.0))
+    place(v,0.0,0.0,r.w,tall)
+    let (side,column) = reader_column(db,r.w,reader_margin(db))
+    let stand = node(db,"passage.stand")
+    if stand == native.nil() {
+        stand = native.view(.Box,native.frame(0.0,0.0,1.0,1.0))
+        native.put(db,"passage.stand",stand)
+        cover_mount(db,stand,".passage$tab")
+    }
+    if native.get(stand,c"superview") != host { native.Apple.insert_view(host,native.Apple.sel(below),stand,1,v) }
+    let book = value(item,"settings.article") != 1.0
+    hidden(stand,!book)
+    if book {
+        let high = std.f64.min(84.0,value(db,"passage.lift")-8.0)
+        place(stand,side+column-high/1.5,MAC_PAGE_TOP,high/1.5,high)
+        row_cover(db,".passage$tab",item,native.frame(0.0,0.0,high/1.5,high),p,false)
+    }
+    let edge = node(db,"passage.edge")
+    hidden(edge,value(db,"passage.short") == 1.0 && tall == whole)
+    native.Apple.associate(edge,native.Apple.sel(c"readerGround"),native.color(p.ground),1)
+    place(edge,0.0,tall-48.0,r.w,48.0)
+    native.set(edge,c"setNeedsDisplay:",native.num(1))
+    let more = node(db,"passage.more")
+    style(more,"Inter-Medium",13.0,native.navigation(p))
+    place(more,side-2.0,tall+8.0,column,18.0)
+    let open = node(db,"passage.open")
+    native.set(open,c"setTag:",native.num(1000+i))
+    place(open,side-20.0,MAC_PAGE_TOP-16.0,column+40.0,tall+8.0+18.0+14.0-MAC_PAGE_TOP+16.0)
+    let _ = native.Apple.scalar(native.get(open,c"layer"),native.Apple.sel(c"setCornerRadius:"),14.0)
+    native.identify(open,"continue-reading","Continue reading ${native.text(node(item,"title"))}, ${time_left(item)}")
+    native.set(open,c"setTitle:",native.string(""))
+    native.set(native.get(open,c"layer"),c"setBackgroundColor:",native.get(native.get(native.Apple.cls(c"NSColor"),c"clearColor"),c"CGColor"))
+    true
+}
+
+/// The page's title and place, in the bar once the page's own title has gone under it. A book has
+/// no title on its page, so its name is always there.
+pub fn reader_mac_head(db: native.Obj,x: f64,end: f64,item: bool,p: native.Palette) needs { native.Apple } {
+    let (head,line) = (node(db,"reader.head"),node(db,"reader.place"))
+    let room = end-x
+    save(db,"reader.headRoom",if item && room >= 90.0 { 1.0 } else { 0.0 })
+    let open = entry(db,value(db,"tab").to_u64(),value(db,"selection").to_u64())
+    text(head,if open == native.nil() { native.string("") } else { node(open,"title") })
+    for v in [head,line] { lines(v,1) }
+    style(head,"Inter-SemiBold",14.0,p.ink)
+    style(line,"Inter-Regular",12.0,p.muted)
+    place(head,x,14.0,std.f64.max(0.0,room),20.0)
+    place(line,x,34.0,std.f64.max(0.0,room),18.0)
+    reader_mac_headed(db)
+}
+pub fn reader_mac_headed(db: native.Obj) needs { native.Apple } {
+    let m = node(db,"reader.model")
+    let there = value(db,"reader.headRoom") == 1.0 && m != native.nil() && value(db,"tab") != 2.0
+    if there && value(m,"reader.article") == 1.0 {
+        if node(m,"reader.headEnd") == native.nil() {
+            let lm = native.get(node(db,"reader"),c"textLayoutManager")
+            let frag = native.send(lm,c"textLayoutFragmentForLocation:",native.get(native.get(lm,c"documentRange"),c"location"))
+            if frag != native.nil() {
+                let r = native.Apple.bounds(frag,native.Apple.sel(c"layoutFragmentFrame"))
+                if r.h > 0.0 { save(m,"reader.headEnd",r.y+r.h+MAC_PAGE_TOP) }
+            }
+        }
+        there = node(m,"reader.headEnd") != native.nil() && value(db,"scrollY") > value(m,"reader.headEnd")-8.0
+    }
+    let was = value(db,"reader.headed") == 1.0
+    // This runs on every step of a scroll.
+    if there == was && native.yes(node(db,"reader.head"),c"isHidden") != there { return }
+    save(db,"reader.headed",if there { 1.0 } else { 0.0 })
+    for key in ["reader.head","reader.place"] {
+        let v = node(db,key)
+        hidden(v,!there)
+        if there && !was { native.fade(v,0.15) }
+    }
+}
+
+/// What AppKit draws in the window, its fields, menus and scrollers, is light or dark with the paper.
+/// The window itself keeps the system's, which is how a change of it is heard.
+pub fn mac_dress(root: native.Obj,p: native.Palette) needs { native.Apple } {
+    let own = native.dark(p) != native.system_dark(native.get(root,c"window"))
+    let views = native.get(root,c"subviews")
+    let count = native.get(views,c"count").bits()
+    let key = 1.0+count.to_f64()*4.0+(if own { 2.0 } else { 0.0 })+(if native.dark(p) { 1.0 } else { 0.0 })
+    let db = store(root)
+    if value(db,"mac.dressed") == key { return }
+    save(db,"mac.dressed",key)
+    for i in 0u64..count {
+        let v = native.send(views,c"objectAtIndex:",native.num(i))
+        if own { native.appearance(v,native.dark(p)) } else { native.set(v,c"setAppearance:",native.nil()) }
+    }
+}
