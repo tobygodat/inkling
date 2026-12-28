@@ -12,6 +12,12 @@ var ExtensionPreprocessingJS = {
                     if (/^https?:/.test(shown[i].currentSrc)) { copied[i].setAttribute("src", shown[i].currentSrc); }
                 }
             }
+            // What he may have been writing stays behind: an editor goes with all that is in it, however the page
+            // made it one. When the page itself is an editor there is no copy, and inkling downloads the address.
+            var live = document.documentElement.getElementsByTagName("*"), same = copy.getElementsByTagName("*"), typed = [];
+            if (/^on$/i.test(document.designMode) || (document.body && document.body.isContentEditable) || live.length !== same.length) { return; }
+            for (var n = 0; n < live.length; n++) { if (live[n].isContentEditable) { typed.push(same[n]); } }
+            typed.forEach(function (e) { e.remove(); });
             // Nothing that runs, and nothing he typed or that keeps him signed in.
             copy.querySelectorAll("script:not([type='application/ld+json']),template,object,embed,input,textarea,select,[type='password'],meta[name*='csrf' i],meta[name*='token' i],meta[http-equiv]").forEach(function (e) { e.remove(); });
             copy.querySelectorAll("*").forEach(function (e) {
@@ -22,7 +28,7 @@ var ExtensionPreprocessingJS = {
             });
             var html = "<!doctype html>" + copy.outerHTML;
             if (html.length <= 8000000) { page.html = html; }
-        } catch (_) {}
-        request.completionFunction(page);
+        } catch (_) {
+        } finally { request.completionFunction(page); }
     }
 };
