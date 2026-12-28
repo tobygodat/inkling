@@ -15,13 +15,39 @@ priv fn ask_all(turn: core.conversation.Turn) -> Vec<core.conversation.Citation>
     out
 }
 
+/// The body of the last request to the provider, kept by the stand-in for it, without the passages. `.None`
+/// when those aren't exactly the ones the answer shows, cited or listed as sent.
+priv fn ask_went(dir: str,turn: core.conversation.Turn) -> Option<str> needs { std.sys.Fs } {
+    let body = std.sys.Fs.read_text("$dir/asked.json") ?? return .None
+    let list = std.json.Cursor.new(body).field("messages") ?? return .None
+    let first = (list.next_elem() ?? return .None) ?? return .None
+    let left = (first.field("content") ?? return .None).as_str() ?? return .None
+    let all = ask_all(turn)
+    for n in 0u64..all.len() {
+        let from = left.find("<passage n=\"${n+1}\" from=\"") ?? return .None
+        let end = left.find_from("\n</passage>",from) ?? return .None
+        let part = left[from..end].clone()
+        let c = for c in all { if c.n.to_u64() == n+1 { break c.clone() } } else { return .None }
+        let words = part[(part.find(">\n") ?? return .None)+2..].clone()
+        let whole = for k in turn.citations { if k.n == c.n { break true } } else { false }
+        if !part.contains(c.title) || (whole && words != c.words.trim()) || !words.starts_with(c.words.trim()) { return .None }
+        left = "${left[..from]}${left[end+11..]}"
+    }
+    if left.contains("<passage") { return .None }
+    .Some(left)
+}
+
 /// Asks the demo library as he would on the Mac, and opens what the answers cite.
 pub fn ask_proof(root: native.Obj,win: native.Obj,preferences: native.Obj,frame: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
     let db = store(root)
     core.documents.Documents.new(dir).write("ask-proof","On keeping bees\n\nThe hive hums before rain.\n\nThe queen is marked with vermilion.") ?? return 2
     let catalog = sources.SourceCatalog.load(dir) ?? return 3
-    let _ = catalog.notebooks.insert("ask-kindle",sources.SourceNotebook { id: "ask-kindle",title: "On Tides",marks: [sources.SourceMark { id: "1",text: "The moon pulls the estuary twice a day.",note: .Some("Private thought") }] })
+    let marks: Vec<sources.SourceMark> = []
+    for i in 0u64..40 { marks.push(sources.SourceMark { id: "s$i",text: "Highlight $i is about sandbanks, channels and the buoys that mark them, and it goes on for a line or two." }) }
+    marks.push(sources.SourceMark { id: "1",text: "The moon pulls the estuary twice a day.",note: .Some("Private thought") })
+    let _ = catalog.notebooks.insert("ask-kindle",sources.SourceNotebook { id: "ask-kindle",title: "On Tides",marks })
     catalog.save(dir) ?? return 3
+    native.put(db,"sources.catalog",native.string(catalog.to_json()))
     draft_items(db,dir)
     save(db,"find.due",1.0)
     find_tick(root)
@@ -37,6 +63,7 @@ pub fn ask_proof(root: native.Obj,win: native.Obj,preferences: native.Obj,frame:
         let all = ask_all(turn)
         if turn.citations.is_empty() || turn.sent.is_empty() || all.len() > ASK_MOST { return 5 }
         for c in all { if c.item.contains(":") { return 6 } }
+        if !(ask_went(dir,turn) ?? return 18).trim().ends_with("Question: What do my books say about solitude in the woods?") { return 18 }
         if !native.render(frame,tone == 2,"$dir/ask-$name.png") { return 7 }
         let was = value(db,"ask.turn0.tall")
         native.put(db,"ask.chosen",native.string("0"))
@@ -46,28 +73,143 @@ pub fn ask_proof(root: native.Obj,win: native.Obj,preferences: native.Obj,frame:
         dispatch(root,ASK_SENT)
         if value(db,"ask.turn0.tall") != was { return 9 }
         // Its words are in his draft alone, so nothing is sent.
-        if !ask_all(ask_try(root,"Which vermilion queen?") ?? return 4).is_empty() { return 10 }
+        let none = ask_try(root,"Which vermilion queen?") ?? return 4
+        if !ask_all(none).is_empty() || (ask_went(dir,none) ?? return 18).trim() != "Question: Which vermilion queen?" { return 10 }
         let tide = ask_try(root,"What moves the estuary?") ?? return 4
         if tide.citations.is_empty() || tide.citations[0].item != "marks:ask-kindle" || tide.citations[0].words.contains("Private") { return 11 }
+        if (std.sys.Fs.read_text("$dir/asked.json") ?? return 18).contains("Private") || ask_went(dir,tide).is_none() { return 18 }
         settings_open(root,"provider")
         if core.store.Settings.load(dir).ask_writing { return 12 }
         dispatch(root,ASK_WRITING)
         if !core.store.Settings.load(dir).ask_writing { return 13 }
         if !native.render(native.get(preferences,c"contentView"),tone == 2,"$dir/ask-$name-settings.png") { return 7 }
         let mine = ask_try(root,"Which vermilion queen?") ?? return 4
-        if mine.citations.len() != 1 || mine.citations[0].item != "draft:ask-proof" { return 14 }
+        if mine.citations.len() != 1 || mine.citations[0].item != "draft:ask-proof" || ask_went(dir,mine).is_none() { return 14 }
         native.put(db,"ask.chosen",native.string(std.json.encode(mine.citations[0])))
         dispatch(root,520)
         proof_wait(0.3)
         if value(db,"tab") != 2.0 || native.text(node(db,"writer.id")) != "ask-proof" || value(db,"asking") != 0.0 { return 15 }
         dispatch(root,ASK_WRITING)
         if core.store.Settings.load(dir).ask_writing { return 16 }
+        // The conversation has his words in it now. None of them go with the next question.
         dispatch(root,1)
+        let after = ask_try(root,"Which vermilion queen was it?") ?? return 4
+        if !ask_all(after).is_empty() || (ask_went(dir,after) ?? return 18).trim() != "Question: Which vermilion queen was it?" { return 19 }
+        native.put(db,"ask.chosen",native.string(std.json.encode(tide.citations[0])))
+        dispatch(root,520)
+        proof_wait(0.3)
+        // It opens at the highlight, which is the last of forty-one.
+        let scroll = native.Apple.associated(node(db,"settings.body"),native.Apple.sel(c"inkScroll"))
+        let clip = bounds(native.get(scroll,c"contentView"))
+        if bounds(native.get(scroll,c"documentView")).h-clip.h-clip.y < 500.0 { return 20 }
+        if native.text(node(db,"sources.book")) != "ask-kindle" || node(db,"sources.quoteAt") != native.nil() { return 20 }
+        if !native.render(native.get(preferences,c"contentView"),tone == 2,"$dir/ask-$name-highlight.png") { return 7 }
         native.put(db,"ask.chosen",native.string(std.json.encode(turn.citations[0])))
         dispatch(root,520)
         proof_wait(1.0)
         if native.text(node(node(db,"loaded"),"id")) != turn.citations[0].item || value(node(db,"reader.model"),"reader.cited") == 0.0 { return 17 }
         if !native.render(frame,tone == 2,"$dir/ask-$name-opened.png") { return 7 }
     }
+    ask_private(root,win,frame,dir)
+}
+
+priv fn ask_open(root: native.Obj,c: core.conversation.Citation) needs { Library,Settings,Events,native.Apple,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    native.put(store(root),"ask.chosen",native.string(std.json.encode(c)))
+    dispatch(root,520)
+    proof_wait(0.6)
+}
+/// What may go with a question from a page, about a book under way, about what he attached and after a change.
+priv fn ask_private(root: native.Obj,win: native.Obj,frame: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let docs = core.documents.Documents.new(dir)
+    native.appearance(win,false)
+    dispatch(root,31)
+    dispatch(root,1)
+    dispatch(root,20)
+    // One he archived is looked in, and opens.
+    let civil = ask_try(root,"What does he say of standing armies and a wooden gun?") ?? return 4
+    if ask_went(dir,civil).is_none() || ask_all(civil).is_empty() { return 40 }
+    let old = for c in ask_all(civil) { if c.title.contains("Civil Government") { break c.clone() } } else { return 41 }
+    ask_open(root,old)
+    if native.text(node(node(db,"loaded"),"id")) != old.item || value(node(db,"reader.model"),"reader.cited") == 0.0 { return 42 }
+    // A book he is partway through, named and not.
+    let lib = open_library("$dir/library") ?? return 43
+    let novel = for e in lib.entries() { if e.title == "Pride and Prejudice" { break e.clone() } } else { return 43 }
+    if novel.position.chapter == 0 || novel.progress() >= 0.98f32 { return 44 }
+    dispatch(root,20)
+    for asked in ["In Pride and Prejudice, what does Elizabeth think of Darcy?","What does Elizabeth think of Darcy?"] {
+        let turn = ask_try(root,asked) ?? return 4
+        let n = 0u64
+        for c in ask_all(turn) { if c.item == novel.id.value { n += 1; if c.chapter.to_u64() >= novel.position.chapter { return 45 } } }
+        if n == 0 || n > ASK_EACH || ask_all(turn).len() > ASK_MOST || ask_went(dir,turn).is_none() { return 46 }
+    }
+    // Only what he attached, whatever else he names.
+    let walden = for e in lib.entries() { if e.title.contains("Walden") { break e.id.value.clone() } } else { return 47 }
+    native.put(db,"ask.chosen",native.string(walden))
+    dispatch(root,521)
+    let one = ask_try(root,"How do the woods here compare to Darcy in Pride and Prejudice?") ?? return 4
+    if ask_all(one).is_empty() || ask_went(dir,one).is_none() { return 48 }
+    for c in ask_all(one) { if c.item != walden { return 49 } }
+    // From an open draft, that draft goes and no other writing does.
+    docs.write("ask-other","Another draft\n\nA vermilion beetle nobody has been told of.") ?? return 2
+    draft_items(db,dir)
+    if !find_fill_now(root) { return 50 }
+    dispatch(root,3)
+    find_write(root,"draft:ask-proof","")
+    proof_wait(0.3)
+    let own = ask_try(root,"What is vermilion here?") ?? return 4
+    let sent = ask_went(dir,own) ?? return 51
+    if !sent.contains("The hive hums") || sent.contains("beetle") { return 52 }
+    dispatch(root,500)
+    // Words selected there stay behind when an article opens under Ask.
+    native.Apple.set_range(node(db,"writer.editor"),native.Apple.sel(c"setSelectedRange:"),native.Range { location: 20,length: 9 })
+    dispatch(root,4)
+    let chosen = native.text(node(db,"ask.selection"))
+    if chosen.is_empty() { return 53 }
+    dispatch(root,1)
+    dispatch(root,1000)
+    proof_wait(1.0)
+    let read = ask_try(root,"What is this about?") ?? return 4
+    let page = ask_went(dir,read) ?? return 54
+    if page.contains(chosen) || !page.contains("<on_screen>") { return 55 }
+    // Let in, a draft he has changed since isn't sent as it was.
+    dispatch(root,ASK_WRITING)
+    dispatch(root,20)
+    if ask_all(ask_try(root,"Which beetle is vermilion?") ?? return 4).is_empty() { return 56 }
+    docs.write("ask-other","Another draft\n\nNothing to tell.") ?? return 2
+    let stale = ask_try(root,"Which beetle is vermilion?") ?? return 4
+    for c in ask_all(stale) { if c.words.contains("beetle") { return 57 } }
+    if (ask_went(dir,stale) ?? return 58).contains("nobody") { return 58 }
+    if note_enabled(db) {
+        let failed = ask_note(root,frame,dir)
+        if failed != 0 { return failed }
+    }
+    dispatch(root,ASK_WRITING)
+    0
+}
+/// A note is cited from his folder, opens at the words, and stays behind once it has moved out.
+priv fn ask_note(root: native.Obj,frame: native.Obj,dir: str) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let folder = "$dir-notes"
+    let lines = "Rows of beans and a line for each bed.\n\n".repeat(80)
+    std.sys.Fs.make_dir_all("$folder/Garden") ?? return 60
+    std.sys.write_text("$folder/Garden/Beds.md","$lines\n\nThe trellis wants rope and patience.\n") ?? return 60
+    if !note_choose(root,folder) || !note_await(db) || !find_fill_now(root) { return 61 }
+    dispatch(root,1)
+    dispatch(root,20)
+    let turn = ask_try(root,"What does the trellis want?") ?? return 4
+    let c = for c in ask_all(turn) { if c.item.starts_with("note:") { break c.clone() } } else { return 62 }
+    if c.title != "Beds" || c.place != "Your note" || ask_went(dir,turn).is_none() { return 63 }
+    ask_open(root,c)
+    let editor = node(db,"writer.editor")
+    if native.text(node(node(db,"writer.item"),"path")) != "Garden/Beds.md" { return 64 }
+    let at = native.text_range(editor,c"selectedRange").location
+    let clip = native.Apple.bounds(editor,native.Apple.sel(c"visibleRect"))
+    if at == 0 || clip.y <= 0.0 { return 65 }
+    if !native.render(frame,false,"$dir/ask-light-note.png") { return 7 }
+    dispatch(root,1)
+    std.sys.Fs.rename("$folder/Garden/Beds.md","$dir/Beds-taken-out.md") ?? return 66
+    let gone = ask_try(root,"What does the trellis want?") ?? return 4
+    for c in ask_all(gone) { if c.item.starts_with("note:") { return 67 } }
     0
 }
