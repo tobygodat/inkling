@@ -1,0 +1,465 @@
+/// Links in the note being written: opening one, the way back, and the notes offered after "[[".
+///
+/// Tags 801 to 808 pick what is offered, 809 makes a note of what was typed, 810 and 811 go back and forward,
+/// 812 makes the note that a link has none for.
+namespace app
+
+pub const LINK_ROWS: u64 = 7
+
+/// The open note, "" for a draft that isn't in the folder.
+priv fn link_from(db: native.Obj) -> str needs { native.Apple } { if note_selected(db) { native.text(node(node(db,"writer.item"),"note")) } else { "" } }
+priv fn link_path(db: native.Obj) -> str needs { native.Apple } { if note_selected(db) { native.text(node(node(db,"writer.item"),"path")) } else { "" } }
+
+/// Opens what a link in the note leads to. Returns whether there was a link there.
+pub fn link_tap(root: native.Obj,line: str,column: u64) -> bool needs { native.Apple,Library,Events } {
+    let db = store(root)
+    let hit = markup.link_at(line,column) ?? return false
+    if !hit.wiki {
+        let raw = if hit.target.starts_with("<") && hit.target.ends_with(">") { hit.target[1..hit.target.len()-1].clone() } else { hit.target.clone() }
+        if link_web(raw) { link_out(db,raw); return true }
+    }
+    let target = link_decode(hit.target,hit.wiki)
+    if target.is_empty() {
+        if hit.part.is_empty() { return false }
+        link_show_part(db,hit.part)
+        return true
+    }
+    if note_database(db).is_empty() { return false }
+    let id = note_link_goal(note_database(db),link_path(db),target,hit.wiki)
+    if !id.is_empty() {
+        if id == link_from(db) { link_show_part(db,hit.part) } else { link_go(root,id,hit.part) }
+        return true
+    }
+    if link_file(target,hit.wiki) { issue(db,"This link is for a file, not a note. inkling opens notes and web pages. Nothing was changed."); return true }
+    link_ask(root,target,hit.wiki)
+    true
+}
+
+/// Opens a web page in his browser, or anything else in the app its address belongs to. Never a file or a script.
+priv fn link_out(db: native.Obj,target: str) needs { native.Apple } {
+    let low = std.text.lower(target)
+    for bad in ["file:","javascript:","data:","vbscript:"] { if low.starts_with(bad) { return } }
+    let address = native.url(if target.starts_with("//") { "https:$target" } else { target.clone() })
+    native.put(db,"links.opened",native.string(target))
+    if native.snapshots() || address == native.nil() { return }
+    if !native.phone() { native.set(native.get(native.Apple.cls(c"NSWorkspace"),c"sharedWorkspace"),c"openURL:",address); return }
+    let _ = native.msg_three(native.get(native.Apple.cls(c"UIApplication"),c"sharedApplication"),native.Apple.sel(c"openURL:options:completionHandler:"),address,native.make(c"NSDictionary"),native.nil())
+}
+
+/// Puts the heading or block a link names at the top of the page.
+priv fn link_show_part(db: native.Obj,part: str) needs { native.Apple } {
+    if part.is_empty() { return }
+    let body = writer_body(db) ?? return
+    let at = link_part_at(body,part) ?? return
+    let place = native.convert_range(body,native.Range { location: at,length: 0 },false) ?? return
+    link_scroll(db,place)
+}
+priv fn link_scroll(db: native.Obj,place: native.Range) needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    // First the end, so that the place then comes to the top and not the foot.
+    let end = native.Range { location: native.get(native.get(editor,c"textStorage"),c"length").bits(),length: 0 }
+    native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),end)
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),place)
+    native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),place)
+}
+
+priv fn link_trail(db: native.Obj,key: str) -> native.Obj needs { native.Apple } {
+    if node(db,key) == native.nil() { native.put(db,key,native.make(c"NSMutableArray")) }
+    node(db,key)
+}
+/// Where he is, to come back to: the note, the caret and how far down the page it is.
+priv fn link_spot(db: native.Obj) -> native.Obj needs { native.Apple } {
+    let spot = native.make(c"NSMutableDictionary")
+    let editor = node(db,"writer.editor")
+    native.put(spot,"id",native.string(link_from(db)))
+    save(spot,"caret",native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).location.to_f64())
+    save(spot,"top",if native.phone() { native.Apple.dimensions(editor,native.Apple.sel(c"contentOffset")).h } else { bounds(native.get(node(db,"writer.scroll"),c"contentView")).y })
+    spot
+}
+priv fn link_keep(db: native.Obj,key: str,spot: native.Obj) needs { native.Apple } {
+    if native.text(node(spot,"id")).is_empty() { return }
+    let trail = link_trail(db,key)
+    native.set(trail,c"addObject:",spot)
+    if native.get(trail,c"count").bits() > 50 { native.set(trail,c"removeObjectAtIndex:",native.nil()) }
+}
+
+/// A note opened in another way. On the iPhone, Back leads to the list again. The Mac keeps every note he was in.
+pub fn link_left(db: native.Obj,to: str) needs { native.Apple } {
+    link_close(db)
+    if value(db,"links.moving") == 1.0 { return }
+    forget(db,"links.forward")
+    if native.phone() { forget(db,"links.back"); return }
+    if node(db,"writer.disk") != native.nil() && to != link_from(db) { link_keep(db,"links.back",link_spot(db)) }
+}
+
+priv fn link_open(root: native.Obj,id: str) -> bool needs { native.Apple,Library } {
+    let db = store(root)
+    let row = note_lookup(note_database(db),id) ?? return false
+    if !writer_leave(db) { return false }
+    save(db,"links.moving",1.0)
+    if native.phone() {
+        note_phone_left(db)
+        note_phone_open(root,id,row.file.path)
+        native.fade(node(db,"writer.page"),native.INKLINGMOTION_REDUCEDDURATION)
+    } else {
+        if !note_browsing(db) { save(db,"notes.show",1.0) }
+        note_show(root,id)
+    }
+    save(db,"links.moving",0.0)
+    native.text(node(db,"writer.id")) == "note:$id" && node(db,"writer.disk") != native.nil()
+}
+
+priv fn link_go(root: native.Obj,id: str,part: str) needs { native.Apple,Library } {
+    let db = store(root)
+    let spot = link_spot(db)
+    if !link_open(root,id) { return }
+    link_keep(db,"links.back",spot)
+    forget(db,"links.forward")
+    link_name_back(db)
+    link_show_part(db,part)
+}
+
+/// The note Back goes to, or "" where that is the list.
+pub fn link_way(db: native.Obj) -> str needs { native.Apple } {
+    if value(db,"tab") != 2.0 { return "" }
+    let last = native.get(node(db,"links.back"),c"lastObject")
+    if last == native.nil() { return "" }
+    if note_lookup(note_database(db),native.text(node(last,"id"))) is .Some(row) { note_stem(row.file.path) } else { "" }
+}
+priv fn link_name_back(db: native.Obj) needs { native.Apple } { if native.phone() { nav_items(db,bar_page(db)) } }
+
+/// Back to the note he came from, or forward again. Returns whether there was one.
+pub fn link_turn(root: native.Obj,back: bool) -> bool needs { native.Apple,Library } {
+    let db = store(root)
+    if value(db,"tab") != 2.0 { return false }
+    let trail = link_trail(db,if back { "links.back" } else { "links.forward" })
+    while native.get(trail,c"count").bits() > 0 {
+        let spot = native.get(trail,c"lastObject")
+        let id = native.text(node(spot,"id"))
+        let from = link_spot(db)
+        if note_lookup(note_database(db),id).is_none() || id == link_from(db) { native.set(trail,c"removeLastObject",native.nil()); continue }
+        // One that can't be saved stays open, and says so.
+        if !link_open(root,id) { return true }
+        native.set(trail,c"removeLastObject",native.nil())
+        link_keep(db,if back { "links.forward" } else { "links.back" },from)
+        link_name_back(db)
+        let editor = node(db,"writer.editor")
+        let length = native.get(native.get(editor,c"textStorage"),c"length").bits()
+        native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: std.num.min(length,value(spot,"caret").to_u64()),length: 0 })
+        if native.phone() {
+            let _ = native.get(editor,c"layoutIfNeeded")
+            native.Apple.size(editor,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: value(spot,"top") })
+            writer_head(db)
+        } else {
+            let clip = native.get(node(db,"writer.scroll"),c"contentView")
+            native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.max(0.0,std.f64.min(value(spot,"top"),bounds(editor).h-bounds(clip).h)) })
+            native.set(node(db,"writer.scroll"),c"reflectScrolledClipView:",clip)
+        }
+        return true
+    }
+    link_name_back(db)
+    false
+}
+
+/// A link to a note that isn't there. Making it is his to say, as the link may only be misspelt.
+priv fn link_ask(root: native.Obj,target: str,wiki: bool) needs { native.Apple,Library,Events } {
+    let db = store(root)
+    native.put(db,"links.missing",native.string(target))
+    save(db,"links.missingWiki",if wiki { 1.0 } else { 0.0 })
+    let title = "There’s no note called “${note_stem(target)}” yet"
+    native.put(db,"links.asked",native.string(title))
+    if native.phone() {
+        let alert = native.msg_three(native.Apple.cls(c"UIAlertController"),native.Apple.sel(c"alertControllerWithTitle:message:preferredStyle:"),native.string(title),native.nil(),native.num(1))
+        native.appearance(alert,value(db,"night") > 0.0)
+        let work = native.make(c"NSObject")
+        native.Apple.associate(work,native.Apple.sel(c"inkRoot"),root,1)
+        native.Apple.associate(work,native.Apple.sel(c"inkTag"),native.number(812.0),1)
+        native.set(alert,c"addAction:",native.msg_three(native.Apple.cls(c"UIAlertAction"),native.Apple.sel(c"actionWithTitle:style:handler:"),native.string("Cancel"),native.num(1),native.nil()))
+        let make = native.msg_three(native.Apple.cls(c"UIAlertAction"),native.Apple.sel(c"actionWithTitle:style:handler:"),native.string("Make Note"),native.nil(),native.Apple.auto(native.Apple.context_block(Events.menu_pick(),work)))
+        native.set(alert,c"addAction:",make)
+        native.set(alert,c"setPreferredAction:",make)
+        native.sheet(top(root),alert)
+        return
+    }
+    if isolated() { return }
+    let alert = native.make(c"NSAlert")
+    native.set(alert,c"setMessageText:",native.string(title))
+    for word in ["Make Note","Cancel"] { native.set(alert,c"addButtonWithTitle:",native.string(word)) }
+    if native.get(alert,c"runModal").bits() == 1000 { link_make_missing(root) }
+}
+priv fn link_make_missing(root: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    let target = native.text(node(db,"links.missing"))
+    if target.is_empty() { return }
+    forget(db,"links.missing")
+    let id = link_make(root,target,value(db,"links.missingWiki") == 1.0) ?? return
+    link_go(root,id,"")
+}
+priv fn link_make(root: native.Obj,target: str,wiki: bool) -> Option<str> needs { native.Apple } {
+    let db = store(root)
+    if value(db,"notes.writable") != 1.0 { issue(db,"This folder can’t be written to, so no note was made. Your words are as they were."); return .None }
+    lock_index()
+    let (made,why) = note_link_make(note_database(db),note_local(db),link_path(db),target,wiki)
+    unlock_index()
+    let .Some(row) = made else { issue(db,why); return .None }
+    save(db,"notes.stale",1.0)
+    if native.phone() { save(db,"dirty",2.0) } else if note_browsing(db) { note_tree_reload(root) }
+    note_schedule(root,false)
+    sync_soon(db)
+    .Some(row.id.clone())
+}
+
+pub fn link_close(db: native.Obj) needs { native.Apple } {
+    if value(db,"links.on") == 0.0 { return }
+    save(db,"links.on",0.0)
+    if native.phone() {
+        hidden(node(db,"links.names"),true)
+        hidden(node(db,"format.scroll"),false)
+        native.fade(node(db,"format.bar"),0.15)
+    } else { hidden(node(db,"links.panel"),true) }
+}
+
+/// Offers his notes while he types a name after "[[", and stops when he goes anywhere else.
+pub fn link_offer(root: native.Obj,typed: bool) needs { native.Apple } {
+    let db = store(root)
+    if value(db,"writer.command") != 0.0 { return }
+    let editor = node(db,"writer.editor")
+    let on = value(db,"links.on") == 1.0
+    if !on && !typed { return }
+    let sel = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+    let storage = native.get(native.get(editor,c"textStorage"),c"string")
+    if !note_selected(db) || !allowed(db,editor) || sel.length != 0 || sel.location > native.get(storage,c"length").bits() || in_code(db,sel.location) { link_close(db); return }
+    let line = native.Apple.range_for(storage,native.Apple.sel(c"lineRangeForRange:"),native.Range { location: sel.location,length: 0 })
+    let before = native.text(native.Apple.substring(storage,native.Apple.sel(c"substringWithRange:"),native.Range { location: line.location,length: sel.location-line.location }))
+    let .Some(start) = markup.link_typing(before) else { forget(db,"links.shut"); link_close(db); return }
+    let at = (line.location+markup.utf16_len(before[..start].clone())).to_f64()
+    if value(db,"links.shut") == at+1.0 { return }
+    if on && !typed && value(db,"links.at") != at { link_close(db); return }
+    let query = before[start..].clone()
+    let found = note_link_choices(note_database(db),query,link_from(db),LINK_ROWS)
+    let rows = native.make(c"NSMutableArray")
+    let same = false
+    for choice in found {
+        let row = native.make(c"NSMutableDictionary")
+        native.put(row,"id",native.string(choice.id))
+        native.put(row,"name",native.string(choice.name))
+        native.put(row,"place",native.string(choice.place))
+        native.set(rows,c"addObject:",row)
+        if note_key(choice.name) == note_key(query.trim()) { same = true }
+    }
+    let name = query.trim().clone()
+    let fresh = !name.is_empty() && !same && value(db,"notes.writable") == 1.0
+    if found.is_empty() && !fresh { link_close(db); return }
+    if !on || native.text(node(db,"links.query")) != query { save(db,"links.pick",0.0) }
+    native.put(db,"links.rows",rows)
+    native.put(db,"links.query",native.string(query))
+    save(db,"links.fresh",if fresh { 1.0 } else { 0.0 })
+    save(db,"links.at",at)
+    save(db,"links.on",1.0)
+    if native.phone() { link_names_draw(root,!on) } else { link_panel_draw(root) }
+}
+
+priv fn link_count(db: native.Obj) -> u64 needs { native.Apple } { native.get(node(db,"links.rows"),c"count").bits()+value(db,"links.fresh").to_u64() }
+priv fn link_row(db: native.Obj,i: u64) -> native.Obj needs { native.Apple } {
+    let rows = node(db,"links.rows")
+    if i < native.get(rows,c"count").bits() { native.send(rows,c"objectAtIndex:",native.num(i)) } else { native.nil() }
+}
+
+/// Puts a link to the chosen note in place of what was typed, or first makes the note.
+priv fn link_pick(root: native.Obj,i: u64) needs { native.Apple } {
+    let db = store(root)
+    if value(db,"links.on") == 0.0 || i >= link_count(db) { return }
+    let editor = node(db,"writer.editor")
+    let body = writer_body(db) ?? return
+    let caret = (selected_bytes(editor,body) ?? return).start
+    let row = link_row(db,i)
+    let id = native.text(node(row,"id"))
+    if row == native.nil() { id = link_make(root,native.text(node(db,"links.query")).trim(),true) ?? return }
+    let words = note_link_words(note_database(db),link_path(db),id)
+    let start = markup.utf16_to_utf8(body,value(db,"links.at").to_u64())
+    if words.is_empty() || start < 2 || start > caret { link_close(db); return }
+    let end = caret+markup.link_rest(body[caret..].clone())
+    link_close(db)
+    let edit = markup.Edit { body: "${body[..start-2]}$words${body[end..]}",selection: markup.ByteRange.new(start-2+words.len(),start-2+words.len()) }
+    if apply_edit(db,body,edit) { writer_dirty(root); style_changes(db); feel(.Step) }
+}
+
+/// The Link button with nothing selected begins a link to a note.
+pub fn link_begin(root: native.Obj) -> bool needs { native.Apple } {
+    let db = store(root)
+    let editor = node(db,"writer.editor")
+    let sel = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+    if sel.length != 0 || !note_selected(db) || !allowed(db,editor) || in_code(db,sel.location) { return false }
+    for mark in writer_marks(db) { if mark.kind == .Link { return false } }
+    let body = writer_body(db) ?? return false
+    let at = (selected_bytes(editor,body) ?? return false).start
+    if !apply_edit(db,body,markup.Edit { body: "${body[..at]}[[${body[at..]}",selection: markup.ByteRange.new(at+2,at+2) }) { return false }
+    writer_dirty(root)
+    style_changes(db)
+    forget(db,"links.shut")
+    link_offer(root,true)
+    true
+}
+
+/// The arrows, Return, Tab and Escape while notes are offered on the Mac.
+pub fn link_press(root: native.Obj,selector: native.Obj) -> bool needs { native.Apple } {
+    let db = store(root)
+    if value(db,"links.on") == 0.0 { return false }
+    let n = link_count(db)
+    let i = value(db,"links.pick").to_u64()
+    if selector == native.Apple.sel(c"moveDown:") { save(db,"links.pick",((i+1)%n).to_f64()) }
+    else if selector == native.Apple.sel(c"moveUp:") { save(db,"links.pick",((i+n-1)%n).to_f64()) }
+    else if selector == native.Apple.sel(c"insertNewline:") || selector == native.Apple.sel(c"insertTab:") { link_pick(root,i); return true }
+    else if selector == native.Apple.sel(c"cancelOperation:") || selector == native.Apple.sel(c"complete:") {
+        save(db,"links.shut",value(db,"links.at")+1.0)
+        link_close(db)
+        return true
+    } else { return false }
+    link_panel_draw(root)
+    let row = link_row(db,value(db,"links.pick").to_u64())
+    native.say(if row == native.nil() { "New note" } else { native.text(node(row,"name")) })
+    true
+}
+
+pub fn link_action(root: native.Obj,tag: u64) needs { native.Apple,Library } {
+    let db = store(root)
+    if tag == 810 || tag == 811 { let _ = link_turn(root,tag == 810); return }
+    if tag == 812 { link_make_missing(root); return }
+    if tag >= 801 && tag <= 809 { link_pick(root,if tag == 809 { native.get(node(db,"links.rows"),c"count").bits() } else { tag-801 }) }
+}
+
+/// On the Mac, what the page has at some letters, in the page's own coordinates.
+priv fn link_box(editor: native.Obj,range: native.Range) -> native.Rect needs { native.Apple } {
+    let screen = native.Apple.first_rect(editor,native.Apple.sel(c"firstRectForCharacterRange:actualRange:"),range,native.nil())
+    let at = native.Apple.convert(native.get(editor,c"window"),native.Apple.sel(c"convertRectFromScreen:"),screen,native.nil())
+    native.Apple.convert(editor,native.Apple.sel(c"convertRect:fromView:"),at,native.nil())
+}
+/// Whether a click at `point` is on the letter at `at` or the one before, not in the empty room beside them.
+pub fn link_under(editor: native.Obj,at: u64,point: native.Size) -> bool needs { native.Apple } {
+    for i in [at,at-std.num.min(at,1)] {
+        let r = link_box(editor,native.Range { location: i,length: 1 })
+        if point.w >= r.x-1.0 && point.w <= r.x+r.w+1.0 && point.h >= r.y-3.0 && point.h <= r.y+r.h+3.0 { return true }
+    }
+    false
+}
+
+priv const LINK_ROW: f64 = 30.0
+priv const LINK_WIDTH: f64 = 340.0
+
+/// The Mac's list, under the name being typed, on the page and moving with it.
+priv fn link_panel_draw(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let editor = node(db,"writer.editor")
+    let p = writer_palette(db)
+    let panel = node(db,"links.panel")
+    if panel == native.nil() {
+        panel = box(db,editor,"links.panel")
+        native.identify(panel,"link-notes","Notes to link to")
+        for i in 0u64..LINK_ROWS+1 {
+            let _ = box(db,panel,"links.plate$i")
+            let name = label(db,panel,"links.name$i","")
+            let place = label(db,panel,"links.place$i","")
+            for v in [name,place] { native.set(v,c"setLineBreakMode:",native.num(4)) }
+            native.set(place,c"setAlignment:",native.num(2))
+            let _ = button(root,panel,"links.row$i","",801+i)
+        }
+    }
+    hidden(panel,false)
+    let n = link_count(db)
+    let high = n.to_f64()*LINK_ROW+12.0
+    let caret = link_box(editor,native.Range { location: value(db,"links.at").to_u64(),length: 0 })
+    let clip = bounds(native.get(node(db,"writer.scroll"),c"contentView"))
+    let wide = std.f64.min(LINK_WIDTH,clip.w-24.0)
+    let x = std.f64.max(12.0,std.f64.min(caret.x-18.0,clip.w-wide-12.0))
+    let y = caret.y+caret.h+6.0
+    // No room under the line: over it.
+    if y+high > clip.y+clip.h-8.0 && caret.y-high-6.0 > clip.y { y = caret.y-high-6.0 }
+    let _ = native.Apple.rect(panel,native.Apple.sel(c"setFrame:"),native.frame(x,y,wide,high))
+    native.fill(panel,p.surface,10.0)
+    writer_border(panel,p.hairline,1.0)
+    let layer = native.get(panel,c"layer")
+    native.set(layer,c"setMasksToBounds:",native.nil())
+    native.Apple.float_value(layer,native.Apple.sel(c"setShadowOpacity:"),if native.dark(p) { 0.5f32 } else { 0.12f32 })
+    let _ = native.Apple.scalar(layer,native.Apple.sel(c"setShadowRadius:"),14.0)
+    native.Apple.size(layer,native.Apple.sel(c"setShadowOffset:"),native.Size { w: 0.0,h: 0.0 })
+    let pick = value(db,"links.pick").to_u64()
+    for i in 0u64..LINK_ROWS+1 {
+        let shown = i < n
+        for key in ["plate","name","place","row"] { hidden(node(db,"links.$key$i"),!shown) }
+        if !shown { continue }
+        let row = link_row(db,i)
+        let (title,place_name) = if row == native.nil() { ("New note “${native.text(node(db,"links.query")).trim()}”","") } else { (native.text(node(row,"name")),native.text(node(row,"place"))) }
+        let top = 6.0+i.to_f64()*LINK_ROW
+        native.fill(node(db,"links.plate$i"),if i == pick { native.wash(p) } else { p.surface },6.0)
+        place(node(db,"links.plate$i"),6.0,top,wide-12.0,LINK_ROW)
+        let name = node(db,"links.name$i")
+        let at = node(db,"links.place$i")
+        text(name,native.string(title))
+        text(at,native.string(place_name))
+        style(name,"Inter-Regular",13.5,if row == native.nil() { native.navigation(p) } else { p.ink })
+        style(at,"Inter-Regular",12.0,p.muted)
+        let aside = if place_name.is_empty() { 0.0 } else { std.f64.min((wide-36.0)*0.45,words_width(at)+4.0) }
+        place(name,16.0,top+6.0,wide-32.0-aside-(if aside > 0.0 { 10.0 } else { 0.0 }),19.0)
+        place(at,wide-16.0-aside,top+7.0,aside,17.0)
+        let b = node(db,"links.row$i")
+        place(b,6.0,top,wide-12.0,LINK_ROW)
+        // It only takes the click. Its row is drawn under it.
+        native.set(b,c"setTransparent:",native.num(1))
+        native.set(native.get(b,c"layer"),c"setBackgroundColor:",native.nil())
+        native.set(b,c"setRefusesFirstResponder:",native.num(1))
+        native.identify(b,"links.row$i",if place_name.is_empty() { title } else { "$title, in $place_name" })
+    }
+}
+
+/// The iPhone's names, in the place of the formatting buttons over the keyboard.
+priv fn link_names_draw(root: native.Obj,came: bool) needs { native.Apple } {
+    let db = store(root)
+    let p = writer_palette(db)
+    let tools = node(db,"format.scroll")
+    let names = node(db,"links.names")
+    if names == native.nil() {
+        names = native.view(.Scroll,native.Apple.bounds(tools,native.Apple.sel(c"frame")))
+        native.set(names,c"setAutoresizingMask:",native.num(2))
+        native.set(names,c"setShowsHorizontalScrollIndicator:",native.nil())
+        native.set(names,c"setContentInsetAdjustmentBehavior:",native.num(2))
+        native.set(names,c"setScrollsToTop:",native.nil())
+        native.add(node(db,"format.bar"),names)
+        native.put(db,"links.names",names)
+        for i in 0u64..LINK_ROWS+1 {
+            let b = native.view(.Button,native.frame(0.0,0.0,10.0,10.0))
+            native.action(b,root,c"act:")
+            native.set(b,c"setTag:",native.num(801+i))
+            native.set(native.get(b,c"titleLabel"),c"setLineBreakMode:",native.num(4))
+            native.add(names,b)
+            native.put(db,"links.row$i",b)
+        }
+    }
+    let x = 10.0
+    let size = std.f64.min(19.0,native.scaled_size(15.0))
+    for i in 0u64..LINK_ROWS+1 {
+        let b = node(db,"links.row$i")
+        hidden(b,i >= link_count(db))
+        if i >= link_count(db) { continue }
+        let row = link_row(db,i)
+        let fresh = row == native.nil()
+        let title = if fresh { "New note “${native.text(node(db,"links.query")).trim()}”" } else { native.text(node(row,"name")) }
+        let place_name = native.text(node(row,"place"))
+        // Two of one name are told apart by their folders.
+        let twin = false
+        for j in 0u64..link_count(db) { if j != i && !fresh && native.text(node(link_row(db,j),"name")) == title { twin = true } }
+        let shown = if twin { "$title · ${if place_name.is_empty() { "Writing" } else { std.path.file_name(place_name) ?? place_name }}" } else { title.clone() }
+        let _ = native.msg_two(b,native.Apple.sel(c"setTitle:forState:"),native.string(shown),native.nil())
+        let _ = native.msg_two(b,native.Apple.sel(c"setTitleColor:forState:"),native.color(if fresh { native.navigation(p) } else { p.ink }),native.nil())
+        native.set(native.get(b,c"titleLabel"),c"setFont:",measured_font("Inter-Medium",size))
+        native.fill(b,if fresh { p.ground } else { p.segment },10.0)
+        native.identify(b,"link-note-$i",if place_name.is_empty() { title } else { "$title, in $place_name" })
+        let wide = std.f64.min(240.0,native.Apple.dimensions(b,native.Apple.sel(c"intrinsicContentSize")).w+24.0)
+        place(b,x,6.0,wide,36.0)
+        x += wide+8.0
+    }
+    native.Apple.size(names,native.Apple.sel(c"setContentSize:"),native.Size { w: x+2.0,h: 48.0 })
+    native.Apple.size(names,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: 0.0 })
+    hidden(names,false)
+    hidden(tools,true)
+    if came { native.fade(node(db,"format.bar"),0.15) }
+}

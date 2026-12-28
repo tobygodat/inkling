@@ -1,0 +1,279 @@
+/// The links in a note's text: "[[Essay]]" as Obsidian writes them, and ordinary Markdown links.
+///
+/// Only what a link points at is found here, with its place in the text, so that a note can move and the
+/// links to it be rewritten without touching a letter beside them. Code is passed over.
+namespace markup
+
+@derive(Copy, Eq, Show)
+pub enum NoteLinkKind {
+    /// "[[Essay]]", "[[Essay#Part|that essay]]", and "![[Essay]]".
+    Wiki
+    /// "[that essay](Essay.md)", and "[1]: Essay.md".
+    Inline
+}
+
+@derive(Copy, Eq, Show)
+pub struct NoteLink {
+    pub kind: NoteLinkKind
+    /// All of it, from the first bracket to the last. An "!" before it is not in it.
+    pub whole: ByteRange
+    /// What is shown for it.
+    pub label: ByteRange
+    /// The note's name or path as written, without a heading. With its "<" and ">" if it has them.
+    pub target: ByteRange
+    /// The heading or block with its "#", or empty.
+    pub part: ByteRange
+}
+
+/// More links than this in one note are left as they are.
+pub const NOTE_LINKS: u64 = 10000
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn trimmed(bytes: [u8], r: ByteRange) -> ByteRange {
+    let start = r.start
+    let end = r.end
+    while start < end && blank(bytes[start]) { start += 1 }
+    while end > start && blank(bytes[end-1]) { end -= 1 }
+    ByteRange { start, end }
+}
+
+/// The first `c` in a range, or the range's end.
+priv fn first(bytes: [u8], from: u64, to: u64, c: u8) -> u64 {
+    if from >= to { return to }
+    std.num.min(std.bytes.find_byte(bytes,from,to,c),to)
+}
+
+/// The wiki link that starts at `at`, if there is one before `end`.
+pub fn wiki_link(bytes: [u8], at: u64, end: u64) -> Option<NoteLink> {
+    if at+5 > end || bytes[at] != '[' || bytes[at+1] != '[' { return .None }
+    let i = at+2
+    while i < end && bytes[i] != ']' {
+        if bytes[i] == '[' || bytes[i] == '\n' || bytes[i] == '\r' { return .None }
+        i += 1
+    }
+    if i+1 >= end || bytes[i+1] != ']' || i == at+2 { return .None }
+    let start = at+2
+    let bar = first(bytes,start,i,'|')
+    // In a table the bar is written "\|".
+    let name = if bar < i && bar > start && bytes[bar-1] == '\\' { bar-1 } else { bar }
+    let hash = first(bytes,start,name,'#')
+    let label = if bar+1 < i { ByteRange.new(bar+1,i) } else { ByteRange.new(start,name) }
+    .Some(NoteLink { kind: .Wiki,whole: ByteRange.new(at,i+2),label,target: trimmed(bytes,ByteRange.new(start,hash)),part: ByteRange.new(hash,name) })
+}
+
+/// The destination in what stands between the parentheses, and its heading. A title after it is left out.
+priv fn destination(bytes: [u8], inside: ByteRange) -> (ByteRange,ByteRange) {
+    let r = trimmed(bytes,inside)
+    if r.start < r.end && bytes[r.start] == '<' {
+        let close = first(bytes,r.start,r.end,'>')
+        if close < r.end {
+            let hash = first(bytes,r.start,close,'#')
+            // With a heading the brackets stay where they are, around both.
+            return if hash == close { (ByteRange.new(r.start,close+1),ByteRange.new(close+1,close+1)) }
+                else { (ByteRange.new(r.start+1,hash),ByteRange.new(hash,close)) }
+        }
+    }
+    let end = r.start
+    while end < r.end && !blank(bytes[end]) { end += 1 }
+    // A name with bare spaces isn't Markdown, but people write it. A title starts with a quote.
+    while end < r.end {
+        let word = end
+        while word < r.end && blank(bytes[word]) { word += 1 }
+        if word >= r.end || bytes[word] == '"' || bytes[word] == '\'' || bytes[word] == '(' { break }
+        while word < r.end && !blank(bytes[word]) { word += 1 }
+        end = word
+    }
+    let hash = first(bytes,r.start,end,'#')
+    (ByteRange.new(r.start,hash),ByteRange.new(hash,end))
+}
+
+/// "[name]: destination", as a line of its own.
+priv fn definition(bytes: [u8], line: ByteRange) -> Option<NoteLink> {
+    let at = line.start
+    while at < line.end && at-line.start < 3 && bytes[at] == ' ' { at += 1 }
+    if at+1 >= line.end || bytes[at] != '[' || bytes[at+1] == '^' || bytes[at+1] == '[' { return .None }
+    let close = first(bytes,at,line.end,']')
+    if close+1 >= line.end || close == at+1 || bytes[close+1] != ':' { return .None }
+    let (target,part) = destination(bytes,ByteRange.new(close+2,line.end))
+    if target.is_empty() { return .None }
+    .Some(NoteLink { kind: .Inline,whole: ByteRange.new(at,line.end),label: ByteRange.new(at+1,close),target,part })
+}
+
+/// "[label](destination)" at `at`.
+priv fn inline_link(bytes: [u8], at: u64, end: u64) -> Option<NoteLink> {
+    let found = parse_live_link(bytes,at,end)?
+    let (target,part) = destination(bytes,found.target)
+    .Some(NoteLink { kind: .Inline,whole: ByteRange.new(at,found.tail.end),label: found.label,target,part })
+}
+
+/// Every link in a text, in the order they start. A picture that is itself a link counts as two.
+pub fn note_links(text: str) -> Vec<NoteLink> {
+    let owned = std.bytes.of_str(text)
+    let bytes = owned.view_of()
+    let out: Vec<NoteLink> = []
+    let pos = 0u64
+    let fence: Option<FenceMatch> = .None
+    while pos < text.len() && out.len() < NOTE_LINKS {
+        let line = next_line_range(bytes,pos)
+        let row = trimmed_newline(bytes,line)
+        pos = line.end
+        if parse_fence(bytes,row) is .Some(mark) {
+            if fence is .Some(open) {
+                if mark.ch == open.ch && mark.count >= open.count && mark.rest_is_blank { fence = .None }
+            } else { fence = .Some(mark) }
+            continue
+        }
+        if fence.is_some() { continue }
+        if definition(bytes,row) is .Some(link) { out.push(link); continue }
+        let i = row.start
+        while i < row.end && out.len() < NOTE_LINKS {
+            let c = bytes[i]
+            if c == '\\' { i += 2; continue }
+            if c == '`' {
+                let ticks = 1u64
+                while i+ticks < row.end && bytes[i+ticks] == '`' { ticks += 1 }
+                i = if find_matching_ticks(bytes,i+ticks,row.end,ticks) is .Some(close) { close+ticks } else { i+ticks }
+                continue
+            }
+            if c == '[' {
+                if wiki_link(bytes,i,row.end) is .Some(link) { out.push(link); i = link.whole.end; continue }
+                if inline_link(bytes,i,row.end) is .Some(link) {
+                    out.push(link)
+                    let k = link.label.start
+                    while k < link.label.end && out.len() < NOTE_LINKS {
+                        if bytes[k] == '\\' { k += 2; continue }
+                        if bytes[k] == '[' && inline_link(bytes,k,link.label.end) is .Some(inner) { out.push(inner); k = inner.whole.end; continue }
+                        k += 1
+                    }
+                    i = link.whole.end
+                    continue
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Where the web address that starts at `at` ends, if one does. The full stop after it isn't part of it, nor is
+/// a bracket that was opened before it.
+pub fn web_address(bytes: [u8], at: u64, end: u64) -> Option<u64> {
+    if at > 0 && is_word_byte(bytes[at-1]) { return .None }
+    let head = 0u64
+    for scheme in ["https://","http://"] {
+        if at+scheme.len() < end && std.bytes.of_str(scheme).view_of() == bytes[at..at+scheme.len()] { head = at+scheme.len(); break }
+    }
+    if head == 0 { return .None }
+    let i = head
+    let open = 0u64
+    while i < end {
+        let c = bytes[i]
+        if c <= ' ' || c == '<' || c == '>' || c == '"' || c == '`' || c == '[' || c == ']' || c == '|' { break }
+        if c == '(' { open += 1 }
+        if c == ')' { if open == 0 { break }; open -= 1 }
+        i += 1
+    }
+    while i > head && (bytes[i-1] == '.' || bytes[i-1] == ',' || bytes[i-1] == ';' || bytes[i-1] == ':' || bytes[i-1] == '!' ||
+        bytes[i-1] == '?' || bytes[i-1] == '\'' || bytes[i-1] == '*' || bytes[i-1] == '_' || bytes[i-1] == '~') { i -= 1 }
+    if i == head { .None } else { .Some(i) }
+}
+
+/// A link's target as it is written, for the words at one place in a line.
+pub struct LinkHit { pub target: str, pub part: str, pub wiki: bool }
+
+/// The link whose words are at `at` in a line. A picture isn't one, unless it is in a link.
+pub fn link_at(line: str, at: u64) -> Option<LinkHit> {
+    let owned = std.bytes.of_str(line)
+    let bytes = owned.view_of()
+    let best: Option<NoteLink> = .None
+    for link in note_links(line) {
+        if at < link.label.start || at > link.label.end { continue }
+        if link.kind == .Inline && link.whole.start > 0 && bytes[link.whole.start-1] == '!' { continue }
+        best = .Some(link)
+    }
+    if best is .Some(link) {
+        return .Some(LinkHit { target: line[link.target.start..link.target.end].clone(),part: line[link.part.start..link.part.end].clone(),wiki: link.kind == .Wiki })
+    }
+    let i = 0u64
+    while i < bytes.len() && i <= at {
+        if web_address(bytes,i,bytes.len()) is .Some(end) {
+            if at < end { return .Some(LinkHit { target: line[i..end].clone(),part: "",wiki: false }) }
+            i = end
+        } else { i += 1 }
+    }
+    .None
+}
+
+/// Where the name begins that is being typed after "[[", in what stands before the caret in its line.
+pub fn link_typing(before: str) -> Option<u64> {
+    let i = before.len()
+    while i > 0 {
+        let c = before.byte(i-1)
+        if c == ']' || c == '|' || c == '#' || c == '\n' { return .None }
+        if c == '[' {
+            if i < 2 || before.byte(i-2) != '[' || (i > 2 && before.byte(i-3) == '\\') { return .None }
+            // In code it is only what it says.
+            let ticks = 0u64
+            for b in std.bytes.of_str(before[..i].clone()) { if b == '`' { ticks += 1 } }
+            return if ticks%2 == 1 { .None } else { .Some(i) }
+        }
+        i -= 1
+    }
+    .None
+}
+
+/// How much after the caret belongs to the link being typed, when it had an end already. What it says after "|"
+/// or "#" goes with its old note.
+pub fn link_rest(after: str) -> u64 {
+    for i in 0u64..after.len() {
+        let c = after.byte(i)
+        if c == '\n' || c == '[' { return 0 }
+        if c == ']' { return if i+1 < after.len() && after.byte(i+1) == ']' { i+2 } else { 0 } }
+    }
+    0
+}
+
+test "the link under a place in a line, and the name being typed" {
+    let line = "a [[Essay#Part|that]] ![p](p.png) https://a.b/c_(d). [w](https://e.f) (http://g.h)"
+    assert link_at(line,line.find("that")?) is .Some(a) && a.target == "Essay" && a.part == "#Part" && a.wiki
+    assert link_at(line,line.find("p]")?).is_none() && link_at(line,0).is_none()
+    assert link_at(line,line.find("b/c")?) is .Some(b) && b.target == "https://a.b/c_(d)" && !b.wiki
+    assert link_at(line,line.find("w]")?) is .Some(c) && c.target == "https://e.f"
+    assert link_at(line,line.find("g.h")?) is .Some(d) && d.target == "http://g.h"
+    assert link_typing("see [[Ess") == .Some(6) && link_typing("[[") == .Some(2)
+    for no in ["[Ess","[[a]] b","[[a|b","`[[a","\\[[a","","[[a#b"] { assert link_typing(no).is_none() }
+    assert link_rest("ay]] b") == 4 && link_rest("]]") == 2 && link_rest("ay|b]]") == 6
+    for no in [""," then","\n]]"," [[b]]","] ]"] { assert link_rest(no) == 0 }
+}
+
+test "links are found as Obsidian and Markdown write them, and code is passed over" {
+    let text = r#"See [[Essay]] and [[Work/Essay#Part|that one]], [here](../A%20b.md#x "T") and ![[Pic]].
+
+```
+[[No]]
+```
+`[[No]]` \[[No]] [[]] [[a
+[1]: <Deep one.md>
+| [[Cell\|c]] |
+[![p](p.png)](Q.md) [w](https://a.b/c) [s](My note.md) [b](<A b.md#Part>)
+"#
+    let seen: Vec<str> = []
+    for l in note_links(text) { seen.push("${text[l.target.start..l.target.end]}${text[l.part.start..l.part.end]}=${text[l.label.start..l.label.end]}") }
+    assert std.text.join(seen,"; ") == "Essay=Essay; Work/Essay#Part=that one; ../A%20b.md#x=here; Pic=Pic; <Deep one.md>=1; Cell=c; Q.md=![p](p.png); p.png=p; https://a.b/c=w; My note.md=s; A b.md#Part=b"
+}
+
+test "no text makes the link reader stop, and every place it gives is in the text" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let bits = ["[","]","[[","]]","(",")","|","#","\\","`","```","<",">","\n","é","a"," ","\"",":","!","🙂"]
+    for _ in 0..300 {
+        let text = ""
+        for _ in 0..rng.below(40) { text.push(bits[rng.below(bits.len())]) }
+        for l in note_links(text) {
+            for r in [l.whole,l.label,l.target,l.part] {
+                assert r.start <= r.end && r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end)
+            }
+            assert l.whole.start <= l.target.start && l.part.end <= l.whole.end
+        }
+    }
+}

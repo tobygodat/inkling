@@ -1,0 +1,114 @@
+/// Links in the Mac app, with real clicks and keys: compare/app/note_links.py.
+namespace app
+
+priv fn proof_click(root: native.Obj,word: str) -> bool needs { native.Apple } {
+    let editor = node(store(root),"writer.editor")
+    let body = writer_body(store(root)) ?? return false
+    let at = body.find(word) ?? return false
+    let place = native.convert_range(body,native.Range { location: at,length: word.len() },false) ?? return false
+    native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),place)
+    let _ = native.get(editor,c"layoutSubtreeIfNeeded")
+    let r = link_box(editor,place)
+    proof_press(root,native.Size { w: r.x+r.w/2.0,h: r.y+r.h/2.0 })
+}
+/// Presses and lets go in the editor, as the window hears of it.
+priv fn proof_press(root: native.Obj,point: native.Size) -> bool needs { native.Apple } {
+    let editor = node(store(root),"writer.editor")
+    let win = native.get(root,c"window")
+    let at = native.Apple.convert_point(editor,native.Apple.sel(c"convertPoint:toView:"),point,native.nil())
+    let app = native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication")
+    let events: Vec<native.Obj> = []
+    for kind in [1u64,2] {
+        events.push(native.Apple.mouse(native.Apple.cls(c"NSEvent"),native.Apple.sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+            kind,at,0,native.Apple.media_time(),native.get(win,c"windowNumber").bits().to_i64(),native.nil(),1,1,1.0f32))
+    }
+    let _ = native.msg_two(app,native.Apple.sel(c"postEvent:atStart:"),events[1],native.nil())
+    // The window is never in front, so it would keep a first click for itself.
+    let hit = native.Apple.at(native.get(root,c"superview"),native.Apple.sel(c"hitTest:"),at)
+    native.set(hit,c"mouseDown:",events[0])
+    proof_wait(0.05)
+    true
+}
+priv fn proof_command(root: native.Obj,name: std.ffi.CStr) -> bool needs { native.Apple } {
+    let editor = node(store(root),"writer.editor")
+    native.msg_two(root,native.Apple.sel(c"textView:doCommandBySelector:"),editor,native.Apple.sel(name)).bits() & 1 != 0
+}
+
+/// Says what was in the way when a step fails.
+priv fn note_links_proof(root: native.Obj,frame: native.Obj) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let code = links_proof(root,frame)
+    let db = store(root)
+    if code != 0 { let _ = native.msg_two(native.data("${writer_body(db) ?? ""}\n--\non ${value(db,"links.on")} pick ${value(db,"links.pick")} count ${link_count(db)} issue ${native.text(node(db,"issue"))}\n"),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/link-stop.txt"),native.num(1)) }
+    code
+}
+priv fn links_proof(root: native.Obj,frame: native.Obj) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    let dir = directory(db)
+    let index = note_database(db)
+    let folder = note_local(db)
+    let editor = node(db,"writer.editor")
+    let harbour = (note_at(index,"The harbour in winter.md") ?? return 170).id.clone()
+    note_show(root,harbour)
+    if !native.render(frame,false,"$dir/link-note.png") { return 171 }
+    // A click on the words of a link opens it, and one beside the line doesn't.
+    if !proof_click(root,"at dusk") { return 168 }
+    if native.text(node(node(db,"writer.item"),"path")) != "Essays/A walk at dusk.md" { return 172 }
+    dispatch(root,810)
+    if link_from(db) != harbour { return 173 }
+    dispatch(root,811)
+    if link_from(db) == harbour { return 174 }
+    dispatch(root,810)
+    let body = writer_body(db) ?? return 175
+    let last = native.convert_range(body,native.Range { location: body.find("tide table") ?? return 175,length: 10 },false) ?? return 175
+    let r = link_box(editor,last)
+    if !proof_press(root,native.Size { w: r.x+r.w+140.0,h: r.y+r.h/2.0 }) || link_from(db) != harbour { return 176 }
+    if !proof_click(root,"kingfisher.org") || native.text(node(db,"links.opened")) != "https://kingfisher.org/a_(b)" || link_from(db) != harbour { return 177 }
+    // One with no note asks first.
+    if !proof_click(root,"Ice reports") || !native.text(node(db,"links.asked")).contains("Ice reports") || note_at(index,"Ice reports.md").is_some() { return 178 }
+    dispatch(root,812)
+    if native.text(node(node(db,"writer.item"),"path")) != "Ice reports.md" || !note_await(db) { return 179 }
+    dispatch(root,810)
+
+    // Names are offered while he types one.
+    proof_type(editor,"\n\nI think of [[wal",false)
+    if value(db,"links.on") != 1.0 || link_count(db) != 3 || !native.render(frame,false,"$dir/link-offer.png") { return 180 }
+    dispatch(root,32)
+    link_offer(root,true)
+    if !native.render(frame,true,"$dir/link-offer-dark.png") { return 180 }
+    dispatch(root,31)
+    link_offer(root,true)
+    // Undo takes back one thing at a time, and a turn of the run loop parts them.
+    proof_wait(0.05)
+    if !proof_command(root,c"moveUp:") || !proof_command(root,c"moveDown:") || !proof_command(root,c"moveDown:") || !proof_command(root,c"insertNewline:") { return 181 }
+    if value(db,"links.on") != 0.0 || !(writer_body(db) ?? "").ends_with("I think of [[A walk at dusk]]") { return 182 }
+    let _ = native.get(native.get(editor,c"undoManager"),c"undo")
+    if !(writer_body(db) ?? "").ends_with("I think of [[wal") { return 183 }
+    let _ = native.get(native.get(editor,c"undoManager"),c"redo")
+    proof_type(editor," and [[",false)
+    if value(db,"links.on") != 1.0 || !proof_command(root,c"cancelOperation:") || value(db,"links.on") != 0.0 { return 184 }
+    proof_type(editor,"Spring ice",false)
+    if value(db,"links.on") != 0.0 { return 185 }
+    proof_type(editor,"]]. Then ",false)
+    // The Link button, and a note made on the way without leaving this one.
+    dispatch(root,436)
+    proof_type(editor,"Low water",false)
+    if value(db,"links.on") != 1.0 || link_count(db) != 1 { return 186 }
+    if !native.render(frame,false,"$dir/link-new.png") || !proof_command(root,c"insertTab:") { return 187 }
+    if note_at(index,"Low water.md").is_none() || link_from(db) != harbour || !(writer_body(db) ?? "").ends_with("]]. Then [[Low water]]") { return 188 }
+    if !writer_leave(db) || !note_await(db) { return 189 }
+
+    // A rename while he types in a note with a link to it.
+    let walk = (note_at(index,"Essays/A walk at dusk.md") ?? return 190).id.clone()
+    note_command(root,"rename",walk,"A walk at dawn.md")
+    proof_type(editor,", still typing",false)
+    if !note_await(db) || !writer_leave(db) { return 191 }
+    for _ in 0u64..100 { if (writer_body(db) ?? "").contains("[[A walk at dawn]]") { break }; proof_wait(0.05) }
+    let now = writer_body(db) ?? return 192
+    if now.contains("dusk]]") || !now.contains("[[A walk at dawn]]") || !now.ends_with("Then [[Low water]], still typing") || note_read(folder,"The harbour in winter.md") != .Some(now.clone()) { return 193 }
+    let tree = node(db,"tree.outline")
+    dispatch(root,20)
+    if proof_tree_item(tree,"Tides.md") == native.nil() { return 194 }
+    note_command(root,"move",(note_at(index,"Tides.md") ?? return 194).id,(note_at(index,"Essays") ?? return 194).id)
+    if !note_await(db) || !(note_read(folder,"The harbour in winter.md") ?? "").contains("](Essays/Tides.md)") { return 195 }
+    0
+}

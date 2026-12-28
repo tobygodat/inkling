@@ -1,0 +1,117 @@
+/// Which notes a link being typed could be for, how a link to one is written, and the note a link has none for.
+namespace app
+
+pub struct LinkChoice { id: str, name: str, place: str }
+
+/// The folder a note is in as he sees it: a page's own folder goes by its name, so it isn't one.
+priv fn link_place(path: str) -> str {
+    let above = note_above(path)
+    if !above.is_empty() && std.text.lower(std.path.file_name(above) ?? "") == std.text.lower(note_stem(path)) { note_above(above) } else { above }
+}
+
+/// The notes whose names have every word of `query`, the likeliest first. With no query, the last ones opened.
+pub fn note_link_choices(index: str,query: str,but: str,limit: u64) -> Vec<LinkChoice> needs { native.Apple } {
+    link_choices(index,query,but,limit) ?? []
+}
+priv fn link_choices(index: str,query: str,but: str,limit: u64) -> Vec<LinkChoice> needs { native.Apple } fails { NoteError } {
+    let needle = note_key(query.trim())
+    if needle.contains("\0") || needle.len() > 512 { return [] }
+    // What is before a slash is the folder.
+    let folder = ""
+    if (try needle.rfind("/")) is .Ok(at) { folder = needle[..at].clone(); needle = needle[at+1..needle.len()].trim().clone() }
+    if needle.ends_with(".md") { needle = needle[..needle.len()-3].clone() }
+    let args: Vec<str> = [needle.clone(),but.clone()]
+    let clause = ""
+    for word in std.text.split_views(needle," ") {
+        if word.is_empty() || args.len() > 12 { continue }
+        args.push(word.to_owned())
+        clause.push(" AND instr(stem,?${args.len()})>0")
+    }
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let get = agent_query(conn,"SELECT id,path FROM (SELECT id,path,visit,stamp,substr(name,1,length(name)-3) AS stem FROM notes WHERE gone=0 AND folder=0 AND name LIKE '%.md')
+        WHERE id<>?2$clause ORDER BY CASE WHEN ?1='' THEN 0 WHEN stem=?1 THEN 0 WHEN instr(stem,?1)=1 THEN 1 WHEN instr(' '||stem,' '||?1)>0 THEN 2 WHEN instr(stem,?1)>0 THEN 3 ELSE 4 END,
+        visit DESC,CAST(substr(stamp,instr(stamp,':')+1) AS INTEGER) DESC,length(stem),stem,path LIMIT ${if folder.is_empty() { limit } else { 500 }}",args)?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    let out: Vec<LinkChoice> = []
+    while out.len() < limit && note_step(get)? {
+        let path = note_column(get,1)?
+        let place = link_place(path)
+        if !folder.is_empty() && !"/${note_key(note_above(path))}".contains("/$folder") { continue }
+        out.push(LinkChoice { id: note_column(get,0)?,name: note_stem(path),place })
+    }
+    out
+}
+
+/// A whole link in the note at `from` to the note `id`: by its name, by its path where another has the same
+/// name, or in Markdown where the name has what a wiki link can't. "" if there is no such note.
+pub fn note_link_words(index: str,from: str,id: str) -> str needs { native.Apple } { link_words(index,from,id) ?? "" }
+priv fn link_words(index: str,from: str,id: str) -> str needs { native.Apple } fails { NoteError } {
+    let conn = note_open(index)?
+    defer { let _ = native.Apple.sql_close(conn) }
+    let get = agent_query(conn,"SELECT pk,path FROM notes WHERE id=? AND gone=0 AND folder=0",[id.clone()])?
+    defer { let _ = native.Apple.sql_finalize(get) }
+    if !note_step(get)? { return "" }
+    let (pk,path) = (note_column(get,0)?,note_column(get,1)?)
+    let names = link_names(conn,.Now)
+    let plain = link_plain(note_path_stem(link_spell(mut names,.Name,from,pk,path)?))
+    if !plain.is_empty() { return "[[$plain]]" }
+    "[${note_stem(path).replace("[","\\[").replace("]","\\]")}](${link_encode(link_relative(note_above(from),path),false)})"
+}
+
+/// Makes the note a link in the note at `from` is for, and the folders on the way to it. A plain name goes
+/// beside that note. Returns it, or why it couldn't.
+pub fn note_link_make(index: str,folder: NoteRoot,from: str,target: str,wiki: bool) -> (Option<NoteRow>,str) needs { native.Apple } {
+    let sorry = "Couldn’t make this note. Your other notes haven’t changed. Try another name."
+    let dir = if !wiki { note_above(from) } else if target.contains("/") { "" } else { link_place(from) }
+    let path = link_join(dir,target.trim()) ?? return (.None,"This link leads out of your writing folder, so no note was made.")
+    if !std.text.lower(path).ends_with(".md") { path.push(".md") }
+    let parent = ""
+    let parts: Vec<str> = []
+    for part in std.text.split_views(path,"/") { parts.push(part.to_owned()) }
+    for i in 0u64..parts.len() {
+        let part = parts[i].clone()
+        if part.starts_with(".") || part.contains(":") || part.contains("\\") { return (.None,"A name can’t start with a full stop, or have a colon or a backslash in it. No note was made.") }
+        if i+1 == parts.len() { break }
+        let known = note_select(index,"folder=1 AND parent=? AND name=? LIMIT 1",[parent.clone(),note_key(part)]) ?? return (.None,sorry)
+        if !known.is_empty() { parent = known[0].file.path.clone(); continue }
+        let made = note_child(parent,part)
+        if !note_create_folder(folder,made) { return (.None,sorry) }
+        let _ = note_add(index,note_stat(folder,made) ?? return (.None,sorry))
+        parent = made
+    }
+    let last = note_child(parent,parts[parts.len()-1])
+    if !note_create(folder,last,false,"") { return (.None,sorry) }
+    let file = note_stat(folder,last) ?? return (.None,sorry)
+    let row = note_add(index,file) ?? note_at(index,last) ?? return (.None,sorry)
+    let _ = note_record(index,row,"")
+    (.Some(row),"")
+}
+
+priv fn link_letters(text: str) -> str needs { native.Apple } {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for b in std.bytes.of_str(note_key(text)) { if b >= 128 || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') { out.push_byte(b) } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// Where in a note the heading or the block a link names begins, in bytes. Of "#A#B" it is B.
+pub fn link_part_at(body: str,part: str) -> Option<u64> needs { native.Apple } {
+    let want = link_decode(part.trim(),false)
+    want = if (try want.rfind("#")) is .Ok(at) { want[at+1..want.len()].clone() } else { return .None }
+    let block = want.starts_with("^")
+    let letters = link_letters(want)
+    if letters.is_empty() { return .None }
+    let at = 0u64
+    let fence = false
+    for line in std.text.split_views(body,"\n") {
+        let words = line.to_owned().trim().clone()
+        let start = at
+        at += line.len()+1
+        if words.starts_with("```") || words.starts_with("~~~") { fence = !fence; continue }
+        if fence { continue }
+        if block { if words.ends_with(want) { return .Some(start) }; continue }
+        let marks = 0u64
+        while marks < words.len() && words.byte(marks) == '#' { marks += 1 }
+        if marks > 0 && marks < 7 && marks < words.len() && words.byte(marks) == ' ' && link_letters(words) == letters { return .Some(start) }
+    }
+    .None
+}
