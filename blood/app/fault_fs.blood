@@ -24,6 +24,12 @@ pub struct FaultState {
     pub tripped: bool = false
     pub deny_path: str = ""
     pub ops: Vec<str> = []
+    /// The next read of a file with this in its path fails, once.
+    pub misread: str = ""
+    /// Files with this in their path can't be deleted.
+    pub stuck: str = ""
+    /// Asked for, had or not.
+    pub locks: u64 = 0
     /// How many of them came before the last flush.
     pub synced: u64 = 0
 }
@@ -98,6 +104,12 @@ pub layer FaultFs(ctrl: std.sync.Shared<std.sync.Mutex<FaultState>>): std.sys.Fs
         std.sys.Fs.read_into(path, mut into)?
     }
     fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let misread = std.sync.Shared.with_mutex(ctrl) { mut st =>
+            let hit = !st.misread.is_empty() && path.contains(st.misread)
+            if hit { st.misread = "" }
+            hit
+        }
+        if misread { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
         if fault_is_denied(ctrl, path) { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
         std.sys.Fs.read_text(path)?
     }
@@ -130,6 +142,7 @@ pub layer FaultFs(ctrl: std.sync.Shared<std.sync.Mutex<FaultState>>): std.sys.Fs
         std.sys.Fs.stat_fd(fd)?
     }
     fn remove(path: str) fails { std.sys.IoError } {
+        if std.sync.Shared.with_mutex(ctrl, { st => !st.stuck.is_empty() && path.contains(st.stuck) }) { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
         let act = fault_check_mut(ctrl, "remove", path, false, false)
         if act == 1u8 || act == 2u8 { fail fault_io_err(act, path) }
         std.sys.Fs.remove(path)?
@@ -196,6 +209,7 @@ pub layer FaultFs(ctrl: std.sync.Shared<std.sync.Mutex<FaultState>>): std.sys.Fs
         std.sys.Fs.sync(fd, how)?
     }
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(ctrl) { mut st => st.locks += 1 }
         std.sys.Fs.lock(fd, how)?
     }
     fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {

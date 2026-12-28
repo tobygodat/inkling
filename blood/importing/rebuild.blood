@@ -346,6 +346,8 @@ pub struct Rebuilt {
     pub text: Option<Following>
     /// Addresses of the page's pictures the article still lacks.
     pub wanted: Vec<str>
+    /// Those of them that came and can be kept.
+    pub got: Vec<str>
 }
 
 /// What differs from the text he has, for a page its site has just sent, which may have been edited
@@ -447,13 +449,14 @@ priv fn rebuild_as(book:books.book.Book,page:str,names:[str],importer:u64) -> Re
     for name in names { first=std.num.max(first,(std.num.parse_u64(name.split(".")[0]) ?? 0)+1) }
     let maths:Vec<str>=[]
     let embedded:Vec<str>=[]
+    let got:Vec<str>=[]
     // Once to learn where each picture goes, then again with those that are stored.
     let stored:Map<str,str>=Map.new()
     let refused=""
     let n=importer
     loop {
         let urls:Vec<str>=[]
-        let draft=provide { books.import.NoImages } { reread(source.url,page,first,n,mut maths,mut embedded,|url:str| -> Option<str> {
+        let draft=provide { books.import.NoImages } { reread(source.url,page,first,n,mut maths,mut embedded,mut got,|url:str| -> Option<str> {
             if url.starts_with("data:") { return .None }
             urls.push(url.clone())
             .Some("${folder}u${urls.len()-1}.x")
@@ -468,7 +471,7 @@ priv fn rebuild_as(book:books.book.Book,page:str,names:[str],importer:u64) -> Re
         if n==0 { return .Err(refused) }
     }
     let wanted:Vec<str>=[]
-    let parsed=reread(source.url,page,first,importer,mut maths,mut embedded,|url:str| -> Option<str> {
+    let parsed=reread(source.url,page,first,importer,mut maths,mut embedded,mut got,|url:str| -> Option<str> {
         let have=stored.lookup(url)
         if have is .None && !url.starts_with("data:") && !wanted.contains(url) { wanted.push(url.clone()) }
         have
@@ -476,18 +479,18 @@ priv fn rebuild_as(book:books.book.Book,page:str,names:[str],importer:u64) -> Re
     let after=book.clone()
     after.chapters=parsed.book.chapters.clone()
     after.chapters[0].title=book.chapters[0].title.clone()
-    if after.chapters[0].text==book.chapters[0].text { return .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.None,wanted}) }
+    if after.chapters[0].text==book.chapters[0].text { return .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.None,wanted,got}) }
     let text=Following.of(book,after)
     if notes(after.chapters[0].text)<notes(book.chapters[0].text) { return .Err("it would lose a note") }
     let dropped=text.missing()
     dropped-=std.num.min(dropped,permalinks(book.chapters[0].text))
     if dropped*100>text.from.len() { return .Err("$dropped of ${text.from.len()} words would go") }
-    .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.Some(text),wanted})
+    .Ok(Rebuilt {book:after,images:parsed.images,maths,text:.Some(text),wanted,got})
 }
 
-priv fn reread(url:str,page:str,first:u64,importer:u64,mut maths:Vec<str>,mut embedded:Vec<str>,kept:|str| -> Option<str>) -> Option<books.import.Parsed> needs { host.Hash,std.sys.Random,books.import.ImageFetcher } {
+priv fn reread(url:str,page:str,first:u64,importer:u64,mut maths:Vec<str>,mut embedded:Vec<str>,mut got:Vec<str>,kept:|str| -> Option<str>) -> Option<books.import.Parsed> needs { host.Hash,std.sys.Random,books.import.ImageFetcher } {
     let rejected=DiagramFallbacks {}
-    if (try parse_stored(url,page,true,first,kept,mut rejected,importer)) is .Ok(parsed) { maths=rejected.maths.clone(); embedded=rejected.embedded.clone(); .Some(parsed) } else { .None }
+    if (try parse_stored(url,page,true,first,kept,mut rejected,importer)) is .Ok(parsed) { maths=rejected.maths.clone(); embedded=rejected.embedded.clone(); got=rejected.fetched.clone(); .Some(parsed) } else { .None }
 }
 
 /// How many words of an older text are only a heading's link to itself, which headings no longer have.
@@ -501,6 +504,71 @@ priv fn notes(text:str) -> u64 {
     let n=0u64
     for line in text.lines() { if line.starts_with("[^") && line.contains("]: ") { n+=1 } }
     n
+}
+
+/// Whether a page he saves again may take the place of one that still waits to be read: it says all the other does, or
+/// says more and loses no more than an article may when it is read again. `fewer` is whether it names fewer pictures, which
+/// counts when it says no more.
+pub fn Rebuilt.outdoes(now:Rebuilt,was:Rebuilt,fewer:bool) -> bool {
+    if notes(now.book.chapters[0].text)<notes(was.book.chapters[0].text) { return false }
+    let f=Following.of(was.book,now.book)
+    let gone=f.missing()
+    if Following.of(now.book,was.book).missing()==0 { return gone==0 && !fewer }
+    gone*100<=f.from.len()
+}
+/// Whether a page that can't take the place of `book` has words worth keeping it for. One that keeps less than half of
+/// the article and adds less than it loses, such as a page that asks him to sign in, has none. A page a site gave to
+/// anyone, and not `his`, must be longer.
+pub fn adds_words(book:books.book.Book,page:str,his:bool) -> bool needs { host.Hash,std.sys.Random } {
+    let source=book.source.clone() ?? return false
+    let (maths,embedded,got):(Vec<str>,Vec<str>,Vec<str>)=([],[],[])
+    let parsed=provide { books.import.NoImages } { reread(source.url,page,1,0,mut maths,mut embedded,mut got,|_url:str| -> Option<str> { .None }) } ?? return false
+    let f=Following.of(book,parsed.book)
+    let gone=f.missing()
+    let added=Following.of(parsed.book,book).missing()
+    added>gone || his && added>0 && (added==gone || gone*2<=f.from.len())
+}
+
+/// The addresses of pictures a page has where `book` has none, told by the words around them, without asking for any.
+/// Those in `known`, the pages he has already, are not new. A page that keeps less than half of the article has none.
+pub fn adds_pictures(book:books.book.Book,page:str,known:[str]) -> Vec<str> needs { host.Hash,std.sys.Random } {
+    let source=book.source.clone() ?? return []
+    let folder="${books.import.image_dir(book.id)}/"
+    let .Some((parsed,named))=with_addresses(source.url,page,folder) else { return [] }
+    let f=Following.of(book,parsed.book)
+    if f.missing()*2>f.from.len() { return [] }
+    let had:Vec<str>=[]
+    for k in known { if with_addresses(source.url,k,folder) is .Some((_,all)) { for (_,url) in all { had.push(url.clone()) } } }
+    let out:Vec<str>=[]
+    for p in f.new.pictures {
+        let url=for (path,u) in named { if path==p.source { break u.clone() } } else { continue }
+        if had.contains(url) || out.contains(url) { continue }
+        // Beside as many old ones it is one of those, whatever its address is now.
+        let taken=false
+        for o in f.old.pictures {
+            let (lo,hi)=around(f,o.location)
+            if p.location<lo || p.location>=hi { continue }
+            let (olds,news)=(0u64,0u64)
+            for q in f.old.pictures { if around(f,q.location)==(lo,hi) { olds+=1 } }
+            for q in f.new.pictures { if q.location>=lo && q.location<hi { news+=1 } }
+            if news<=olds { taken=true; break }
+        }
+        if !taken { out.push(url) }
+    }
+    out
+}
+/// A page, with the address of each picture under the path its text has for it.
+priv fn with_addresses(url:str,page:str,folder:str) -> Option<(books.import.Parsed,Vec<(str,str)>)> needs { host.Hash,std.sys.Random } {
+    let (maths,embedded,got):(Vec<str>,Vec<str>,Vec<str>)=([],[],[])
+    let named:Vec<(str,str)>=[]
+    let parsed=provide { books.import.NoImages } { reread(url,page,1,0,mut maths,mut embedded,mut got,|u:str| -> Option<str> {
+        if u.starts_with("data:") { return .None }
+        let path="${folder}u${named.len()}.x"
+        named.push((path.clone(),u.clone()))
+        .Some(path)
+    }) } ?? return .None
+    for i in 0..embedded.len() { named.push(("$folder${parsed.images[i].name}",embedded[i].clone())) }
+    .Some((parsed,named))
 }
 
 /// Which stored file each address of the page is, told by the words around the picture. The

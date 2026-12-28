@@ -124,6 +124,9 @@ else
   key CFBundleDisplayName string "$name"
   key CFBundleDevelopmentRegion string en
   localize "$extension"
+  # Several links at once, and the page itself from Safari, which page.js reads there.
+  plutil -replace NSExtension.NSExtensionAttributes -json '{"NSExtensionJavaScriptPreprocessingFile":"page","NSExtensionActivationRule":{"NSExtensionActivationSupportsWebPageWithMaxCount":1,"NSExtensionActivationSupportsWebURLWithMaxCount":50,"NSExtensionActivationSupportsText":true}}' "$plist"
+  cp share/page.js "$extension/page.js"
   key CFBundleExecutable string InklingShare
   key CFBundlePackageType string 'XPC!'
   key CFBundleVersion string "$build"
