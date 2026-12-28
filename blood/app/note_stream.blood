@@ -141,6 +141,41 @@ pub fn note_scanned(move job: native.Obj) {
     }
 }
 
+/// The words of an open note, read from its file. Another app that saves by putting a new file in its place is
+/// known here before the folder's own event says so. If the file is renamed first, only this tells it is the same note.
+priv fn note_seen(index: str,folder: NoteRoot,row: NoteRow) -> Option<str> needs { native.Apple } {
+    let file = note_stat(folder,row.file.path)
+    let body = note_read(folder,row.file.path)?
+    if file is .Some(now) && !now.folder && now.identity != row.file.identity {
+        let _ = note_update(index,NoteRow { id: row.id.clone(),file: now.clone() },body)
+    }
+    .Some(body)
+}
+
+test "a note another app wrote anew and then renamed is the same note, before any event" {
+    provide { std.sys.Host, native.Apple } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","inkling-note-seen")?
+        defer { let _ = try temp.close() }
+        let path = temp.join("Writing")?
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.write_text("$path/a.md","first")?
+        let folder = NoteRoot { path: path.clone(),identity: note_root(path) ?? "" }
+        let index = temp.join("index.sqlite")?
+        assert note_list(index,folder).is_some() && note_catch_up(index,folder,10) == .Some(0)
+        let .Some(row) = note_at(index,"a.md") else { assert false; return }
+        std.sys.write_text("$path/a.new","second")?
+        std.sys.Fs.rename("$path/a.new","$path/a.md")?
+        assert note_seen(index,folder,row) == .Some("second")
+        std.sys.Fs.rename("$path/a.md","$path/b.md")?
+        assert note_list(index,folder).is_some()
+        assert note_lookup(index,row.id) is .Some(now) && now.file.path == "b.md"
+        assert note_versions(index,row.id).len() == 2
+        // One that is deleted is still gone.
+        std.sys.Fs.rename("$path/b.md",temp.join("elsewhere.md")?)?
+        assert note_list(index,folder).is_some() && note_lookup(index,row.id).is_none()
+    }
+}
+
 /// Shows what the open note says now, once nothing typed here is waiting to be saved: saving merges the two.
 pub fn note_refresh(root: native.Obj) needs { native.Apple,Library } {
     let db = store(root)
@@ -164,7 +199,7 @@ pub fn note_refresh(root: native.Obj) needs { native.Apple,Library } {
         go(root,0.0)
         return
     }
-    let body = note_read(folder,native.text(node(item,"path"))) ?? return
+    let body = (if row is .Some(known) { note_seen(index,folder,known) } else { note_read(folder,native.text(node(item,"path"))) }) ?? return
     if body == native.text(node(db,"writer.disk")) { return }
     if !note_preserve(index,id,body) { unsaved(db,"Couldn’t keep a copy of this version first, so nothing was changed."); return }
     if native.phone() {
