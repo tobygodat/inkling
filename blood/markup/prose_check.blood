@@ -18,7 +18,8 @@ pub struct ProseMark {
 }
 
 /// The marks in `lines`, in order and never overlapping. `lines` must come from styling this `text`.
-/// Code, tables and quoted blocks are passed over: they aren't his sentences.
+/// Code, tables and whatever is quoted are passed over, as they aren't his sentences. So is a sentence
+/// that isn't in English.
 pub fn prose_marks(text: str, lines: [LiveStyledLine]) -> Vec<ProseMark> {
     let out: Vec<ProseMark> = []
     for line in lines {
@@ -41,6 +42,8 @@ priv struct ProseWord {
     before: ProseGap
     /// Markdown stands between this word and the one before it.
     split: bool
+    /// Inside quotation marks.
+    quoted: bool
     habit: Option<ProseHabit>
 }
 
@@ -69,7 +72,7 @@ priv fn prose_char(b: [u8], i: u64, end: u64) -> (ProseChar,u64) {
     (if size == 4 && c == 0xf0 && b[i+1] == 0x9f { .Other } else { .Letter },size)
 }
 
-priv fn prose_letter(b: [u8], i: u64, end: u64) -> bool { i < end && (is_word_byte(b[i]) || b[i] >= 0xc3) }
+priv fn prose_letter(b: [u8], i: u64, end: u64) -> bool { i < end && (is_word_byte(b[i]) || b[i] >= 0xc2 && prose_char(b,i,end).0 is .Letter) }
 
 /// Whether what runs from `at` to the next space is an address, a path, a tag or a name from code, and where it ends.
 priv fn prose_token(b: [u8], at: u64, end: u64) -> (bool,u64) {
@@ -140,6 +143,8 @@ priv fn prose_words(b: [u8], line: ByteRange) -> Vec<ProseWord> {
     let (square,angle) = (0u64,0u64)
     let brackets: Option<Vec<(u64,u64)>> = .None
     let bracket = 0u64
+    // The first word inside quotation marks still open, and whether they are curly ones.
+    let quote: Option<(u64,bool)> = .None
     while i < end {
         let c = b[i]
         if c == ' ' || c == '\t' { i += 1; continue }
@@ -220,6 +225,11 @@ priv fn prose_words(b: [u8], line: ByteRange) -> Vec<ProseWord> {
             // … ends a thought too. Spaces wider than a letter's are still spaces.
             let blank = c == 0xc2 && b[i+1] == 0xa0 || c == 0xe2 && b[i+1] == 0x80 && size == 3 && (b[i+2] <= 0x8b || b[i+2] == 0xaf)
             let stop = c == '.' || c == '!' || c == '?' || c == ':' || c == 0xe2 && size == 3 && b[i+1] == 0x80 && b[i+2] == 0xa6
+            let opens = size == 3 && c == 0xe2 && b[i+1] == 0x80 && b[i+2] == 0x9c
+            let closes = size == 3 && c == 0xe2 && b[i+1] == 0x80 && b[i+2] == 0x9d
+            if quote is .Some((first,curly)) {
+                if curly && closes || !curly && c == '"' { prose_quote(mut out,first); quote = .None }
+            } else if opens || c == '"' && (i == line.start || !is_word_byte(b[i-1]) && b[i-1] < 0x80) { quote = .Some((out.len(),opens)) }
             if !blank { gap = prose_wider(gap,if joined { .Hyphen } else if c == ',' { .Comma } else if stop { .Stop } else { .Break }) }
             i += size
             continue
@@ -233,12 +243,17 @@ priv fn prose_words(b: [u8], line: ByteRange) -> Vec<ProseWord> {
                 .Other => break,
             }
         }
-        out.push(ProseWord { start,end: i,before: gap,split,habit: .None })
+        out.push(ProseWord { start,end: i,before: gap,split,quoted: false,habit: .None })
         gap = .Space
         split = false
     }
+    // A curly mark left open quotes the rest: a quotation of several paragraphs closes only in the last.
+    // A straight one may be inches.
+    if quote is .Some((first,true)) { prose_quote(mut out,first) }
     out
 }
+
+priv fn prose_quote(mut words: Vec<ProseWord>, from: u64) { for i in from..words.len() { words[i].quoted = true } }
 
 priv fn prose_rank(g: ProseGap) -> u64 { match g { .Space => 0, .Hyphen => 1, .Comma => 2, .Break => 3, .Stop => 4 } }
 priv fn prose_wider(a: ProseGap, b: ProseGap) -> ProseGap { if prose_rank(b) > prose_rank(a) { b } else { a } }
@@ -303,6 +318,42 @@ priv fn prose_phrase(b: [u8], words: Vec<ProseWord>, at: u64, phrase: [u8]) -> u
 
 priv fn prose_note(mut words: Vec<ProseWord>, from: u64, count: u64, habit: ProseHabit) {
     for i in from..from+count { words[i].habit = .Some(habit) }
+}
+
+/// Small words of other languages that aren't English ones too.
+priv const FOREIGN: str = " alla allt att até auch auf aus aux av avait avec bei che ci como così cuando dans das dei del della dem der des det di dich diese dieser dla du een ein eine einem einen einer el ella elle elles en es est esta este está et ett eu eux fue für gli går han har hij hon ich ihr il ils immer ist jag jak je jeg jest jsem kein het hoe ko la las le les leur los lui mais med mehr mein meu mi mich mit moi mon más må na nach nem nicht nie niet nije noch nous nur não och oder ook où para pas più por pouvait på que quella questo qui quoi sa se sein seine sich sie sind som sono sont su sua szó så só tak também te til todo toi très tu uma un una und uns voor vor votre vous wenn wie wir wird wurde wij yo zij zijn zu zum zur à á ä är ça è é és ö över ø øg über "
+priv const ENGLISH: str = " a about all and are as at be been but by can could for from had has have he her his i if in is it its my not of on or our she so than that the their them then there they this to us was we were what when which who will with would you your "
+
+/// Whether the words from `from` to `to` are in another language. One foreign word among English ones is
+/// a name or a loan. A sentence too short to tell is taken as English.
+priv fn prose_foreign(b: [u8], words: Vec<ProseWord>, from: u64, to: u64) -> bool {
+    let (foreign,english) = (0u64,0u64)
+    for i in from..to {
+        let w = words[i]
+        // A capital inside a sentence starts a name: Los Angeles.
+        if prose_in(b,w,ENGLISH) { english += 1 }
+        else if b[w.start] >= 0xcd || (i == from || !prose_capital(b,w)) && prose_in(b,w,FOREIGN) { foreign += 1 }
+    }
+    foreign > 0 && english < foreign*2
+}
+
+/// Without the words that aren't his, or aren't English. What follows them starts afresh.
+priv fn prose_own(b: [u8], move words: Vec<ProseWord>) -> Vec<ProseWord> {
+    let out: Vec<ProseWord> = []
+    let (i,gone) = (0u64,false)
+    while i < words.len() {
+        let end = i+1
+        while end < words.len() && words[end].before != .Stop { end += 1 }
+        let foreign = prose_foreign(b,words,i,end)
+        for k in i..end {
+            if foreign || words[k].quoted { gone = true; continue }
+            let w = words[k]
+            if gone { w.before = prose_wider(w.before,.Break); gone = false }
+            out.push(w)
+        }
+        i = end
+    }
+    out
 }
 
 // MARK: - Habits
@@ -447,7 +498,7 @@ priv fn prose_line(text: str, line: ByteRange, mut out: Vec<ProseMark>) {
         let close = std.bytes.find_byte(b,from,line.end,']')
         if close+1 < line.end && b[close+1] == ':' { return }
     }
-    let words = prose_words(b,line)
+    let words = prose_own(b,prose_words(b,line))
     if words.is_empty() { return }
     let i = 0u64
     while i < words.len() {
