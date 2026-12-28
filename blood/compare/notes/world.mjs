@@ -115,9 +115,18 @@ export class Device {
 
   /** `dies` milliseconds in, it is killed. */
   sync({ dies = 0, open = "" } = {}) {
+    return this.run(open ? [open] : [], dies);
+  }
+
+  /** Changes a note as the app does: see device.blood. */
+  change(action, at, name = "", dies = 0) {
+    return this.run(["", action, at, name], dies);
+  }
+
+  run(more, dies = 0) {
     return new Promise((done) => {
-      const args = [this.index, this.folder, path.join(this.home, "Trash"), this.kind, this.w.url, ...(open ? [open] : [])];
-      const p = spawn(path.join(out, "device"), args, { stdio: ["ignore", "inherit", "pipe"] });
+      const args = [this.index, this.folder, path.join(this.home, "Trash"), this.kind, this.w.url, ...more];
+      const p = spawn(this.binary ?? path.join(out, "device"), args, { stdio: ["ignore", "inherit", "pipe"] });
       let said = "";
       p.stderr.on("data", (d) => (said += d));
       if (dies) setTimeout(() => p.kill("SIGKILL"), dies);

@@ -19,7 +19,7 @@ pub fn install_content(win: native.Obj, root: native.Obj) needs { native.Apple }
     }
 }
 /// The empty unified toolbar gives AppKit the same title bar height
-/// as SettingsView. The tab controls are in the full-size content view.
+/// as the main window. The sidebar and the page are in the full-size content view.
 priv fn settings_content(win: native.Obj,panel: native.Obj) needs { native.Apple } {
     install_content(win,panel)
     let toolbar = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSToolbar"),c"alloc"),c"initWithIdentifier:",native.string("settings.toolbar")))
@@ -40,10 +40,10 @@ pub fn desktop() needs { std.sys.Fs, Library, Settings, Events, native.Apple } {
     menus(application, root)
     native.set(application,c"setDelegate:",root)
     native.set(win,c"setDelegate:",root)
-    let prefs = window(660.0, 420.0)
+    let prefs = window(SETTINGS_WIDE,SETTINGS_HIGH)
     native.set(prefs, c"setTitle:", native.string("Settings"))
     settings_content(prefs,settings(root))
-    // Each tab has its own size and its fields are made again with it.
+    // One size for every page, and its fields are made again with each.
     native.set(prefs,c"setStyleMask:",native.num(32775))
     native.set(prefs,c"setAutorecalculatesKeyViewLoop:",native.num(1))
     native.put(store(root), "settings", prefs)
@@ -71,12 +71,13 @@ pub fn snapshots() -> u8 needs { host.Http,host.Hash,host.Secrets, std.sys.Clock
     }
     if value(db,"list") != 0.0 && !used { return 11 }
     let panel = settings(root)
-    let preferences = window(660.0,420.0)
+    let preferences = window(SETTINGS_WIDE,SETTINGS_HIGH)
     settings_content(preferences,panel)
-    native.Apple.size(preferences,native.Apple.sel(c"setContentSize:"),native.Size { w: 660.0,h: 420.0 })
+    native.set(preferences,c"setAutorecalculatesKeyViewLoop:",native.num(1))
+    native.Apple.size(preferences,native.Apple.sel(c"setContentSize:"),native.Size { w: SETTINGS_WIDE,h: SETTINGS_HIGH })
     let prefs = native.get(panel,c"superview")
     let reader = node(db, "reader")
-    dispatch(root,789)
+    settings_open(root,"appearance")
     for key in ["settings.faceLabel", "settings.faceValue"] {
         let v = node(db, key)
         let frame = native.Apple.bounds(v, native.Apple.sel(c"frame"))
@@ -128,12 +129,12 @@ pub fn snapshots() -> u8 needs { host.Http,host.Hash,host.Secrets, std.sys.Clock
         native.appearance(preferences,tone == 2)
         dispatch(root, 30 + tone)
         let name = if tone == 1 { "light" } else { "dark" }
-        for i in 0u64..7 {
-            let key = settings_tab(i)
-            dispatch(root,786+i)
+        for page in settings_pages() {
+            let key = page.key
+            settings_open(root,key)
             if !native.render(prefs,tone == 2,"$dir/$name-settings-$key.png") { return 8 }
         }
-        dispatch(root,789)
+        settings_open(root,"appearance")
         if !native.render(prefs, tone == 2, "$dir/$name-settings.png") { return 8 }
         if !native.render(frame, tone == 2, "$dir/$name-inbox.png") { return 3 }
     }
@@ -144,8 +145,8 @@ pub fn snapshots() -> u8 needs { host.Http,host.Hash,host.Secrets, std.sys.Clock
         if status != 0 { return status }
         dispatch(root,50)
     }
-    // Adding a title bar must not intercept clicks on the settings tabs.
-    for i in 0u64..7 {
+    // The title bar must not take the clicks meant for the sidebar.
+    for i in 0u64..settings_pages().len() {
         let button = node(db,"settings.tab$i")
         let center = native.Apple.convert_point(button,native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 35.0,h: 14.0 },native.nil())
         if native.Apple.at(prefs,native.Apple.sel(c"hitTest:"),center) != button { return 86 }
@@ -328,18 +329,22 @@ pub fn menus(application: native.Obj, root: native.Obj) needs { native.Apple } {
 }
 pub fn settings(root: native.Obj) -> native.Obj needs { Library, native.Apple } {
     let db = store(root)
-    let panel = native.view(.Box, native.frame(0.0, 0.0, 660.0, 420.0))
-    let body = box(db,panel,"settings.body")
-    place(body,0.0,52.0,660.0,368.0)
-    let _ = box(db,panel,"settings.toolbarRule")
+    let panel = native.view(.Box,native.frame(0.0,0.0,SETTINGS_WIDE,SETTINGS_HIGH))
     let _ = box(db,panel,"settings.tabPlate")
-    for i in 0u64..7 {
-        let name = ["Profile","Account","Feeds","Reading","Writing","Provider","Library"][i].clone()
-        let b = button(root,panel,"settings.tab$i",name,786+i)
-        place(b,99.0+i.to_f64()*74.0,12.0,71.0,28.0)
-        if i > 0 { let _ = box(db,panel,"settings.tabRule$i") }
+    let pages = settings_pages()
+    for i in 0u64..pages.len() {
+        let icon = image(db,panel,"settings.tabIcon$i",pages[i].icon,true)
+        native.set(icon,c"setImage:",reader_mac_symbol(pages[i].icon,14.0,0.0))
+        quiet(label(db,panel,"settings.tabName$i",pages[i].title))
+        let b = button(root,panel,"settings.tab$i",pages[i].title,SETTINGS_PAGE+i)
+        native.fill(b,0,8.0)
+        native.set(native.get(b,c"layer"),c"setBackgroundColor:",native.nil())
+        mac_caption(b,"","Inter-Regular",13.0,0)
     }
-    native.put(db,"settings.route",native.string("profile"))
+    let body = box(db,panel,"settings.body")
+    place(body,SETTINGS_SIDE,0.0,SETTINGS_WIDE-SETTINGS_SIDE,SETTINGS_HIGH)
+    let _ = box(db,panel,"settings.edge")
+    native.put(db,"settings.route",native.string("appearance"))
     redraw(root)
     native.put(db, "preferences", panel)
     refresh(root, false)

@@ -40,13 +40,14 @@ priv fn agent_list(index: str,folder: NoteRoot,r: mcp.NoteRequest) -> mcp.NoteRe
         (r.tool == "search_notes" && needle.is_empty()) { return agent_error("Supply a short search phrase.") }
     let conn = note_open(index)?
     defer { let _ = native.Apple.sql_close(conn) }
-    let stmt = agent_query(conn,r#"
-        SELECT n.path,n.identity,n.stamp,n.folder,f.editing FROM notes n
+    // `note` names the words of a folder that is a note with pages.
+    let stmt = agent_query(conn,"
+        SELECT n.path,n.identity,n.stamp,n.folder,f.editing,coalesce(o.path,'') FROM notes n $NOTE_WORDS
         JOIN agent_folders f ON f.path=CASE WHEN n.folder THEN n.path ELSE n.parent END
         WHERE f.reading=1 AND n.gone=0 AND n.path>?1
         AND (?2='' OR instr(n.name,?2)>0 OR (n.pending=0 AND (instr(n.preview,?2)>0 OR
             n.pk IN (SELECT rowid FROM note_fts WHERE note_fts MATCH ?3))))
-        ORDER BY n.path LIMIT 500"#,[r.after.clone(),needle.clone(),"\"${needle.replace("\"","\"\"")}\"*"])?
+        ORDER BY n.path LIMIT 500",[r.after.clone(),needle.clone(),"\"${needle.replace("\"","\"\"")}\"*"])?
     defer { let _ = native.Apple.sql_finalize(stmt) }
     let w = std.json.Writer.new()
     w.begin_object()
@@ -62,6 +63,8 @@ priv fn agent_list(index: str,folder: NoteRoot,r: mcp.NoteRequest) -> mcp.NoteRe
         w.begin_object()
         w.field_str("path",path)
         w.field_bool("folder",file.folder)
+        let words = note_column(stmt,5)?
+        if !words.is_empty() { w.field_str("note",words) }
         w.field_str("changes",agent_title(std.num.parse_u64(note_column(stmt,4)?) ?? 0))
         w.end_object()
         n += 1
@@ -70,6 +73,23 @@ priv fn agent_list(index: str,folder: NoteRoot,r: mcp.NoteRequest) -> mcp.NoteRe
     w.end_array()
     w.end_object()
     mcp.NoteReply { text: w.finish() }
+}
+
+/// The note that gets its first page if `path` is made: "Essay.md" for "Essay/Dusk.md", while no "Essay" is there.
+priv fn agent_first(index: str,folder: NoteRoot,path: str) -> Option<NoteRow> needs { native.Apple } {
+    if !agent_path(path) || !path.contains("/") { return .None }
+    let parent = note_above(path)
+    // Named like its note, it would become the words.
+    if books.narration.unicode.to_lowercase(note_stem(path)) == books.narration.unicode.to_lowercase(std.path.file_name(parent) ?? "") { return .None }
+    if note_at(index,parent).is_some() || !note_absent(folder,parent) { return .None }
+    let row = note_at(index,"$parent.md")?
+    if row.file.folder || note_stat(folder,row.file.path) != .Some(row.file.clone()) { return .None }
+    .Some(row)
+}
+
+/// Whether the writer has something in this note that isn't saved yet.
+priv fn agent_writing(db: native.Obj,id: str) -> bool needs { native.Apple } {
+    native.text(node(node(db,"writer.item"),"note")) == id && (value(db,"writer.dirty") != 0.0 || value(db,"writer.saving") != 0.0 || composing(node(db,"writer.editor")))
 }
 
 priv fn agent_version(row: NoteRow) -> str {
@@ -97,7 +117,9 @@ priv fn agent_handle(root: native.Obj,r: mcp.NoteRequest,approved: bool) -> mcp.
     }
     lock_index()
     defer unlock_index()
-    let rule = agent_parent(index,folder,r.path) ?? return agent_error(AGENT_DENIED)
+    // The first page in a note: its folder isn't there yet, so what counts is what agents may do with the note.
+    let nesting: Option<NoteRow> = if r.tool == "create_note" { agent_first(index,folder,r.path) } else { .None }
+    let rule = agent_parent(index,folder,if nesting is .Some(above) { above.file.path.clone() } else { r.path.clone() }) ?? return agent_error(AGENT_DENIED)
     if r.tool == "read_note" {
         let (row,body) = agent_current(index,folder,r.path) ?? return agent_error(AGENT_DENIED)
         let w = std.json.Writer.new()
@@ -121,7 +143,7 @@ priv fn agent_handle(root: native.Obj,r: mcp.NoteRequest,approved: bool) -> mcp.
     if rule.policy != r.policy { return agent_error(AGENT_STALE) }
     if r.body.len() > NOTE_LIMIT { return agent_error("Notes must be at most 8 MiB.") }
     let dest = if moving { r.destination.clone() } else { r.path.clone() }
-    if (moving || creating) && (note_at(index,dest).is_some() || !agent_vacant(folder,dest)) {
+    if (moving || creating) && (note_at(index,dest).is_some() || (nesting.is_none() && !agent_vacant(folder,dest))) {
         return agent_error("Choose an unused .md path.")
     }
     let existing: Option<NoteRow> = .None
@@ -133,6 +155,9 @@ priv fn agent_handle(root: native.Obj,r: mcp.NoteRequest,approved: bool) -> mcp.
         if agent_version(row) != r.version { return agent_error(AGENT_STALE) }
         if !moving && old == body { return agent_error("The note already has this text.") }
         id = row.id.clone()
+        if moving && note_holder(index,id) is .Some(held) && note_inside_count(index,held) > 0 {
+            return agent_error("This note holds pages, and moving only its words would leave them behind. The writer can move it in inkling.")
+        }
         if note_intent(index,id).is_some() || note_intent(index,"move:$id").is_some() { return agent_error(AGENT_BUSY) }
         if native.text(node(node(db,"writer.item"),"note")) == id &&
             (value(db,"writer.dirty") != 0.0 || value(db,"writer.saving") != 0.0 ||
@@ -147,6 +172,12 @@ priv fn agent_handle(root: native.Obj,r: mcp.NoteRequest,approved: bool) -> mcp.
         if !(agent_enqueue(index,r) ?? false) { return agent_error("Couldn’t queue a suggestion. Review pending changes in inkling blood.") }
         agent_badge(db)
         return mcp.NoteReply { text: "Suggested. Nothing changed on disk. Waiting for review in inkling blood." }
+    }
+    if nesting is .Some(above) {
+        if agent_writing(db,above.id) { return agent_error(AGENT_BUSY) }
+        if note_nest(index,folder,above.id) is .Refused { why } { return agent_error(why) }
+        note_schedule(root,true)
+        if !agent_vacant(folder,dest) { return agent_error("Choose an unused .md path.") }
     }
     if moving && !note_preserve(index,id,base) { return agent_error(AGENT_FAILED) }
     if !(agent_stage(index,r,id,dest,body) ?? false) { return agent_error(AGENT_STALE) }

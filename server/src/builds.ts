@@ -13,7 +13,7 @@ import { fromBase64 } from "./secret";
 const LINK_HOURS = 24;
 const KEPT_BUILDS = 5;
 const BUNDLE_ID = "com.tobygodat.inkling.dev";
-const TITLE = "Inkling Dev";
+const TITLE = "inkling dev";
 const ROUTE = /^\/builds\/([0-9a-f]{32})(\/manifest\.plist|\/Inkling\.ipa)?$/u;
 const LABEL = z.string().regex(/^[0-9A-Za-z.-]{1,32}$/u);
 const Labels = z.object({ version: LABEL, build: LABEL });

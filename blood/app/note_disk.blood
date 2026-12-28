@@ -390,7 +390,8 @@ priv fn note_disk_empty(slot: NoteSlot) -> bool needs { native.Apple, std.mem.Ar
     }
     false
 }
-priv fn note_to_trash(root: NoteRoot, file: NoteFile, trash: str) -> bool needs { native.Apple } {
+/// A folder must be empty, unless `whole` takes along what is in it.
+priv fn note_to_trash(root: NoteRoot, file: NoteFile, trash: str, whole: bool = false) -> bool needs { native.Apple } {
     provide { std.mem.Arena } {
         let slot = note_slot(root, file.path) ?? return false
         defer { let _ = native.Apple.note_close(slot.dir.fd) }
@@ -401,17 +402,17 @@ priv fn note_to_trash(root: NoteRoot, file: NoteFile, trash: str) -> bool needs 
         let from = std.ffi.CStr.from_str(slot.name) ?? return false
         for name in [slot.name.clone(), "${note_disk_uuid()}-${slot.name}"] {
             let to = std.ffi.CStr.from_str(name) ?? return false
-            if !note_still_here(root, file.path, slot) || (file.folder && !note_disk_empty(slot)) ||
+            if !note_still_here(root, file.path, slot) || (file.folder && !whole && !note_disk_empty(slot)) ||
                 note_disk_at(slot, file.path) != .Some(file.clone()) { return false }
             if native.Apple.note_rename(slot.dir.fd, from, target, to, false) { return true }
         }
         false
     }
 }
-pub fn note_trash(root: NoteRoot, file: NoteFile) -> bool needs { native.Apple } {
+pub fn note_trash(root: NoteRoot, file: NoteFile, whole: bool = false) -> bool needs { native.Apple } {
     if note_stat(root, file.path) != .Some(file.clone()) { return false }
     let manager = native.get(native.Apple.cls(c"NSFileManager"), c"defaultManager")
     let url = native.Apple.note_trash(manager, native.Apple.sel(c"URLForDirectory:inDomain:appropriateForURL:create:error:"),
         102, 1, native.file(root.path), true, 0)
-    note_to_trash(root, file, native.text(native.get(url, c"path")))
+    note_to_trash(root, file, native.text(native.get(url, c"path")), whole)
 }

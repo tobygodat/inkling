@@ -1,5 +1,18 @@
 /// One sync of one device's folder, for test.mjs: `notes-device INDEX FOLDER TRASH DEVICE URL [OPEN]`.
+/// With `OPEN ACTION PATH NAME` it changes a note as the app does instead: `page` puts a page NAME in the note at
+/// PATH, `rename` names it NAME, `move` moves it into the note or folder NAME, and `delete` deletes it.
 namespace notes_device
+
+priv fn change(index: str,folder: app.NoteRoot,trash: str,action: str,path: str,name: str) -> u8 needs { native.Apple } {
+    if app.note_list(index,folder).is_none() { return 6 }
+    let _ = app.note_sweep(index,folder)
+    let row = app.note_at(index,path) ?? return 7
+    if action == "page" { return if app.note_new_inside(index,folder,row.id,name).0.is_some() { 0 } else { 8 } }
+    if action == "delete" { return if app.note_delete(index,folder,row.id,trash) { 0 } else { 8 } }
+    let whole = app.note_whole(index,row.id) ?? return 7
+    let to = if action == "move" { (app.note_at(index,name) ?? return 7).id.clone() } else if whole.file.folder { name.clone() } else { "$name.md" }
+    if app.note_rearrange(index,folder,whole,action,to).is_empty() { 0 } else { 8 }
+}
 
 pub fn main() -> u8 {
     provide { std.sys.Host, native.Apple, native.Session, native.URLSession } {
@@ -8,8 +21,10 @@ pub fn main() -> u8 {
             defer native.Apple.pop(pool)
             let a = std.os.args()
             let root = app.note_root(a[1]) ?? return 2
+            let folder = app.NoteRoot { path: a[1].clone(),identity: root }
+            if a.len() > 8 { return change(a[0],folder,a[2],a[6],a[7],a[8]) }
             let work = app.NoteSyncing {
-                index: a[0].clone(),folder: app.NoteRoot { path: a[1].clone(),identity: root },api: sync.Api.new(a[4],"test"),
+                index: a[0].clone(),folder,api: sync.Api.new(a[4],"test"),
                 device: a[3].clone(),trash: a[2].clone(),open: if a.len() > 5 { a[5].clone() } else { "" },dirty: false
             }
             try { if app.note_sync(work)? { 0 } else { 3 } } catch {
