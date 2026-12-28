@@ -25,8 +25,30 @@ provider configuration.
 Run `compare/app/writer.sh` from blood for the portable Swift replay. On the
 hosted writer lane run `timeout 820 blood/compare/app/writer-run.sh quick`
 from the root for Mac snapshots, native replay, exits, a hard kill and sync during typing.
+`compare/app/mac-build.sh` builds the app these launch, under a proof's own bundle ID, and
+`compare/app/mac_proof.py` refuses to launch any other. `python3 compare/app/mac_proof_test.py` checks that
+with dummy apps.
 `timeout 3400 blood/compare/app/writer-bench.sh verify` runs the paired
 benchmark with five Mac rounds and three iPhone rounds. Both platforms
 alternate the order and use fresh demo data.
 Use `writer-mac-bench.sh verify` for five alternating Mac rounds before
 booting the Simulator.
+
+## The quick note and opened files
+
+`loose.blood` is a page in a window of its own. It keeps the writer's store
+names, so the writer's code styles it and answers the Format menu. Actions
+843 to 848 are the quick note's.
+
+- `quick.blood` is a panel that takes the keyboard without bringing inkling
+  forward. Each note has a gate, a dictionary read and changed only under
+  `lock_index`, so a background save can't undo a later one. A draft goes
+  through `checkpoint` and a note through `note_put`, as the writer's do.
+- `quick_keys.blood` chooses the shortcut and `quick_key.c` registers it.
+  It asks for exclusive use, so of two inklings only one answers.
+- `open_file.blood` opens a Markdown file as an `NSDocument`, which saves in
+  place and refuses to write over another app's change. A file that is
+  already a note or a draft opens as that.
+
+`python3 compare/app/quick.py` from blood drives both with made-up notes, on
+drafts and on a writing folder. No window reaches the screen.

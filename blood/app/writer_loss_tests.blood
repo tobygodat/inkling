@@ -166,27 +166,61 @@ test "an answer about words changed since, or an undo behind a review, never wri
     }
 }
 
+/// A window of its own for the open draft, with the app's undo history and its edit callbacks.
+priv fn undo_window(db: native.Obj, name: std.ffi.CStr) -> native.Obj needs { native.Apple, Events } {
+    let cls = native.subclass(c"NSObject",name)
+    assert native.method(cls,c"windowWillReturnUndoManager:",Events.writer_history(),c"@@:@")
+    for sel in [c"writerEdit:",c"writerCount:",c"writerSave:"] { assert native.method(cls,sel,Events.event(),c"v@:@") }
+    native.Apple.register(cls)
+    let root = native.make(name)
+    native.Apple.associate(root,native.Apple.sel(c"inkStore"),db,1)
+    let window = native.make(c"NSWindow")
+    native.set(window,c"setDelegate:",root)
+    let editor = node(db,"writer.editor")
+    native.add(native.get(window,c"contentView"),editor)
+    native.observe(root,c"writerEdit:","NSTextStorageDidProcessEditingNotification",native.get(editor,c"textStorage"))
+    save(db,"review.active",0.0)
+    window
+}
+priv fn close_window(window: native.Obj) needs { native.Apple } {
+    let root = native.get(window,c"delegate")
+    native.set(window,c"setDelegate:",native.nil())
+    native.set(native.get(native.Apple.cls(c"NSNotificationCenter"),c"defaultCenter"),c"removeObserver:",root)
+}
+
+test "each edit is undone and redone by itself, and a replay that runs them together is refused" {
+    provide { Services, native.Apple, Events } {
+        for apart in [true,false] {
+            let pool = native.pool()
+            defer native.Apple.pop(pool)
+            let temp = std.r#test.TempDir.with_prefix("inkling-loss")?
+            defer { let _ = try temp.close() }
+            let db = store(open_review(temp.path())?)
+            let window = undo_window(db,if apart { c"InkApartTest" } else { c"InkTogetherTest" })
+            defer close_window(window)
+            native.set(node(db,"writer.editor"),c"setString:",native.string(""))
+            save(db,"writer.dirty",1.0)
+            assert writer_flush(db)
+            let report = ""
+            let result = writer_replay(db,undo_steps(),apart,mut report)
+            if apart { assert result == 0 && report.contains("mismatches 0") }
+            // The first Undo, step 7, takes every word with it.
+            else { assert result == 41 && report.contains("(first 7)") && report.contains("live \"\" saved \"\"") }
+        }
+    }
+}
+
 test "undo behind a review leaves the words it is about" {
     provide { Services, native.Apple, Events } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         let temp = std.r#test.TempDir.with_prefix("inkling-loss")?
         defer { let _ = try temp.close() }
-        let first = open_review(temp.path())?
-        let db = store(first)
-        let cls = native.subclass(c"NSObject",c"InkUndoTest")
-        assert native.method(cls,c"windowWillReturnUndoManager:",Events.writer_history(),c"@@:@")
-        for sel in [c"writerEdit:",c"writerCount:",c"writerSave:"] { assert native.method(cls,sel,Events.event(),c"v@:@") }
-        native.Apple.register(cls)
-        let root = native.make(c"InkUndoTest")
-        native.Apple.associate(root,native.Apple.sel(c"inkStore"),db,1)
-        let window = native.make(c"NSWindow")
-        native.set(window,c"setDelegate:",root)
+        let db = store(open_review(temp.path())?)
+        let window = undo_window(db,c"InkUndoTest")
+        defer close_window(window)
         let editor = node(db,"writer.editor")
-        native.add(native.get(window,c"contentView"),editor)
         native.set(editor,c"setString:",native.string("saw teh boat"))
-        native.observe(root,c"writerEdit:","NSTextStorageDidProcessEditingNotification",native.get(editor,c"textStorage"))
-        save(db,"review.active",0.0)
         let manager = native.get(editor,c"undoManager")
         // Each group stands for an event of its own.
         native.set(manager,c"setGroupsByEvent:",native.nil())
@@ -206,8 +240,6 @@ test "undo behind a review leaves the words it is about" {
         assert writer_body(db) == .Some(REVIEWED.clone())
         native.set(window,c"undo:",native.nil())
         assert writer_body(db) == .Some("saw teh boat")
-        native.set(window,c"setDelegate:",native.nil())
-        native.set(native.get(native.Apple.cls(c"NSNotificationCenter"),c"defaultCenter"),c"removeObserver:",root)
     }
 }
 
