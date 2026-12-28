@@ -120,7 +120,17 @@ nonisolated struct Rendered: @unchecked Sendable {
         let numbered = NSRegularExpression.escapedPattern(for: passage.words)
             .replacingOccurrences(of: "[0-9]+", with: "[0-9]+", options: .regularExpression)
         let renumbered = [from, 0].lazy.map { string.range(of: numbered, options: .regularExpression, range: NSRange(location: $0, length: string.length - $0)) }
-        return renumbered.first { $0.location != NSNotFound } ?? (moved == nil ? made : nil)
+        if let found = renumbered.first(where: { $0.location != NSNotFound }) { return found }
+        // The bytes it was made at may be other words now, when another device made it in a newer copy.
+        // Drawn there, a highlight made over them would take this one away everywhere.
+        guard moved == nil, let made else { return nil }
+        let letters = Self.letters(passage.words)
+        return !letters.isEmpty && letters == Self.letters(string.substring(with: made)) ? made : nil
+    }
+
+    /// Words without the marks and spaces between them, which another device may draw otherwise.
+    private static func letters(_ words: String) -> String {
+        String(words.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
     }
 
     /// Where the bytes of a passage's chapter are drawn.
